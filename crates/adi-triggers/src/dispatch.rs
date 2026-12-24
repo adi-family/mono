@@ -12,9 +12,11 @@
 //! left off rather than from "now". An event with no subscriber is still acked (nothing to retry
 //! it for), a fire that fails to spawn is logged and the event is still acked (a permanently broken
 //! code block must not wedge the whole log), and a burst is spread across ticks so a backlog can't
-//! fork-bomb the machine.
+//! fork-bomb the machine. A trigger whose manifest does not load misses the events of that time for
+//! the same reason: one half-edited file must not hold up every other trigger.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -22,6 +24,7 @@ use tracing::{info, warn};
 
 use adi_events::{EventRecord, Events};
 
+use crate::listing::newly_broken;
 use crate::{SUBSCRIBER, Triggers};
 
 /// A callback handed every event this dispatcher catches up on, beside the triggers it fires.
@@ -48,6 +51,8 @@ pub struct EventDispatcher {
     /// can react to one without reading the log itself. `None` for a dispatcher nobody is
     /// listening in on.
     observer: Option<EventObserver>,
+    /// The broken triggers the log has been told about.
+    told: Mutex<BTreeSet<String>>,
     /// Stops the dispatch loop.
     shutdown: watch::Sender<bool>,
     /// Flipped once the loop has exited, so [`stop`](Self::stop) can await a clean end.
@@ -126,6 +131,7 @@ impl EventDispatcher {
                 triggers,
                 events,
                 observer,
+                told: Mutex::default(),
                 shutdown,
                 done,
             }),
@@ -190,21 +196,31 @@ impl EventDispatcher {
 
         // The enabled event triggers, loaded once for this batch. A read failure leaves the
         // cursor where it was so these events are retried next tick rather than silently skipped.
-        let subscribers: Vec<crate::Trigger> = match self.triggers.list() {
-            Ok(list) => list
-                .into_iter()
-                .filter(|t| {
-                    t.manifest.enabled
-                        && t.manifest.is_event()
-                        && !t.manifest.code.trim().is_empty()
-                        && !t.manifest.events.is_empty()
-                })
-                .collect(),
+        // The observer hears nothing before this either: it would be told of the same events again
+        // on every tick that fails.
+        let listing = match self.triggers.list_tolerant() {
+            Ok(listing) => listing,
             Err(e) => {
                 warn!(error = %e, "couldn't read triggers; leaving the cursor where it was");
                 return;
             }
         };
+        {
+            let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+            for b in newly_broken(&listing.broken, &mut told) {
+                warn!(trigger = %b.name, error = %b.reason(), "this trigger's manifest does not load; events will pass it by until the file is fixed");
+            }
+        }
+        let subscribers: Vec<crate::Trigger> = listing
+            .triggers
+            .into_iter()
+            .filter(|t| {
+                t.manifest.enabled
+                    && t.manifest.is_event()
+                    && !t.manifest.code.trim().is_empty()
+                    && !t.manifest.events.is_empty()
+            })
+            .collect();
 
         for ev in caught_up {
             // Whoever is listening in hears about the event whether or not a trigger wanted it: an
@@ -336,6 +352,47 @@ mod tests {
         assert!(bus.catch_up(SUBSCRIBER, 10).expect("catch up").is_empty());
 
         dispatcher.stop(Duration::from_secs(2)).await;
+    }
+
+    /// A manifest somebody left half-edited is that one trigger's problem: the event still reaches
+    /// every other trigger and whoever is listening in, and the cursor does not wait for the file.
+    #[tokio::test]
+    async fn a_manifest_that_does_not_load_holds_up_nobody_elses_events() {
+        let store = scratch("broken");
+        save_event_trigger(
+            &store,
+            "on-item",
+            "printf '%s' \"$ADI_PAYLOAD\"",
+            &["test.items.*"],
+        );
+        std::fs::write(store.dir().join("bad.toml"), "kind = \"").expect("write bad");
+        let bus = Events::with_config(store.config().clone());
+
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let listener = Arc::clone(&heard);
+        let observer: EventObserver = Arc::new(move |record: &EventRecord| {
+            listener.lock().expect("heard").push(record.name.clone());
+        });
+        let (dispatcher, _rx) = EventDispatcher::new(store.clone(), Some(observer));
+
+        let event = ItemCreated {
+            id: "t1",
+            project: None,
+        };
+        let payload = event.to_record().expect("record").payload;
+        bus.emit_event(&event).expect("emit");
+        dispatcher.dispatch_pending();
+
+        assert_eq!(*heard.lock().expect("heard"), [ItemCreated::NAME]);
+        assert!(
+            bus.catch_up(SUBSCRIBER, 10).expect("catch up").is_empty(),
+            "the cursor should have moved past the event"
+        );
+        assert!(
+            wait_until(|| store.read_log("on-item").as_deref() == Some(payload.as_str())).await,
+            "the trigger whose manifest is fine should have fired"
+        );
+        let _ = std::fs::remove_dir_all(store.config().root());
     }
 
     /// An event nobody subscribes to is caught up on and acked, not left to pile up.

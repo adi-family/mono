@@ -26,7 +26,7 @@ use std::time::Duration;
 use adi_relay::keys::RelayIdentity;
 use adi_relay::register::{http_client, long_poll_request, relay_error_message};
 use adi_relay::seal::Sealed;
-use adi_triggers::{Supervisor, Trigger, Triggers};
+use adi_triggers::{Listing, Supervisor, Trigger, Triggers};
 use adi_webapp_api::handlers::{self, Response};
 use base64::Engine as _;
 use tracing::{debug, warn};
@@ -186,7 +186,7 @@ async fn replay(
 }
 
 /// How often the supervisor rescans the trigger store for the set of relays currently in use —
-/// cheap (one `triggers.list()`) and also the worst-case delay before a freshly registered
+/// cheap (one `triggers.list_tolerant()`) and also the worst-case delay before a freshly registered
 /// trigger's relay starts being polled.
 const RESCAN: Duration = Duration::from_secs(15);
 
@@ -231,8 +231,9 @@ async fn supervise(triggers: Triggers, loopback_base: String) {
 /// so an unregistered relay has nothing queued for this node to pull in the first place.
 fn relays_in_use(triggers: &Triggers) -> std::collections::HashSet<String> {
     triggers
-        .list()
+        .list_tolerant()
         .unwrap_or_default()
+        .triggers
         .into_iter()
         .filter(|t| t.manifest.kind == adi_triggers::KIND_WEBHOOK && t.manifest.enabled)
         .filter(|t| {
@@ -250,6 +251,28 @@ fn relays_in_use(triggers: &Triggers) -> std::collections::HashSet<String> {
         .collect()
 }
 
+/// Read the triggers that `held` webhooks, just pulled, are for.
+///
+/// The relay deleted those as it handed them over, so this node has the only copy. While the store
+/// cannot be read they are kept and the read is tried again, for however long it takes: going on
+/// without it would drop them, and pulling more would only put those at risk as well.
+async fn read_triggers(triggers: &Triggers, held: usize) -> Listing {
+    let mut backoff = INITIAL_BACKOFF;
+    let mut told = false;
+    loop {
+        match triggers.list_tolerant() {
+            Ok(listing) => return listing,
+            Err(error) if !told => {
+                warn!(%error, webhooks = held, "couldn't read the triggers that webhooks just pulled are for; holding on to these until that works");
+                told = true;
+            }
+            Err(_) => {}
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
 async fn poll_loop(
     url: String,
     triggers: Triggers,
@@ -264,13 +287,18 @@ async fn poll_loop(
                 if records.is_empty() {
                     continue;
                 }
-                let Ok(all) = triggers.list() else { continue };
+                let listing = read_triggers(&triggers, records.len()).await;
                 for record in &records {
-                    let Some(trigger) = all.iter().find(|t| {
+                    let Some(trigger) = listing.triggers.iter().find(|t| {
                         t.manifest.extra.get("relay_endpoint").map(String::as_str)
                             == Some(record.endpoint_id.as_str())
                     }) else {
-                        debug!(endpoint_id = %record.endpoint_id, "pulled a record for an endpoint no local trigger names any more — dropped");
+                        if listing.broken.is_empty() {
+                            debug!(endpoint_id = %record.endpoint_id, "pulled a record for an endpoint no local trigger names any more — dropped");
+                        } else {
+                            let broken: Vec<_> = listing.broken.iter().map(|b| &b.name).collect();
+                            warn!(endpoint_id = %record.endpoint_id, ?broken, "pulled a record for an endpoint no readable trigger names — dropped; it may belong to one of the broken triggers, whose manifests do not load");
+                        }
                         continue;
                     };
                     // Resolved once here (this node's own `adi-secrets` store), not inside
@@ -398,7 +426,13 @@ pub fn relay_key() -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use adi_webapp_api::http;
+    use tokio::net::TcpListener;
+
     use super::*;
+    use crate::node::fake::Store;
 
     fn manifest_with(extra: &[(&str, &str)]) -> adi_triggers::TriggerManifest {
         adi_triggers::TriggerManifest {
@@ -592,5 +626,227 @@ mod tests {
             request.ends_with("{\"a\":1}"),
             "the body round-trips intact: {request}"
         );
+    }
+
+    /// Everything logged on the test's own thread, which is all a `#[tokio::test]` runs on.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Log {
+        /// Logging goes here until the guard is dropped.
+        fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+            let log = Self::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            (log, tracing::subscriber::set_default(subscriber))
+        }
+
+        fn warnings(&self) -> Vec<String> {
+            String::from_utf8_lossy(&self.0.lock().expect("log"))
+                .lines()
+                .filter(|line| line.contains(" WARN "))
+                .map(ToString::to_string)
+                .collect()
+        }
+    }
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log").write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Fail instead of hanging. None of what these tests wait for takes more than a second or two.
+    async fn in_time<T>(event: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(60), event)
+            .await
+            .expect("this should have happened by now")
+    }
+
+    /// Answer the next request made of `server`, and say what it was.
+    async fn answer(server: &TcpListener, body: &str) -> String {
+        let (mut stream, _) = in_time(server.accept()).await.expect("accept");
+        let request = http::read_request(&mut stream)
+            .await
+            .expect("read")
+            .expect("a request");
+        http::write_json(&mut stream, 200, body)
+            .await
+            .expect("answer");
+        format!("{} {}", request.method, request.path)
+    }
+
+    /// A [`poll_loop`] over a store of its own, between a relay and a control panel that do only
+    /// what the test has them do.
+    struct Poller {
+        triggers: Triggers,
+        identity: Arc<RelayIdentity>,
+        relay: TcpListener,
+        panel: TcpListener,
+        _store: Store,
+    }
+
+    impl Poller {
+        async fn start(tag: &str) -> Self {
+            let store = Store::new(tag);
+            let poller = Self {
+                triggers: Triggers::with_config(store.0.clone()),
+                identity: Arc::new(scratch_identity(tag)),
+                relay: TcpListener::bind("127.0.0.1:0").await.expect("bind"),
+                panel: TcpListener::bind("127.0.0.1:0").await.expect("bind"),
+                _store: store,
+            };
+            let base = |server: &TcpListener| format!("http://{}", server.local_addr().unwrap());
+            tokio::spawn(poll_loop(
+                base(&poller.relay),
+                poller.triggers.clone(),
+                base(&poller.panel),
+                Arc::clone(&poller.identity),
+            ));
+            poller
+        }
+
+        /// Answer the loop's next pull with one webhook for each of `endpoints`.
+        async fn hand_over(&self, endpoints: &[&str]) {
+            let request = serde_json::json!({
+                "method": "POST", "headers": {}, "query": "", "body_b64": "",
+            })
+            .to_string();
+            let records: Vec<_> = (1..)
+                .zip(endpoints)
+                .map(|(id, endpoint)| {
+                    let to = self.identity.sealing_public();
+                    let sealed = adi_relay::seal::seal(&to, endpoint, id, request.as_bytes());
+                    serde_json::json!({
+                        "id": id,
+                        "endpoint_id": endpoint,
+                        "sealed": {
+                            "ephemeral_pubkey": sealed.ephemeral_pubkey_b64(),
+                            "nonce": sealed.nonce_b64(),
+                            "ciphertext": sealed.ciphertext_b64(),
+                        },
+                    })
+                })
+                .collect();
+            let body = serde_json::json!({ "records": records }).to_string();
+            assert_eq!(answer(&self.relay, &body).await, "GET /v1/pull");
+        }
+
+        /// Wait for `event`, which has to come before the loop asks the relay for more: by then it
+        /// is through with what it was handed.
+        async fn before_the_next_pull<T>(&self, event: impl Future<Output = T>) -> T {
+            tokio::select! {
+                biased;
+                done = in_time(event) => done,
+                _ = self.relay.accept() => panic!("went back to the relay before that"),
+            }
+        }
+
+        /// The webhook the loop replays next, before it asks the relay for more.
+        async fn replayed(&self) -> String {
+            self.before_the_next_pull(answer(&self.panel, "{}")).await
+        }
+    }
+
+    /// A manifest that cannot be parsed.
+    fn save_broken(triggers: &Triggers, name: &str) {
+        std::fs::write(triggers.dir().join(format!("{name}.toml")), "kind = \"").expect("write");
+    }
+
+    /// Put a file where the directory of `triggers` belongs. That is one nobody can list, root
+    /// included.
+    fn block_dir(triggers: &Triggers) {
+        std::fs::create_dir_all(triggers.config().root()).expect("mkdir");
+        std::fs::write(triggers.dir(), "").expect("write");
+    }
+
+    fn unblock_dir(triggers: &Triggers) {
+        std::fs::remove_file(triggers.dir()).expect("remove");
+    }
+
+    #[test]
+    fn a_manifest_that_does_not_load_hides_no_other_triggers_relay() {
+        let store = Store::new("relay-in-use");
+        let triggers = Triggers::with_config(store.0.clone());
+        let relay = ("relay", "custom:https://relay.example.com");
+        let manifest = manifest_with(&[relay, ("relay_endpoint", "wh_good")]);
+        triggers.save("good", manifest).expect("save");
+        save_broken(&triggers, "bad");
+
+        assert_eq!(
+            relays_in_use(&triggers).into_iter().collect::<Vec<_>>(),
+            ["https://relay.example.com"]
+        );
+    }
+
+    /// The relay has deleted what it handed over, so nobody will send these webhooks again. Only
+    /// the ones for the broken trigger itself are lost, and then not without a word.
+    #[tokio::test]
+    async fn a_manifest_that_does_not_load_costs_no_other_trigger_its_webhooks() {
+        let (log, _logging) = Log::capture();
+        let poller = Poller::start("relay-broken").await;
+        let manifest = manifest_with(&[("relay_endpoint", "wh_good")]);
+        poller.triggers.save("good", manifest).expect("save");
+
+        poller.hand_over(&["wh_other", "wh_good"]).await;
+        assert_eq!(poller.replayed().await, "POST /api/hooks/good");
+        let warnings = log.warnings();
+        assert!(warnings.is_empty(), "nothing is broken yet: {warnings:?}");
+
+        save_broken(&poller.triggers, "bad");
+        poller.hand_over(&["wh_other", "wh_good"]).await;
+        assert_eq!(poller.replayed().await, "POST /api/hooks/good");
+        let warnings = log.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("endpoint_id=wh_other"), "{warnings:?}");
+        assert!(warnings[0].contains(r#"broken=["bad"]"#), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn webhooks_pulled_while_the_store_cannot_be_read_are_held_until_it_can() {
+        let (log, _logging) = Log::capture();
+        let poller = Poller::start("relay-unreadable").await;
+        block_dir(&poller.triggers);
+
+        poller.hand_over(&["wh_good"]).await;
+        let reported = async {
+            while log.warnings().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        poller.before_the_next_pull(reported).await;
+
+        unblock_dir(&poller.triggers);
+        let manifest = manifest_with(&[("relay_endpoint", "wh_good")]);
+        poller.triggers.save("good", manifest).expect("save");
+        assert_eq!(poller.replayed().await, "POST /api/hooks/good");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_cannot_be_read_is_tried_ever_less_often_and_reported_once() {
+        let (log, _logging) = Log::capture();
+        let store = Store::new("relay-backoff");
+        let triggers = Triggers::with_config(store.0.clone());
+        block_dir(&triggers);
+
+        let started = tokio::time::Instant::now();
+        let unblocked = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            unblock_dir(&triggers);
+        };
+        tokio::join!(read_triggers(&triggers, 1), unblocked);
+
+        // Tried at 0, 1, 3 and 7 seconds, and then not before 15.
+        assert_eq!(started.elapsed().as_secs(), 15);
+        let warnings = log.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 }

@@ -43,6 +43,7 @@ mod dispatch;
 mod error;
 mod fire;
 mod hook_secret;
+mod listing;
 pub mod presets;
 mod run;
 #[cfg(feature = "supervisor")]
@@ -62,6 +63,7 @@ pub use hook_secret::{
     HOOK_SECRET_EXTRA, HOOK_SECRET_REF_EXTRA, HookSecret, MigrateError, Migrated,
     default_secret_name, reconcile_hook_secret,
 };
+pub use listing::{BrokenTrigger, Listing};
 pub use presets::{Preset, PresetField};
 pub use run::{RunState, Status};
 #[cfg(feature = "supervisor")]
@@ -133,16 +135,44 @@ impl Triggers {
     /// Every registered trigger, sorted by name. A file without a `.toml` extension is skipped;
     /// a missing `triggers/` dir yields an empty list.
     ///
+    /// For whoever has to know if one is missing: a person looking at the list, an edit that is to
+    /// reach every trigger. What acts on triggers unattended wants
+    /// [`list_tolerant`](Self::list_tolerant).
+    ///
     /// # Errors
     /// [`Error::Io`] on a directory read failure, or [`Error::Config`] if a manifest is invalid TOML.
     pub fn list(&self) -> Result<Vec<Trigger>> {
+        self.load_all()?
+            .into_iter()
+            .map(|(_, loaded)| loaded)
+            .collect()
+    }
+
+    /// Every registered trigger, as [`list`](Self::list) finds them, except that a manifest that
+    /// does not load costs the caller that one trigger and no other.
+    ///
+    /// # Errors
+    /// [`Error::Io`] on a directory read failure, or [`Error::Config`] if a manifest cannot be read
+    /// for a reason that is not its own, such as a process with no descriptors left. Either way the
+    /// answer is unknown, which is not the same as no triggers.
+    pub fn list_tolerant(&self) -> Result<Listing> {
+        let mut listing = Listing::default();
+        for (name, loaded) in self.load_all()? {
+            listing.add(name, loaded)?;
+        }
+        Ok(listing)
+    }
+
+    /// Load every manifest in the `triggers/` dir: each trigger's name, in order, and what came of
+    /// it.
+    fn load_all(&self) -> Result<Vec<(String, Result<Trigger>)>> {
         let entries = match std::fs::read_dir(self.dir()) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(Error::Io(e)),
         };
 
-        let mut triggers = Vec::new();
+        let mut all = Vec::new();
         for entry in entries {
             let entry = entry?;
             if !entry.file_type()?.is_file() {
@@ -157,15 +187,17 @@ impl Triggers {
             if validate_name(name).is_err() {
                 continue;
             }
-            let mut manifest = self.trigger_file(name).load()?;
-            manifest.normalize();
-            triggers.push(Trigger {
-                name: name.to_string(),
-                manifest,
+            let loaded = self.trigger_file(name).load().map(|mut manifest| {
+                manifest.normalize();
+                Trigger {
+                    name: name.to_string(),
+                    manifest,
+                }
             });
+            all.push((name.to_string(), loaded.map_err(Error::from)));
         }
-        triggers.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(triggers)
+        all.sort_by(|(a, _), (b, _)| a.cmp(b));
+        Ok(all)
     }
 
     /// The trigger with this name, or `None` if it isn't registered.
@@ -544,6 +576,53 @@ mod tests {
         assert_eq!(stranger.manifest.project.as_deref(), Some("other"));
 
         assert_eq!(store.rename_project("old", "new").expect("again"), 0);
+    }
+
+    /// The panel, the CLI and a rename have to hear about a manifest that does not load. A rename
+    /// that passed over it would leave it naming a project that is gone.
+    #[test]
+    fn a_manifest_that_does_not_load_fails_the_list_and_is_set_apart_by_the_tolerant_one() {
+        let store = scratch("broken");
+        let saved = store
+            .save("good", spec(KIND_EVENT, "true"))
+            .expect("save good");
+        for (name, bytes) in [
+            ("bad", &b"kind = \""[..]),
+            ("binary", b"\xff\xfe"),
+            ("kindless", b"code = \"true\""),
+        ] {
+            std::fs::write(store.dir().join(format!("{name}.toml")), bytes).expect("write");
+        }
+
+        let is_bad = |error: Error| {
+            matches!(&error, Error::Config(adi_config::Error::Parse { path, .. })
+                if path.ends_with("triggers/bad.toml"))
+        };
+        assert!(store.list().is_err_and(is_bad));
+        assert!(store.rename_project("old", "new").is_err_and(is_bad));
+
+        let listing = store.list_tolerant().expect("tolerant list");
+        assert_eq!(listing.triggers, [saved]);
+        let broken: Vec<_> = listing.broken.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(broken, ["bad", "binary", "kindless"]);
+        let _ = std::fs::remove_dir_all(store.config().root());
+    }
+
+    /// Nothing can be said of the triggers then, and "there are none" would be saying something.
+    #[test]
+    fn a_directory_that_cannot_be_read_fails_the_tolerant_list_too() {
+        let store = scratch("no-directory");
+        assert!(
+            store
+                .list_tolerant()
+                .expect("a store without triggers")
+                .triggers
+                .is_empty()
+        );
+        std::fs::create_dir_all(store.config().root()).expect("mkdir");
+        std::fs::write(store.dir(), "").expect("a file where the directory belongs");
+        assert!(matches!(store.list_tolerant(), Err(Error::Io(_))));
+        let _ = std::fs::remove_dir_all(store.config().root());
     }
 
     #[test]

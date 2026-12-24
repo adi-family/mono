@@ -11,12 +11,16 @@
 //! writer — the API, the CLI, a hand-edited TOML — steers it without an IPC path. Each live
 //! process publishes its [`RunState`](crate::RunState) so other processes can report status.
 //!
+//! A manifest that does not load says nothing either way, and is often one that somebody is in the
+//! middle of editing. Its trigger is left as it is, running or not, until the file is fixed or
+//! deleted, and the others are supervised as ever.
+//!
 //! A store has **one** supervisor, however many apps are open on it. The first to start locks the
 //! store for as long as it runs; any other stands by, and takes over within a [`TICK`] of the lock
 //! coming free. Two at work would each launch a copy of every trigger, publish theirs over the
 //! other's, and take the other's for orphans.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Write as _;
 use std::sync::Arc;
@@ -30,10 +34,11 @@ use tracing::{debug, info, warn};
 
 use adi_config::now_unix;
 
-use crate::Triggers;
 use crate::fire;
+use crate::listing::newly_broken;
 use crate::run::RunState;
 use crate::trigger::Trigger;
+use crate::{BrokenTrigger, Triggers};
 
 /// How often the desired state is re-read from the store, and how often a live process
 /// refreshes its heartbeat. Well under the run state's staleness window, so a healthy trigger
@@ -282,13 +287,19 @@ impl Supervisor {
     async fn reconcile_loop(self: &Arc<Self>, rx: &mut watch::Receiver<bool>) {
         let mut running: BTreeMap<String, Running> = BTreeMap::new();
         let mut stopping: BTreeMap<String, JoinHandle<()>> = BTreeMap::new();
+        let mut told = BTreeSet::new();
         loop {
             // Reading the store is the only disk work a tick does, so it is the only part that
             // goes to the blocking pool. Everything the reconcile does with the answer is
             // in-memory, and keeping it here is what lets `running` stay a plain local.
             let supervisor = Arc::clone(self);
             match tokio::task::spawn_blocking(move || supervisor.wanted()).await {
-                Ok(Ok(wanted)) => self.reconcile(wanted, &mut running, &mut stopping),
+                Ok(Ok((wanted, broken))) => {
+                    for b in newly_broken(&broken, &mut told) {
+                        warn!(trigger = %b.name, error = %b.reason(), "this trigger's manifest does not load; leaving it as it is, running or not, until the file is fixed or deleted");
+                    }
+                    self.reconcile(wanted, &broken, &mut running, &mut stopping);
+                }
                 Ok(Err(e)) => {
                     warn!(error = %e, "couldn't read triggers; leaving the running set alone")
                 }
@@ -318,12 +329,16 @@ impl Supervisor {
     /// `wanted` is read by the caller ([`Self::reconcile_loop`]) rather than here, so the disk
     /// read can happen off the async runtime while this stays pure bookkeeping.
     ///
+    /// A `broken` trigger is missing from `wanted` whatever its manifest was meant to say, so being
+    /// missing is no reason to stop it.
+    ///
     /// `stopping` keeps the task of a trigger that was told to stop until it has. That can take
     /// longer than it takes for the trigger to be wanted again, and then the new task has to
     /// [wait for it](supervise).
     fn reconcile(
         &self,
         mut wanted: BTreeMap<String, Spec>,
+        broken: &[BrokenTrigger],
         running: &mut BTreeMap<String, Running>,
         stopping: &mut BTreeMap<String, JoinHandle<()>>,
     ) {
@@ -334,6 +349,7 @@ impl Supervisor {
         let stale: Vec<String> = running
             .iter()
             .filter(|(name, r)| wanted.get(*name) != Some(&r.spec))
+            .filter(|(name, _)| !broken.iter().any(|b| b.name == **name))
             .map(|(name, _)| name.clone())
             .collect();
         for name in stale {
@@ -365,12 +381,13 @@ impl Supervisor {
     }
 
     /// The triggers that should be running right now: every enabled background trigger with a
-    /// code block, at its current restart epoch.
-    fn wanted(&self) -> crate::Result<BTreeMap<String, Spec>> {
+    /// code block, at its current restart epoch. And the ones there is no telling about, because
+    /// their manifests do not load.
+    fn wanted(&self) -> crate::Result<(BTreeMap<String, Spec>, Vec<BrokenTrigger>)> {
         let epochs = self.epochs.lock().ok();
-        Ok(self
-            .store
-            .list()?
+        let listing = self.store.list_tolerant()?;
+        let wanted = listing
+            .triggers
             .into_iter()
             .filter(|t| {
                 t.manifest.enabled
@@ -384,7 +401,8 @@ impl Supervisor {
                     .unwrap_or_default();
                 (t.name.clone(), Spec::of(&t, epoch))
             })
-            .collect())
+            .collect();
+        Ok((wanted, listing.broken))
     }
 }
 
@@ -938,6 +956,45 @@ mod tests {
             store.published_run_states().is_empty(),
             "a process that is gone should not be recorded as running"
         );
+    }
+
+    /// A manifest that does not load says nothing about whether its trigger should be running, so
+    /// a typo saved into the file of one that is must not stop it. Nor is it any business of the
+    /// other triggers'. That one of those comes up is how this knows the store was read again.
+    #[tokio::test]
+    async fn a_manifest_that_stops_loading_leaves_its_process_alone_and_the_rest_supervised() {
+        let store = scratch("broken-manifest");
+        let sup = supervise_slow_to_stop(&store).await;
+        let published = || {
+            store
+                .published_run_states()
+                .into_iter()
+                .map(|(name, state)| (name, state.pid))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let pid = published()["svc"];
+        let manifest = store.dir().join("svc.toml");
+        let intact = std::fs::read(&manifest).expect("read the manifest");
+
+        std::fs::write(&manifest, "kind = \"").expect("break the manifest");
+        save(&store, "second", KIND_BACKGROUND, "sleep 300", true);
+        sup.poke();
+        assert!(
+            wait_until(|| published().contains_key("second")).await,
+            "a trigger whose own manifest is fine should start"
+        );
+
+        std::fs::write(&manifest, intact).expect("mend the manifest");
+        save(&store, "third", KIND_BACKGROUND, "sleep 300", true);
+        sup.poke();
+        assert!(
+            wait_until(|| published().contains_key("third")).await,
+            "should come up"
+        );
+        assert_eq!(history(&store), ["up"], "nobody should have touched it");
+        assert_eq!(published()["svc"], pid);
+
+        sup.stop(Duration::from_secs(10)).await;
     }
 
     /// Two apps open on one store: a build under development beside the installed panel, each on a
