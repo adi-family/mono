@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::run::{DRAIN_GRACE, Drain, kill_and_reap, wait_up_to};
 use crate::tool::Tool;
 
 /// The argument lists tried, in order: help written for a model first, then the two ways an
@@ -110,9 +111,12 @@ pub(crate) fn text(
     }
 }
 
-/// Run one help invocation, cut off at `deadline`. `Some` only for a clean exit with something
-/// printed — a tool that fails (`llm help` on a CLI that has no such subcommand exits non-zero) is
-/// how the fallback to the next convention is decided.
+/// Run one help invocation, killed if it is still running at `deadline`. `Some` only for a clean
+/// exit with something printed — a tool that fails (`llm help` on a CLI that has no such subcommand
+/// exits non-zero) is how the fallback to the next convention is decided.
+///
+/// What bounds it is what bounds a captured run, for the same reasons: see [`Drain`] for reading
+/// while the tool runs, [`DRAIN_GRACE`] for what it leaves running, and [`kill_and_reap`].
 fn run_once(mut command: Command, deadline: Instant) -> Option<String> {
     let mut child = command
         .stdin(Stdio::null())
@@ -120,29 +124,19 @@ fn run_once(mut command: Command, deadline: Instant) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let out = child.wait_with_output().ok()?;
-                return cap(&String::from_utf8_lossy(&out.stdout));
-            }
-            // Still running. Nothing reads the pipe until it exits, so a tool that prints more than
-            // a pipe buffer before exiting blocks and is killed at the deadline — acceptable for a
-            // help text, and the cap below says such output wasn't wanted whole anyway.
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Err(_) => return None,
-        }
+    let stdout = child.stdout.take().map(Drain::start);
+
+    let left = deadline.saturating_duration_since(Instant::now());
+    let Some(status) = wait_up_to(&mut child, left).ok()? else {
+        kill_and_reap(&mut child);
+        return None;
+    };
+    if !status.success() {
+        return None;
     }
+    // Not held to `deadline`: the tool is done, and what is read here is cached as its whole help.
+    let printed = stdout?.collect(Instant::now() + DRAIN_GRACE);
+    cap(&String::from_utf8_lossy(&printed.bytes))
 }
 
 /// Trim to what a prompt should carry: blank output is nothing at all, and an overlong one is cut
@@ -216,6 +210,8 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::run::tests::assert_killed_with_what_it_forked;
     use crate::tool::Manifest;
 
     fn scratch(tag: &str) -> PathBuf {
@@ -434,6 +430,58 @@ mod tests {
         );
         assert_eq!(got.as_deref(), Some("usage"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What hangs is usually something the tool forked, and each launch that finds no cache entry
+    /// asks in three ways. Killing the shell alone would leave one more process behind every time.
+    #[cfg(unix)]
+    #[test]
+    fn a_hanging_tool_is_killed_with_what_it_forked() {
+        let dir = scratch("forks");
+        assert_killed_with_what_it_forked(&dir, |pidfile, limit| {
+            let mut hangs = Command::new("sh");
+            hangs
+                .args(["-c", "sleep 30 & echo $! > \"$0\"; wait"])
+                .arg(pidfile);
+            assert_eq!(run_once(hangs, Instant::now() + limit), None);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tool may start a server and leave it running, still holding the pipe its help came
+    /// through. An agent must not have to wait for that server to shut down before it can start.
+    #[cfg(unix)]
+    #[test]
+    fn help_is_there_once_its_tool_exits_whatever_the_tool_left_running() {
+        let dir = scratch("left");
+        let script = dir.join("script.sh");
+        std::fs::write(&script, "echo hi\n").expect("write");
+        let leaves_one = |_: &[&str]| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 30 & echo $!"]);
+            Some(cmd)
+        };
+        let got = text(&dir, &tool(), &script, leaves_one, far_future());
+        let left: u32 = got
+            .and_then(|pid| pid.parse().ok())
+            .expect("the pid, and nothing else");
+        assert!(
+            adi_osext::pid_alive(left),
+            "the probe waited for what the tool had left behind"
+        );
+        let _ = Command::new("kill").arg(left.to_string()).status();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Longer than a pipe has room for, so the tool gets to its exit only if it is read meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn a_help_too_long_for_a_pipe_is_cut_and_not_lost() {
+        let mut verbose = Command::new("sh");
+        verbose.args(["-c", "yes 'a line of help' | head -c 300000"]);
+        let got = run_once(verbose, far_future()).expect("what fits");
+        assert!(got.starts_with("a line of help\n"), "{got}");
+        assert!(got.ends_with("… (help truncated)"), "{got}");
     }
 
     #[test]

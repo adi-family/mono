@@ -99,7 +99,7 @@ pub struct RunOutput {
 One stream of a running tool, being read on a thread of its own.
 
 ```rust
-struct Drain {
+pub(crate) struct Drain {
     kept: Arc<Mutex<Kept>>,
     reader: JoinHandle<()>,
 }
@@ -111,8 +111,8 @@ The first `MAX_CAPTURE` bytes of a stream.
 
 ```rust
 #[derive(Default)]
-struct Kept {
-    bytes: Vec<u8>,
+pub(crate) struct Kept {
+    pub(crate) bytes: Vec<u8>,
     cut: bool,
 }
 ```

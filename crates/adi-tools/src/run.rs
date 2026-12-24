@@ -5,7 +5,8 @@
 //!
 //! Only the captured run is bounded, in how long it may take and in how much of its output is kept.
 //! A terminal has somebody at it to press ctrl-C. Behind the button one of the app's threads waits
-//! while the app's memory fills, and closing the browser stops neither.
+//! while the app's memory fills, and closing the browser stops neither. The same pieces bound a tool
+//! that is asked for its [`help`](crate::help), which a launch is waiting for.
 
 use std::io::{ErrorKind, Read};
 use std::path::Path;
@@ -35,7 +36,7 @@ const POLL: Duration = Duration::from_millis(20);
 /// How long the readers get to finish once the tool is gone. The pipes close with it, so this is
 /// normally over at once, and it is long only so that a busy machine does not cost a run its last
 /// lines. It is waited out when the tool left something running that still holds them.
-const DRAIN_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// The captured result of a one-off tool run — what the ▶ Run button shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,7 +197,10 @@ fn push_on_new_line(output: &mut String, text: &str) {
 /// `std` has no timed wait, hence the polling. Elapsed time is held against the limit, rather than
 /// the clock against a deadline, because a deadline is a sum and a large enough [`LIMIT_ENV`]
 /// would overflow it.
-fn wait_up_to(child: &mut Child, limit: Duration) -> std::io::Result<Option<ExitStatus>> {
+pub(crate) fn wait_up_to(
+    child: &mut Child,
+    limit: Duration,
+) -> std::io::Result<Option<ExitStatus>> {
     let began = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
@@ -215,7 +219,7 @@ fn wait_up_to(child: &mut Child, limit: Duration) -> std::io::Result<Option<Exit
 /// forked. And by its parent links, because a process group of its own to kill it through would
 /// take the tool out of the app's. That group is what launchd clears when the app stops, so a tool
 /// outside it would outlive an app restarted in the middle of a run.
-fn kill_and_reap(child: &mut Child) {
+pub(crate) fn kill_and_reap(child: &mut Child) {
     adi_osext::kill_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
@@ -226,21 +230,21 @@ fn kill_and_reap(child: &mut Child) {
 /// It is read from the start of the run, and on past the point where anything is kept. A pipe holds
 /// about 64 KiB, and a tool that fills it blocks until somebody empties it. A reader that waited for
 /// the exit, or stopped at the cap, would have a tool that merely prints a lot killed for hanging.
-struct Drain {
+pub(crate) struct Drain {
     kept: Arc<Mutex<Kept>>,
     reader: JoinHandle<()>,
 }
 
 /// The first [`MAX_CAPTURE`] bytes of a stream.
 #[derive(Default)]
-struct Kept {
-    bytes: Vec<u8>,
+pub(crate) struct Kept {
+    pub(crate) bytes: Vec<u8>,
     /// Whether there was more.
     cut: bool,
 }
 
 impl Drain {
-    fn start(mut stream: impl Read + Send + 'static) -> Self {
+    pub(crate) fn start(mut stream: impl Read + Send + 'static) -> Self {
         let kept = Arc::new(Mutex::new(Kept::default()));
         // Weak, because the reader outlives the run when something the tool left running holds the
         // pipe. It has to go on emptying it, or that process would block on a full pipe or die on
@@ -268,7 +272,7 @@ impl Drain {
     }
 
     /// What has been kept once the stream ends, or once it is `until`.
-    fn collect(self, until: Instant) -> Kept {
+    pub(crate) fn collect(self, until: Instant) -> Kept {
         while !self.reader.is_finished() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -277,7 +281,7 @@ impl Drain {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tool::{Manifest, RUNTIME_SH};
 
@@ -409,32 +413,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The shell a run starts is seldom the process that is hung, so what has to be gone at the
-    /// limit is what the script forked. Killing the shell alone would answer the request and leave
-    /// the `tail` running, one more for every click.
+    /// Fail if a `sleep` forked by the command that `run` runs is still there after the limit. `run`
+    /// is given the file its command has to write the pid of that `sleep` to, and the limit.
     ///
-    /// The shell has to have forked by then, and how soon it does is up to the machine, so the limit
-    /// starts short and doubles until it has. By half the limit, not merely in time, because
+    /// The command has to have forked by then, and how soon it does is up to the machine, so the
+    /// limit starts short and doubles until it has. By half the limit, not merely in time, because
     /// `kill_tree` can miss a process that is forked while it is at work.
     #[cfg(unix)]
-    #[test]
-    fn a_tool_still_running_at_its_limit_is_killed_with_what_it_forked() {
-        let dir = std::env::temp_dir().join(format!("adi-tools-run-limit-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let script = dir.join("script.sh");
-        std::fs::write(&script, "sleep 30 &\necho $! > \"$1\"\nwait\n").expect("write");
-        let tool = owned(RUNTIME_SH);
+    pub(crate) fn assert_killed_with_what_it_forked(
+        dir: &Path,
+        mut run: impl FnMut(&Path, Duration),
+    ) {
         let pidfile = dir.join("sleeper.pid");
-        let args = [pidfile.display().to_string()];
-
         let mut limit = Duration::from_millis(250);
         let sleeper = loop {
             let _ = std::fs::remove_file(&pidfile);
             let started = std::time::SystemTime::now();
-            let out = run_capture(&tool, &script, &args, &dir, &config("limit"), limit)
-                .expect("a tool that hangs is a result, not an error");
-            assert_eq!(out.code, None, "it did not exit, it was killed: {out:?}");
-            assert!(out.output.contains("still running after"), "{out:?}");
+            run(&pidfile, limit);
 
             let forked = std::fs::metadata(&pidfile).and_then(|file| file.modified());
             let pid = std::fs::read_to_string(&pidfile)
@@ -459,8 +454,28 @@ mod tests {
         }
         assert!(
             !adi_osext::pid_alive(sleeper),
-            "the sleeper outlived the run it belonged to"
+            "the sleeper outlived the command that forked it"
         );
+    }
+
+    /// The shell a run starts is seldom the process that is hung, so what has to be gone at the
+    /// limit is what the script forked. Killing the shell alone would answer the request and leave
+    /// the `tail` running, one more for every click.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_still_running_at_its_limit_is_killed_with_what_it_forked() {
+        let dir = std::env::temp_dir().join(format!("adi-tools-run-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let script = dir.join("script.sh");
+        std::fs::write(&script, "sleep 30 &\necho $! > \"$1\"\nwait\n").expect("write");
+        let tool = owned(RUNTIME_SH);
+        assert_killed_with_what_it_forked(&dir, |pidfile, limit| {
+            let args = [pidfile.display().to_string()];
+            let out = run_capture(&tool, &script, &args, &dir, &config("limit"), limit)
+                .expect("a tool that hangs is a result, not an error");
+            assert_eq!(out.code, None, "it did not exit, it was killed: {out:?}");
+            assert!(out.output.contains("still running after"), "{out:?}");
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 
