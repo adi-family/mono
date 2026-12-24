@@ -4,7 +4,7 @@
 
 > The knowledge base: scoped collections of text notes, embedded for meaning-ranked search. Pure library — `adi-mono knowledge` is its CLI.
 
-45 structs · 3 enums · 4 type aliases across 11 files.
+47 structs · 3 enums · 4 type aliases across 11 files.
 
 ## Index
 
@@ -14,7 +14,7 @@
 - [`src/base.rs`](#srcbasers) — `BaseManifest`, `Base`, `BaseStatus`, `BaseRegistry`
 - [`src/embed.rs`](#srcembedrs) — `CachedEmbedder`, `EmbedderSlot`
 - [`src/error.rs`](#srcerrorrs) — `Error`, `Result`
-- [`src/lib.rs`](#srclibrs) — `Saved`, `ReembedReport`, `EmbedFailure`, `KnowledgeStore`
+- [`src/lib.rs`](#srclibrs) — `Saved`, `ReembedReport`, `EmbedFailure`, `VisibleSearch`, `SkippedBase`, `KnowledgeStore`
 - [`src/note.rs`](#srcnoters) — `Knowledge`, `EmbeddingState`, `NewKnowledge`, `KnowledgePatch`, `Filter`, `Hit`
 - [`src/scope.rs`](#srcscopers) — `Scope`, `BaseId`, `Access`, `Reader`
 - [`src/similarity.rs`](#srcsimilarityrs) — `SimilarNotesResult`, `SimilarPair`, `SimilarPairsResult`, `SimilarityPoint`, `SimilarityEdge`, `SimilarityMapResult`, `IndexedNote`, `CorpusCacheKey`, `SqliteBaseFingerprint`, `CachedCorpus`, `CacheEntry`, `TopKPair`, `RawNoteVectors`
@@ -313,6 +313,32 @@ One note that could not be embedded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmbedFailure {
     pub id: String,
+    pub error: String,
+}
+```
+
+### struct `VisibleSearch`
+
+What a search over every base found, and where it looked: the answer of `search_visible`.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VisibleSearch {
+    pub hits: Vec<Hit>,
+    pub bases: Vec<BaseId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedBase>,
+}
+```
+
+### struct `SkippedBase`
+
+One base that a search over every base had to leave out.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedBase {
+    pub base: BaseId,
     pub error: String,
 }
 ```

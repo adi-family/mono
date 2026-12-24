@@ -19,7 +19,7 @@ use crate::embed::{EmbedError, Embedder, HashEmbedder};
 use crate::note::{content_hash, embed_text};
 use crate::{
     BaseId, EmbeddingState, Error, Filter, Hit, Knowledge, KnowledgePatch, KnowledgeStore,
-    NewKnowledge, Reader, SEARCH_THREADS, Scope, resolve_agent_bases,
+    NewKnowledge, Reader, SEARCH_THREADS, Scope, SkippedBase, VisibleSearch, resolve_agent_bases,
 };
 
 /// A store on a scratch directory, with a deterministic embedder and no model to load.
@@ -253,7 +253,7 @@ impl Backend for WatchedBackend {
     }
 }
 
-/// A store holding `bases` watched ones, `global/base-0` and up, each with the one note
+/// A store holding `bases` watched ones, `global/base-00` and up, each with the one note
 /// `deploy-the-panel` in it.
 fn watched_store(
     bases: usize,
@@ -273,7 +273,7 @@ fn watched_store(
     let (dir, store) = store();
     let store = store.with_providers(Arc::new(providers));
     let ids: Vec<BaseId> = (0..bases)
-        .map(|n| base(&format!("global/base-{n}")))
+        .map(|n| base(&format!("global/base-{n:02}")))
         .collect();
     for id in &ids {
         store
@@ -1178,27 +1178,33 @@ fn a_base_that_may_not_be_searched_is_refused_before_any_is_opened() {
     );
 }
 
+/// A store whose last base is deleted once a search is reading all the others.
+fn store_about_to_lose_a_base() -> (tempfile::TempDir, KnowledgeStore, Vec<BaseId>) {
+    let meeting = Meeting::of(SEARCH_THREADS);
+    let last_dir = Arc::new(OnceLock::new());
+    let deleting = last_dir.clone();
+    let (dir, store, _, ids) = watched_store(SEARCH_THREADS + 1, move |_| {
+        // Every thread is in here with one of the other bases, so none has come to the last yet.
+        meeting.attend();
+        let last_dir: &std::path::PathBuf = deleting.get().expect("set before the search");
+        // They all delete it, and all but one find that there is nothing left to delete.
+        let _ = std::fs::remove_dir_all(last_dir);
+        Ok(())
+    });
+    last_dir
+        .set(store.base_dir(&ids[SEARCH_THREADS]))
+        .expect("set once");
+    (dir, store, ids)
+}
+
 /// Opening a base creates whatever is missing of it, so what was true of a base before the others
 /// were read is not enough to open it by.
 #[test]
 fn a_base_deleted_while_others_are_read_is_missing_when_its_turn_comes() {
-    let meeting = Meeting::of(SEARCH_THREADS);
-    let last_dir = Arc::new(OnceLock::new());
-    let deleting = last_dir.clone();
-    let (_dir, store, _, ids) = watched_store(SEARCH_THREADS + 1, move |_| {
-        // Every thread is in here with one of the other bases, so none has come to the last yet.
-        meeting.attend();
-        let last_dir: &std::path::PathBuf = deleting.get().expect("set before the search");
-        // Eight of them delete it, and all but one find that there is nothing left to delete.
-        let _ = std::fs::remove_dir_all(last_dir);
-        Ok(())
-    });
-    let last = &ids[SEARCH_THREADS];
-    last_dir.set(store.base_dir(last)).expect("set once");
-
+    let (_dir, store, ids) = store_about_to_lose_a_base();
     let err = store.search(&ids, "deploy", 5).unwrap_err();
     assert!(
-        matches!(&err, Error::NoSuchBase(id) if *id == last.to_string()),
+        matches!(&err, Error::NoSuchBase(id) if *id == ids[SEARCH_THREADS].to_string()),
         "{err:?}"
     );
 }
@@ -1212,13 +1218,13 @@ fn a_search_reports_the_failure_of_the_first_base_that_has_one() {
     let (_dir, store, _, ids) = watched_store(SEARCH_THREADS * 2, move |id| {
         meeting.attend();
         match id.name.as_str() {
-            "base-0" => Ok(()),
+            "base-00" => Ok(()),
             name => Err(Error::Backend(name.to_string())),
         }
     });
     let err = store.search(&ids, "deploy", 5).unwrap_err();
     assert!(
-        matches!(&err, Error::Backend(name) if name == "base-1"),
+        matches!(&err, Error::Backend(name) if name == "base-01"),
         "{err:?}"
     );
 }
@@ -1242,6 +1248,124 @@ fn a_backend_that_panics_away_from_the_caller_is_still_heard() {
     assert!(message.contains("the disk is on fire"), "{message}");
 }
 
+/// A store in which each of `ids` holds the one note `deploy-the-panel`.
+fn store_with(ids: &[BaseId]) -> (tempfile::TempDir, KnowledgeStore) {
+    let (dir, store) = store();
+    for id in ids {
+        store.ensure_base(id).expect("ensure");
+        store
+            .add(id, NewKnowledge::new("Deploy the panel", ""))
+            .expect("add");
+    }
+    (dir, store)
+}
+
+/// Nobody asked about the base that cannot be read, so it must not cost the answer from the others
+/// — nor may it be left out without a word.
+#[test]
+fn a_search_over_every_base_goes_on_without_the_one_it_cannot_read() {
+    for (file, content) in [
+        ("base.toml", "provider = \"qdrant\""),
+        ("base.toml", "not a manifest"),
+        ("knowledge.db", "not a database"),
+    ] {
+        let ids = ["global/a", "global/b", "global/c"].map(base);
+        let (_dir, store) = store_with(&ids);
+        std::fs::write(store.base_dir(&ids[1]).join(file), content).expect("break the base");
+        let readable = [ids[0].clone(), ids[2].clone()];
+
+        for text in [false, true] {
+            let every = |limit: usize| {
+                if text {
+                    store.search_text_visible("deploy the panel", limit)
+                } else {
+                    store.search_visible("deploy the panel", limit)
+                }
+                .expect(content)
+            };
+            let named = |bases: &[BaseId]| {
+                if text {
+                    store.search_text(bases, "deploy the panel", 10)
+                } else {
+                    store.search(bases, "deploy the panel", 10)
+                }
+            };
+            let found = every(10);
+            assert_eq!(found.hits.len(), 2, "text: {text}, {content}");
+            assert_eq!(found.hits, named(&readable).expect("search"));
+            assert_eq!(every(1).hits, found.hits[..1]);
+            assert_eq!(found.bases, readable);
+            // Naming the base fails the search, with the reason that was given for leaving it out.
+            let error = named(&ids).expect_err(content).to_string();
+            let base = ids[1].clone();
+            assert_eq!(found.skipped, [SkippedBase { base, error }]);
+        }
+    }
+}
+
+#[test]
+fn a_base_deleted_during_a_search_over_every_base_is_left_out_of_it() {
+    let (_dir, store, mut ids) = store_about_to_lose_a_base();
+    let found = store
+        .search_visible("deploy the panel", 100)
+        .expect("search");
+    let deleted = ids.pop().expect("a last base");
+    assert_eq!(found.hits.len(), ids.len());
+    assert_eq!(found.bases, ids);
+    assert_eq!(found.skipped.len(), 1, "{:?}", found.skipped);
+    assert_eq!(found.skipped[0].base, deleted);
+}
+
+#[test]
+fn a_search_over_every_base_fails_if_it_can_read_none() {
+    let ids = ["global/a", "global/b"].map(base);
+    let (_dir, store) = store_with(&ids);
+    for (id, provider) in ids.iter().zip(["qdrant", "chroma"]) {
+        let manifest = format!("provider = \"{provider}\"");
+        std::fs::write(store.base_dir(id).join("base.toml"), manifest).expect("break the base");
+    }
+    for found in [
+        store.search_visible("deploy", 5),
+        store.search_text_visible("deploy", 5),
+    ] {
+        let err = found.expect_err("neither base can be read");
+        assert!(
+            matches!(&err, Error::NoSuchProvider(name) if name == "qdrant"),
+            "{err:?}"
+        );
+    }
+}
+
+/// An empty store is not a failure, and not a reason to load a model either.
+#[test]
+fn a_search_over_every_base_of_an_empty_store_finds_nothing() {
+    let (_dir, store) = store();
+    let store = store.with_embedder(Arc::new(BrokenEmbedder));
+    let found = store
+        .search_visible("deploy", 5)
+        .expect("nothing to search");
+    assert_eq!(found, VisibleSearch::default());
+}
+
+/// What a reader may not see is not reported to them as broken either.
+#[test]
+fn a_search_over_every_base_keeps_to_what_the_reader_may_read() {
+    let ids = ["global/a", "project:acme/b", "project:acme/c"].map(base);
+    let (_dir, store) = store_with(&ids);
+    let broken = store.base_dir(&ids[2]).join("base.toml");
+    std::fs::write(broken, "not a manifest").expect("break the base");
+
+    for (project, searched, skipped) in [("acme", 2, 1), ("other", 1, 0)] {
+        let reader = store.clone().as_agent("solver", Some(project));
+        let found = reader
+            .search_visible("deploy the panel", 10)
+            .expect("search");
+        assert_eq!(found.bases, ids[..searched]);
+        assert_eq!(found.hits.len(), searched);
+        assert_eq!(found.skipped.len(), skipped, "{:?}", found.skipped);
+    }
+}
+
 #[test]
 fn text_search_works_with_no_embedder_at_all() {
     let (dir, _) = store();
@@ -1262,6 +1386,8 @@ fn text_search_works_with_no_embedder_at_all() {
     );
     // …and the meaning search says plainly that it cannot run.
     let err = broken.search(&[id], "kickstart", 5).unwrap_err();
+    assert!(matches!(err, Error::Embed(_)), "{err:?}");
+    let err = broken.search_visible("kickstart", 5).unwrap_err();
     assert!(matches!(err, Error::Embed(_)), "{err:?}");
 }
 

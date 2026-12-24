@@ -505,20 +505,10 @@ pub(crate) fn run_knowledge(
             full,
             json,
         } => {
-            let ids = if bases.is_empty() {
-                store.visible_bases().map_err(err)?
-            } else {
-                bases
-                    .iter()
-                    .map(|b| parse_base(b))
-                    .collect::<Result<_, _>>()?
-            };
-            let hits = if text {
-                store.search_text(&ids, &query, limit)
-            } else {
-                store.search(&ids, &query, limit)
+            let (hits, warnings) = search(&store, &query, &bases, limit, text)?;
+            for warning in &warnings {
+                eprintln!("warning: {warning}");
             }
-            .map_err(err)?;
             if json {
                 print_json(&hits);
             } else if hits.is_empty() {
@@ -677,6 +667,41 @@ pub(crate) fn run_knowledge(
         }
     }
     Ok(())
+}
+
+/// What a search found, and a warning for every base that it had to leave out.
+fn search(
+    store: &KnowledgeStore,
+    query: &str,
+    bases: &[String],
+    limit: usize,
+    text: bool,
+) -> Result<(Vec<Hit>, Vec<String>), String> {
+    if !bases.is_empty() {
+        let ids = parse_bases(bases)?;
+        let hits = if text {
+            store.search_text(&ids, query, limit)
+        } else {
+            store.search(&ids, query, limit)
+        };
+        return Ok((hits.map_err(err)?, Vec::new()));
+    }
+    let found = if text {
+        store.search_text_visible(query, limit)
+    } else {
+        store.search_visible(query, limit)
+    }
+    .map_err(err)?;
+    let warnings = found
+        .skipped
+        .iter()
+        .map(|skipped| {
+            // A manifest's parse error ends in a line break.
+            let reason = skipped.error.trim_end();
+            format!("{} was NOT searched: {reason}", skipped.base)
+        })
+        .collect();
+    Ok((found.hits, warnings))
 }
 
 /// Dispatch a `knowledge base` subcommand.
@@ -989,6 +1014,71 @@ mod tests {
         assert!(bases.is_empty(), "no --base means every readable base");
         assert_eq!(limit, 10);
         assert!(!text, "meaning, not words, unless --text is asked for");
+    }
+
+    /// A test's own directory, gone when the test ends.
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// With no `--base`, one that cannot be read must not cost the answer from all the others. Nor
+    /// may it be left out without a word: "Nothing matched." has to mean that nothing did.
+    #[test]
+    fn a_search_over_every_base_warns_about_the_ones_it_cannot_read() {
+        let root = Scratch(std::env::temp_dir().join(format!(
+            "adi-cli-knowledge-search-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id(),
+        )));
+        let store = KnowledgeStore::with_config(adi_config::Config::with_root(&root.0))
+            .with_embedder(std::sync::Arc::new(adi_knowledge::HashEmbedder));
+        for name in ["global/a", "global/b", "global/c", "global/d"] {
+            let base = parse_base(name).expect("base id");
+            store.ensure_base(&base).expect("create");
+            store
+                .add(&base, NewKnowledge::new("Deploy the panel", ""))
+                .expect("add");
+        }
+        for (name, manifest) in [
+            ("global/b", "provider = \"qdrant\""),
+            ("global/d", "not a manifest"),
+        ] {
+            let dir = store.base_dir(&parse_base(name).expect("base id"));
+            std::fs::write(dir.join("base.toml"), manifest).expect("write the manifest");
+        }
+
+        for text in [false, true] {
+            let (hits, warnings) =
+                search(&store, "deploy the panel", &[], 10, text).expect("search");
+            let found: Vec<_> = hits
+                .iter()
+                .map(|hit| hit.knowledge.base.as_ref().expect("base").to_string())
+                .collect();
+            assert_eq!(found, ["global/a", "global/c"], "text: {text}");
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert!(
+                warnings[0].contains("global/b") && warnings[0].contains("qdrant"),
+                "{warnings:?}"
+            );
+            assert!(
+                warnings[1].contains("global/d") && !warnings[1].ends_with('\n'),
+                "{warnings:?}"
+            );
+
+            // A base that was named is one the question was put to.
+            for name in ["global/b", "global/d"] {
+                let named = ["global/a".to_string(), name.to_string()];
+                search(&store, "deploy the panel", &named, 10, text).expect_err(name);
+            }
+            let named = ["global/a".to_string()];
+            let (hits, warnings) =
+                search(&store, "deploy the panel", &named, 10, text).expect("search");
+            assert_eq!((hits.len(), warnings.len()), (1, 0), "text: {text}");
+        }
     }
 
     /// ADI-MONO-132: `adi-facts search` already spells this `--top`, and the two search CLIs ought

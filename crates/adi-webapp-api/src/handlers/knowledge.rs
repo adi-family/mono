@@ -275,33 +275,34 @@ pub fn remove_knowledge_note(store: &KnowledgeStore, body: &[u8]) -> Response {
 ///
 /// With no `bases` named this searches every base, which is what the page's search box does: a
 /// question is rarely about one collection, and the query is embedded once however many bases
-/// it is put to.
+/// it is put to. One that cannot be read is then missing from the `bases` of the answer; a base
+/// that was named fails the request instead.
 #[must_use]
 pub fn search_knowledge(store: &KnowledgeStore, body: &[u8]) -> Response {
     let req = require!(body, KnowledgeSearch);
-    let bases = if req.bases.is_empty() {
-        match store.visible_bases() {
-            Ok(bases) => bases,
-            Err(e) => return Response::from(&e),
-        }
-    } else {
-        let mut out = Vec::with_capacity(req.bases.len());
-        for raw in &req.bases {
-            match parse_base(raw) {
-                Ok(id) => out.push(id),
-                Err(resp) => return resp,
-            }
-        }
-        out
-    };
+    let query = req.query.trim();
     let limit = req.limit.unwrap_or(SEARCH_LIMIT);
-    let found = if req.text {
-        store.search_text(&bases, req.query.trim(), limit)
+    let found = if req.bases.is_empty() {
+        let found = if req.text {
+            store.search_text_visible(query, limit)
+        } else {
+            store.search_visible(query, limit)
+        };
+        found.map(|found| (found.bases, found.hits))
     } else {
-        store.search(&bases, req.query.trim(), limit)
+        let bases = match parse_bases(&req.bases) {
+            Ok(bases) => bases,
+            Err(resp) => return resp,
+        };
+        let hits = if req.text {
+            store.search_text(&bases, query, limit)
+        } else {
+            store.search(&bases, query, limit)
+        };
+        hits.map(|hits| (bases, hits))
     };
     match found {
-        Ok(hits) => ok_json(&KnowledgeResults {
+        Ok((bases, hits)) => ok_json(&KnowledgeResults {
             query: req.query,
             semantic: !req.text,
             bases: bases.iter().map(ToString::to_string).collect(),
@@ -735,6 +736,65 @@ mod tests {
         ));
         assert_eq!(text["semantic"], false);
         assert_eq!(text["hits"][0]["id"], "sourdough-hydration");
+    }
+
+    /// With no base named, one that cannot be read must not cost the answer from all the others,
+    /// and the answer must not claim to have looked in it.
+    #[test]
+    fn a_search_over_every_base_answers_without_the_one_it_cannot_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = KnowledgeStore::with_config(adi_config::Config::with_root(dir.path()))
+            .with_embedder(Arc::new(HashEmbedder));
+        let break_base = |base: &str| {
+            let id: BaseId = base.parse().expect("base id");
+            std::fs::write(
+                store.base_dir(&id).join("base.toml"),
+                "provider = \"qdrant\"\n",
+            )
+            .expect("write the manifest");
+        };
+        for base in ["global/a", "global/b", "global/c"] {
+            must(create_knowledge_base(
+                &store,
+                &body(&serde_json::json!({ "base": base })),
+            ));
+            must(add_knowledge_note(
+                &store,
+                &body(&serde_json::json!({ "base": base, "title": "Deploy the panel" })),
+            ));
+        }
+        let search = |bases: &[&str], text: bool| {
+            search_knowledge(
+                &store,
+                &body(&serde_json::json!({
+                    "query": "deploy the panel", "bases": bases, "text": text,
+                })),
+            )
+        };
+
+        break_base("global/b");
+        for text in [false, true] {
+            let every = search(&[], text);
+            assert_eq!(every.status, 200, "text: {text}, {}", every.body);
+            let every = json(&every);
+            assert_eq!(every["bases"], serde_json::json!(["global/a", "global/c"]));
+            let hits = every["hits"].as_array().expect("hits");
+            let found: Vec<_> = hits.iter().map(|hit| &hit["base"]).collect();
+            assert_eq!(found, ["global/a", "global/c"]);
+
+            // A base that was named is one the question was put to.
+            let named = search(&["global/a", "global/b"], text);
+            assert_eq!(named.status, 404, "text: {text}, {}", named.body);
+            assert!(named.body.contains("qdrant"), "{}", named.body);
+        }
+
+        break_base("global/a");
+        break_base("global/c");
+        for text in [false, true] {
+            let none = search(&[], text);
+            assert_eq!(none.status, 404, "text: {text}, {}", none.body);
+            assert!(none.body.contains("qdrant"), "{}", none.body);
+        }
     }
 
     #[test]

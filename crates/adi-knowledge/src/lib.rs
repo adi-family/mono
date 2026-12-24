@@ -171,6 +171,29 @@ pub struct EmbedFailure {
     pub error: String,
 }
 
+/// What a search over every base found, and where it looked: the answer of
+/// [`search_visible`](KnowledgeStore::search_visible).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VisibleSearch {
+    /// The notes that matched, best first.
+    pub hits: Vec<Hit>,
+    /// The bases that were searched, sorted by id.
+    pub bases: Vec<BaseId>,
+    /// The bases that could not be. Whoever is shown the hits has to be told of these too, or
+    /// finding nothing reads as there being nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedBase>,
+}
+
+/// One base that a search over every base had to leave out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedBase {
+    /// The base's id.
+    pub base: BaseId,
+    /// Why it could not be searched.
+    pub error: String,
+}
+
 /// The knowledge store: bases, notes, and the search over them.
 ///
 /// Cheap to clone; all state is on disk, except a loaded embedding model, which clones share.
@@ -734,16 +757,9 @@ impl KnowledgeStore {
         if bases.is_empty() || limit == 0 || query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let embedder = self.embedder.get()?;
-        let vector = embedder
-            .embed_query(query)
-            .map_err(|e| Error::Embed(e.to_string()))?;
-        if vector.is_empty() {
-            return Err(Error::Embed("the embedder returned no vector".into()));
-        }
-        let model = embedder.model_name();
+        let (vector, model) = self.embed_query(query)?;
         self.gather(bases, limit, |backend| {
-            backend.search_vectors(&vector, model, limit)
+            backend.search_vectors(&vector, &model, limit)
         })
     }
 
@@ -759,7 +775,41 @@ impl KnowledgeStore {
         self.gather(bases, limit, |backend| backend.search_text(query, limit))
     }
 
-    /// Every base this reader may read — what `search` is handed when nobody named a base.
+    /// [`search`](Self::search) over every base this reader may read, for when nobody named one.
+    ///
+    /// A base that cannot be read fails a `search` it was named for. Here it is left out and
+    /// [reported](VisibleSearch::skipped): the question was not about that base, and the others can
+    /// still answer it.
+    ///
+    /// # Errors
+    /// [`Error::Embed`] when the query cannot be embedded, or, when no base at all could be
+    /// searched, what was wrong with the first.
+    pub fn search_visible(&self, query: &str, limit: usize) -> Result<VisibleSearch> {
+        let bases = self.readable_ids();
+        if bases.is_empty() || limit == 0 || query.trim().is_empty() {
+            return Ok(VisibleSearch::default());
+        }
+        let (vector, model) = self.embed_query(query)?;
+        self.gather_visible(bases, limit, |backend| {
+            backend.search_vectors(&vector, &model, limit)
+        })
+    }
+
+    /// [`search_text`](Self::search_text) over every base this reader may read, leaving out what
+    /// cannot be read as [`search_visible`](Self::search_visible) does.
+    ///
+    /// # Errors
+    /// When no base at all could be searched, what was wrong with the first.
+    pub fn search_text_visible(&self, query: &str, limit: usize) -> Result<VisibleSearch> {
+        let bases = self.readable_ids();
+        if bases.is_empty() || limit == 0 || query.trim().is_empty() {
+            return Ok(VisibleSearch::default());
+        }
+        self.gather_visible(bases, limit, |backend| backend.search_text(query, limit))
+    }
+
+    /// Every base this reader may read, without the ones whose manifest will not parse. To search
+    /// them all, use [`search_visible`](Self::search_visible), which says what it left out.
     ///
     /// # Errors
     /// A config or IO error while listing.
@@ -875,6 +925,27 @@ impl KnowledgeStore {
         }
     }
 
+    /// The vector that finds `query` by meaning, and the model it is from.
+    fn embed_query(&self, query: &str) -> Result<(Vec<f32>, String)> {
+        let embedder = self.embedder.get()?;
+        let vector = embedder
+            .embed_query(query)
+            .map_err(|e| Error::Embed(e.to_string()))?;
+        if vector.is_empty() {
+            return Err(Error::Embed("the embedder returned no vector".into()));
+        }
+        Ok((vector, embedder.model_name().to_string()))
+    }
+
+    /// The id of every base this reader may read, sorted — of the broken ones too, which
+    /// [`list_bases`](Self::list_bases) leaves out.
+    fn readable_ids(&self) -> Vec<BaseId> {
+        let mut ids = self.bases.scan();
+        ids.retain(|id| self.reader.access(id).is_some());
+        ids.sort();
+        ids
+    }
+
     /// Run one search over several bases and merge the results. One that is missing, or not this
     /// reader's to see, is refused before any of them is opened.
     fn gather(
@@ -900,14 +971,44 @@ impl KnowledgeStore {
         for found in self.search_each(&ids, run) {
             hits.extend(found?);
         }
-        hits.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.knowledge.id.cmp(&b.knowledge.id))
-        });
-        hits.truncate(limit);
+        keep_best(&mut hits, limit);
         Ok(hits)
+    }
+
+    /// [`gather`](Self::gather) over bases that nobody named: one that fails is left out, unless
+    /// all of them do.
+    fn gather_visible(
+        &self,
+        bases: Vec<BaseId>,
+        limit: usize,
+        run: impl Fn(&dyn Backend) -> Result<Vec<backend::ChunkHit>> + Sync,
+    ) -> Result<VisibleSearch> {
+        let found = self.search_each(&bases, run);
+        let mut search = VisibleSearch::default();
+        let mut first_failure = None;
+        for (base, hits) in bases.into_iter().zip(found) {
+            match hits {
+                Ok(hits) => {
+                    search.hits.extend(hits);
+                    search.bases.push(base);
+                }
+                Err(e) => {
+                    tracing::warn!(base = %base, error = %e, "leaving a base out of a search");
+                    search.skipped.push(SkippedBase {
+                        base,
+                        error: e.to_string(),
+                    });
+                    first_failure.get_or_insert(e);
+                }
+            }
+        }
+        match first_failure {
+            Some(e) if search.bases.is_empty() => Err(e),
+            _ => {
+                keep_best(&mut search.hits, limit);
+                Ok(search)
+            }
+        }
     }
 
     /// What each of `bases` has for a search, in the order of `bases`, reading up to
@@ -1057,6 +1158,17 @@ pub fn resolve_agent_bases(
         }
     }
     Ok(out)
+}
+
+/// Sort `hits` best first, and drop all but the first `limit`.
+fn keep_best(hits: &mut Vec<Hit>, limit: usize) {
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.knowledge.id.cmp(&b.knowledge.id))
+    });
+    hits.truncate(limit);
 }
 
 /// Embed every chunk of `note`, and describe what came back.
