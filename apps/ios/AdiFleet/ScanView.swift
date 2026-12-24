@@ -18,6 +18,7 @@ import SwiftUI
 struct ScanView: UIViewRepresentable {
     /// Called on the main actor with the first `adi-invite:` payload seen. Called once: the view
     /// stops the session before delivering, so a code held in frame cannot fire a second pairing.
+    /// Reading another code takes another view, which is what a new `id` makes of this one.
     let onFound: (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(onFound: onFound) }

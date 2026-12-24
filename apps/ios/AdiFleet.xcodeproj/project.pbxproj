@@ -14,6 +14,7 @@
 		258DE79A1FE477BEF77454AE /* PairView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C479E979A7B9FBAE75B67D4E /* PairView.swift */; };
 		29957511B7645E68FFC80926 /* Mesh.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9022E6221D9CC1870992A9F6 /* Mesh.swift */; };
 		2AE770396A73DBCBC45811BC /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F738BDAB8A92EFA4D13E943E /* Assets.xcassets */; };
+		32E884A76FF8C19F251335CA /* PairTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54E2942B24066185A9373BC5 /* PairTests.swift */; };
 		3923397D0A9DB2204EFCAC38 /* GeistMono-OFL.txt in Resources */ = {isa = PBXBuildFile; fileRef = 726E0441DA08761438379449 /* GeistMono-OFL.txt */; };
 		4509FBC2E4B7D6E7A39DC174 /* EventLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FE7DC15EAC77DA2E118A134 /* EventLog.swift */; };
 		4B5A721FD92A11AA1B718B41 /* HomeScreenLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0BAF7E8CB2491D979742BC /* HomeScreenLink.swift */; };
@@ -63,6 +64,7 @@
 		2A4B68D5D65C35C2F43388E4 /* NodeAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NodeAPI.swift; sourceTree = "<group>"; };
 		34A3907AF882C7532B277894 /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
 		44262FFE6FE69FE791F924BD /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		54E2942B24066185A9373BC5 /* PairTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairTests.swift; sourceTree = "<group>"; };
 		606E0EFFFB2F33BB622FE479 /* Controls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Controls.swift; sourceTree = "<group>"; };
 		61F3427042990FA8C265C9C8 /* ScreenshotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenshotTests.swift; sourceTree = "<group>"; };
 		6B79D8C3479F11081A748B93 /* ScanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanView.swift; sourceTree = "<group>"; };
@@ -114,6 +116,7 @@
 			isa = PBXGroup;
 			children = (
 				7BCEFBC3A1A68DF5CDCF4ECB /* ChatTests.swift */,
+				54E2942B24066185A9373BC5 /* PairTests.swift */,
 				61F3427042990FA8C265C9C8 /* ScreenshotTests.swift */,
 			);
 			path = AdiFleetUITests;
@@ -308,6 +311,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				9A0C539B5D4E5E9B3AAC7991 /* ChatTests.swift in Sources */,
+				32E884A76FF8C19F251335CA /* PairTests.swift in Sources */,
 				D26FFD637E3AD03F4911273C /* ScreenshotTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

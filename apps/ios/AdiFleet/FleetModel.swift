@@ -266,24 +266,18 @@ final class FleetModel {
     /// same order `collectPairings` does it — password to the Keychain first, then the list — so a
     /// node paired this way is indistinguishable from one that dialled us.
     ///
-    /// Returns the petname on success so the sheet can dismiss, `nil` when it failed and `failure`
-    /// is carrying the reason.
-    @discardableResult
-    func spend(invite token: String) async -> String? {
-        do {
-            let paired = try await Mesh.shared.join(token: token)
-            Keychain.save(
-                .init(username: paired.username, password: paired.password),
-                for: paired.petname
-            )
-            justPaired = paired.petname
-            await reloadNodes()
-            await listEverything()
-            return paired.petname
-        } catch {
-            failure = error.localizedDescription
-            return nil
-        }
+    /// Throws the reason when the invite was not accepted, for the sheet that spent it to show. Put
+    /// in `failure` it would be an alert on the Fleet tab: unseen by whoever pairs from Apps or
+    /// Chats, until they open that tab and it comes up about an attempt long past.
+    func spend(invite token: String) async throws {
+        let paired = try await Mesh.shared.join(token: token)
+        Keychain.save(
+            .init(username: paired.username, password: paired.password),
+            for: paired.petname
+        )
+        justPaired = paired.petname
+        await reloadNodes()
+        await listEverything()
     }
 
     /// Unpair a node and forget its password.

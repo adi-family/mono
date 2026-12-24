@@ -20,6 +20,11 @@ struct PairView: View {
     @State private var typed = ""
     /// True while the dial is in flight, so the button cannot be pressed twice.
     @State private var joining = false
+    /// Why the last invite was not accepted, until another one is tried.
+    @State private var problem: String?
+    /// Counts the scanners. One reads a single code and stops, so changing this is what starts
+    /// another.
+    @State private var attempt = 0
     /// Whether the camera can be used — three states, because "refused" and "there isn't one" read
     /// identically to the code and completely differently to the person holding the phone.
     @State private var camera: CameraAccess = .ready
@@ -28,15 +33,41 @@ struct PairView: View {
 
     var body: some View {
         NavigationStack {
-            spend
-                .background(ADI.bg)
-                .navigationTitle("Pair a node")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Done") { dismiss() }
+            ScrollViewReader { proxy in
+                spend
+                    // The paste field is at the foot of the sheet and brings up the keyboard, so
+                    // the place where the reason appears can be out of sight by then.
+                    .onChange(of: problem) {
+                        if problem != nil { proxy.scrollTo(Self.refused) }
                     }
+            }
+            .background(ADI.bg)
+            .navigationTitle("Pair a node")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
                 }
+            }
+        }
+    }
+
+    private static let refused = "refused"
+
+    /// Spend `token`, scanned or pasted. Once the machine has accepted it the sheet has done its
+    /// job; until then it stays, and says why it is still here.
+    private func pair(_ token: String) {
+        guard !joining else { return }
+        joining = true
+        problem = nil
+        Task {
+            defer { joining = false }
+            do {
+                try await model.spend(invite: token)
+                dismiss()
+            } catch {
+                problem = error.localizedDescription
+            }
         }
     }
 
@@ -61,6 +92,8 @@ struct PairView: View {
                     .font(ADI.TextStyle.small)
                     .foregroundStyle(ADI.ink2)
 
+                if let problem { refusal(problem) }
+
                 scanner
 
                 DisclosureGroup(isExpanded: $pasteOpen) {
@@ -81,21 +114,34 @@ struct PairView: View {
         }
     }
 
+    /// Why the last invite was not accepted, and the way to scan another one.
+    ///
+    /// The scanner is started by a tap and not by itself: the code that was refused is usually still
+    /// in the picture, and would be spent over and over.
+    private func refusal(_ reason: String) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Note(icon: .triangleAlert, text: reason)
+                .accessibilityIdentifier("pair-problem")
+            if camera == .ready {
+                Button("Scan again") {
+                    problem = nil
+                    attempt += 1
+                }
+                .buttonStyle(.adi(.normal))
+            }
+        }
+        .id(Self.refused)
+    }
+
     /// The camera, or the sentence saying why there isn't one.
     @ViewBuilder private var scanner: some View {
         switch camera {
         case .ready:
             ZStack {
-                ScanView { token in
-                    guard !joining else { return }
-                    Task {
-                        joining = true
-                        defer { joining = false }
-                        if await model.spend(invite: token) != nil { dismiss() }
-                    }
-                }
-                .frame(height: 300)
-                .clipShape(RoundedRectangle(cornerRadius: ADI.Radius.lg))
+                ScanView { pair($0) }
+                    .id(attempt)
+                    .frame(height: 300)
+                    .clipShape(RoundedRectangle(cornerRadius: ADI.Radius.lg))
                 // A reticle, so it is obvious what to point at what. White on the picture: the
                 // viewfinder is the one surface here that is not the app's own.
                 RoundedRectangle(cornerRadius: ADI.Radius.lg)
@@ -162,11 +208,7 @@ struct PairView: View {
                     .tint(ADI.ink)
 
                     Button {
-                        Task {
-                            joining = true
-                            defer { joining = false }
-                            if await model.spend(invite: typed) != nil { dismiss() }
-                        }
+                        pair(typed)
                     } label: {
                         Group {
                             if joining {
