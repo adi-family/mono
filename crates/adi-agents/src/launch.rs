@@ -22,6 +22,8 @@ pub(crate) fn run_path(bin_dir: Option<&Path>, declared: &[String]) -> String {
         dirs.push(bin.to_path_buf());
     }
     dirs.extend(declared.iter().filter_map(|dir| expand_home(dir)));
+    #[cfg(test)]
+    dirs.push(stand_in_engines());
     #[cfg(unix)]
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
@@ -42,6 +44,50 @@ pub(crate) fn run_path(bin_dir: Option<&Path>, declared: &[String]) -> String {
         .map(|joined| joined.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
+
+/// The programs this crate's tests launch in place of the agent engines.
+///
+/// [`run_path`] names the developer's own tool dirs, so without these a test that starts a run finds
+/// the real, signed-in engine there: a paid agent with a shell, handed "Work task t1: ship it", which
+/// went looking for a `t1` in the developer's own stores. A stand-in does nothing, and lives as long
+/// as the test process, because tests about a busy slot need a run that is still running.
+#[cfg(test)]
+fn stand_in_engines() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("adi-agents-stand-in-engines-{pid}"));
+        std::fs::create_dir_all(&dir).expect("stand-in engine dir");
+        for backend in ENGINE_BACKENDS {
+            let (_, engine) = crate::backends::software_category(&backend).expect("a CLI engine");
+            // On Windows this is no program at all, so a launch fails there as it does on a machine
+            // without the engine.
+            let file = dir.join(format!("{engine}{}", std::env::consts::EXE_SUFFIX));
+            std::fs::write(
+                &file,
+                format!("#!/bin/sh\nwhile kill -0 {pid} 2>/dev/null; do sleep 1; done\n"),
+            )
+            .expect("write a stand-in engine");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
+                    .expect("make it executable");
+            }
+        }
+        dir
+    })
+    .clone()
+}
+
+/// One backend for each engine a run can be launched on, and so for each program that needs a
+/// stand-in.
+#[cfg(test)]
+const ENGINE_BACKENDS: [crate::Backend; 3] = [
+    crate::Backend::HarnessClaudeSdk,
+    crate::Backend::ProcessCodex,
+    crate::Backend::ProcessAntigravity,
+];
 
 /// One declared `path` entry as a directory: a leading `~`, `$HOME`, or `${HOME}` expanded against
 /// the current `HOME`, everything else taken as written. `None` for a blank entry, and for a
@@ -126,6 +172,28 @@ mod tests {
             !std::env::split_paths(&path).any(|d| d.as_os_str().is_empty()),
             "{path}"
         );
+    }
+
+    /// Whatever engines the machine running the tests has, a run launched here gets a stand-in.
+    #[test]
+    #[cfg(unix)]
+    fn no_test_can_launch_a_real_engine() {
+        let path = run_path(None, &[]);
+        for backend in [
+            crate::Backend::HarnessClaudeSdk,
+            crate::Backend::ProcessClaude,
+            crate::Backend::PtyClaude,
+            crate::Backend::ProcessCodex,
+            crate::Backend::PtyCodex,
+            crate::Backend::ProcessAntigravity,
+            crate::Backend::PtyAntigravity,
+        ] {
+            let (_, engine) = crate::backends::software_category(&backend).expect("a CLI engine");
+            let found = std::env::split_paths(&path)
+                .map(|dir| dir.join(engine))
+                .find(|file| file.is_file());
+            assert_eq!(found, Some(stand_in_engines().join(engine)), "{backend}");
+        }
     }
 
     /// Under launchd the inherited `PATH` is `/usr/bin:/bin` and nothing else — the standard dirs

@@ -579,9 +579,9 @@ mod tests {
 
     /// `HarnessClaudeSdk` with no arguments is the one backend whose own `check()` passes with
     /// nothing configured at all (see `backends::detached`'s own test of exactly that) — so a
-    /// launch gets as far as really trying to spawn the engine, which is what the "did this
-    /// attempt even open a session" tests below need, whether or not that spawn itself succeeds
-    /// in a sandbox with no such binary on `PATH`.
+    /// launch gets as far as really spawning the engine, which is what the "did this attempt even
+    /// open a session" tests below need. What it spawns is the stand-in `launch::run_path` puts
+    /// ahead of any real one.
     fn worker(agents: &Agents, name: &str, dispatch: bool) {
         agents
             .save(

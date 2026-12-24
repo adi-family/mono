@@ -343,6 +343,7 @@ struct Topic {
     last: Option<Arc<String>>,
     due: Instant,
     computing: Option<Instant>,
+    dirty: bool,
     unwatched_since: Option<Instant>,
 }
 ```

@@ -138,7 +138,7 @@ pub struct Script {
 
 ### struct `Docker`
 
-A container runner — an "irregular Docker Compose" service: one container, declared with the familiar compose-ish keys, but supervised by adi-hive rather than by `docker compose`. It compiles (see `Docker::command_line`) to an **attach-to-existing** command: `docker start` the named container (a running one is a no-op — never a restart), create it only if it doesn't exist, then `docker wait` it so adi-hive supervises the container's lifetime without owning it. A supervisor restart leaves the container running (stop it with `docker stop <name>`); a container that exits on its own is relaunched per the restart policy.
+A container runner — an "irregular Docker Compose" service: one container, declared with the familiar compose-ish keys, but supervised by adi-hive rather than by `docker compose`. It compiles (see `Docker::command_line`) to an **attach-to-existing** command: `docker start` the named container (a running one is a no-op — never a restart), create it only if it doesn't exist, then `docker wait` it so adi-hive supervises the container's lifetime without owning it. A supervisor restart leaves the container running (stop it with `docker stop <name>`); a container that exits is relaunched per the restart policy, which goes by the container's own exit code. Under `on-failure` that includes one that `docker stop` ended with a non-zero code.
 
 ```rust
 #[derive(Debug, Clone, Default, Deserialize)]
