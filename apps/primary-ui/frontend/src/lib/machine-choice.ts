@@ -14,36 +14,70 @@ export function normalizeMachine(value: unknown): string | undefined {
   return typeof value === "string" ? routeNode(value) : undefined;
 }
 
-const machineCodec: LocalStorageCodec<string | undefined> = {
-  parse: (stored) => normalizeMachine(jsonStorageCodec.parse(stored)),
-  serialize: (value) => JSON.stringify(normalizeMachine(value) ?? ""),
-};
+const machineCodec = {
+  parse: (stored: string) => normalizeMachine(jsonStorageCodec.parse(stored)),
+  serialize: (value: string | undefined) => JSON.stringify(normalizeMachine(value) ?? ""),
+} satisfies LocalStorageCodec<string | undefined>;
+
+/** What this tab chose before its page was loaded again. A new tab has nothing here. */
+function readTab(key: string): { source: string | undefined } | undefined {
+  try {
+    const stored = window.sessionStorage.getItem(key);
+    return stored === null ? undefined : { source: machineCodec.parse(stored) };
+  } catch {
+    return undefined;
+  }
+}
+
+function writeTab(key: string, source: string | undefined) {
+  try {
+    window.sessionStorage.setItem(key, machineCodec.serialize(source));
+  } catch {
+    /* Without storage the choice still holds until the page is loaded again. */
+  }
+}
 
 /**
  * A page's single machine choice — whose marketplace, whose settings. Unlike the chat list these
  * pages show one machine at a time, so the choice is one petname or this machine.
  *
- * The choice belongs to the tab. A pick is stored under the page's own key for the next tab to
- * start from, but a tab that is already open keeps its own: following another tab would move the
- * form or the file open in this one to a machine nobody chose here, and save it there. For the
- * same reason storage is read once for the whole tab and not by each hook as it mounts, or a
- * section opened later could be on another machine than the picker above it.
+ * The choice belongs to the tab, and `sessionStorage` keeps it there through a reload: following
+ * another tab would move the form or the file open in this one to a machine nobody chose here, and
+ * save it there. For the same reason storage is read once for the whole tab and not by each hook as
+ * it mounts, or a section opened later could be on another machine than the picker above it.
+ *
+ * `localStorage` holds the choice of the tab in use, for a new tab to start on: most links leave
+ * the machine out of their address and mean the one their page shows.
  */
 export function createMachineChoice(storageKey: string) {
   // Boxed because `undefined` is a choice too: this machine.
   let chosen: { source: string | undefined } | undefined;
   const listeners = new Set<() => void>();
 
+  const offerToNewTabs = () => {
+    // Compared first, so that a machine nobody chose is not stored as a choice.
+    if (chosen && chosen.source !== readLocalStorage(storageKey, undefined, machineCodec))
+      writeLocalStorage(storageKey, chosen.source, machineCodec);
+  };
+
   const read = (): string | undefined => {
-    chosen ??= { source: readLocalStorage(storageKey, undefined, machineCodec) };
+    if (!chosen) {
+      chosen = readTab(storageKey) ?? {
+        source: readLocalStorage(storageKey, undefined, machineCodec),
+      };
+      writeTab(storageKey, chosen.source);
+      // A tab can have the focus before its page is loaded again, and no event says so then.
+      if (typeof document !== "undefined" && document.hasFocus?.()) offerToNewTabs();
+    }
     return chosen.source;
   };
 
   const set = (source?: string) => {
     chosen = { source: normalizeMachine(source) };
-    // Stored even when this tab's choice stays the same: another tab may have stored its own since,
-    // and a link that opens a new tab sets the machine here first, for that tab to start on.
-    writeLocalStorage(storageKey, chosen.source, machineCodec);
+    writeTab(storageKey, chosen.source);
+    // A page that a link opens in the background takes up the link's machine while the tab with the
+    // link is still the one in use.
+    if (typeof document === "undefined" || document.visibilityState !== "hidden") offerToNewTabs();
     for (const listener of listeners) listener();
   };
 
@@ -57,6 +91,9 @@ export function createMachineChoice(storageKey: string) {
   function use(): [string | undefined, (source?: string) => void] {
     return [useSyncExternalStore(subscribe, read, read), set];
   }
+
+  // Not `visibilitychange`: two windows side by side become visible together, and one is in use.
+  if (typeof window !== "undefined") window.addEventListener?.("focus", offerToNewTabs);
 
   return { read, set, use };
 }
