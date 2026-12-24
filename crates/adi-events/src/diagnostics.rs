@@ -324,9 +324,11 @@ const STORE_WAIT: Duration = Duration::from_millis(250);
 /// context. The process log is not limited.
 ///
 /// A record waits a quarter of a second at most for others to finish with the store, and is then
-/// dropped. The next record stored, whatever its message, carries the number dropped before it as
+/// dropped. One that the store fails to take, because the disk is full for example, is dropped too.
+/// The next record stored, whatever its message, carries the number dropped before it as
 /// `dropped_diagnostics` in its context. That includes the repeats a dropped record was to account
-/// for. Stderr is told when the first is dropped and when storing works again.
+/// for. Stderr is told of each failure, but of a store that stays in use only once, and then when
+/// storing works again.
 #[derive(Debug)]
 pub struct DiagnosticLayer {
     store: Events,
@@ -334,8 +336,8 @@ pub struct DiagnosticLayer {
     /// [`STORE_WAIT`], except in the tests that need another.
     pub(crate) wait: Duration,
     repeats: Mutex<RepeatLimiter>,
-    /// Occurrences no stored record accounts for yet: records dropped because the store was in
-    /// use, and the repeats those were to account for.
+    /// Occurrences no stored record accounts for yet: records the store did not take, for
+    /// whatever reason, and the repeats those were to account for.
     dropped: AtomicU64,
 }
 
@@ -382,17 +384,19 @@ impl DiagnosticLayer {
             Ok(dropped) => Some(format!(
                 "diagnostic storage works again; diagnostics dropped meanwhile: {dropped}"
             )),
-            // The record keeps its place in the message's burst. Given back, it would have a flood
-            // that meets a locked store wait for every occurrence, not for five a minute.
-            Err(error) if is_busy(&error) => {
+            Err(error) => {
+                // The record keeps its place in the message's burst. Given back, it would have a
+                // flood that meets a locked store wait for every occurrence, not for five a minute.
                 let earlier = self.dropped.fetch_add(1 + suppressed, Ordering::Relaxed);
+                if !is_busy(&error) {
+                    return Some(format!("diagnostic storage failed: {error}"));
+                }
                 (earlier == 0).then(|| {
                     format!(
                         "diagnostic storage failed: {error}; dropping diagnostics until it works again"
                     )
                 })
             }
-            Err(error) => Some(format!("diagnostic storage failed: {error}")),
         }
     }
 
@@ -910,6 +914,39 @@ mod tests {
         assert_eq!(
             stored_with(&store, "dropped_diagnostics").pop(),
             Some(("upstream unavailable".to_string(), Some(1 + suppressed)))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A store that is broken, not merely in use, loses records just the same. Once it takes them
+    /// again, the record that says how many are missing is the only trace of a flood it never saw.
+    #[test]
+    fn records_a_broken_store_loses_are_counted_with_their_repeats() {
+        use tracing_subscriber::prelude::*;
+        let dir =
+            std::env::temp_dir().join(format!("adi-diagnostics-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Events::with_config(adi_config::Config::with_root(&dir));
+        let in_its_place = store.dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&in_its_place, "a file where the store's directory belongs").unwrap();
+        let clock = std::sync::Arc::new(Mutex::new(Instant::now()));
+        let subscriber = tracing_subscriber::registry().with(At(
+            DiagnosticLayer::new(store.clone(), "test-service"),
+            clock.clone(),
+        ));
+        let socket_closed = || tracing::warn!("socket closed");
+        tracing::subscriber::with_default(subscriber, || {
+            (0..1000).for_each(|_| socket_closed());
+            *clock.lock().unwrap() += REPEAT_WINDOW;
+            socket_closed();
+            std::fs::remove_file(&in_its_place).unwrap();
+            tracing::warn!("upstream unavailable");
+        });
+
+        assert_eq!(
+            stored_with(&store, "dropped_diagnostics"),
+            [("upstream unavailable".to_string(), Some(1001))]
         );
         let _ = std::fs::remove_dir_all(dir);
     }
