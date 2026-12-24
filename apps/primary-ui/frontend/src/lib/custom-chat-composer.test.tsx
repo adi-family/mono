@@ -2,8 +2,8 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act } from "react";
+import { QueryClient, QueryClientProvider, skipToken, useQuery } from "@tanstack/react-query";
+import { act, memo, useCallback, useMemo, type ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
 import {
   MemoryRouter,
@@ -14,9 +14,12 @@ import {
   useSearchParams,
 } from "react-router-dom";
 
+import type { ChatMarkdown } from "../components/ChatMarkdown";
+import { useChatList } from "./app-chat-list";
+import { chatQueryKeys } from "./app-chat-queries";
 import { AppChatProvider } from "./app-chat-state";
-import { useCustomChatComposer } from "./custom-chat-composer";
-import type { CustomChatMessage } from "./custom-chats";
+import { useCustomChatComposer, useMessageMentions } from "./custom-chat-composer";
+import type { CustomChatMessage, CustomChatRoomView } from "./custom-chats";
 
 const roomA = "/chats/custom/a";
 const roomB = "/chats/custom/b";
@@ -32,12 +35,18 @@ const said = (id: string): CustomChatMessage => ({
   at: 1,
 });
 const context = (text: string) => ({ toolName: "chart", serverId: "stats", text });
-const saved = (id: string, more = {}) =>
-  Response.json({
-    room: { id, title: id, participants: [], messages: [], created_at: 1, updated_at: 1 },
-    running_agents: [],
-    ...more,
-  });
+const view = (id: string, messages = 0, agents: string[] = []): CustomChatRoomView => ({
+  room: {
+    id,
+    title: id,
+    participants: agents.map((agent) => ({ kind: "agent", id: agent, label: agent })),
+    messages: Array.from({ length: messages }, (_, n) => said(`m${n}`)),
+    created_at: 1,
+    updated_at: 1,
+  },
+  running_agents: [],
+});
+const saved = (id: string, more = {}) => Response.json({ ...view(id), ...more });
 const refused = () => Response.json({ ok: false, error: "no route to hub" }, { status: 502 });
 
 /**
@@ -49,6 +58,9 @@ const refused = () => Response.json({ ok: false, error: "no route to hub" }, { s
 async function openRooms(t: TestContext) {
   let composer: ReturnType<typeof useCustomChatComposer> | null = null;
   let navigate: ReturnType<typeof useNavigate>;
+  let mention: (handle: string) => void;
+  let chats: object[] = [];
+  const count = { draws: 0, parsed: 0 };
   const requests: {
     url: string;
     body: Record<string, unknown>;
@@ -64,7 +76,8 @@ async function openRooms(t: TestContext) {
       HTMLIFrameElement: class {},
     },
     fetch: async (url: string, init?: RequestInit) => {
-      if (!url.endsWith("/custom-chats/message")) return Response.json({ nodes: [], agents: [] });
+      if (!url.endsWith("/custom-chats/message"))
+        return Response.json({ nodes: [], agents: chats });
       return new Promise<Response>((resolve, reject) => {
         requests.push({
           url,
@@ -79,11 +92,45 @@ async function openRooms(t: TestContext) {
   );
   Object.assign(globalThis, globals);
 
+  /** Stands in for ChatMarkdown, which is memoised as well and parses its text when it is drawn. */
+  const Message = memo(function Message(_props: ComponentProps<typeof ChatMarkdown>) {
+    count.parsed++;
+    return null;
+  });
   function Room() {
     const { roomId = "" } = useParams();
     const [search] = useSearchParams();
-    composer = useCustomChatComposer(roomId, search.get("node") ?? undefined);
-    return null;
+    const source = search.get("node") ?? undefined;
+    composer = useCustomChatComposer(roomId, source);
+    const { send, setDraft, setAppContext } = composer;
+    useChatList();
+    const queryKey = chatQueryKeys.customChat(roomId, source);
+    const room = useQuery<CustomChatRoomView>({ queryKey, queryFn: skipToken }).data?.room;
+    // As on the page, this is another list after each new message.
+    const targets = useMemo(
+      () =>
+        room?.participants.map(({ kind, id, label }) => ({ handle: id, id, label, kind })) ?? [],
+      [room],
+    );
+    const { mentions, insertMentionHandle } = useMessageMentions({
+      targets,
+      setDraft,
+      onInsert: (draft) => page.inserted.push(draft),
+    });
+    mention = insertMentionHandle;
+    const sendSnippet = useCallback((text: string) => send(text, { fromComposer: false }), [send]);
+    count.draws++;
+    return room?.messages.map(({ id, text }) => (
+      <Message
+        key={id}
+        mentions={mentions}
+        onMentionClick={insertMentionHandle}
+        onSendMessage={sendSnippet}
+        onUpdateModelContext={setAppContext}
+      >
+        {text}
+      </Message>
+    ));
   }
   function NormalChat() {
     composer = null;
@@ -126,6 +173,29 @@ async function openRooms(t: TestContext) {
 
   const page = {
     requests,
+    /** The drafts that a click on a mention has left, in order. */
+    inserted: [] as string[],
+    /** A click on a mention in a message. */
+    mention: (handle: string) => act(async () => mention(handle)),
+    /** Room a is read again. */
+    receive: (messages: number, ...agents: string[]) =>
+      act(async () =>
+        cache.setQueryData(chatQueryKeys.customChat("a"), view("a", messages, agents)),
+      ),
+    /** The chat list is read again, with a chat of this title in it. */
+    list: (title: string) =>
+      act(async () => {
+        chats = [{ name: "designer", runs: [{ run_id: "run-1", title }] }];
+        await cache.invalidateQueries({ queryKey: chatQueryKeys.allIndexes });
+      }),
+    /** How often `step` draws the page, and how many messages are parsed for that. */
+    async drawnBy(step: () => Promise<unknown>) {
+      count.draws = count.parsed = 0;
+      await step();
+      // React Query passes new data on in a timer, which was set before this one.
+      await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+      return { ...count };
+    },
     get composer() {
       assert.ok(composer, "a room is open");
       return composer;
@@ -342,4 +412,48 @@ test("a deleted room leaves nothing behind, also when its last message fails", a
   await page.answer(0, refused());
   assert.equal(await ended, "no route to hub");
   assert.deepEqual(page.shown, empty);
+});
+
+test("a message is parsed when it arrives, and not each time the page is drawn", async (t) => {
+  const page = await openRooms(t);
+  const agents = ["designer", "writer"];
+  const steps = {
+    "the room is read": () => page.receive(50, ...agents),
+    "somebody types": () => page.change(({ setDraft }) => setDraft("Which one")),
+    "the chat list changes": () => page.list("New"),
+    "a mention is clicked": () => page.mention("writer"),
+    "a message arrives": () => page.receive(51, ...agents),
+    "an agent joins": () => page.receive(51, ...agents, "editor"),
+  };
+  const parsed: Record<string, number> = {};
+  for (const [what, step] of Object.entries(steps)) {
+    const drawn = await page.drawnBy(step);
+    assert.ok(drawn.draws > 0, `the page is drawn when ${what}`);
+    parsed[what] = drawn.parsed;
+  }
+  assert.deepEqual(parsed, {
+    "the room is read": 50,
+    "somebody types": 0,
+    "the chat list changes": 0,
+    "a mention is clicked": 0,
+    "a message arrives": 1,
+    "an agent joins": 51,
+  });
+});
+
+test("a click on a mention adds it to the draft of the open room", async (t) => {
+  const page = await openRooms(t);
+  await page.change(({ setDraft }) => setDraft("Which one, "));
+  await page.mention("designer");
+  await page.mention("writer");
+  await page.go(roomB);
+  await page.mention("editor");
+  assert.equal(page.shown.draft, "@editor ");
+  await page.go(roomA);
+  assert.equal(page.shown.draft, "Which one, @designer @writer ");
+  assert.deepEqual(page.inserted, [
+    "Which one, @designer ",
+    "Which one, @designer @writer ",
+    "@editor ",
+  ]);
 });

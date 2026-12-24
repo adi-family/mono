@@ -50,7 +50,7 @@ import { sourceName } from "../lib/app-chat-sources";
 import { conversationHref } from "../lib/app-chat-transcript";
 import { callRoomKeyForCustomChat } from "../lib/call-protocol";
 import { copyText } from "../lib/copy-text";
-import { useCustomChatComposer } from "../lib/custom-chat-composer";
+import { useCustomChatComposer, useMessageMentions } from "../lib/custom-chat-composer";
 import {
   agentRunningKey,
   customChatHref,
@@ -381,7 +381,7 @@ export function CustomChat() {
     return options;
   }, [room, source, profilesById]);
 
-  const markdownMentions = useMemo<ChatMentionTarget[]>(() => {
+  const mentionTargets = useMemo<ChatMentionTarget[]>(() => {
     if (!room) return [];
     const targets: ChatMentionTarget[] = [];
     const seenIds = new Set<string>();
@@ -466,6 +466,15 @@ export function CustomChat() {
     return targets;
   }, [room, effectiveViewerId, askingUser, profilesById]);
 
+  const { mentions: markdownMentions, insertMentionHandle } = useMessageMentions({
+    targets: mentionTargets,
+    setDraft,
+    onInsert: (next) => {
+      setCaretOffset(next.length);
+      focusComposer();
+    },
+  });
+
   const highlightedMentionHandles = useMemo(() => {
     const handles: string[] = [];
     for (const target of markdownMentions) {
@@ -522,16 +531,6 @@ export function CustomChat() {
     setDraft(nextDraft);
     setCaretOffset(prefix.length + insertion.length);
     setDismissedMentionKey(null);
-    focusComposer();
-  }
-
-  function insertMentionHandle(handle: string) {
-    setDraft((current) => {
-      const trimmed = current.trimEnd();
-      const next = trimmed ? `${trimmed} @${handle} ` : `@${handle} `;
-      setCaretOffset(next.length);
-      return next;
-    });
     focusComposer();
   }
 

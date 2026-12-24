@@ -1,5 +1,6 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useMemo,
   useRef,
@@ -9,9 +10,11 @@ import {
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
+import type { ChatMentionTarget } from "../components/ChatMarkdown";
 import { errorText } from "./app-chat-errors";
 import { chatQueryKeys } from "./app-chat-queries";
 import { sendCustomChatMessage, type CustomChatMessage } from "./custom-chats";
+import { useStableList } from "./local-model-store";
 import type { McpAppModelContext } from "./mcp-apps";
 
 /** What has been prepared in one room, and how the last thing done there went. */
@@ -154,4 +157,41 @@ export function useCustomChatComposer(roomId: string, source?: string) {
   }, [store, queryClient, key, roomId, source]);
 
   return { ...(rooms[key] ?? emptyComposer), ...actions };
+}
+
+/**
+ * What the messages of a room need to show mentions, and to take one over into the draft when it is
+ * clicked. ChatMarkdown parses its text again when it is given another object or function, even an
+ * equal one, and the page is drawn at each keystroke and each poll. So the list stays the same
+ * object for as long as it says the same, and the function for as long as the room is open.
+ */
+export function useMessageMentions({
+  targets,
+  setDraft,
+  onInsert,
+}: {
+  /** Who can be mentioned. */
+  targets: ChatMentionTarget[];
+  setDraft: ReturnType<typeof useCustomChatComposer>["setDraft"];
+  /** Called after a click, with the new draft. */
+  onInsert: (draft: string) => void;
+}) {
+  const mentions = useStableList(targets, (target) => `${target.kind}:${target.handle}`);
+  const onInsertRef = useRef(onInsert);
+  onInsertRef.current = onInsert;
+
+  const insertMentionHandle = useCallback(
+    (handle: string) => {
+      let next = "";
+      setDraft((current) => {
+        const trimmed = current.trimEnd();
+        next = trimmed ? `${trimmed} @${handle} ` : `@${handle} `;
+        return next;
+      });
+      onInsertRef.current(next);
+    },
+    [setDraft],
+  );
+
+  return { mentions, insertMentionHandle };
 }
