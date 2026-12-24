@@ -1481,4 +1481,33 @@ describe("node token lifetime", () => {
       logged.mockRestore();
     }
   });
+
+  it("costs a D1 write every 30 days at most, however often the node connects", async () => {
+    const now = 1_800_024_000;
+    const token = await pairNode("node-reconnecting", now);
+    // Its row is just as old, and a connect by the other node must not renew it.
+    await pairNode("node-silent", now);
+    // Kept, because the row cannot tell a write that changed nothing from one that has yet to land.
+    const writes: Promise<D1Result>[] = [];
+    const watched = {
+      prepare: (sql: string) => ({
+        bind: (...values: unknown[]) => ({
+          run: () => {
+            const write = testEnv.MCP_STATE.prepare(sql)
+              .bind(...values)
+              .run();
+            writes.push(write);
+            return write;
+          },
+        }),
+      }),
+    } as unknown as D1Database;
+
+    for (const days of [30, 31, 32]) {
+      expect(await dial(token, now + days * DAY, { ...testEnv, MCP_STATE: watched })).toBe(101);
+      await Promise.all(writes);
+    }
+    const rowsChanged = (await Promise.all(writes)).map(({ meta }) => meta.changes);
+    expect(rowsChanged).toEqual([0, 1, 0]);
+  });
 });
