@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-209 structs · 63 enums · 8 type aliases across 74 files.
+209 structs · 64 enums · 8 type aliases across 74 files.
 
 ## Index
 
@@ -20,7 +20,7 @@
 - [`src/backends/code_only.rs`](#srcbackendscode_onlyrs) — `Door`
 - [`src/backends/codex_stream.rs`](#srcbackendscodex_streamrs) — `Failure`
 - [`src/backends/detached.rs`](#srcbackendsdetachedrs) — `Spawned`
-- [`src/backends/harness/adi_loop.rs`](#srcbackendsharnessadi_looprs) — `ToolCall`, `ToolResult`, `Reply`, `Calls`, `RunCtx`, `Wire`, `Said`, `Among`, `Encoded`, `ImageStore`, `OpenAiDialect`, `HttpCtx`, `ContextLimit`, `FailureReport`
+- [`src/backends/harness/adi_loop.rs`](#srcbackendsharnessadi_looprs) — `ToolCall`, `ToolResult`, `Reply`, `Calls`, `RunCtx`, `Wire`, `Said`, `Among`, `Encoded`, `ImageStore`, `OpenAiDialect`, `HttpCtx`, `Failed`, `ContextLimit`, `FailureReport`
 - [`src/backends/harness/claude_rewind.rs`](#srcbackendsharnessclaude_rewindrs) — `Entry`
 - [`src/backends/harness/claude_sdk.rs`](#srcbackendsharnessclaude_sdkrs) — `Continuation`
 - [`src/backends/harness/tools.rs`](#srcbackendsharnesstoolsrs) — `ToolSpec`, `Ctx`, `CodeTools`, `ToolDeclaration`, `Stopped`, `Drain`
@@ -1227,6 +1227,22 @@ struct HttpCtx<'a> {
     messages: usize,
     run: &'a RunCtx<'a>,
     secret: Option<&'a str>,
+}
+```
+
+### enum `Failed`
+
+What one request came to, short of a 2xx and its whole body.
+
+```rust
+enum Failed {
+    Request(reqwest::Error),
+    Response(reqwest::Error),
+    Status {
+        status: reqwest::StatusCode,
+        retry_after: Option<Duration>,
+        body: String,
+    },
 }
 ```
 
@@ -3771,8 +3787,8 @@ struct AuthFileFingerprint {
 ### struct `ChatgptIdClaims`
 
 ```rust
-struct ChatgptIdClaims {
-    user: String,
+pub(crate) struct ChatgptIdClaims {
+    pub(crate) user: String,
     plan: Option<String>,
 }
 ```

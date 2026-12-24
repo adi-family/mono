@@ -954,8 +954,23 @@ fn plain(
     })
 }
 
+/// Refuse a path that leads to a FIFO, a socket or a device. Opening a FIFO waits for somebody at
+/// its other end, a device can be read without end, and neither wait looks at a deadline. A
+/// directory passes: opening one fails at once, and says that it is a directory.
+fn refuse_special(path: &Path) -> std::result::Result<(), String> {
+    match path.metadata() {
+        Ok(meta) if !meta.is_file() && !meta.is_dir() => Err(format!(
+            "{} is not a regular file but a FIFO, a socket or a device, and could hold this call \
+             for ever. Use Bash for it, where a command that gets stuck is killed at its timeout",
+            path.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn read(input: &Value, cwd: &Path) -> std::result::Result<String, String> {
     let path = resolve(arg_str(input, "path")?, cwd);
+    refuse_special(&path)?;
     if let Ok(meta) = path.metadata()
         && meta.len() > MAX_READ
     {
@@ -990,6 +1005,7 @@ fn read(input: &Value, cwd: &Path) -> std::result::Result<String, String> {
 fn write(input: &Value, cwd: &Path) -> std::result::Result<String, String> {
     let path = resolve(arg_str(input, "path")?, cwd);
     let content = arg_str(input, "content")?;
+    refuse_special(&path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("couldn't create {}: {e}", parent.display()))?;
@@ -1015,6 +1031,7 @@ fn edit(input: &Value, cwd: &Path) -> std::result::Result<String, String> {
         return Err("old_string and new_string are identical — nothing to change".to_string());
     }
 
+    refuse_special(&path)?;
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("couldn't read {}: {e}", path.display()))?;
     let hits = text.matches(old).count();
@@ -3168,6 +3185,44 @@ mod tests {
         let said = read(&window, &dir).expect_err("refused");
         assert!(said.contains("global.db"), "{said}");
         assert!(said.contains("sed -n"), "{said}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A FIFO can only be opened with somebody at its other end, whichever end that is, so the
+    /// tools that take one file do not try. On a thread, for the reason the search above is.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_tool_never_opens_what_would_block_it() {
+        let dir = scratch("file-fifo");
+        let made = Command::new("mkfifo").arg(dir.join("a.pipe")).status();
+        assert!(made.expect("mkfifo").success());
+        std::os::unix::fs::symlink("a.pipe", dir.join("to-a.pipe")).expect("link");
+
+        for path in ["a.pipe", "to-a.pipe"] {
+            let input = json!({
+                "path": path, "content": "x", "old_string": "x", "new_string": "y",
+            });
+            for (name, tool) in [
+                ("Read", read as fn(&Value, &Path) -> _),
+                ("Edit", edit),
+                ("Write", write),
+            ] {
+                let (answer, answered) = std::sync::mpsc::channel();
+                let (input, dir) = (input.clone(), dir.clone());
+                std::thread::spawn(move || answer.send(tool(&input, &dir)));
+                let said = answered
+                    .recv_timeout(std::time::Duration::from_secs(20))
+                    .unwrap_or_else(|_| panic!("{name} is stuck opening {path}"))
+                    .expect_err("refused");
+                assert!(said.contains("not a regular file"), "{name} {path}: {said}");
+                assert!(said.contains(path), "{name} {path}: {said}");
+            }
+        }
+
+        // What a directory is answered with is unchanged: the system says it best.
+        let said = read(&json!({"path": "."}), &dir).expect_err("a directory");
+        assert!(said.contains("couldn't read"), "{said}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
