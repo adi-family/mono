@@ -83,6 +83,7 @@ mod tests;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use adi_config::{Config, now_unix};
 use serde::{Deserialize, Serialize};
@@ -114,6 +115,14 @@ const KNOWLEDGE_MODULE: &str = "knowledge";
 /// pads to its longest member and attention costs the square of that, so a large batch of
 /// unevenly sized texts is slower than several small ones.
 const EMBED_BATCH: usize = 32;
+
+/// How many bases one search reads at once, each on a thread of its own.
+///
+/// Ranking by meaning reads every vector a base holds, and every base is a file of its own: over a
+/// few dozen of them, one after another, that took longer than the request that embeds the query.
+/// The cap is there for the file descriptors (see [`similarity`]), and more threads would buy
+/// little — twelve were hardly faster than eight over 68 bases.
+const SEARCH_THREADS: usize = 8;
 
 /// What [`KnowledgeStore::add`] and [`KnowledgeStore::update`] give back: the note as stored, and
 /// whether it came out of the call searchable by meaning.
@@ -866,32 +875,30 @@ impl KnowledgeStore {
         }
     }
 
-    /// Run one search over several bases and merge the results.
+    /// Run one search over several bases and merge the results. One that is missing, or not this
+    /// reader's to see, is refused before any of them is opened.
     fn gather(
         &self,
         bases: &[BaseId],
         limit: usize,
-        run: impl Fn(&dyn Backend) -> Result<Vec<backend::ChunkHit>>,
+        run: impl Fn(&dyn Backend) -> Result<Vec<backend::ChunkHit>> + Sync,
     ) -> Result<Vec<Hit>> {
-        let mut hits = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        let mut ids = Vec::with_capacity(bases.len());
         for id in bases {
-            if !seen.insert(id.clone()) {
+            if !seen.insert(id) {
                 continue;
             }
-            let stored = self.require_base(id)?;
-            self.reader.require_read(id)?;
-            let backend = self.open_backend(&stored)?;
-            for hit in run(&*backend)? {
-                if let Some(mut note) = backend.get(&hit.id)? {
-                    note.base = Some(id.clone());
-                    hits.push(Hit {
-                        knowledge: note,
-                        score: hit.score,
-                        chunk: hit.chunk,
-                    });
-                }
+            if !self.bases.exists(id) {
+                return Err(Error::NoSuchBase(id.to_string()));
             }
+            self.reader.require_read(id)?;
+            ids.push(id.clone());
+        }
+
+        let mut hits = Vec::new();
+        for found in self.search_each(&ids, run) {
+            hits.extend(found?);
         }
         hits.sort_by(|a, b| {
             b.score
@@ -900,6 +907,76 @@ impl KnowledgeStore {
                 .then_with(|| a.knowledge.id.cmp(&b.knowledge.id))
         });
         hits.truncate(limit);
+        Ok(hits)
+    }
+
+    /// What each of `bases` has for a search, in the order of `bases`, reading up to
+    /// [`SEARCH_THREADS`] of them at once.
+    fn search_each(
+        &self,
+        bases: &[BaseId],
+        run: impl Fn(&dyn Backend) -> Result<Vec<backend::ChunkHit>> + Sync,
+    ) -> Vec<Result<Vec<Hit>>> {
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut found = Vec::new();
+            loop {
+                let ix = next.fetch_add(1, Ordering::Relaxed);
+                let Some(id) = bases.get(ix) else {
+                    return found;
+                };
+                found.push((ix, self.search_base(id, &run)));
+            }
+        };
+        let mut found = std::thread::scope(|scope| {
+            // The calling thread does its share, so one base needs no other thread, and a system
+            // that will not start another one makes a search slower instead of failing it.
+            let helpers: Vec<_> = (1..bases.len().min(SEARCH_THREADS))
+                .map_while(|_| {
+                    std::thread::Builder::new()
+                        .name("knowledge-search".into())
+                        .spawn_scoped(scope, work)
+                        .ok()
+                })
+                .collect();
+            let mut found = work();
+            for helper in helpers {
+                // Joined by hand because the scope would replace a panic with one that says
+                // nothing about it.
+                found.extend(
+                    helper
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                );
+            }
+            found
+        });
+        found.sort_by_key(|(ix, _)| *ix);
+        found.into_iter().map(|(_, hits)| hits).collect()
+    }
+
+    /// What one base has for a search. Its backend is closed again on return, which is what keeps a
+    /// search over every base from having them all open.
+    fn search_base(
+        &self,
+        id: &BaseId,
+        run: impl Fn(&dyn Backend) -> Result<Vec<backend::ChunkHit>>,
+    ) -> Result<Vec<Hit>> {
+        // Loaded this late because opening a base creates whatever is missing of it: one deleted
+        // while the others were being read would get its directory back.
+        let stored = self.require_base(id)?;
+        let backend = self.open_backend(&stored)?;
+        let mut hits = Vec::new();
+        for hit in run(&*backend)? {
+            if let Some(mut note) = backend.get(&hit.id)? {
+                note.base = Some(id.clone());
+                hits.push(Hit {
+                    knowledge: note,
+                    score: hit.score,
+                    chunk: hit.chunk,
+                });
+            }
+        }
         Ok(hits)
     }
 

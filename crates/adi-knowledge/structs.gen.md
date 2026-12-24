@@ -4,7 +4,7 @@
 
 > The knowledge base: scoped collections of text notes, embedded for meaning-ranked search. Pure library — `adi-mono knowledge` is its CLI.
 
-41 structs · 3 enums · 3 type aliases across 11 files.
+45 structs · 3 enums · 4 type aliases across 11 files.
 
 ## Index
 
@@ -18,7 +18,7 @@
 - [`src/note.rs`](#srcnoters) — `Knowledge`, `EmbeddingState`, `NewKnowledge`, `KnowledgePatch`, `Filter`, `Hit`
 - [`src/scope.rs`](#srcscopers) — `Scope`, `BaseId`, `Access`, `Reader`
 - [`src/similarity.rs`](#srcsimilarityrs) — `SimilarNotesResult`, `SimilarPair`, `SimilarPairsResult`, `SimilarityPoint`, `SimilarityEdge`, `SimilarityMapResult`, `IndexedNote`, `CorpusCacheKey`, `SqliteBaseFingerprint`, `CachedCorpus`, `CacheEntry`, `TopKPair`, `RawNoteVectors`
-- [`src/tests.rs`](#srctestsrs) — `CountingEmbedder`, `BrokenEmbedder`, `MeetingEmbedder`
+- [`src/tests.rs`](#srctestsrs) — `CountingEmbedder`, `BrokenEmbedder`, `Meeting`, `MeetingEmbedder`, `OnSearch`, `Watch`, `WatchedProvider`, `WatchedBackend`
 
 ---
 
@@ -716,16 +716,69 @@ An embedder that refuses — a machine with no model on disk and no network to f
 struct BrokenEmbedder;
 ```
 
-### struct `MeetingEmbedder`
+### struct `Meeting`
 
-Holds every `embed` call until `writers` of them are waiting, then lets them all through.
+Holds everyone who gets here until `expected` of them have, then lets them all through — how a test makes things overlap without a sleep deciding who gets there first.
 
 ```rust
 #[derive(Debug)]
-struct MeetingEmbedder {
-    writers: usize,
-    waiting: Mutex<usize>,
+struct Meeting {
+    expected: usize,
+    here: Mutex<usize>,
     arrived: Condvar,
+}
+```
+
+### struct `MeetingEmbedder`
+
+Holds every `embed` call until as many of them are waiting as the meeting expects.
+
+```rust
+#[derive(Debug)]
+struct MeetingEmbedder(Meeting);
+```
+
+### type `OnSearch`
+
+Runs inside every vector search of a watched base, on the thread that makes it.
+
+```rust
+type OnSearch = dyn Fn(&BaseId) -> crate::Result<()> + Send + Sync;
+```
+
+### struct `Watch`
+
+What a `WatchedProvider` does while one of its bases is searched, and what it has counted.
+
+```rust
+struct Watch {
+    on_search: Box<OnSearch>,
+    opened: AtomicUsize,
+    open: AtomicUsize,
+    most_open: AtomicUsize,
+}
+```
+
+### struct `WatchedProvider`
+
+The memory provider, under its own name, with a `Watch` on every base it opens.
+
+```rust
+#[derive(Debug)]
+struct WatchedProvider {
+    inner: MemoryProvider,
+    watch: Arc<Watch>,
+}
+```
+
+### struct `WatchedBackend`
+
+```rust
+#[derive(Debug)]
+struct WatchedBackend {
+    id: BaseId,
+    inner: Arc<dyn Backend>,
+    watch: Arc<Watch>,
 }
 ```
 

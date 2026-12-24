@@ -8,17 +8,18 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use adi_config::Config;
 
-use crate::backend::{Backend, BaseContext, MEMORY, Provider, Providers, SQLITE};
+use crate::backend::memory::MemoryProvider;
+use crate::backend::{Backend, BaseContext, ChunkHit, MEMORY, Provider, Providers, Query, SQLITE};
 use crate::embed::{EmbedError, Embedder, HashEmbedder};
 use crate::note::{content_hash, embed_text};
 use crate::{
-    BaseId, EmbeddingState, Error, Filter, Knowledge, KnowledgePatch, KnowledgeStore, NewKnowledge,
-    Reader, Scope, resolve_agent_bases,
+    BaseId, EmbeddingState, Error, Filter, Hit, Knowledge, KnowledgePatch, KnowledgeStore,
+    NewKnowledge, Reader, SEARCH_THREADS, Scope, resolve_agent_bases,
 };
 
 /// A store on a scratch directory, with a deterministic embedder and no model to load.
@@ -78,43 +79,48 @@ impl Embedder for BrokenEmbedder {
     }
 }
 
-/// Holds every `embed` call until `writers` of them are waiting, then lets them all through.
-///
-/// That puts `writers` adds in flight at once, each with its embedding still to come and nothing
-/// written yet — the overlap two `knowledge add` processes have while the model runs — without a
-/// sleep deciding who gets there first.
+/// Holds everyone who gets here until `expected` of them have, then lets them all through — how a
+/// test makes things overlap without a sleep deciding who gets there first.
 #[derive(Debug)]
-struct MeetingEmbedder {
-    writers: usize,
-    waiting: Mutex<usize>,
+struct Meeting {
+    expected: usize,
+    here: Mutex<usize>,
     arrived: Condvar,
 }
 
-impl MeetingEmbedder {
-    fn new(writers: usize) -> Self {
+impl Meeting {
+    fn of(expected: usize) -> Self {
         Self {
-            writers,
-            waiting: Mutex::new(0),
+            expected,
+            here: Mutex::new(0),
             arrived: Condvar::new(),
         }
     }
+
+    fn attend(&self) {
+        let mut here = self.here.lock().expect("meeting lock");
+        *here += 1;
+        self.arrived.notify_all();
+        // Bounded, so one that never gets this far fails the test instead of hanging it.
+        let (here, wait) = self
+            .arrived
+            .wait_timeout_while(here, Duration::from_secs(60), |n| *n < self.expected)
+            .expect("meeting lock");
+        drop(here);
+        assert!(!wait.timed_out(), "the others never got here");
+    }
 }
+
+/// Holds every `embed` call until as many of them are waiting as the meeting expects.
+///
+/// That puts so many adds in flight at once, each with its embedding still to come and nothing
+/// written yet — the overlap two `knowledge add` processes have while the model runs.
+#[derive(Debug)]
+struct MeetingEmbedder(Meeting);
 
 impl Embedder for MeetingEmbedder {
     fn embed(&self, texts: &[&str]) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
-        let mut waiting = self.waiting.lock().expect("meeting lock");
-        *waiting += 1;
-        self.arrived.notify_all();
-        // Bounded, so a writer that never gets this far fails the test instead of hanging it.
-        let (waiting, wait) = self
-            .arrived
-            .wait_timeout_while(waiting, Duration::from_secs(60), |n| *n < self.writers)
-            .expect("meeting lock");
-        assert!(
-            !wait.timed_out(),
-            "the other writer never reached the embedder"
-        );
-        drop(waiting);
+        self.0.attend();
         HashEmbedder.embed(texts)
     }
 
@@ -125,6 +131,159 @@ impl Embedder for MeetingEmbedder {
     fn model_name(&self) -> &str {
         "meeting"
     }
+}
+
+/// Runs inside every vector search of a watched base, on the thread that makes it.
+type OnSearch = dyn Fn(&BaseId) -> crate::Result<()> + Send + Sync;
+
+/// What a [`WatchedProvider`] does while one of its bases is searched, and what it has counted.
+struct Watch {
+    on_search: Box<OnSearch>,
+    opened: AtomicUsize,
+    open: AtomicUsize,
+    most_open: AtomicUsize,
+}
+
+impl std::fmt::Debug for Watch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Watch")
+    }
+}
+
+/// The memory provider, under its own name, with a [`Watch`] on every base it opens.
+#[derive(Debug)]
+struct WatchedProvider {
+    inner: MemoryProvider,
+    watch: Arc<Watch>,
+}
+
+impl Provider for WatchedProvider {
+    fn name(&self) -> &str {
+        MEMORY
+    }
+
+    fn description(&self) -> &'static str {
+        "A memory base that is watched."
+    }
+
+    fn open(&self, ctx: &BaseContext) -> crate::Result<Arc<dyn Backend>> {
+        let inner = self.inner.open(ctx)?;
+        self.watch.opened.fetch_add(1, Ordering::Relaxed);
+        let open = self.watch.open.fetch_add(1, Ordering::Relaxed) + 1;
+        self.watch.most_open.fetch_max(open, Ordering::Relaxed);
+        Ok(Arc::new(WatchedBackend {
+            id: ctx.id.clone(),
+            inner,
+            watch: self.watch.clone(),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct WatchedBackend {
+    id: BaseId,
+    inner: Arc<dyn Backend>,
+    watch: Arc<Watch>,
+}
+
+impl Drop for WatchedBackend {
+    fn drop(&mut self) {
+        self.watch.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Backend for WatchedBackend {
+    fn provider(&self) -> &str {
+        self.inner.provider()
+    }
+
+    fn put(&self, note: &Knowledge) -> crate::Result<()> {
+        self.inner.put(note)
+    }
+
+    fn get(&self, id: &str) -> crate::Result<Option<Knowledge>> {
+        self.inner.get(id)
+    }
+
+    fn list(&self, query: &Query) -> crate::Result<Vec<Knowledge>> {
+        self.inner.list(query)
+    }
+
+    fn delete(&self, id: &str) -> crate::Result<bool> {
+        self.inner.delete(id)
+    }
+
+    fn count(&self) -> crate::Result<usize> {
+        self.inner.count()
+    }
+
+    fn set_vectors(
+        &self,
+        id: &str,
+        state: &EmbeddingState,
+        vectors: &[Vec<f32>],
+    ) -> crate::Result<()> {
+        self.inner.set_vectors(id, state, vectors)
+    }
+
+    fn get_vectors(&self, id: &str) -> crate::Result<Option<(String, Vec<Vec<f32>>)>> {
+        self.inner.get_vectors(id)
+    }
+
+    fn all_vectors(&self, model: &str) -> crate::Result<Vec<(String, Vec<Vec<f32>>)>> {
+        self.inner.all_vectors(model)
+    }
+
+    fn search_vectors(
+        &self,
+        query: &[f32],
+        model: &str,
+        limit: usize,
+    ) -> crate::Result<Vec<ChunkHit>> {
+        (self.watch.on_search)(&self.id)?;
+        self.inner.search_vectors(query, model, limit)
+    }
+
+    fn search_text(&self, query: &str, limit: usize) -> crate::Result<Vec<ChunkHit>> {
+        self.inner.search_text(query, limit)
+    }
+
+    fn clear(&self) -> crate::Result<()> {
+        self.inner.clear()
+    }
+}
+
+/// A store holding `bases` watched ones, `global/base-0` and up, each with the one note
+/// `deploy-the-panel` in it.
+fn watched_store(
+    bases: usize,
+    on_search: impl Fn(&BaseId) -> crate::Result<()> + Send + Sync + 'static,
+) -> (tempfile::TempDir, KnowledgeStore, Arc<Watch>, Vec<BaseId>) {
+    let watch = Arc::new(Watch {
+        on_search: Box::new(on_search),
+        opened: AtomicUsize::new(0),
+        open: AtomicUsize::new(0),
+        most_open: AtomicUsize::new(0),
+    });
+    let mut providers = Providers::builtin();
+    providers.register(Arc::new(WatchedProvider {
+        inner: MemoryProvider::default(),
+        watch: watch.clone(),
+    }));
+    let (dir, store) = store();
+    let store = store.with_providers(Arc::new(providers));
+    let ids: Vec<BaseId> = (0..bases)
+        .map(|n| base(&format!("global/base-{n}")))
+        .collect();
+    for id in &ids {
+        store
+            .create_base(id, Some(MEMORY), None, BTreeMap::new())
+            .expect("create");
+        store
+            .add(id, NewKnowledge::new("Deploy the panel", ""))
+            .expect("add");
+    }
+    (dir, store, watch, ids)
 }
 
 // ------------------------------------------------------------------- bases
@@ -354,7 +513,7 @@ fn two_writers_adding_the_same_title_at_once_both_keep_their_note() {
         let dir = tempfile::tempdir().expect("tempdir");
         // One registry between the handles: the memory provider's bases live in the provider.
         let providers = Arc::new(Providers::builtin());
-        let embedder = Arc::new(MeetingEmbedder::new(2));
+        let embedder = Arc::new(MeetingEmbedder(Meeting::of(2)));
         let handle = || {
             KnowledgeStore::with_config(Config::with_root(dir.path()))
                 .with_providers(providers.clone())
@@ -910,6 +1069,177 @@ fn one_search_spans_several_bases_and_says_which_one_each_hit_came_from() {
         .search(&[shared.clone(), shared], "deploying the panel", 10)
         .expect("search");
     assert_eq!(twice.len(), 1);
+}
+
+/// Every base is a file of its own, and waiting for the disk to hand them over is most of what a
+/// search does once its query is embedded. Those waits have to overlap.
+#[test]
+fn a_search_reads_several_bases_at_once() {
+    let meeting = Meeting::of(2);
+    let (_dir, store, _, ids) = watched_store(2, move |_| {
+        meeting.attend();
+        Ok(())
+    });
+    let hits = store.search(&ids, "deploy the panel", 5).expect("search");
+    assert_eq!(hits.len(), 2);
+}
+
+/// An open base costs up to three file descriptors, and a machine can have more bases than a
+/// process may have files open.
+#[test]
+fn a_search_over_many_bases_has_only_a_few_of_them_open_at_once() {
+    let meeting = Meeting::of(SEARCH_THREADS);
+    let (_dir, store, watch, ids) = watched_store(SEARCH_THREADS * 3, move |_| {
+        meeting.attend();
+        Ok(())
+    });
+    let hits = store.search(&ids, "deploy the panel", 100).expect("search");
+    assert_eq!(hits.len(), ids.len());
+    assert_eq!(watch.most_open.load(Ordering::Relaxed), SEARCH_THREADS);
+}
+
+#[test]
+fn a_search_over_one_base_stays_on_the_thread_that_asked() {
+    let caller = std::thread::current().id();
+    let (_dir, store, _, ids) = watched_store(1, move |_| {
+        assert_eq!(std::thread::current().id(), caller);
+        Ok(())
+    });
+    let hits = store.search(&ids, "deploy the panel", 5).expect("search");
+    assert_eq!(hits.len(), 1);
+}
+
+/// Reading the bases side by side must not show in the answer: not in what is found, and not in
+/// the order of it, down to the ties that only the order of the bases settles.
+#[test]
+fn a_search_over_several_bases_is_one_search_per_base_merged() {
+    let (_dir, store) = store();
+    let mut ids = ["global/a", "global/b", "global/c"].map(base);
+    for (id, other) in ids.iter().zip([
+        "Deploy the front door",
+        "Panel colours",
+        "Restart the panel",
+    ]) {
+        store.ensure_base(id).expect("ensure");
+        // The same note in all three, so that it scores the same in all three.
+        for title in ["Deploy the panel", other] {
+            store.add(id, NewKnowledge::new(title, "")).expect("add");
+        }
+    }
+
+    for _ in 0..2 {
+        for text in [false, true] {
+            let search = |bases: &[BaseId], limit: usize| {
+                if text {
+                    store.search_text(bases, "deploy the panel", limit)
+                } else {
+                    store.search(bases, "deploy the panel", limit)
+                }
+                .expect("search")
+            };
+            let mut merged: Vec<Hit> = ids
+                .iter()
+                .flat_map(|id| search(std::slice::from_ref(id), 5))
+                .collect();
+            assert_eq!(merged.len(), 6, "text: {text}");
+            merged.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| a.knowledge.id.cmp(&b.knowledge.id))
+            });
+            assert_eq!(search(&ids, 10), merged, "text: {text}, bases: {ids:?}");
+            merged.truncate(2);
+            assert_eq!(search(&ids, 2), merged, "text: {text}, bases: {ids:?}");
+        }
+        ids.reverse();
+    }
+}
+
+#[test]
+fn a_base_that_may_not_be_searched_is_refused_before_any_is_opened() {
+    let (_dir, store, watch, mut ids) = watched_store(2, |_| Ok(()));
+    let acme = base("project:acme/runbook");
+    store.ensure_base(&acme).expect("ensure");
+    let outsider = store.clone().as_agent("solver", Some("other"));
+    let opened = watch.opened.load(Ordering::Relaxed);
+
+    ids.push(base("global/nowhere"));
+    let err = store.search(&ids, "deploy", 5).unwrap_err();
+    assert!(matches!(err, Error::NoSuchBase(_)), "{err:?}");
+
+    ids[2] = acme;
+    let err = outsider.search(&ids, "deploy", 5).unwrap_err();
+    assert!(matches!(err, Error::Denied { .. }), "{err:?}");
+
+    assert_eq!(
+        watch.opened.load(Ordering::Relaxed),
+        opened,
+        "a search that was refused had already opened a base"
+    );
+}
+
+/// Opening a base creates whatever is missing of it, so what was true of a base before the others
+/// were read is not enough to open it by.
+#[test]
+fn a_base_deleted_while_others_are_read_is_missing_when_its_turn_comes() {
+    let meeting = Meeting::of(SEARCH_THREADS);
+    let last_dir = Arc::new(OnceLock::new());
+    let deleting = last_dir.clone();
+    let (_dir, store, _, ids) = watched_store(SEARCH_THREADS + 1, move |_| {
+        // Every thread is in here with one of the other bases, so none has come to the last yet.
+        meeting.attend();
+        let last_dir: &std::path::PathBuf = deleting.get().expect("set before the search");
+        // Eight of them delete it, and all but one find that there is nothing left to delete.
+        let _ = std::fs::remove_dir_all(last_dir);
+        Ok(())
+    });
+    let last = &ids[SEARCH_THREADS];
+    last_dir.set(store.base_dir(last)).expect("set once");
+
+    let err = store.search(&ids, "deploy", 5).unwrap_err();
+    assert!(
+        matches!(&err, Error::NoSuchBase(id) if *id == last.to_string()),
+        "{err:?}"
+    );
+}
+
+/// Which base fails first is chance once they are read side by side. Which failure is reported is
+/// not.
+#[test]
+fn a_search_reports_the_failure_of_the_first_base_that_has_one() {
+    // The meeting gives every thread one of the first bases, so that no thread has them in a row.
+    let meeting = Meeting::of(SEARCH_THREADS);
+    let (_dir, store, _, ids) = watched_store(SEARCH_THREADS * 2, move |id| {
+        meeting.attend();
+        match id.name.as_str() {
+            "base-0" => Ok(()),
+            name => Err(Error::Backend(name.to_string())),
+        }
+    });
+    let err = store.search(&ids, "deploy", 5).unwrap_err();
+    assert!(
+        matches!(&err, Error::Backend(name) if name == "base-1"),
+        "{err:?}"
+    );
+}
+
+/// A panic in a backend stays the panic it was, whichever thread was reading the base.
+#[test]
+fn a_backend_that_panics_away_from_the_caller_is_still_heard() {
+    let meeting = Meeting::of(2);
+    let caller = std::thread::current().id();
+    let (_dir, store, _, ids) = watched_store(2, move |_| {
+        // Both bases are being searched at this point, so one of them is on another thread.
+        meeting.attend();
+        assert_eq!(std::thread::current().id(), caller, "the disk is on fire");
+        Ok(())
+    });
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.search(&ids, "deploy", 5)
+    }))
+    .expect_err("the panic must reach whoever searched");
+    let message = panic.downcast_ref::<String>().expect("a formatted panic");
+    assert!(message.contains("the disk is on fire"), "{message}");
 }
 
 #[test]
