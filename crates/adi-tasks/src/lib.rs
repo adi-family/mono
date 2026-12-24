@@ -11,14 +11,20 @@
 //! # Why one transaction around a whole-table load/mutate/save
 //!
 //! `tasks.json` used to be read whole, edited in memory, and written back whole with no lock at
-//! all — two processes racing a mutation could each save over the other's edit. Every method here
-//! instead opens one SQLite transaction (`BEGIN IMMEDIATE`, set as the connection's default),
+//! all — two processes racing a mutation could each save over the other's edit. Every mutation
+//! here instead opens one SQLite transaction (`BEGIN IMMEDIATE`, set as the connection's default),
 //! loads the very same whole-table working set the JSON document used to be (`TasksDoc`), mutates
 //! it with the exact same pure helpers in the private `task` module, and saves it back before
 //! committing. SQLite's own writer lock makes that atomic across processes — a second writer
 //! blocks until the first commits, rather than clobbering it — at the cost of a full
 //! delete-then-reinsert on every save, which is no heavier than the whole-file rewrite it replaces
 //! at the size a task tree actually reaches.
+//!
+//! A read stays out of that queue. `list`, `get`, `find_step` and `list_comments` load what they
+//! need inside a deferred transaction instead, which under WAL is a snapshot of the last commit
+//! and waits for no writer. The dispatcher lists the ready tasks once a second: queued for the
+//! writer lock, that read would wait out every save ahead of it, and fail once `busy_timeout` ran
+//! out.
 //!
 //! ```
 //! # let tmp = std::env::temp_dir().join(format!("adi-tasks-doctest-{}", std::process::id()));
@@ -60,7 +66,10 @@ pub use task::{
     TaskStatus, TaskView,
 };
 
-use task::{ParentChange, TasksDoc, clean, descendants, max_num_for_key, project_key, would_cycle};
+use task::{
+    ParentChange, TasksDoc, children_by_parent, clean, descendants, effective_status,
+    max_num_for_key, project_key, would_cycle,
+};
 
 /// The config module (`~/.adi/mono/tasks`) the tracker persists under.
 const MODULE: &str = "tasks";
@@ -190,22 +199,21 @@ impl Tasks {
     /// Run a read-only `f` over the current working set, saving nothing back. Like
     /// [`with_doc`](Self::with_doc) it deals with a waiting `tasks.json` first, so a store nobody
     /// has written to since the old `tasks.json` days still shows its tasks on its very first
-    /// `list`/`get` — and like it, the transaction it then reads in is the connection's default,
-    /// write-locked one.
+    /// `list`/`get`. Unlike it, the working set is then loaded from a read snapshot
+    /// ([`db::begin_read`]) rather than under the writer lock — the import has committed by the
+    /// time the snapshot is taken, so there is nothing left for a read to serialize against — and
+    /// `f` runs on the loaded copy once that snapshot is released.
     ///
     /// # Errors
     /// Whatever `f` returns, plus any transaction or store I/O failure.
     fn with_doc_readonly<T>(&self, f: impl FnOnce(&TasksDoc) -> Result<T>) -> Result<T> {
         let conn = self.conn()?;
         self.migrate(&conn)?;
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| db::sql_err("begin a transaction in", e))?;
+        let tx = db::begin_read(&conn)?;
         let doc = db::load(&tx)?;
-        let result = f(&doc)?;
         tx.commit()
             .map_err(|e| db::sql_err("commit a transaction in", e))?;
-        Ok(result)
+        f(&doc)
     }
 
     /// Deal with a legacy `tasks.json` (the current module's own, or else the pre-removal `mcp`
@@ -465,6 +473,7 @@ impl Tasks {
         let project = clean(project);
         let tag = clean(tag);
         self.with_doc_readonly(|doc| {
+            let by_parent = children_by_parent(&doc.tasks);
             let views = doc
                 .tasks
                 .iter()
@@ -475,8 +484,14 @@ impl Tasks {
                             .is_none_or(|p| t.project.as_deref() == Some(p))
                         && tag.as_deref().is_none_or(|g| t.tag.as_deref() == Some(g))
                 })
-                .map(|t| TaskView::of(t.clone(), &doc.tasks))
-                .filter(|v| effective.is_none_or(|e| v.effective == e))
+                .filter_map(|t| {
+                    let children = by_parent.get(t.id.as_str()).copied().unwrap_or_default();
+                    // Decided from the counts, before the clone: the dispatcher asks for `ready`
+                    // once a second and keeps a fraction of a table that is mostly finished work.
+                    effective
+                        .is_none_or(|e| effective_status(t.status, children) == e)
+                        .then(|| TaskView::with_children(t.clone(), children))
+                })
                 .collect();
             Ok(views)
         })
@@ -814,9 +829,7 @@ impl Tasks {
     pub fn list_comments(&self, task_id: &str) -> Result<Vec<TaskComment>> {
         let conn = self.conn()?;
         self.migrate(&conn)?;
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| db::sql_err("begin a transaction in", e))?;
+        let tx = db::begin_read(&conn)?;
         if !db::task_exists(&tx, task_id)? {
             return Err(Error::NotFound(task_id.to_string()));
         }
@@ -1526,6 +1539,80 @@ mod tests {
         assert_eq!(std::fs::read(&renamed[0]).expect("read"), legacy);
     }
 
+    /// A second connection that has reserved the writer and never commits: to this store's own
+    /// connections, another process stopped halfway through a save. Whatever needs the writer
+    /// while it is held cannot get it by waiting, so it fails once `busy_timeout` runs out.
+    fn hold_writer(store: &Tasks) -> Connection {
+        let writer = Connection::open(store.db_path()).expect("open a second connection");
+        writer
+            .execute_batch("BEGIN IMMEDIATE; UPDATE tasks SET title = 'uncommitted';")
+            .expect("reserve the writer");
+        writer
+    }
+
+    /// Every read is of the last commit, which under WAL is there to be read whatever a writer is
+    /// doing. The dispatcher lists once a second; queued behind the writer, that tick and every
+    /// `tasks show` beside it wait out a save they have no part in.
+    #[test]
+    fn reads_do_not_wait_for_a_writer() {
+        let store = scratch("read-beside-writer");
+        mk(&store, "root", None);
+        mk(&store, "child", Some("t1"));
+        store
+            .create_full(NewTask {
+                title: "step".into(),
+                workflow_run: Some("run1".into()),
+                step_key: Some("research".into()),
+                ..NewTask::default()
+            })
+            .expect("create step");
+        let comment = store
+            .add_comment("t1", "noted".into(), None)
+            .expect("comment");
+
+        let _writer = hold_writer(&store);
+
+        assert_eq!(titles(&store), ["root", "child", "step"]);
+        let ready = store
+            .list(None, None, None, Some(EffectiveStatus::Ready))
+            .expect("list ready");
+        assert_eq!(
+            ready.iter().map(|v| v.task.id.as_str()).collect::<Vec<_>>(),
+            ["t2", "t3"]
+        );
+        let root = store.get("t1").expect("get");
+        assert_eq!((root.task.title.as_str(), root.children_open), ("root", 1));
+        assert_eq!(
+            store
+                .find_step("run1", "research")
+                .expect("find step")
+                .map(|v| v.task.id),
+            Some("t3".to_string())
+        );
+        assert_eq!(store.list_comments("t1").expect("comments"), [comment]);
+    }
+
+    /// Opening the store is the first thing every CLI start does, so it must need the writer no
+    /// more than the read that follows it.
+    #[test]
+    fn opening_the_store_does_not_wait_for_a_writer() {
+        let store = scratch("open-beside-writer");
+        mk(&store, "kept", None);
+        // A new process has no connection yet; this thread has the one `mk` opened.
+        db::forget_connections();
+        let writer = hold_writer(&store);
+
+        store.conn().expect("open beside a writer");
+        assert_eq!(titles(&store), ["kept"]);
+
+        drop(writer);
+        assert_eq!(
+            mk(&store, "next", None).task.id,
+            "t2",
+            "a counter already in use must not be seeded again"
+        );
+    }
+
     #[test]
     fn effective_status_derives_from_direct_children() {
         let store = scratch("effective");
@@ -1630,6 +1717,129 @@ mod tests {
             .expect("list done");
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].task.id, "t2");
+    }
+
+    /// A table holding a parent in each status over every mix of child statuses, spread across
+    /// three projects and three tags.
+    fn tree_of_every_shape() -> Vec<Task> {
+        let statuses = [TaskStatus::Open, TaskStatus::Done, TaskStatus::Archived];
+        let mut tasks: Vec<Task> = Vec::new();
+        let mut add = |parent: Option<String>, status: TaskStatus| {
+            let n = tasks.len();
+            // Zero-padded, so that the store's `created_at, id` order is the order added.
+            let id = format!("t{n:03}");
+            tasks.push(Task {
+                id: id.clone(),
+                status,
+                parent,
+                project: [None, Some("alpha"), Some("beta")][n % 3].map(Into::into),
+                tag: [None, Some("bug"), Some("chore")][n / 3 % 3].map(Into::into),
+                ..TaskView::example().task
+            });
+            id
+        };
+        for parent_status in statuses {
+            for mix in 0..8 {
+                let parent = add(None, parent_status);
+                for (bit, child_status) in statuses.into_iter().enumerate() {
+                    if mix & (1 << bit) != 0 {
+                        add(Some(parent.clone()), child_status);
+                    }
+                }
+            }
+        }
+        // Only direct children count: an open grandchild leaves the root ready.
+        let root = add(None, TaskStatus::Open);
+        let mid = add(Some(root), TaskStatus::Done);
+        add(Some(mid), TaskStatus::Open);
+        // Two shapes the store refuses to create, which a hand edit or an old import can still
+        // leave in the table: a parent that is not there, and a task that is its own.
+        add(Some("gone".into()), TaskStatus::Open);
+        let own = add(None, TaskStatus::Open);
+        tasks.last_mut().expect("just added").parent = Some(own);
+        tasks
+    }
+
+    /// No filter, then each of `values` as the filter.
+    fn unfiltered_then_each<T: Copy>(values: &[T]) -> Vec<Option<T>> {
+        std::iter::once(None)
+            .chain(values.iter().copied().map(Some))
+            .collect()
+    }
+
+    /// A view is defined one task at a time: its children are the tasks naming it as their parent,
+    /// and an open task is blocked while one of them is open. `list` counts every task's children
+    /// in a single pass over the table instead, so it is held here to the definition applied the
+    /// slow way, under every combination of filters.
+    #[test]
+    fn list_agrees_with_the_per_task_derivation_under_every_filter() {
+        let store = scratch("list-derivation");
+        let doc = TasksDoc {
+            tasks: tree_of_every_shape(),
+            ..TasksDoc::default()
+        };
+        db::save(&store.conn().expect("open"), &doc).expect("write the fixture");
+
+        let by_definition = |task: &Task| {
+            let children: Vec<&Task> = doc
+                .tasks
+                .iter()
+                .filter(|child| child.parent.as_deref() == Some(task.id.as_str()))
+                .collect();
+            let open = children
+                .iter()
+                .filter(|child| child.status == TaskStatus::Open)
+                .count();
+            let effective = match task.status {
+                TaskStatus::Archived => EffectiveStatus::Archived,
+                TaskStatus::Done => EffectiveStatus::Done,
+                TaskStatus::Open if open > 0 => EffectiveStatus::Blocked,
+                TaskStatus::Open => EffectiveStatus::Ready,
+            };
+            (task.id.clone(), effective, children.len(), open)
+        };
+        let statuses = [TaskStatus::Open, TaskStatus::Done, TaskStatus::Archived];
+        let effectives = [
+            EffectiveStatus::Ready,
+            EffectiveStatus::Blocked,
+            EffectiveStatus::Done,
+            EffectiveStatus::Archived,
+        ];
+        for project in unfiltered_then_each(&["alpha", "beta"]) {
+            for tag in unfiltered_then_each(&["bug", "chore"]) {
+                for status in unfiltered_then_each(&statuses) {
+                    for effective in unfiltered_then_each(&effectives) {
+                        let expected: Vec<_> = doc
+                            .tasks
+                            .iter()
+                            .filter(|t| {
+                                project.is_none_or(|p| t.project.as_deref() == Some(p))
+                                    && tag.is_none_or(|g| t.tag.as_deref() == Some(g))
+                                    && status.is_none_or(|s| t.status == s)
+                            })
+                            .map(&by_definition)
+                            .filter(|(_, computed, ..)| effective.is_none_or(|e| *computed == e))
+                            .collect();
+                        let listed: Vec<_> = store
+                            .list(
+                                project.map(Into::into),
+                                tag.map(Into::into),
+                                status,
+                                effective,
+                            )
+                            .expect("list")
+                            .into_iter()
+                            .map(|v| (v.task.id, v.effective, v.children_total, v.children_open))
+                            .collect();
+                        assert_eq!(
+                            listed, expected,
+                            "project {project:?}, tag {tag:?}, status {status:?}, \
+                             effective {effective:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

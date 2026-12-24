@@ -4,7 +4,7 @@
 //! store in [`crate`] owns I/O.
 
 pub(crate) use adi_config::clean;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -174,20 +174,20 @@ pub struct TaskView {
 impl TaskView {
     /// Build the view of `task` against the full task list `tasks` (needed for the tree rollup).
     pub(crate) fn of(task: Task, tasks: &[Task]) -> Self {
-        let effective = effective_status(&task, tasks);
-        let mut children_total = 0;
-        let mut children_open = 0;
+        let mut children = Children::default();
         for child in direct_children(tasks, &task.id) {
-            children_total += 1;
-            if child.status == TaskStatus::Open {
-                children_open += 1;
-            }
+            children.add(child);
         }
+        Self::with_children(task, children)
+    }
+
+    /// Build the view of `task` from its direct children, already counted.
+    pub(crate) fn with_children(task: Task, children: Children) -> Self {
         Self {
+            effective: effective_status(task.status, children),
             task,
-            effective,
-            children_total,
-            children_open,
+            children_total: children.total,
+            children_open: children.open,
         }
     }
 
@@ -391,19 +391,47 @@ pub(crate) fn direct_children<'a>(
         .filter(move |t| t.parent.as_deref() == Some(id))
 }
 
-/// The computed status of `task` given the full task list: `archived`/`done` mirror the stored
-/// status; an open task is `blocked` while any direct child is still open, else `ready`.
-pub(crate) fn effective_status(task: &Task, tasks: &[Task]) -> EffectiveStatus {
-    match task.status {
+/// A task's direct children, counted — the rollup a [`TaskView`] carries, and all its effective
+/// status depends on besides its own stored one.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Children {
+    /// Number of direct children.
+    pub(crate) total: usize,
+    /// Number of direct children whose stored status is `open`.
+    pub(crate) open: usize,
+}
+
+impl Children {
+    fn add(&mut self, child: &Task) {
+        self.total += 1;
+        if child.status == TaskStatus::Open {
+            self.open += 1;
+        }
+    }
+}
+
+/// Every task's direct children, counted in one pass over the list and keyed by the parent's id;
+/// a task with none has no entry. For a caller building many views: [`TaskView::of`] scans the
+/// whole list for one task's children, which over a listing is the whole list once per row.
+pub(crate) fn children_by_parent(tasks: &[Task]) -> HashMap<&str, Children> {
+    let mut by_parent: HashMap<&str, Children> = HashMap::new();
+    for task in tasks {
+        if let Some(parent) = task.parent.as_deref() {
+            by_parent.entry(parent).or_default().add(task);
+        }
+    }
+    by_parent
+}
+
+/// The computed status of a task whose stored status is `status`, given its direct children:
+/// `archived`/`done` mirror the stored status; an open task is `blocked` while any direct child is
+/// still open, else `ready`.
+pub(crate) fn effective_status(status: TaskStatus, children: Children) -> EffectiveStatus {
+    match status {
         TaskStatus::Archived => EffectiveStatus::Archived,
         TaskStatus::Done => EffectiveStatus::Done,
-        TaskStatus::Open => {
-            if direct_children(tasks, &task.id).any(|c| c.status == TaskStatus::Open) {
-                EffectiveStatus::Blocked
-            } else {
-                EffectiveStatus::Ready
-            }
-        }
+        TaskStatus::Open if children.open > 0 => EffectiveStatus::Blocked,
+        TaskStatus::Open => EffectiveStatus::Ready,
     }
 }
 

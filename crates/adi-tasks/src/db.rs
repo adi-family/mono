@@ -65,7 +65,6 @@ CREATE TABLE IF NOT EXISTS task_next_id (
     id    INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
     value INTEGER NOT NULL DEFAULT 0
 );
-INSERT OR IGNORE INTO task_next_id (id, value) VALUES (1, 0);
 CREATE TABLE IF NOT EXISTS task_seq (
     key   TEXT    NOT NULL PRIMARY KEY,
     value INTEGER NOT NULL
@@ -82,6 +81,18 @@ CREATE TABLE IF NOT EXISTS task_comment_next_id (
     id    INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
     value INTEGER NOT NULL DEFAULT 0
 );
+";
+
+/// Whether both id counters have their one row.
+const COUNTERS_SEEDED: &str = "\
+SELECT EXISTS (SELECT 1 FROM task_next_id) AND EXISTS (SELECT 1 FROM task_comment_next_id)";
+
+/// The one row each id counter lives in. Kept apart from [`SCHEMA`] and run only where
+/// [`COUNTERS_SEEDED`] finds a row missing: unlike a `CREATE … IF NOT EXISTS` over something that
+/// exists, an `INSERT OR IGNORE` that changes nothing still takes the writer lock — and every
+/// process opens a connection first, whether it goes on to write or only to read.
+const SEED_COUNTERS: &str = "\
+INSERT OR IGNORE INTO task_next_id (id, value) VALUES (1, 0);
 INSERT OR IGNORE INTO task_comment_next_id (id, value) VALUES (1, 0);
 ";
 
@@ -117,12 +128,21 @@ pub(crate) fn conn(path: &Path) -> Result<Rc<Connection>, Error> {
         connection
             .execute_batch(SCHEMA)
             .map_err(|e| sql_err("create the schema in", e))?;
+        let seeded: bool = connection
+            .query_row(COUNTERS_SEEDED, [], |row| row.get(0))
+            .map_err(|e| sql_err("check the id counters in", e))?;
+        if !seeded {
+            connection
+                .execute_batch(SEED_COUNTERS)
+                .map_err(|e| sql_err("seed the id counters in", e))?;
+        }
         connection
             .execute_batch(OUTBOX_SCHEMA)
             .map_err(|e| sql_err("create the outbox table in", e))?;
-        // Every explicit transaction in the store reads before it writes. Reserve the writer
-        // before taking that read snapshot: a deferred transaction cannot upgrade a stale WAL
-        // snapshot, and SQLite returns BUSY immediately instead of honoring busy_timeout.
+        // Every transaction in the store that writes reads first. Reserve the writer before taking
+        // that read snapshot: a deferred transaction cannot upgrade a stale WAL snapshot, and
+        // SQLite returns BUSY immediately instead of honoring busy_timeout. A transaction that
+        // only reads must not reserve it, and opts out through `begin_read`.
         connection.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         let connection = Rc::new(connection);
         cache
@@ -130,6 +150,16 @@ pub(crate) fn conn(path: &Path) -> Result<Rc<Connection>, Error> {
             .insert(path.to_path_buf(), Rc::clone(&connection));
         Ok(connection)
     })
+}
+
+/// Begin the transaction a read-only caller reads in. Deferred, so under WAL it is a snapshot of
+/// the last commit: it waits for nothing a writer holds and holds nothing a writer needs, where
+/// the connection's default (see [`conn`]) would queue the read for the writer lock like a save.
+/// For reads alone — a write from inside it fails BUSY at once, without waiting, if another writer
+/// has committed since the snapshot was taken.
+pub(crate) fn begin_read(conn: &Connection) -> Result<rusqlite::Transaction<'_>, Error> {
+    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Deferred)
+        .map_err(|e| sql_err("begin a transaction in", e))
 }
 
 /// Drop this thread's cached connections. For tests, which build a store per case and would
