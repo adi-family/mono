@@ -27,6 +27,7 @@ import { loadToolUi, saveToolUi } from "../../../lib/ui-snippets";
 import { InlineSnippetFrame, McpAppFrame } from "../../McpAppFrame";
 import { ComplexMultiSelect, type ComplexSelectItem } from "../ComplexMultiSelect";
 import { Section } from "../shared";
+import { McpSignInWait, type McpSignIn } from "./McpSignInWait";
 import { SchemaFieldControl } from "./SchemaFieldControl";
 import { SwitchRow } from "./SwitchRow";
 
@@ -61,6 +62,8 @@ export function ToolsMcpSection({
 }) {
   const [oauthBusyId, setOauthBusyId] = useState<string | null>(null);
   const [oauthError, setOauthError] = useState<string | null>(null);
+  /** The sign-ins that are waited for, each under its `signInKey`. */
+  const [signIns, setSignIns] = useState<Record<string, McpSignIn | undefined>>({});
   const [inspectServerId, setInspectServerId] = useState<string | null>(null);
   const [inspectLoading, setInspectLoading] = useState(false);
   const [inspectError, setInspectError] = useState<string | null>(null);
@@ -189,27 +192,32 @@ export function ToolsMcpSection({
   const toggleInList = (list: string[], value: string) =>
     list.includes(value) ? list.filter((item) => item !== value) : [...list, value];
 
+  /**
+   * The editor goes from one agent to another without closing. The sign-in of an agent is waited for
+   * only with that agent, and one without an agent with each that has none of its own.
+   */
+  const signInKey = (serverId: string, agent?: string) => [source, agent, serverId].join("|");
+  const setSignIn = (serverId: string, agent?: string, signIn?: McpSignIn) =>
+    setSignIns((all) => ({ ...all, [signInKey(serverId, agent)]: signIn }));
+
   async function handleMcpSignIn(serverId: string, agentTarget?: string) {
     setOauthBusyId(serverId);
     setOauthError(null);
-    const expectSource = agentTarget ? "agent" : "global";
+    setSignIn(serverId, agentTarget);
     try {
       const started = await startMcpOAuth(serverId, agentTarget, source);
+      setSignIn(serverId, agentTarget, {
+        url: started.authorize_url,
+        agent: agentTarget,
+        startedAt: Date.now(),
+      });
+      // Never without `noopener`: the tool server names this address, and in a window that this page
+      // can reach, a `javascript:` one would run as the panel.
       window.open(started.authorize_url, "_blank", "noopener");
-      // Poll briefly so the badge updates once the loopback callback lands.
-      let tries = 0;
-      const timer = window.setInterval(async () => {
-        tries += 1;
-        const res = await onRefetchMcp();
-        const found = res.data?.servers.find((s) => s.id === serverId);
-        if ((found?.oauth?.connected && found.oauth.source === expectSource) || tries >= 60) {
-          window.clearInterval(timer);
-          setOauthBusyId((cur) => (cur === serverId ? null : cur));
-        }
-      }, 2000);
     } catch (e) {
       setOauthError(e instanceof Error ? e.message : String(e));
-      setOauthBusyId(null);
+    } finally {
+      setOauthBusyId((cur) => (cur === serverId ? null : cur));
     }
   }
 
@@ -528,7 +536,11 @@ export function ToolsMcpSection({
       {mcpServers.length > 0 && (
         <div className="space-y-2">
           <p className="text-xs font-medium text-muted-foreground">MCP servers</p>
-          {oauthError && <p className="text-xs text-destructive">{oauthError}</p>}
+          {oauthError && (
+            <p role="alert" className="text-xs text-destructive">
+              {oauthError}
+            </p>
+          )}
           <div className="grid gap-2 sm:grid-cols-2">
             {mcpServers.map((server) => {
               const checked = draft.mcp.includes(server.id);
@@ -540,6 +552,9 @@ export function ToolsMcpSection({
               const isAgentOverride = oauthConnected && oauthSource === "agent";
               const isGlobalInherited = oauthConnected && oauthSource === "global";
               const busy = oauthBusyId === server.id;
+              const signIn =
+                signIns[signInKey(server.id, savedAgentName)] ??
+                (isAgentOverride ? undefined : signIns[signInKey(server.id)]);
               return (
                 <label
                   key={server.id}
@@ -591,7 +606,7 @@ export function ToolsMcpSection({
                                 {busy ? "Removing…" : "Clear override"}
                               </button>
                             )}
-                            {isGlobalInherited && savedAgentName && (
+                            {isGlobalInherited && savedAgentName && !signIn && (
                               <button
                                 type="button"
                                 disabled={busy}
@@ -602,7 +617,7 @@ export function ToolsMcpSection({
                                 }}
                                 className="rounded border border-border/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-foreground hover:bg-muted disabled:opacity-50"
                               >
-                                {busy ? "Waiting…" : "Override"}
+                                {busy ? "Starting…" : "Override"}
                               </button>
                             )}
                             {isGlobalInherited && (
@@ -619,7 +634,7 @@ export function ToolsMcpSection({
                                 Disconnect
                               </button>
                             )}
-                            {!oauthConnected && (
+                            {!oauthConnected && !signIn && (
                               <>
                                 {savedAgentName && (
                                   <button
@@ -632,7 +647,7 @@ export function ToolsMcpSection({
                                     }}
                                     className="rounded border border-border/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-foreground hover:bg-muted disabled:opacity-50"
                                   >
-                                    {busy ? "Waiting…" : "Sign in (agent)"}
+                                    {busy ? "Starting…" : "Sign in (agent)"}
                                   </button>
                                 )}
                                 <button
@@ -645,7 +660,7 @@ export function ToolsMcpSection({
                                   }}
                                   className="rounded border border-border/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-muted-foreground hover:bg-muted disabled:opacity-50"
                                 >
-                                  {busy ? "Waiting…" : "Global"}
+                                  {busy ? "Starting…" : "Global"}
                                 </button>
                               </>
                             )}
@@ -657,6 +672,21 @@ export function ToolsMcpSection({
                       <span className="text-muted-foreground mt-0.5 block text-xs">
                         {server.description}
                       </span>
+                    )}
+                    {signIn && (
+                      <McpSignInWait
+                        signIn={signIn}
+                        serverId={server.id}
+                        onRefetch={onRefetchMcp}
+                        onStartAgain={() => void handleMcpSignIn(server.id, signIn.agent)}
+                        onEnd={() => setSignIn(server.id, signIn.agent)}
+                        onTimeUp={() => {
+                          setSignIn(server.id, signIn.agent);
+                          setOauthError(
+                            `The sign-in to ${server.name || server.id} was not finished within 5 minutes. Start it again.`,
+                          );
+                        }}
+                      />
                     )}
                     {inspectServerId === server.id && (
                       <div
