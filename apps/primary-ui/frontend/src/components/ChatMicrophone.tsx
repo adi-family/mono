@@ -35,6 +35,19 @@ type SpeechWindow = Window & {
   webkitSpeechRecognition?: new () => Recognition;
 };
 
+/**
+ * A recording is stopped at this size. The server takes no more than 8 MiB (`MAX_CLIP` in
+ * adi-webapp-api's voice.rs), and a recorder still hands over the second it was in when stopped.
+ */
+const clipLimit = 7.5 * 1024 * 1024;
+
+/** A finished recording and the server engine it goes to. */
+interface Clip {
+  audio: Blob;
+  engine: string;
+  limitReached: boolean;
+}
+
 export interface ChatMicrophoneLiveChat {
   agent?: string;
   context?: () => string;
@@ -70,6 +83,12 @@ export function ChatMicrophone({
   );
   const [menuOpen, setMenuOpen] = useState(false);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  /**
+   * The last recording that could not be transcribed, and why. It is the only copy of what was
+   * said, so it stays until text arrives: its own, or that of a later dictation.
+   */
+  const [failed, setFailed] = useState<(Clip & { reason: string }) | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const live = useRef<{
     recognition?: Recognition;
@@ -157,6 +176,7 @@ export function ChatMicrophone({
     const session: typeof live.current = { cancelled: false };
     live.current = session;
     setError("");
+    setNotice("");
     setState("opening");
 
     if (chosen.kind === "agent") {
@@ -203,7 +223,9 @@ export function ChatMicrophone({
           for (let index = event.resultIndex; index < event.results.length; index++) {
             if (event.results[index].isFinal) words.push(event.results[index][0].transcript);
           }
-          if (words.length) currentOnText.current(words.join(" "));
+          if (!words.length) return;
+          currentOnText.current(words.join(" "));
+          setFailed(null);
         };
         recognition.onerror = (event) => {
           if (!session.cancelled) {
@@ -235,14 +257,14 @@ export function ChatMicrophone({
       session.recorder = recorder;
       const chunks: Blob[] = [];
       let bytes = 0;
-      let tooLarge = false;
+      let limitReached = false;
       recorder.ondataavailable = (event) => {
         if (event.data.size) {
           chunks.push(event.data);
           bytes += event.data.size;
         }
-        if (bytes > 8 * 1024 * 1024 && recorder.state === "recording") {
-          tooLarge = true;
+        if (bytes >= clipLimit && recorder.state === "recording") {
+          limitReached = true;
           recorder.stop();
         }
       };
@@ -256,31 +278,12 @@ export function ChatMicrophone({
         stream.getTracks().forEach((track) => track.stop());
         if (session.cancelled) return;
         const audio = new Blob(chunks, { type: recorder.mimeType || mimeType || "audio/webm" });
-        if (tooLarge || audio.size > 8 * 1024 * 1024 || !audio.size) {
-          setError(
-            audio.size
-              ? "Recording is too large. Try a shorter clip (up to 8 MB)."
-              : "No audio was recorded. Try again.",
-          );
+        if (!audio.size) {
+          setError("No audio was recorded. Try again.");
           setState("idle");
           return;
         }
-        setState("transcribing");
-        session.controller = new AbortController();
-        void transcribeAudio(audio, chosen.engine.id, session.controller.signal)
-          .then((text) => {
-            if (!session.cancelled) {
-              if (text.trim()) currentOnText.current(text);
-              else setError("No speech was recognized. Try again.");
-            }
-          })
-          .catch((cause) => {
-            if (!session.cancelled)
-              setError(cause instanceof Error ? cause.message : "Transcription failed. Try again.");
-          })
-          .finally(() => {
-            if (!session.cancelled) setState("idle");
-          });
+        transcribe(session, { audio, engine: chosen.engine.id, limitReached });
       };
       recorder.start(1000);
       setState("recording");
@@ -295,6 +298,47 @@ export function ChatMicrophone({
         setState("idle");
       }
     }
+  }
+
+  function transcribe(session: typeof live.current, clip: Clip) {
+    setState("transcribing");
+    session.controller = new AbortController();
+    void transcribeAudio(clip.audio, clip.engine, session.controller.signal)
+      .then((text) => {
+        if (session.cancelled) return;
+        if (!text.trim()) {
+          setError("No speech was recognized. Try again.");
+          return;
+        }
+        currentOnText.current(text);
+        setFailed(null);
+        if (clip.limitReached)
+          setNotice("Recording stopped at the size limit. The text so far was added.");
+      })
+      .catch((cause) => {
+        if (!session.cancelled)
+          setFailed({
+            ...clip,
+            reason: cause instanceof Error ? cause.message : "Transcription failed.",
+          });
+      })
+      .finally(() => {
+        if (!session.cancelled) setState("idle");
+      });
+  }
+
+  /** Sends a recording again: to the engine chosen now if it takes recordings, else to the last. */
+  function retry(clip: Clip) {
+    // `live` may still hold the session of a call that has ended, which drops every answer.
+    const session: typeof live.current = { cancelled: false };
+    live.current = session;
+    setError("");
+    setFailed(null);
+    transcribe(session, {
+      ...clip,
+      engine:
+        chosen?.kind === "engine" && !chosen.engine.in_browser ? chosen.engine.id : clip.engine,
+    });
   }
 
   function stop() {
@@ -481,10 +525,33 @@ export function ChatMicrophone({
                   : "Opening microphone…"}
         </span>
       )}
+      {notice && (
+        <span role="status" className="text-muted-foreground basis-full text-xs">
+          {notice}
+        </span>
+      )}
       {error && (
         <span role="alert" className="text-destructive basis-full text-xs">
           {error}
         </span>
+      )}
+      {failed && !busy && (
+        <div className="flex basis-full flex-wrap items-center gap-2">
+          <span role="alert" className="text-destructive text-xs">
+            {failed.reason}
+          </span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="text-xs"
+            disabled={!!disabledReason}
+            disabledReason={disabledReason}
+            onClick={() => retry(failed)}
+          >
+            Try again
+          </Button>
+        </div>
       )}
     </div>
   );
