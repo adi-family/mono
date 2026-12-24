@@ -19,7 +19,7 @@
 //! own process exit code, `adi-cli/src/triggers.rs`) register-on-save themselves, through
 //! [`adi_relay::register::register_on_save`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -378,14 +378,32 @@ async fn poll_loop(
 /// `POST /api/triggers/save`, relay-aware: decide whether this save needs to register (or
 /// re-register) against a relay *before* writing anything persists, so a registration failure is
 /// a failed save — never a trigger left half-configured with a `relay` nobody answered for. The
-/// decision and the relay calls themselves are [`adi_relay::register::register_on_save`]'s —
-/// shared with `adi-mono triggers save`'s own save (ADI-MONO-227) — this is only the HTTP half:
-/// loading this node's keypair and turning a registration failure into a 502.
+/// decision and the registration itself are [`adi_relay::register::register_on_save`]'s — shared
+/// with `adi-mono triggers save`'s own save (ADI-MONO-227) — this is only the HTTP half: loading
+/// this node's keypair, turning a registration failure into a 502, and giving up the endpoint that
+/// no stored definition names once the save is over: the trigger's old one if it was stored, the
+/// new one if it was not.
 pub async fn save_trigger(triggers: &Triggers, supervisor: &Supervisor, body: &[u8]) -> Response {
-    let (name, mut manifest, clear_hook_secret) = match handlers::parse_save_trigger(body) {
+    save_as(identity, triggers, supervisor, body).await
+}
+
+/// [`save_trigger`] by the node whose keypair `identity` loads, which is done only for a save that
+/// has something to tell a relay.
+async fn save_as(
+    identity: impl FnOnce() -> anyhow::Result<RelayIdentity>,
+    triggers: &Triggers,
+    supervisor: &Supervisor,
+    body: &[u8],
+) -> Response {
+    let parsed = handlers::parse_save_trigger(body);
+    let (name, mut manifest, clear_hook_secret, expected) = match parsed {
         Ok(parsed) => parsed,
         Err(resp) => return resp,
     };
+    // Before a relay is asked for an endpoint, of which it gives a node only so many.
+    if let Err(refused) = handlers::check_trigger_version(triggers, &name, expected) {
+        return refused;
+    }
     let previous = triggers.get(&name).ok().flatten();
     let previous_extra = previous.as_ref().map(|t| &t.manifest.extra);
 
@@ -393,6 +411,7 @@ pub async fn save_trigger(triggers: &Triggers, supervisor: &Supervisor, body: &[
     // save that didn't touch the secret section keeps whatever the trigger already had.
     adi_triggers::reconcile_hook_secret(previous_extra, clear_hook_secret, &mut manifest.extra);
 
+    let mut endpoints = None;
     if let adi_relay::register::Plan::Unchanged =
         adi_relay::register::plan(previous_extra, &manifest.extra)
     {
@@ -407,9 +426,12 @@ pub async fn save_trigger(triggers: &Triggers, supervisor: &Supervisor, body: &[
                 );
             }
         };
+        // As for a new trigger. Told of the endpoint that this one has now, `register_on_save` would
+        // give it up at once, while the stored definition still names it.
+        manifest.extra.remove("relay_endpoint");
         if let Err(error) = adi_relay::register::register_on_save(
             &id,
-            previous_extra,
+            None,
             &mut manifest.extra,
             adi_relay::register::Cleanup::Spawn,
         )
@@ -420,8 +442,26 @@ pub async fn save_trigger(triggers: &Triggers, supervisor: &Supervisor, body: &[
                 &format!("registering against the relay failed: {error}"),
             );
         }
+        let old = previous_extra.and_then(endpoint_of);
+        endpoints = Some((id, old, endpoint_of(&manifest.extra)));
     }
-    handlers::commit_trigger(triggers, supervisor, &name, manifest)
+
+    let saved = handlers::commit_trigger(triggers, supervisor, &name, manifest, expected);
+    if let Some((id, old, new)) = endpoints
+        && let Some((url, endpoint)) = if saved.is_ok() { old } else { new }
+    {
+        adi_relay::register::spawn_delete_best_effort(url, id, endpoint);
+    }
+    let (Ok(resp) | Err(resp)) = saved;
+    resp
+}
+
+/// Where a trigger with the settings `extra` is registered: the URL of its relay, and the id of its
+/// endpoint there.
+fn endpoint_of(extra: &BTreeMap<String, String>) -> Option<(String, String)> {
+    let setting = |key| extra.get(key).filter(|value: &&String| !value.is_empty());
+    let url = adi_relay::register::resolve_url(setting("relay")?)?;
+    Some((url, setting("relay_endpoint")?.clone()))
 }
 
 /// `POST /api/triggers/delete`, relay-aware: deregister the trigger's live endpoint (best
@@ -433,23 +473,11 @@ pub fn delete_trigger(triggers: &Triggers, supervisor: &Supervisor, body: &[u8])
         Ok(name) => name,
         Err(resp) => return resp,
     };
-    if let Ok(Some(trigger)) = triggers.get(&name) {
-        let relay = trigger
-            .manifest
-            .extra
-            .get("relay")
-            .filter(|s| !s.is_empty());
-        let endpoint = trigger
-            .manifest
-            .extra
-            .get("relay_endpoint")
-            .filter(|s| !s.is_empty());
-        if let (Some(relay), Some(endpoint)) = (relay, endpoint)
-            && let Some(url) = adi_relay::register::resolve_url(relay)
-            && let Ok(id) = identity()
-        {
-            adi_relay::register::spawn_delete_best_effort(url, Arc::new(id), endpoint.clone());
-        }
+    if let Ok(Some(trigger)) = triggers.get(&name)
+        && let Some((url, endpoint)) = endpoint_of(&trigger.manifest.extra)
+        && let Ok(id) = identity()
+    {
+        adi_relay::register::spawn_delete_best_effort(url, Arc::new(id), endpoint);
     }
     handlers::commit_delete_trigger(triggers, supervisor, &name)
 }
@@ -718,11 +746,17 @@ mod tests {
 
     /// Answer the next request made of `server`, and hand it over.
     async fn answer(server: &TcpListener, body: &str) -> http::Request {
+        answer_after(|| (), server, body).await
+    }
+
+    /// The same, and have `event` happen while whoever made the request waits for the answer.
+    async fn answer_after(event: impl FnOnce(), server: &TcpListener, body: &str) -> http::Request {
         let (mut stream, _) = in_time(server.accept()).await.expect("accept");
         let request = http::read_request(&mut stream)
             .await
             .expect("read")
             .expect("a request");
+        event();
         http::write_json(&mut stream, 200, body)
             .await
             .expect("answer");
@@ -1042,5 +1076,156 @@ mod tests {
         assert_eq!(started.elapsed().as_secs(), 15);
         let warnings = log.warnings();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    /// When `hook` was last saved: so long ago that a save made by a test moves its stamp.
+    const STAMP: u64 = 1_700_000_000;
+
+    /// A store in which the trigger `hook` has the settings `extra`, and what a save needs.
+    struct Saved {
+        triggers: Triggers,
+        supervisor: Arc<Supervisor>,
+        _store: Store,
+    }
+
+    impl Saved {
+        fn with(tag: &str, extra: &[(&str, &str)]) -> Self {
+            let store = Store::new(tag);
+            let manifest = adi_triggers::TriggerManifest {
+                updated_at: STAMP,
+                ..manifest_with(extra)
+            };
+            // Not through `Triggers::save`, which would stamp it with the time of the test.
+            let module = store.0.module("triggers");
+            module.manifest_file("hook").save(&manifest).expect("save");
+            let triggers = Triggers::with_config(store.0.clone());
+            Self {
+                supervisor: Supervisor::inert(triggers.clone()),
+                triggers,
+                _store: store,
+            }
+        }
+
+        /// Save `hook` from a form that was opened on the version `expected`, and names `relay`.
+        async fn save(
+            &self,
+            expected: Option<u64>,
+            relay: &str,
+            identity: impl FnOnce() -> anyhow::Result<RelayIdentity>,
+        ) -> Response {
+            // The panel sends the endpoint back with the other settings, whatever became of the relay.
+            let mut extra = self.stored().map(|hook| hook.extra).unwrap_or_default();
+            extra.insert("relay".to_string(), relay.to_string());
+            let body = serde_json::json!({
+                "name": "hook", "kind": "webhook", "code": "ours",
+                "extra": extra, "expected_updated_at": expected,
+            })
+            .to_string();
+            save_as(identity, &self.triggers, &self.supervisor, body.as_bytes()).await
+        }
+
+        /// Save `hook` as somebody else does, who keeps the settings it has.
+        fn save_theirs(&self) {
+            let mut manifest = self.stored().expect("hook");
+            manifest.code = "theirs".to_string();
+            self.triggers.save("hook", manifest).expect("save");
+        }
+
+        fn stored(&self) -> Option<adi_triggers::TriggerManifest> {
+            let hook = self.triggers.get("hook").expect("get");
+            hook.map(|trigger| trigger.manifest)
+        }
+    }
+
+    /// Two relays on one `server`, to see in which order they are told what.
+    fn relays_on(server: &TcpListener) -> [String; 2] {
+        let address = server.local_addr().expect("addr");
+        ["old", "new"].map(|relay| format!("custom:http://{address}/{relay}"))
+    }
+
+    #[tokio::test]
+    async fn a_save_lands_on_the_version_it_started_from() {
+        let hook = Saved::with("save-current", &[]);
+        let save = async |expected| {
+            let no_relay = hook.save(expected, "", || panic!("there is no relay to tell"));
+            let Response { status, body } = no_relay.await;
+            assert_eq!(status, 200, "{expected:?}: {body}");
+            assert_eq!(hook.stored().expect("hook").code, "ours");
+        };
+        save(Some(STAMP)).await;
+        hook.save_theirs();
+        save(None).await;
+        hook.triggers.delete("hook").expect("delete");
+        save(Some(0)).await;
+    }
+
+    /// A relay gives a node only so many endpoints, and nobody would hear of the one it took.
+    #[tokio::test]
+    async fn a_save_that_is_refused_has_not_asked_a_relay_for_an_endpoint() {
+        let hook = Saved::with("save-stale", &[]);
+        let refused = async |expected| {
+            let before = hook.stored();
+            let relay = "custom:https://relay.example.com";
+            let saving = hook.save(Some(expected), relay, || panic!("about to ask the relay"));
+            let Response { status, body } = saving.await;
+            assert_eq!(status, 409, "{expected}: {body}");
+            assert_eq!(hook.stored(), before, "{expected}");
+        };
+        refused(STAMP - 1).await;
+        refused(0).await;
+        hook.triggers.delete("hook").expect("delete");
+        refused(STAMP).await;
+    }
+
+    /// The answer can take a relay seconds. A webhook that was to move must not be left with an
+    /// address where nobody answers any more.
+    #[tokio::test]
+    async fn what_somebody_saves_while_a_relay_answers_is_not_replaced() {
+        let server = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let [old, new] = relays_on(&server);
+        let registered: &[_] = &[("relay", &*old), ("relay_endpoint", "wh_old")];
+        for before in [&[], registered] {
+            let hook = Saved::with("save-late", before);
+            let saving = hook.save(Some(STAMP), &new, || Ok(scratch_identity("save-late")));
+            let theirs = || hook.save_theirs();
+            let answering = answer_after(theirs, &server, r#"{"endpoint_id":"wh_new"}"#);
+            let (Response { status, body }, asked) = tokio::join!(saving, answering);
+
+            assert_eq!(request_line(&asked), "POST /new/v1/endpoints");
+            assert_eq!(status, 409, "{body}");
+            let stored = hook.stored().expect("hook");
+            assert_eq!(stored.code, "theirs");
+            assert_eq!(stored.extra, manifest_with(before).extra);
+            let given_up = answer(&server, "{}").await;
+            assert_eq!(
+                request_line(&given_up),
+                "DELETE /new/v1/endpoints/wh_new",
+                "{before:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_webhook_gives_up_its_endpoint_when_it_is_saved_without_it() {
+        let server = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let [old, new] = relays_on(&server);
+        let registered = [("relay", &*old), ("relay_endpoint", "wh_old")];
+        let hook = Saved::with("save-moved", &registered);
+        let key = || Ok(scratch_identity("save-moved"));
+
+        let registering = answer(&server, r#"{"endpoint_id":"wh_new"}"#);
+        let (moved, _) = tokio::join!(hook.save(Some(STAMP), &new, key), registering);
+        assert_eq!(moved.status, 200, "{}", moved.body);
+        let extra = hook.stored().expect("hook").extra;
+        assert_eq!(extra["relay"], new);
+        assert_eq!(extra["relay_endpoint"], "wh_new");
+        let given_up = answer(&server, "{}").await;
+        assert_eq!(request_line(&given_up), "DELETE /old/v1/endpoints/wh_old");
+
+        let cleared = hook.save(None, "", key).await;
+        assert_eq!(cleared.status, 200, "{}", cleared.body);
+        assert_eq!(hook.stored().expect("hook").extra, BTreeMap::new());
+        let given_up = answer(&server, "{}").await;
+        assert_eq!(request_line(&given_up), "DELETE /new/v1/endpoints/wh_new");
     }
 }

@@ -5040,6 +5040,16 @@ pub struct SaveTrigger {
     /// that isn't a webhook.
     #[serde(default)]
     pub clear_hook_secret: bool,
+    /// The `updated_at` of the version that this save was made from, or 0 if there must be no
+    /// trigger of this name yet. When the stored one is another by now, or is gone, the save is a
+    /// 409 and changes nothing. Without it, whatever is there is replaced.
+    ///
+    /// A definition written by hand is listed with an `updated_at` of 0 and is there all the same,
+    /// so a save made from one has to leave this out. Two changes leave the stamp as it was and are
+    /// not noticed: one within the same second as the version it replaced, for stamps count whole
+    /// seconds, and the renaming of a project that the trigger names.
+    #[serde(default)]
+    pub expected_updated_at: Option<u64>,
 }
 
 /// serde default for [`SaveTrigger::enabled`] — an omitted flag saves an enabled trigger.

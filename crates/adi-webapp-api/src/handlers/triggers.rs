@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, PoisonError};
 
 use adi_triggers::Error as TriggerStoreError;
 use adi_triggers::HookSecret;
@@ -84,16 +85,18 @@ fn event_types() -> Vec<EventTypeDto> {
         .collect()
 }
 
-/// Decode a `/api/triggers/save` body into the `(name, TriggerManifest, clear_hook_secret)` it
-/// describes, without writing anything. Split out of [`save_trigger`] so a caller who needs to
-/// act *before* the write lands can inspect the manifest first — ADI-MONO-223's relay
-/// register-on-save, which must not persist a trigger whose registration it just failed, and
+/// Decode a `/api/triggers/save` body into the `(name, TriggerManifest, clear_hook_secret,
+/// expected_updated_at)` it describes, without writing anything. Split out of [`save_trigger`] so a
+/// caller who needs to act *before* the write lands can inspect the manifest first — ADI-MONO-223's
+/// relay register-on-save, which must not persist a trigger whose registration it just failed, and
 /// ADI-MONO-242's hook-secret reconciliation, which needs the *previous* manifest this function
 /// has no way to see.
 ///
 /// # Errors
 /// The 400 [`Response`] `name`/`kind` being absent or a malformed body would produce.
-pub fn parse_save_trigger(body: &[u8]) -> Result<(String, TriggerManifest, bool), Response> {
+pub fn parse_save_trigger(
+    body: &[u8],
+) -> Result<(String, TriggerManifest, bool, Option<u64>), Response> {
     let req = require::<SaveTrigger>(body)?;
     let manifest = TriggerManifest {
         // The store normalizes both onto the kinds/runtimes this build understands.
@@ -111,29 +114,71 @@ pub fn parse_save_trigger(body: &[u8]) -> Result<(String, TriggerManifest, bool)
         created_at: 0,
         updated_at: 0,
     };
-    Ok((req.name.trim().to_string(), manifest, req.clear_hook_secret))
+    Ok((
+        req.name.trim().to_string(),
+        manifest,
+        req.clear_hook_secret,
+        req.expected_updated_at,
+    ))
 }
+
+/// Refuse a save of `name` that was made from another version than the stored one; see
+/// [`SaveTrigger::expected_updated_at`].
+///
+/// # Errors
+/// The 409 [`Response`] for that, or the one for a stored definition that cannot be read: its
+/// version is unknown then, and to take it for none would let a new trigger replace it.
+pub fn check_trigger_version(
+    store: &Triggers,
+    name: &str,
+    expected: Option<u64>,
+) -> Result<(), Response> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let stored = store.get(name).map_err(|e| Response::from(&e))?;
+    let stamp = stored.map(|trigger| trigger.manifest.updated_at);
+    if stamp == (expected != 0).then_some(expected) {
+        return Ok(());
+    }
+    let what = match stamp {
+        Some(_) if expected == 0 => "already exists, so the new one was not saved",
+        Some(_) => "was changed since it was opened, so it was not saved",
+        None => "was deleted since it was opened, so it was not saved",
+    };
+    Err(error(409, &format!("trigger {name} {what}")))
+}
+
+/// Held by a save while it compares and writes, so that of two that start from one version the
+/// second finds what the first wrote, and by a delete, so that no save in progress brings the
+/// trigger back. Other processes are not kept out: what the CLI writes in the milliseconds between
+/// the comparison and the write is still replaced.
+static WRITES: Mutex<()> = Mutex::new(());
 
 /// Write `manifest` under `name` and report the fresh list — the tail half of
 /// `/api/triggers/save`, after whatever pre-write work (if any) a caller like
-/// [`parse_save_trigger`]'s needed to do first.
+/// [`parse_save_trigger`]'s needed to do first. That work can take seconds, so the `expected`
+/// version is compared here, right before the write, whether or not the caller did so before.
 ///
 /// Saving is also how a background trigger is started and stopped: the supervisor runs exactly
 /// the enabled ones, so it is poked here to pick the change up now rather than at its next tick.
-#[must_use]
+///
+/// # Errors
+/// The [`Response`] for a save that wrote nothing.
 pub fn commit_trigger(
     store: &Triggers,
     supervisor: &Supervisor,
     name: &str,
     manifest: TriggerManifest,
-) -> Response {
-    match store.save(name, manifest) {
-        Ok(_) => {
-            supervisor.poke();
-            triggers(store)
-        }
-        Err(e) => Response::from(&e),
+    expected: Option<u64>,
+) -> Result<Response, Response> {
+    {
+        let _turn = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+        check_trigger_version(store, name, expected)?;
+        store.save(name, manifest).map_err(|e| Response::from(&e))?;
     }
+    supervisor.poke();
+    Ok(triggers(store))
 }
 
 /// `POST /api/triggers/save` — create or update a trigger definition (an upsert keyed by
@@ -146,14 +191,16 @@ pub fn commit_trigger(
 #[must_use]
 pub fn save_trigger(store: &Triggers, supervisor: &Supervisor, body: &[u8]) -> Response {
     match parse_save_trigger(body) {
-        Ok((name, mut manifest, clear_hook_secret)) => {
+        Ok((name, mut manifest, clear_hook_secret, expected)) => {
             let previous_extra = store.get(&name).ok().flatten().map(|t| t.manifest.extra);
             adi_triggers::reconcile_hook_secret(
                 previous_extra.as_ref(),
                 clear_hook_secret,
                 &mut manifest.extra,
             );
-            commit_trigger(store, supervisor, &name, manifest)
+            let (Ok(resp) | Err(resp)) =
+                commit_trigger(store, supervisor, &name, manifest, expected);
+            resp
         }
         Err(resp) => resp,
     }
@@ -176,7 +223,11 @@ pub fn parse_trigger_ref(body: &[u8]) -> Result<String, Response> {
 /// background trigger's process is stopped by the supervisor on its next reconcile.
 #[must_use]
 pub fn commit_delete_trigger(store: &Triggers, supervisor: &Supervisor, name: &str) -> Response {
-    match store.delete(name) {
+    let deleted = {
+        let _turn = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+        store.delete(name)
+    };
+    match deleted {
         Ok(_) => {
             supervisor.poke();
             triggers(store)
@@ -525,3 +576,174 @@ pub fn emit_event(events: &adi_events::Events, body: &[u8]) -> Response {
 }
 
 // MARK: mesh — peer-to-peer port-forwarding config over the adi-mesh library
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Barrier};
+
+    use super::*;
+
+    /// When `hook` was last saved: so long ago that a save made by a test moves its stamp.
+    const STAMP: u64 = 1_700_000_000;
+
+    /// A store in which somebody else has saved the trigger `hook`.
+    struct Panel {
+        store: Triggers,
+        supervisor: Arc<Supervisor>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Panel {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = Triggers::with_config(adi_config::Config::with_root(dir.path()));
+            std::fs::create_dir_all(store.dir()).expect("mkdir");
+            let panel = Self {
+                supervisor: Supervisor::inert(store.clone()),
+                store,
+                _dir: dir,
+            };
+            panel.write(&format!(
+                "kind = \"webhook\"\ncode = \"theirs\"\nupdated_at = {STAMP}\n"
+            ));
+            panel
+        }
+
+        fn write(&self, definition: &str) {
+            std::fs::write(self.store.dir().join("hook.toml"), definition).expect("write");
+        }
+
+        /// What the file of `hook` holds, if there is one.
+        fn stored(&self) -> Option<String> {
+            std::fs::read_to_string(self.store.dir().join("hook.toml")).ok()
+        }
+
+        /// Save `hook` from a form that was opened on the version `expected`.
+        fn save(&self, expected: Option<u64>) -> Response {
+            let body = serde_json::json!({
+                "name": "hook", "kind": "webhook", "code": "ours",
+                "expected_updated_at": expected,
+            });
+            save_trigger(&self.store, &self.supervisor, body.to_string().as_bytes())
+        }
+
+        /// Have that save refused, and nothing written.
+        fn refused(&self, expected: u64) -> String {
+            let before = self.stored();
+            let Response { status, body } = self.save(Some(expected));
+            assert_eq!(status, 409, "from {expected}: {body}");
+            assert_eq!(self.stored(), before, "from {expected}");
+            let answer: crate::types::ApiError = serde_json::from_str(&body).expect("an error");
+            answer.error
+        }
+    }
+
+    #[test]
+    fn a_save_lands_only_on_the_version_it_started_from() {
+        let panel = Panel::new();
+        for other in [STAMP - 1, STAMP + 1] {
+            assert_eq!(
+                panel.refused(other),
+                "trigger hook was changed since it was opened, so it was not saved"
+            );
+        }
+        assert_eq!(
+            panel.refused(0),
+            "trigger hook already exists, so the new one was not saved"
+        );
+
+        let Response { status, body } = panel.save(Some(STAMP));
+        assert_eq!(status, 200, "{body}");
+        let state: TriggersState = serde_json::from_str(&body).expect("the new state");
+        assert_eq!(state.triggers[0].code, "ours");
+        panel.refused(STAMP);
+        // The form stays open, and goes on from the version that its own save made.
+        let own = state.triggers[0].updated_at;
+        assert_eq!(panel.save(Some(own)).status, 200);
+    }
+
+    #[test]
+    fn a_save_does_not_bring_back_a_trigger_that_was_deleted() {
+        let panel = Panel::new();
+        panel.store.delete("hook").expect("delete");
+        assert_eq!(
+            panel.refused(STAMP),
+            "trigger hook was deleted since it was opened, so it was not saved"
+        );
+        assert_eq!(panel.stored(), None);
+        assert_eq!(panel.save(Some(0)).status, 200, "a new trigger");
+    }
+
+    #[test]
+    fn a_save_that_states_no_version_replaces_whatever_is_there() {
+        let panel = Panel::new();
+        assert_eq!(panel.save(None).status, 200);
+        assert!(panel.stored().expect("a definition").contains("ours"));
+    }
+
+    /// One written by hand is listed with an `updated_at` of 0, and yet it is there.
+    #[test]
+    fn a_new_trigger_does_not_replace_one_that_has_no_stamp() {
+        let panel = Panel::new();
+        panel.write("kind = \"webhook\"\ncode = \"by hand\"\n");
+        panel.refused(0);
+        assert_eq!(panel.save(None).status, 200);
+    }
+
+    /// Its version is unknown then. Taken for none, a new trigger would replace what is there.
+    #[test]
+    fn a_save_that_states_a_version_leaves_a_definition_that_does_not_load() {
+        let panel = Panel::new();
+        let broken = "kind = \"";
+        panel.write(broken);
+        for expected in [0, STAMP] {
+            let Response { status, body } = panel.save(Some(expected));
+            assert_eq!(status, 500, "{body}");
+            assert_eq!(panel.stored().as_deref(), Some(broken));
+        }
+    }
+
+    /// Two tabs, or the pages of two people, with the same trigger open.
+    #[test]
+    fn of_saves_at_once_that_start_from_one_version_only_one_lands() {
+        for _ in 0..50 {
+            let panel = Panel::new();
+            let start = Barrier::new(4);
+            let answers: Vec<u16> = std::thread::scope(|scope| {
+                let tabs: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            panel.save(Some(STAMP)).status
+                        })
+                    })
+                    .collect();
+                tabs.into_iter()
+                    .map(|tab| tab.join().expect("join"))
+                    .collect()
+            });
+            let landed = answers.iter().filter(|status| **status == 200).count();
+            assert_eq!(landed, 1, "{answers:?}");
+        }
+    }
+
+    /// Whichever of the two comes first.
+    #[test]
+    fn a_trigger_that_is_deleted_during_a_save_of_it_is_gone() {
+        for _ in 0..200 {
+            let panel = Panel::new();
+            let start = Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    panel.save(Some(STAMP));
+                });
+                start.wait();
+                let deleted =
+                    delete_trigger(&panel.store, &panel.supervisor, br#"{"name":"hook"}"#);
+                assert_eq!(deleted.status, 200, "{}", deleted.body);
+            });
+            assert_eq!(panel.stored(), None);
+        }
+    }
+}
