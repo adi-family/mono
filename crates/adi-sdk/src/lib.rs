@@ -5,7 +5,8 @@
 //! `import { events, agents, trigger } from "@adi/sdk"` with no install step, matching `@adi/db`
 //! and `@adi/workflows`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use adi_config::Config;
 
@@ -32,15 +33,40 @@ pub fn ensure_client(config: &Config) -> std::io::Result<PathBuf> {
     let dir = CLIENT_DIR
         .iter()
         .fold(config.root().to_path_buf(), |path, seg| path.join(seg));
-    std::fs::create_dir_all(&dir)?;
-    for (name, body) in CLIENT_FILES {
+    seed(&dir, CLIENT_FILES)?;
+    Ok(dir)
+}
+
+/// Put `files`, each a name and its contents, into `dir`. One that holds just that already is left
+/// alone.
+///
+/// A file is replaced by renaming a finished one over it, never written to. Two builds that ship
+/// different clients, such as the panel and an older CLI, replace each other's again and again, and
+/// a script that imports a half-written one does not start.
+fn seed(dir: &Path, files: &[(&str, &str)]) -> std::io::Result<()> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+    std::fs::create_dir_all(dir)?;
+    for (name, body) in files {
         let path = dir.join(name);
         if std::fs::read_to_string(&path).is_ok_and(|current| current == *body) {
             continue;
         }
-        std::fs::write(&path, body)?;
+        // `Module::write_raw` does the same, but leaves a file and its directory to their owner
+        // alone, and a service can run in a container, as somebody else. The counter is for the
+        // threads of adi-app, which seeds before each `ts` trigger it fires.
+        let tmp = dir.join(format!(
+            "{name}.{}.{}.tmp",
+            std::process::id(),
+            NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let replaced = std::fs::write(&tmp, body).and_then(|()| std::fs::rename(&tmp, &path));
+        if replaced.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        replaced?;
     }
-    Ok(dir)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -72,6 +98,56 @@ mod tests {
         let fresh = std::fs::read_to_string(dir.join("index.ts")).expect("read");
         assert!(fresh.contains("export function createClient"));
 
+        let _ = std::fs::remove_dir_all(cfg.root());
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name().display().to_string())
+            .collect()
+    }
+
+    /// The panel and the CLI at different versions, while dashboards start.
+    #[test]
+    fn a_client_that_two_builds_replace_in_turn_is_always_read_whole() {
+        let cfg = scratch("two-builds");
+        let dir = cfg.root().join("client");
+        // About as long as the real one, and each of a length of its own, so that any mix shows.
+        let builds = ["older ".repeat(4_000), "newer client ".repeat(2_000)];
+        seed(&dir, &[("index.ts", &builds[0])]).expect("seed");
+
+        std::thread::scope(|scope| {
+            let seeders: Vec<_> = (0..2)
+                .map(|n| {
+                    let (dir, builds) = (&dir, &builds);
+                    scope.spawn(move || {
+                        for round in 0..500 {
+                            let body = &builds[(n + round) % 2];
+                            seed(dir, &[("index.ts", body)]).expect("seed");
+                        }
+                    })
+                })
+                .collect();
+            while seeders.iter().any(|seeder| !seeder.is_finished()) {
+                let read = std::fs::read_to_string(dir.join("index.ts")).expect("read");
+                assert!(
+                    builds.contains(&read),
+                    "read {} bytes that are not one whole client",
+                    read.len()
+                );
+            }
+        });
+        assert_eq!(names_in(&dir), ["index.ts"], "a temp file was left behind");
+        let _ = std::fs::remove_dir_all(cfg.root());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_replaced_leaves_no_temp_file() {
+        let cfg = scratch("not-replaced");
+        std::fs::create_dir(cfg.root().join("index.ts")).expect("mkdir");
+        seed(cfg.root(), &[("index.ts", "client")]).expect_err("a file cannot replace a directory");
+        assert_eq!(names_in(cfg.root()), ["index.ts"]);
         let _ = std::fs::remove_dir_all(cfg.root());
     }
 
