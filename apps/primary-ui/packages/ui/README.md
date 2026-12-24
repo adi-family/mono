@@ -9,9 +9,10 @@ alias (`@design-system/ui` → `packages/ui/src/components.ts`). No build step s
 here and the dashboard hot-reloads. This is the live playground — see `frontend/src/pages/`.
 
 The showcase home page is `/`, with a searchable app grid and a **New chat** action.
-On screens below 768px, a fresh visit to `/` opens the compact chat inbox at `/interface`.
-A bottom tab bar provides Home (apps), Chats, Marketplace, and Settings. Home remains
-reachable from its tab. The inbox uses its own header (sources, filter, new chat) in place
+On screens below 768px, a fresh visit to `/` opens the compact chat inbox at `/chats`.
+The global navigation is a bottom tab bar there, which scrolls sideways because a phone has
+room for only four or five of its eleven tabs. Home (apps) remains reachable from its tab.
+The inbox uses its own header (sources, filter, new chat) in place
 of the outer topbar. Opening a conversation or New chat shows a full-screen chat with
 Back to chats; the tab bar and outer header are hidden there, as is the Open in ADI link.
 Explicit chat links survive reloads. The inbox never auto-resumes a conversation on mobile, and keeps search, filters,
@@ -33,8 +34,8 @@ Unreachable machines retain their control-panel links; apps needing service perm
 their machine's panel rather than silently requesting a grant. Unlock does not change grants.
 Stopped apps keep their wake links. Catalog reads do not start any apps.
 The Design System tile opens the component gallery at `/library`. Global navigation contains
-Home (the ADI logo), Chats (`/interface`), Marketplace (`/marketplace`), and Settings
-(the existing main ADI settings page, pinned to the bottom).
+Home (the ADI logo), Chats (`/chats`), Apps, Tasks, Knowledge, Files, Analytics and
+Marketplace (`/marketplace`), and, pinned to the bottom, Events, MCP and Settings (`/settings`).
 Marketplace is a React catalog and package detail page at `/marketplace/<source>/<slug>`.
 Both read this machine's existing `/api/marketplace` catalog, including configured sources
 and installed copies. The dashboard relays a fixed allowlist under `/api/app`; primary
@@ -870,7 +871,7 @@ const [theme, setTheme] = useLocalStorageState<Theme | null>("design-system-them
 
 ## Browser checks
 
-The dashboard's `/interface` is a live ADI chat client. It uses the same agents, run history,
+The dashboard's `/chats` is a live ADI chat client. It uses the same agents, run history,
 transcript, reply, question, and stop endpoints as the current chat. A small, fixed allowlist
 under `/api/app` relays to `http://app.adi/api`, preserving the app's browser origin checks.
 There is no separate conversation store. Run history and messages stay in ADI; drafts stay in

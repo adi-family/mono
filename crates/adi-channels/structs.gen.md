@@ -4,7 +4,7 @@
 
 > The node side of Channels: the outbound WebSocket client to the channel-router, the adi.channels.message event, the connection store (provider + routing key -> agent/trigger/app-route target), dispatch to an agent with thread->conversation mapping, and the automatic post-back of a run's answer.
 
-30 structs · 9 enums · 2 type aliases across 11 files.
+34 structs · 9 enums · 2 type aliases across 11 files.
 
 ## Index
 
@@ -16,8 +16,8 @@
 - [`src/message.rs`](#srcmessagers) — `Sender`, `AttachmentKind`, `Attachment`, `ChannelMessage`
 - [`src/node_api.rs`](#srcnode_apirs) — `ConnectionView`, `ConnectionsView`, `ConnectResponse`, `ConnectBody`, `RefBody`, `RouteBody`, `PauseBody`, `AllowBody`, `NodeApi`
 - [`src/protocol.rs`](#srcprotocolrs) — `RouterFrame`, `NodeFrame`
-- [`src/router_api.rs`](#srcrouter_apirs) — `RegisterRequest`, `Registered`, `SendRequest`, `SetThinkingRequest`, `DisconnectRequest`, `Disconnected`, `RouterApi`
-- [`src/turn.rs`](#srcturnrs) — `Watch`, `Step`
+- [`src/router_api.rs`](#srcrouter_apirs) — `RegisterRequest`, `Registered`, `SendRequest`, `SetThinkingRequest`, `DisconnectRequest`, `SendFailure`, `Disconnected`, `RouterApi`
+- [`src/turn.rs`](#srcturnrs) — `Watch`, `Watched`, `Entry`, `Answer`, `Step`
 - [`src/ws.rs`](#srcwsrs) — `Frame`, `Reader`
 
 ---
@@ -540,6 +540,18 @@ struct DisconnectRequest<'a> {
 }
 ```
 
+### struct `SendFailure`
+
+Why `RouterApi::try_send` failed, and what that means for sending the text once more.
+
+```rust
+#[derive(Debug)]
+pub(crate) struct SendFailure {
+    pub error: Error,
+    pub maybe_posted: bool,
+}
+```
+
 ### enum `Disconnected`
 
 How `RouterApi::disconnect` ended. Either way the router no longer has the connection.
@@ -587,6 +599,38 @@ pub struct Watch {
 }
 ```
 
+### struct `Watched`
+
+A watch this process is running, and its record.
+
+```rust
+struct Watched {
+    watch: Watch,
+    record: ConfigFile<Watch>,
+}
+```
+
+### struct `Entry`
+
+One watch's entry in `WATCHED`. It goes when this is dropped, so a thread that panics doesn't leave a later answer waiting for it.
+
+```rust
+struct Entry(Arc<Watched>);
+```
+
+### struct `Answer`
+
+The answer one look found, and what it means to the other watches of the same chat.
+
+```rust
+struct Answer {
+    text: String,
+    asked_at: u64,
+    before: Vec<Arc<Watched>>,
+    merged: Vec<Arc<Watched>>,
+}
+```
+
 ### enum `Step`
 
 What one look at the run decided.
@@ -594,9 +638,10 @@ What one look at the run decided.
 ```rust
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
+    Unseen,
     Wait,
     Queued,
-    Done(Option<(String, u64)>),
+    Done(usize),
 }
 ```
 

@@ -178,8 +178,8 @@ impl Tasks {
     /// therefore never lose the event; at worst it delays
     /// [`relay_pending_events`](Self::relay_pending_events) reaching the shared log, which the next
     /// successful write (here or from another process) retries. The commit is synced as well, so
-    /// losing power does not undo the change. It can still cost the event, if that was relayed and
-    /// the shared log did not have it on disk yet.
+    /// losing power does not undo the change. Nor does it cost the event, because the shared log
+    /// has synced that by the time the relay deletes its row here.
     ///
     /// # Errors
     /// Whatever `f` returns, plus any transaction or store I/O failure.
@@ -341,10 +341,9 @@ impl Tasks {
     pub fn relay_pending_events(&self) -> Result<usize> {
         let conn = self.conn()?;
         let log = adi_events::Events::with_config(self.config.clone());
-        // The relay deletes a row once it has appended the event to the log, another file, which
-        // may not have it on disk yet. Were the delete there first, a power cut would leave the
-        // event in neither. A delete that is lost only brings the row back, and a row relayed
-        // twice is appended once.
+        // The relay deletes a row once the event is in the log, which has synced it by then. The
+        // delete needs no sync of its own: one that is lost only brings the row back, and a row
+        // relayed twice is appended once.
         db::unsynced(&conn, || {
             adi_events::outbox::relay(&conn, &log, Self::EVENT_SOURCE, 200)
         })?

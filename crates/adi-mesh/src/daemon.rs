@@ -172,15 +172,14 @@ impl Daemon {
     }
 
     /// Whether this daemon has lost its UDP socket: `true` once the relay has carried traffic for
-    /// a few minutes in which that socket sent nothing, and `false` again if a later network
-    /// change brings the socket back.
+    /// a few minutes in which that socket sent nothing, and `false` again when the socket is back.
     ///
-    /// iroh closes and rebinds its sockets on a network change, and does not try again when that
-    /// fails. Peers it reached directly are then on the relay, and its ticket names addresses that
-    /// no longer answer, until the next change — which can be hours away. The daemon cannot cut
-    /// that short, but its owner can, by [stopping](Self::stop) it and starting another, which
-    /// binds a port of its own. That cuts every stream in flight, so space such restarts out, and
-    /// check the flag again before one that was put off.
+    /// iroh closes and rebinds its sockets on a network change, and the vendored `netwatch` keeps
+    /// trying when that fails. So `true` usually means that something has kept the port for
+    /// minutes. Until it lets go, peers reached directly are on the relay, and the ticket names
+    /// addresses that do not answer. The owner can cut that short by [stopping](Self::stop) this
+    /// daemon and starting another, which binds a port of its own. That cuts every stream in
+    /// flight, so space such restarts out, and check the flag again before one that was put off.
     ///
     /// `wait_for(|dead| *dead)` waits for the loss, and fails if the daemon stops first.
     #[must_use]

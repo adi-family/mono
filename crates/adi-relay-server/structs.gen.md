@@ -508,7 +508,7 @@ pub struct CallbackSummary {
 
 ### struct `PulledCallbackRecord`
 
-One record off `GET /v1/callback-pull` — a sibling of `PulledRecord`, carrying `callback_id` instead of `endpoint_id` (the AAD this sealed with is `"<callback_id>|<record_id>"`, the same shape `crate::seal::aad` builds either way).
+One record off `GET /v1/callback-pull` — a sibling of `PulledRecord`, carrying `callback_id` instead of `endpoint_id` (the AAD this sealed with is `"<callback_id>|<record_id>"`, the same shape `adi_relay::seal::aad` builds either way).
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq)]

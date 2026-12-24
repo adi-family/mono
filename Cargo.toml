@@ -287,8 +287,9 @@ opt-level = 1
 lto = "thin"
 codegen-units = 16
 
-# netwatch only reads a Windows route name via WMI; it does not use WMI date parsing.
-# Until upstream disables WMI's default chrono feature, keep that unused, unmaintained
-# dependency out of every platform's lockfile. See vendor/netwatch/ADI-PATCH.md.
+# netwatch with two changes; vendor/netwatch/ADI-PATCH.md says when each can go. WMI's default
+# chrono feature is off, which keeps an unused, unmaintained dependency out of every platform's
+# lockfile: netwatch only reads a Windows route name and parses no dates. And a UDP socket that
+# could not be bound again is tried again, where upstream leaves the mesh on its relay.
 [patch.crates-io]
 netwatch = { path = "vendor/netwatch" }

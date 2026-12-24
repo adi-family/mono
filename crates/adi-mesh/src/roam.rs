@@ -14,16 +14,17 @@
 //!
 //! iroh 1.0.3 watches the network itself: its socket actor runs `netwatch`'s interface monitor
 //! (a route socket on macOS, netlink on Linux, `NotifyUnicastIpAddressChange` and
-//! `NotifyRouteChange` on Windows), and on a major change it closes its UDP sockets and tries once
-//! to bind each again, re-checks the relay, re-runs its address discovery and tells every peer's
-//! state actor to re-hole-punch *inside* the existing connection. It re-tries the hole-punch every
-//! minute while a connection has no fast direct path. So this module rebinds nothing and watches
-//! no OS API of its own — that would be a second monitor, per platform, racing the first.
+//! `NotifyRouteChange` on Windows), and on a major change it closes its UDP sockets and binds each
+//! again (the vendored `netwatch` keeps trying if that fails, see `vendor/netwatch/ADI-PATCH.md`),
+//! re-checks the relay, re-runs its address discovery and tells every peer's state actor to
+//! re-hole-punch *inside* the existing connection. It re-tries the hole-punch every minute while a
+//! connection has no fast direct path. So this module rebinds nothing and watches no OS API of its
+//! own — that would be a second monitor, per platform, racing the first.
 //!
 //! What iroh does not do is anything outside the endpoint: the published ticket is ours, written
 //! once, and in the field the in-place re-hole-punch on a days-old connection did not bring the
-//! direct path back where a new connection did. Nor does it try again when a bind fails. So this
-//! module adds the four things that were missing, and nothing else:
+//! direct path back where a new connection did. Nor does it say when a socket stays closed. So
+//! this module adds the four things that were missing, and nothing else:
 //!
 //! 1. **The ticket follows the address.** [`Endpoint::watch_addr`] is iroh's own answer to "what
 //!    are my addresses now", fed by that monitor *and* by its periodic re-discovery — so it moves
@@ -41,8 +42,9 @@
 //! 4. **A UDP socket that stayed closed is reported.** Observed 2026-12-20: binding the IPv4 socket
 //!    again hit `AddrInUse`, and the mesh ran over the relay alone for 5.5 hours, under a ticket
 //!    whose direct addresses nothing answered, until the next major change happened to bind it.
-//!    iroh has no call that reopens a socket, so this module can only notice ([`watch_udp`]): it
-//!    warns once and tells the daemon's owner, whose cure is a new daemon
+//!    The vendored `netwatch` now tries again about every half second, so a socket that is still
+//!    closed after minutes usually means that something keeps its port. This module warns once
+//!    ([`watch_udp`]) and tells the daemon's owner, who can start a new daemon on another port
 //!    ([`crate::Daemon::udp_dead`]).
 //!
 //! ## Why a signal plus a slow sweep, rather than either alone
@@ -257,8 +259,8 @@ fn report(udp_dead: &watch::Sender<bool>, dead: bool) {
     if dead {
         warn!(
             "roam: the mesh's UDP socket is dead: it sends nothing while the relay carries \
-             traffic. Peers it reached directly are on the relay until the mesh is restarted or \
-             the network changes"
+             traffic. Peers it reached directly are on the relay until it can bind its port again \
+             or the mesh is restarted"
         );
     } else {
         info!("roam: the mesh's UDP socket sends again");

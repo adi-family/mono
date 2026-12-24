@@ -3,9 +3,9 @@
 //! the one node that owns them. One binary, one `relay.toml`, three modes differing only in
 //! whose key is accepted.
 //!
-//! Every header map in this crate is the one concrete `HashMap<String, String>` [`http::parse`]
-//! builds — there's no caller who'd ever hand in a different hasher — so `clippy::implicit_hasher`
-//! is noise here, not a real API gap.
+//! Every header map in this crate is the one concrete `HashMap<String, String>`
+//! [`http::read_request`] builds — there's no caller who'd ever hand in a different hasher — so
+//! `clippy::implicit_hasher` is noise here, not a real API gap.
 #![allow(clippy::implicit_hasher)]
 
 pub mod auth;

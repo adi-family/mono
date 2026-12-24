@@ -69,9 +69,9 @@ pub fn handle(
         return Ok(());
     }
 
-    // From here on an agent run is actually about to be launched or continued -- the provider's
-    // own "thinking…" indicator (Slack's `assistant.threads.setStatus`; a no-op for Telegram) goes
-    // up now, and comes back down once that turn ends (`turn::spawn`'s watcher).
+    // From here on an agent run is actually about to be launched or continued, so the provider's
+    // own "thinking…" indicator goes up: Slack's `assistant.threads.setStatus`, which
+    // `turn::spawn`'s watcher clears once that turn ends, or Telegram's "typing…", which fades.
     if let Err(e) = RouterApi::new(router_url).set_thinking(
         node_token,
         &connection.id,

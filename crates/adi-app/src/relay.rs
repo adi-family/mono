@@ -36,8 +36,7 @@ use tracing::{debug, warn};
 /// trigger on the node.
 ///
 /// # Errors
-/// Whatever [`adi_relay::keys::load_or_create`] can fail with: an existing key file that isn't
-/// exactly 32 bytes, or a store I/O error.
+/// Whatever [`adi_relay::keys::load_or_create`] can fail with.
 pub fn identity() -> anyhow::Result<RelayIdentity> {
     adi_relay::keys::load_or_create()
 }
