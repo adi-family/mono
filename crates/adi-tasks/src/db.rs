@@ -22,6 +22,14 @@ use crate::task::{Task, TaskComment, TasksDoc};
 /// takes a lock of its own, and would otherwise fail outright against a store another process is
 /// mid-write on. The adi-agents `sessions.db` docs work through this the same way.
 ///
+/// `synchronous = FULL` syncs the write-ahead log at every commit. `NORMAL`, the usual companion of
+/// WAL, leaves that to the next checkpoint: a machine that loses power comes back without the
+/// latest changes, and gives out the outbox ids they used again. The shared event log is a file of
+/// its own and may have kept the events it has under those ids. A new event given one of them is
+/// then taken for a repeat and dropped, without an error. [`unsynced`] makes the one exception. On
+/// macOS a sync stops at the drive's own cache, which a power cut can still lose; `fullfsync` would
+/// flush that too, but takes 5 ms a commit where this takes 0.1.
+///
 /// `journal_size_limit` is what brings `tasks.db-wal` back down after a backlog. SQLite never
 /// shortens that file by itself — once a checkpoint has emptied the log, it overwrites the file
 /// from its start — and deletes it only when the last connection closes, which never happens while
@@ -33,7 +41,7 @@ use crate::task::{Task, TaskComment, TasksDoc};
 const PRAGMAS: &str = "\
     pragma busy_timeout = 5000;\n\
     pragma journal_mode = WAL;\n\
-    pragma synchronous = NORMAL;\n\
+    pragma synchronous = FULL;\n\
     pragma journal_size_limit = 16777216;\n";
 
 /// The schema. `IF NOT EXISTS` throughout, so any process may be the one that creates it.
@@ -173,6 +181,19 @@ pub(crate) fn conn(path: &Path) -> Result<Rc<Connection>, Error> {
 pub(crate) fn begin_read(conn: &Connection) -> Result<rusqlite::Transaction<'_>, Error> {
     rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Deferred)
         .map_err(|e| sql_err("begin a transaction in", e))
+}
+
+/// Run `f` with what it commits through `conn` left for a later commit to sync. Only for a write
+/// that is made again if it is lost.
+pub(crate) fn unsynced<T>(conn: &Connection, f: impl FnOnce() -> T) -> Result<T, Error> {
+    let synchronous = |level: &str| {
+        conn.pragma_update(None, "synchronous", level)
+            .map_err(|e| sql_err("configure", e))
+    };
+    synchronous("NORMAL")?;
+    let out = f();
+    synchronous("FULL")?;
+    Ok(out)
 }
 
 /// Drop this thread's cached connections. For tests, which build a store per case and would

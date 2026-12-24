@@ -170,10 +170,12 @@ impl Tasks {
     /// `f` also returns the [`EventRecord`](adi_events::EventRecord) describing the mutation, and
     /// that record is written into this store's local outbox table **inside the same
     /// transaction**, before it commits — the spec's "producer writes the event in the same
-    /// transaction as the state change". A crash after this method returns can therefore never
-    /// lose the event; at worst it delays [`relay_pending_events`](Self::relay_pending_events)
-    /// reaching the shared log, which the next successful write (here or from another process)
-    /// retries.
+    /// transaction as the state change". A process that crashes after this method returns can
+    /// therefore never lose the event; at worst it delays
+    /// [`relay_pending_events`](Self::relay_pending_events) reaching the shared log, which the next
+    /// successful write (here or from another process) retries. The commit is synced as well, so
+    /// losing power does not undo the change. It can still cost the event, if that was relayed and
+    /// the shared log did not have it on disk yet.
     ///
     /// # Errors
     /// Whatever `f` returns, plus any transaction or store I/O failure.
@@ -323,8 +325,14 @@ impl Tasks {
     pub fn relay_pending_events(&self) -> Result<usize> {
         let conn = self.conn()?;
         let log = adi_events::Events::with_config(self.config.clone());
-        adi_events::outbox::relay(&conn, &log, Self::EVENT_SOURCE, 200)
-            .map_err(|e| Error::Store(e.into()))
+        // The relay deletes a row once it has appended the event to the log, another file, which
+        // may not have it on disk yet. Were the delete there first, a power cut would leave the
+        // event in neither. A delete that is lost only brings the row back, and a row relayed
+        // twice is appended once.
+        db::unsynced(&conn, || {
+            adi_events::outbox::relay(&conn, &log, Self::EVENT_SOURCE, 200)
+        })?
+        .map_err(|e| Error::Store(e.into()))
     }
 
     /// Build the [`EventRecord`](adi_events::EventRecord) [`with_doc`](Self::with_doc) writes into
@@ -1666,6 +1674,52 @@ mod tests {
             settled <= limit,
             "a WAL file limited to {limit} bytes is still {settled}"
         );
+    }
+
+    /// What a power cut costs comes down to which commits are synced. A test cannot cut the power,
+    /// so triggers note the level in force at each write to the outbox, which SQLite does not let
+    /// change before that write is committed. A change has to be synced by the time its event is
+    /// relayed, or the outbox id it used can be given out again; the relay's own delete must not
+    /// be, because the shared log may not have the event on disk yet.
+    #[test]
+    fn a_change_is_synced_and_the_relay_after_it_is_not() {
+        let store = scratch("synced");
+        let conn = store.conn().expect("open");
+        conn.execute_batch(
+            "CREATE TEMP TABLE noted (verb TEXT NOT NULL, level INTEGER NOT NULL);
+             CREATE TEMP TRIGGER queued AFTER INSERT ON main.event_outbox BEGIN
+                 INSERT INTO noted SELECT 'insert', synchronous FROM pragma_synchronous;
+             END;
+             CREATE TEMP TRIGGER relayed AFTER DELETE ON main.event_outbox BEGIN
+                 INSERT INTO noted SELECT 'delete', synchronous FROM pragma_synchronous;
+             END;",
+        )
+        .expect("note the levels");
+
+        // The first relay fails, and has to leave the connection as a finished one does.
+        let log = adi_events::Events::with_config(store.config().clone()).dir();
+        std::fs::write(&log, "not a directory").expect("block the shared log");
+        mk(&store, "task", None);
+        std::fs::remove_file(&log).expect("unblock the shared log");
+        store.complete("t1", None).expect("complete");
+        let comment = store.add_comment("t1", "hi".into(), None).expect("comment");
+        store
+            .delete_comment("t1", &comment.id)
+            .expect("delete the comment");
+        store.delete("t1").expect("delete");
+
+        let levels = conn
+            .prepare("SELECT verb, level, COUNT(*) FROM noted GROUP BY verb, level")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<(String, u8, u8)>>>()
+            })
+            .expect("read the levels");
+        drop(conn);
+        discard(&[&store]);
+
+        // As `pragma synchronous` answers: 1 is NORMAL, 2 is FULL.
+        assert_eq!(levels, [("delete".into(), 1, 5), ("insert".into(), 2, 5)]);
     }
 
     /// Remove what a finished test's stores left on disk.
