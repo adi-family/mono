@@ -12,6 +12,14 @@ import type { Env, NodeRpcFrame, RouterRpcFrame } from "./types";
 /** 50s RPC timeout — safely inside OpenAI's 60s hard MCP tool-call limit. */
 const RPC_TIMEOUT_MS = 50_000;
 
+/** How often a node pings: `HEARTBEAT_INTERVAL` in `crates/adi-mcp-server/src/bridge.rs`. */
+const NODE_PING_INTERVAL_MS = 30_000;
+/**
+ * A node that has sent nothing for this long is not there. Its socket does not say so: a machine
+ * that falls asleep or loses its network leaves it open.
+ */
+const NODE_SILENT_AFTER_MS = 3 * NODE_PING_INTERVAL_MS;
+
 interface PendingRpc {
   nodeId: string;
   socket: WebSocket;
@@ -63,6 +71,29 @@ export class NodeShard extends DurableObject<Env> {
     return open[open.length - 1];
   }
 
+  /** The open sockets that still have a node at the other end. Hangs up on the rest. */
+  private liveSockets(nodeId: string): WebSocket[] {
+    return this.openSockets(nodeId).filter((ws) => {
+      if (!this.isSilent(ws)) return true;
+      try {
+        // A machine that has just woken up reads this and dials again. It would otherwise stay
+        // offline until its next ping.
+        ws.close(1000, "no ping from the node");
+      } catch {
+        // Ignore already-closed sockets.
+      }
+      return false;
+    });
+  }
+
+  private isSilent(ws: WebSocket): boolean {
+    const lastPing = this.ctx.getWebSocketAutoResponseTimestamp(ws);
+    // Nodes older than v1.63.0 never ping, so one that has yet to may be there all the same.
+    if (!lastPing) return false;
+    const lastFrame = (ws.deserializeAttachment() as number | null) ?? 0;
+    return Date.now() - Math.max(lastPing.getTime(), lastFrame) > NODE_SILENT_AFTER_MS;
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
@@ -80,7 +111,7 @@ export class NodeShard extends DurableObject<Env> {
     }
     if (url.pathname === "/internal/status") {
       const body = (await request.json()) as { node_id: string };
-      const sockets = this.openSockets(body.node_id);
+      const sockets = this.liveSockets(body.node_id);
       return Response.json({ online: sockets.length > 0, connections: sockets.length });
     }
     return new Response("not found", { status: 404 });
@@ -113,7 +144,7 @@ export class NodeShard extends DurableObject<Env> {
 
   private async handleRpc(request: Request): Promise<Response> {
     const req = (await request.json()) as RpcForwardRequest;
-    const socket = this.latestOpenSocket(req.node_id);
+    const socket = this.liveSockets(req.node_id).at(-1);
     if (!socket) {
       return Response.json(
         {
@@ -190,6 +221,7 @@ export class NodeShard extends DurableObject<Env> {
 
   private async handlePairNotify(request: Request): Promise<Response> {
     const req = (await request.json()) as NotifyPairRequest;
+    // A silent node is told as well: a machine that wakes up with its connection intact gets this.
     const socket = this.latestOpenSocket(req.node_id);
     if (!socket) {
       return Response.json({ delivered: false });
@@ -210,6 +242,9 @@ export class NodeShard extends DurableObject<Env> {
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    // For `isSilent`, in the attachment because that outlives hibernation. A ping that the runtime
+    // answers does not get here. It keeps the time of the last one itself.
+    ws.serializeAttachment(Date.now());
     if (typeof message !== "string") return;
     let parsed: NodeRpcFrame;
     try {

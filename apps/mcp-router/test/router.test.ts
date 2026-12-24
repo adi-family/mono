@@ -1,8 +1,8 @@
-import { applyD1Migrations, env } from "cloudflare:test";
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { applyD1Migrations, env, evictDurableObject } from "cloudflare:test";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { sha256Base64url, signJwt } from "../src/crypto";
 import { handleRequest } from "../src/router";
-import type { Env } from "../src/types";
+import { shardNameForNode, type Env } from "../src/types";
 
 const testEnv = env as Env & { TEST_MIGRATIONS: Parameters<typeof applyD1Migrations>[1] };
 
@@ -87,8 +87,8 @@ async function pairNode(nodeId: string, now: number): Promise<string> {
   return ((await paired.json()) as { node_token: string }).node_token;
 }
 
-/** Connect as a node does and hang up. Returns the status the router answered with. */
-async function dial(token: string, now: number, bindings: Env = testEnv): Promise<number> {
+/** Connect as a node does. The answer carries the node's end of the socket. */
+async function connect(token: string, now: number, bindings: Env = testEnv): Promise<Response> {
   const answer = await handleRequest(
     new Request("https://mcp.withadi.dev/node/connect", {
       headers: { Upgrade: "websocket", Authorization: `Bearer ${token}` },
@@ -97,6 +97,12 @@ async function dial(token: string, now: number, bindings: Env = testEnv): Promis
     now,
   );
   answer.webSocket?.accept();
+  return answer;
+}
+
+/** Connect as a node does and hang up. Returns the status the router answered with. */
+async function dial(token: string, now: number, bindings: Env = testEnv): Promise<number> {
+  const answer = await connect(token, now, bindings);
   answer.webSocket?.close(1000, "test done");
   return answer.status;
 }
@@ -1509,5 +1515,138 @@ describe("node token lifetime", () => {
     }
     const rowsChanged = (await Promise.all(writes)).map(({ meta }) => meta.changes);
     expect(rowsChanged).toEqual([0, 1, 0]);
+  });
+});
+
+describe("a node that goes silent", () => {
+  const now = 1_800_030_000;
+  const realNow = Date.now;
+  const sockets: WebSocket[] = [];
+
+  /**
+   * Set the shards' clock this far ahead. The runtime times the pings by the real one, so to a shard
+   * a ping sent just now is that old.
+   */
+  const elapse = (seconds: number) =>
+    vi.spyOn(Date, "now").mockImplementation(() => realNow() + seconds * 1000);
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const socket of sockets.splice(0)) socket.close(1000, "test done");
+  });
+
+  /** Put a node on the line that answers every call, and give it a client. */
+  async function bringUp(name: string) {
+    const grant = { node_id: `node-${name}`, grant_id: `grant-${name}` };
+    const paired = await post("/node/pair", grant, now);
+    const { node_token } = (await paired.json()) as { node_token: string };
+    const accessToken = await signJwt(
+      {
+        sub: grant.node_id,
+        aud: "https://mcp.withadi.dev/mcp",
+        grant_id: grant.grant_id,
+        scope: "adi:all",
+        exp: now + 3600,
+      },
+      testEnv.ROUTER_SECRET,
+    );
+    const shard = testEnv.NODE_SHARD.get(
+      testEnv.NODE_SHARD.idFromName(shardNameForNode(grant.node_id, testEnv.SHARD_COUNT)),
+    );
+    const askShard = (path: string, body: object) =>
+      shard.fetch(`https://shard/internal/${path}`, {
+        method: "POST",
+        body: JSON.stringify({ ...grant, ...body }),
+      });
+    const dialIn = async () => {
+      const socket = (await connect(node_token, now)).webSocket!;
+      sockets.push(socket);
+      socket.addEventListener("message", ({ data }) => {
+        const frame = JSON.parse(String(data)) as { type: string; id: string };
+        if (frame.type !== "rpc_request") return;
+        const body = { jsonrpc: "2.0", id: 1, result: {} };
+        socket.send(JSON.stringify({ type: "rpc_response", id: frame.id, status: 200, body }));
+      });
+      return socket;
+    };
+    const callTool = async (name: string) => {
+      const call = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name } };
+      const answer = await post("/mcp", call, now, accessToken);
+      // Read to the end, because the shard does not hibernate before its answers are.
+      return { status: answer.status, body: await answer.json() };
+    };
+    const isOnline = async () => {
+      const { result } = (await callTool("adi_nodes_list")).body as {
+        result: { structuredContent: { nodes: { online: boolean }[] } };
+      };
+      return result.structuredContent.nodes[0].online;
+    };
+    return { shard, askShard, node: await dialIn(), dialIn, callTool, isOnline };
+  }
+
+  function nextEvent(node: WebSocket, type: "message" | "close"): Promise<MessageEvent> {
+    return new Promise((resolve) => {
+      node.addEventListener(type, (event) => resolve(event as MessageEvent), { once: true });
+    });
+  }
+
+  /** Ping as a node does every 30 seconds, and wait for the pong. */
+  async function ping(node: WebSocket): Promise<void> {
+    const pong = nextEvent(node, "message");
+    node.send(JSON.stringify({ type: "ping" }));
+    await pong;
+  }
+
+  it("is offline once three pings are missing", async () => {
+    const { node, isOnline } = await bringUp("asleep");
+    await ping(node);
+    elapse(85);
+    expect(await isOnline()).toBe(true);
+    elapse(95);
+    expect(await isOnline()).toBe(false);
+  });
+
+  it("fails a call at once, and is back as soon as it dials again", async () => {
+    const { askShard, node, dialIn, callTool } = await bringUp("asleep-called");
+    await ping(node);
+    elapse(95);
+    const hungUp = nextEvent(node, "close");
+    // Straight to the shard: `/mcp` asks it whether the node is online first, and that hangs up too.
+    const answer = await askShard("rpc", { body: { id: 7, method: "ping" } });
+    expect(answer.status).toBe(503);
+    expect(await answer.json()).toMatchObject({ id: 7, error: { code: -32001 } });
+    expect(await callTool("adi_status")).toMatchObject({ status: 503 });
+
+    await hungUp;
+    await dialIn();
+    expect(await callTool("adi_status")).toMatchObject({ status: 200 });
+  });
+
+  it("stays online when it never pings, like every node before v1.63.0", async () => {
+    const { callTool, isOnline } = await bringUp("never-pings");
+    elapse(24 * 60 * 60);
+    expect(await isOnline()).toBe(true);
+    expect(await callTool("adi_status")).toMatchObject({ status: 200 });
+  });
+
+  it("is not silent while it answers calls, and its shard knows that after hibernating", async () => {
+    const { node, shard, callTool, isOnline } = await bringUp("answering");
+    await ping(node);
+    elapse(80);
+    expect(await callTool("adi_status")).toMatchObject({ status: 200 });
+    await evictDurableObject(shard);
+    elapse(80 + 85);
+    expect(await isOnline()).toBe(true);
+    elapse(80 + 95);
+    expect(await isOnline()).toBe(false);
+  });
+
+  it("is still told of a new pairing, in case it wakes up", async () => {
+    const { askShard, node } = await bringUp("asleep-paired");
+    await ping(node);
+    elapse(95);
+    const heard = nextEvent(node, "message");
+    await askShard("pair-notify", { grant_id: "grant-new" });
+    expect(JSON.parse(String((await heard).data))).toMatchObject({ grant_id: "grant-new" });
   });
 });
