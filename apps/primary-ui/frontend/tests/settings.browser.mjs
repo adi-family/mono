@@ -498,9 +498,12 @@ async function intercept({ requestId, request }) {
     await pause(150);
     const index = list.findIndex((item) => item.name === body.name);
     if (path.endsWith("/save")) {
+      // A save states the version it was written from, 0 for a trigger that must not be there yet.
+      const { expected_updated_at: expected, ...definition } = body;
       if (failNextSave) { status = 400; data = { ok: false, error: failNextSave }; failNextSave = null; }
+      else if (expected !== undefined && expected !== (list[index]?.updated_at ?? 0)) { status = 409; data = { ok: false, error: `“${body.name}” has changed` }; }
       else {
-        const saved = trigger({ ...(index >= 0 ? list[index] : { created_at: now, last_fired_at: null }), ...body, updated_at: now });
+        const saved = trigger({ ...(index >= 0 ? list[index] : { created_at: now, last_fired_at: null }), ...definition, updated_at: now });
         // The supervisor runs exactly the enabled background triggers.
         saved.running = saved.kind === "background" && saved.enabled;
         saved.pid = saved.running ? 5000 + list.length : null;
@@ -650,7 +653,7 @@ try {
   await check("the row switch re-saves the whole definition with only the flag changed", async () => {
     await click(`${row("task-events")} [role="switch"]`);
     await until(() => evaluate(`${q(`${row("task-events")} [role="switch"]`)}.getAttribute('aria-checked')==='true'`), "the switch shows the saved state");
-    assert.deepEqual(lastMutation(), { path: "/api/triggers/save", body: { name: "task-events", kind: "event", runtime: "ts", code: "console.log(1)", preset: null, description: "Forward task events.", enabled: true, project: "project-two", extra: {}, events: ["adi.tasks.*"], trigger_on: ["project-two"] } });
+    assert.deepEqual(lastMutation(), { path: "/api/triggers/save", body: { name: "task-events", kind: "event", runtime: "ts", code: "console.log(1)", preset: null, description: "Forward task events.", enabled: true, project: "project-two", extra: {}, events: ["adi.tasks.*"], trigger_on: ["project-two"], expected_updated_at: now - 9000 } });
     assert.equal(await text(`${row("task-events")} [data-slot="trigger-status"]`), "Listening");
     await click(`${row("rewards-watch")} [role="switch"]`);
     await until(async () => (await text(`${row("rewards-watch")} [data-slot="trigger-status"]`)) === "Disabled", "a disabled background trigger stops");
@@ -687,7 +690,7 @@ try {
     await click('[data-slot="trigger-save"]');
     await until(async () => (await text('[data-slot="trigger-notice"]')) === "Saved “deploy-hook”.", "the save is confirmed");
     assert.equal(mutations.length, before + 1, "one save");
-    assert.deepEqual(lastMutation(), { path: "/api/triggers/save", body: { name: "deploy-hook", kind: "webhook", runtime: "sh", code: "echo deploy", preset: null, description: "Ship the site on push", enabled: true, project: "project-one", extra: { secret: "s3cret" }, events: [], trigger_on: ["project-two"] } });
+    assert.deepEqual(lastMutation(), { path: "/api/triggers/save", body: { name: "deploy-hook", kind: "webhook", runtime: "sh", code: "echo deploy", preset: null, description: "Ship the site on push", enabled: true, project: "project-one", extra: { secret: "s3cret" }, events: [], trigger_on: ["project-two"], expected_updated_at: now - 9000 } });
     await until(() => evaluate(`${q('[data-slot="trigger-save"]')}.disabled`), "the saved form has nothing left to save");
     await screenshot("definition");
   });
@@ -893,7 +896,7 @@ try {
     await value('input[data-setting="chat_id"]', " 12345 ");
     await click('[data-slot="trigger-save"]');
     await located("?trigger=on-task");
-    assert.deepEqual(lastMutation(), { path: "/api/triggers/save", body: { name: "on-task", kind: "event", runtime: "ts", code: "console.log(process.env.ADI_EVENT)", preset: "event", description: "React to a platform event", enabled: true, project: null, extra: { chat_id: "12345" }, events: ["adi.tasks.*", "adi.agents.run.finished"], trigger_on: [] } });
+    assert.deepEqual(lastMutation(), { path: "/api/triggers/save", body: { name: "on-task", kind: "event", runtime: "ts", code: "console.log(process.env.ADI_EVENT)", preset: "event", description: "React to a platform event", enabled: true, project: null, extra: { chat_id: "12345" }, events: ["adi.tasks.*", "adi.agents.run.finished"], trigger_on: [], expected_updated_at: 0 } });
     assert.equal(mutations.length, before + 1);
     assert.equal(await text('[data-slot="trigger-notice"]'), "Created “on-task”.");
     // The address changes first; the page follows it in a transition.
