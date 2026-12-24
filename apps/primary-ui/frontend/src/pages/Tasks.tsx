@@ -445,7 +445,7 @@ function TasksWorkspace({ source }: { source?: string }) {
               onEdit={() => {
                 if (!selected) return;
                 actions.clearError();
-                setFormDialog({ mode: "edit", taskId: selected.row.id });
+                setFormDialog({ mode: "edit", task: selected.row });
               }}
               onComplete={async (id, result) => Boolean(await actions.complete(id, result))}
               onReopen={async (id) => Boolean(await actions.reopen(id))}
@@ -468,7 +468,6 @@ function TasksWorkspace({ source }: { source?: string }) {
       <TasksDialogs
         source={source}
         formDialog={formDialog}
-        editingTask={formDialog?.mode === "edit" ? index.byId.get(formDialog.taskId) : undefined}
         givingUpTask={giveUpTaskId ? index.byId.get(giveUpTaskId) : undefined}
         deletingTask={deleteTaskId ? index.byId.get(deleteTaskId) : undefined}
         projectOptions={projectOptions}

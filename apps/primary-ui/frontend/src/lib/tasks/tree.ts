@@ -7,6 +7,7 @@ import {
   type TaskIndex,
   type TaskRow,
   type TaskUiStatus,
+  type UpdateTaskInput,
 } from "./types";
 
 export function buildTaskIndex(
@@ -240,6 +241,27 @@ export function parseAssignees(raw: string | null | undefined): string[] {
 /** Serialize one or more assignees into the wire `assignee` string. */
 export function formatAssignees(assignees: readonly string[]): string {
   return parseAssignees(assignees.join(",")).join(", ");
+}
+
+/**
+ * The fields an edit form holds differently from the row it was filled from. A save sends no
+ * others: the server leaves an absent field alone, so what an agent changed in it while the form
+ * was open stays. A field that was emptied is `""`, which clears it there too.
+ */
+export function changedTaskFields(
+  opened: TaskRow,
+  form: Required<Omit<UpdateTaskInput, "id">>,
+): Omit<UpdateTaskInput, "id"> {
+  // A textarea gives `\r\n` back as `\n`, also when nothing was typed into it.
+  const textOf = (value?: string | null) => (value ?? "").replace(/\r\n?/g, "\n").trim();
+  const changed: Omit<UpdateTaskInput, "id"> = {};
+  for (const field of ["title", "details", "tag", "cwd", "parent"] as const) {
+    const value = textOf(form[field]);
+    if (value !== textOf(opened[field])) changed[field] = value;
+  }
+  const assignee = formatAssignees(parseAssignees(form.assignee));
+  if (assignee !== formatAssignees(parseAssignees(opened.assignee))) changed.assignee = assignee;
+  return changed;
 }
 
 export function collectDistinctValues(

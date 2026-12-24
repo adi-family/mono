@@ -199,4 +199,48 @@ test.describe("Tasks full lifecycle — isolated adi-app instance", () => {
     await expect(detail).toContainText("external-reviewer");
     await assertNoLayoutOverflow(page, "Tasks after Jira-style multi-assignee batch create");
   });
+
+  test("Edit task saves only what was changed in it, and reports a task deleted meanwhile instead of creating it again", async ({
+    page,
+    freshAdi,
+  }) => {
+    const created = await freshAdi.api<{ tasks: { id: string }[] }>("/api/tasks/create", {
+      title: "Fix teh typo",
+      details: "First notes",
+    });
+    const id = created.data!.tasks[0].id;
+    await page.goto(`${freshAdi.origin}/tasks/${id}`);
+
+    const detail = page.locator('[data-region="task-detail"]');
+    const formDialog = page.locator('[data-slot="task-form-dialog"]');
+    const summary = formDialog.getByPlaceholder("What needs doing?");
+    const submit = formDialog.locator('[data-slot="task-form-submit"]');
+    const openEdit = async () => {
+      await detail.locator('[data-slot="task-more-actions"]').click();
+      await page.getByRole("menuitem", { name: /Edit task/i }).click();
+      await expect(formDialog).toBeVisible();
+    };
+
+    // An agent rewrites the details while the dialog is open; the page behind it shows them.
+    await openEdit();
+    await freshAdi.api("/api/tasks/update", { id, details: "The agent's notes" });
+    await expect(detail).toContainText("The agent's notes");
+    await summary.fill("Fix the typo");
+    await submit.click();
+    await expect(formDialog).toHaveCount(0);
+    await expect(detail.getByRole("heading", { name: "Fix the typo" })).toBeVisible();
+    expect((await freshAdi.api("/api/tasks")).data).toMatchObject({
+      tasks: [{ id, title: "Fix the typo", details: "The agent's notes" }],
+    });
+
+    // The task is deleted while the dialog is open; the page behind it has dropped it.
+    await openEdit();
+    await freshAdi.api("/api/tasks/delete", { id });
+    await expect(page.locator('[data-slot="task-row"]')).toHaveCount(0);
+    await summary.fill("Fix the typo again");
+    await submit.click();
+    await expect(formDialog.getByRole("alert")).toContainText(id);
+    await expect(summary).toHaveValue("Fix the typo again");
+    expect((await freshAdi.api("/api/tasks")).data).toEqual({ tasks: [] });
+  });
 });

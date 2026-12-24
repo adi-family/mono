@@ -24,6 +24,7 @@ import { Button, cn } from "@design-system/ui";
 
 import { smartPasteAdiTextIntoTextarea } from "../../lib/adi-refs";
 import {
+  changedTaskFields,
   formatAssignees,
   parseAssignees,
   type NewTaskInput,
@@ -120,6 +121,7 @@ export function TaskFormDialog({
 }: {
   source?: string;
   mode: "create" | "edit";
+  /** The task to edit, as it was when the dialog opened: what a save is compared with. */
   task?: TaskRow;
   defaultParent?: string | null;
   defaultProject?: string | null;
@@ -236,26 +238,21 @@ export function TaskFormDialog({
       setSelectedAssignees(parseAssignees(serializedAssignee));
       setAssigneeDraft("");
     }
-    const ok =
-      mode === "edit" && task
-        ? await onUpdate({
-            id: task.id,
-            title: values.title.trim(),
-            details: values.details.trim(),
-            assignee: serializedAssignee,
-            tag: values.tag.trim(),
-            cwd: values.cwd.trim(),
-            parent: values.parent.trim(),
-          })
-        : await onCreate({
-            title: values.title.trim(),
-            project: clean(values.project),
-            parent: clean(values.parent),
-            assignee: clean(serializedAssignee),
-            tag: clean(values.tag),
-            cwd: clean(values.cwd),
-            details: clean(values.details),
-          });
+    let ok: boolean;
+    if (task) {
+      const changed = changedTaskFields(task, { ...values, assignee: serializedAssignee });
+      ok = Object.keys(changed).length === 0 || (await onUpdate({ id: task.id, ...changed }));
+    } else {
+      ok = await onCreate({
+        title: values.title.trim(),
+        project: clean(values.project),
+        parent: clean(values.parent),
+        assignee: clean(serializedAssignee),
+        tag: clean(values.tag),
+        cwd: clean(values.cwd),
+        details: clean(values.details),
+      });
+    }
     if (!ok) return;
 
     if (mode === "create" && createAnother) {

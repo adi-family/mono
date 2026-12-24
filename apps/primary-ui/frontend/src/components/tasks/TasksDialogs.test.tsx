@@ -1,0 +1,222 @@
+/// <reference types="node" />
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, useState } from "react";
+import { createRoot } from "react-dom/client";
+
+import type { TaskRow } from "../../lib/tasks";
+import { TasksDialogs, type TaskFormDialogState } from "./TasksDialogs";
+
+const task: TaskRow = {
+  id: "T-1",
+  title: "Fix teh typo",
+  details: "First notes",
+  assignee: "ihor, solver",
+  tag: "docs",
+  cwd: "~/repo",
+  parent: "T-9",
+  status: "open",
+  effective: "ready",
+  children_total: 0,
+  children_open: 0,
+  created_at: 1_700_000_000,
+  updated_at: 1_700_000_000,
+};
+
+/** As much of a DOM node as React draws the dialog with and a test fills in. */
+class FakeNode {
+  nodeType = 1;
+  namespaceURI = "http://www.w3.org/1999/xhtml";
+  style = {};
+  value = "";
+  // Attributes are kept as properties, which is where React puts some of them itself.
+  name?: string;
+  role?: string;
+  "aria-label"?: string;
+  parentNode?: FakeNode;
+  children: FakeNode[] = [];
+  listeners: { type: string; listener: (event: object) => void }[] = [];
+  constructor(
+    readonly ownerDocument: object,
+    readonly tagName: string,
+    public nodeValue = "",
+  ) {}
+  addEventListener(type: string, listener: (event: object) => void) {
+    this.listeners.push({ type, listener });
+  }
+  setAttribute(name: string, value: string) {
+    Object.assign(this, { [name]: value });
+  }
+  removeAttribute() {}
+  focus() {}
+  showModal() {}
+  close() {}
+  appendChild(child: FakeNode) {
+    this.insertBefore(child);
+  }
+  insertBefore(child: FakeNode, next?: FakeNode) {
+    child.parentNode?.removeChild(child);
+    child.parentNode = this;
+    this.children.splice(next ? this.children.indexOf(next) : this.children.length, 0, child);
+  }
+  removeChild(child: FakeNode) {
+    this.children.splice(this.children.indexOf(child), 1);
+    child.parentNode = undefined;
+  }
+  get textContent(): string {
+    return this.nodeValue + this.children.map((child) => child.textContent).join("");
+  }
+  set textContent(text: string) {
+    this.children = [];
+    this.nodeValue = text;
+  }
+  find(matches: (node: FakeNode) => boolean): FakeNode | undefined {
+    for (const child of this.children) {
+      const found = matches(child) ? child : child.find(matches);
+      if (found) return found;
+    }
+    return undefined;
+  }
+  async fire(type: string) {
+    await act(async () => {
+      for (let node: FakeNode | undefined = this; node; node = node.parentNode)
+        for (const on of node.listeners)
+          if (on.type === type) on.listener({ type, target: this, button: 0, preventDefault() {} });
+    });
+  }
+}
+
+/** Opens a dialog of a Tasks page whose list no longer has the task, on a server with one answer. */
+async function openDialog(
+  context: TestContext,
+  opened: TaskFormDialogState,
+  { refusal = null }: { refusal?: string | null } = {},
+) {
+  const document = {
+    nodeType: 9,
+    addEventListener() {},
+    createElement: (tag: string) => new FakeNode(document, tag),
+    createElementNS: (_namespace: string, tag: string) => new FakeNode(document, tag),
+    createTextNode: (text: string) => new FakeNode(document, "", text),
+  };
+  const globals: Record<string, unknown> = {
+    IS_REACT_ACT_ENVIRONMENT: true,
+    document,
+    window: { HTMLIFrameElement: class {} },
+    HTMLElement: class {},
+    // The assignee field never hears which agents and users there are.
+    fetch: () => new Promise(() => {}),
+  };
+  const originals = Object.keys(globals).map(
+    (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
+  );
+  Object.assign(globalThis, globals);
+
+  const page = new FakeNode(document, "div");
+  /** What the page asked the server for, in order, without the fields that JSON leaves out. */
+  const sent: { create?: object; update?: object }[] = [];
+  function Page() {
+    const [formDialog, setFormDialog] = useState(opened);
+    const [error, setError] = useState<string | null>(null);
+    const answer = (request: (typeof sent)[number]) => {
+      sent.push(JSON.parse(JSON.stringify(request)));
+      setError(refusal);
+      return Promise.resolve(refusal === null);
+    };
+    return (
+      <TasksDialogs
+        formDialog={formDialog}
+        givingUpTask={undefined}
+        deletingTask={undefined}
+        projectOptions={[]}
+        rawTasks={[]}
+        busy={false}
+        error={error}
+        onClearError={() => setError(null)}
+        onCloseForm={() => setFormDialog(null)}
+        onCreate={(create) => answer({ create })}
+        onUpdate={(update) => answer({ update })}
+        onGiveUp={async () => false}
+        onCloseGiveUp={() => {}}
+        onConfirmDelete={async () => {}}
+        onCloseDelete={() => {}}
+      />
+    );
+  }
+  const root = createRoot(page as unknown as Element);
+  context.after(async () => {
+    await act(async () => root.unmount());
+    for (const [name, original] of originals) {
+      if (original) Object.defineProperty(globalThis, name, original);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+  });
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={new QueryClient()}>
+        <Page />
+      </QueryClientProvider>,
+    ),
+  );
+
+  const get = (what: string, matches: (node: FakeNode) => boolean) => {
+    const node = page.find(matches);
+    assert.ok(node, `the dialog has ${what}`);
+    return node;
+  };
+  const field = (name: string) => get(`a field ${name}`, (node) => node.name === name);
+  return {
+    sent,
+    isOpen: () => Boolean(page.find((node) => node.tagName === "dialog")),
+    error: () => page.find((node) => node.role === "alert")?.textContent,
+    value: (name: string) => field(name).value,
+    /** The form also takes a field's value when it is left, which React hears without a real DOM. */
+    async fill(name: string, value: string) {
+      field(name).value = value;
+      await field(name).fire("focusout");
+    },
+    click: (label: string) =>
+      get(`a button ${label}`, (node) => node["aria-label"] === label).fire("click"),
+    save: () => get("a form", (node) => node.tagName === "form").fire("submit"),
+  };
+}
+
+test("an edit sends what was changed in the form and leaves the rest to others", async (context) => {
+  const dialog = await openDialog(context, { mode: "edit", task });
+  await dialog.fill("title", "Fix the typo");
+  await dialog.fill("details", "First notes");
+  await dialog.fill("tag", "");
+  await dialog.click("Remove ihor");
+  await dialog.save();
+  assert.deepEqual(dialog.sent, [
+    { update: { id: "T-1", title: "Fix the typo", assignee: "solver", tag: "" } },
+  ]);
+  assert.equal(dialog.isOpen(), false);
+});
+
+test("an edit that changes nothing closes the form without a request", async (context) => {
+  const dialog = await openDialog(context, { mode: "edit", task });
+  await dialog.save();
+  assert.deepEqual(dialog.sent, []);
+  assert.equal(dialog.isOpen(), false);
+});
+
+test("a task deleted while it is edited is not created again, and the text stays", async (context) => {
+  const refusal = 'no task with id "T-1"';
+  const dialog = await openDialog(context, { mode: "edit", task }, { refusal });
+  await dialog.fill("details", "Second notes");
+  await dialog.save();
+  assert.deepEqual(dialog.sent, [{ update: { id: "T-1", details: "Second notes" } }]);
+  assert.equal(dialog.error(), refusal);
+  assert.equal(dialog.value("details"), "Second notes");
+});
+
+test("a new task is created from what the form holds", async (context) => {
+  const dialog = await openDialog(context, { mode: "create", defaultParent: "T-9" });
+  await dialog.fill("title", "Write the notes");
+  await dialog.save();
+  assert.deepEqual(dialog.sent, [{ create: { title: "Write the notes", parent: "T-9" } }]);
+  assert.equal(dialog.isOpen(), false);
+});

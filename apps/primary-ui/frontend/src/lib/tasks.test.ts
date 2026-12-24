@@ -6,6 +6,7 @@ import {
   boardColumnsFor,
   buildTaskIndex,
   canDropTaskInStatus,
+  changedTaskFields,
   collectProjectOptions,
   defaultTaskFilters,
   defaultTaskSort,
@@ -346,6 +347,39 @@ test("collects hierarchical project options, filters project subtrees, and forma
   assert.equal(formatRelativeAge(1_700_000_000 - 180, nowMs), "3m");
   assert.equal(formatRelativeAge(1_700_000_000 - 7200, nowMs), "2h");
   assert.equal(formatRelativeAge(1_700_000_000 - 172800, nowMs), "2d");
+});
+
+test("an edit form gives only the fields that differ from the row it was filled from", () => {
+  const opened = makeTask({
+    id: "T-1",
+    title: "Fix teh typo",
+    details: "  Steps:\r\n1. Read",
+    assignee: "a,b",
+    tag: "v1",
+    parent: "T-9",
+  });
+  // What the fields hold when each has been entered and left again.
+  const form = {
+    title: "Fix teh typo",
+    details: "  Steps:\n1. Read",
+    assignee: "a, b",
+    tag: "v1",
+    cwd: "",
+    parent: "T-9",
+  };
+  assert.deepEqual(changedTaskFields(opened, form), {});
+  assert.deepEqual(changedTaskFields(opened, { ...form, title: " Fix the typo " }), {
+    title: "Fix the typo",
+  });
+  assert.deepEqual(changedTaskFields(opened, { ...form, tag: "", assignee: "", parent: " " }), {
+    tag: "",
+    assignee: "",
+    parent: "",
+  });
+  assert.deepEqual(
+    changedTaskFields(opened, { ...form, details: "Done", assignee: "b, a", cwd: "~/repo" }),
+    { details: "Done", assignee: "b, a", cwd: "~/repo" },
+  );
 });
 
 test("loadTasksWorkspace fetches tasks, conversation counts, and projects in one GraphQL call", async (context) => {

@@ -4,13 +4,13 @@ import { GiveUpDialog, TaskFormDialog } from "./TaskFormDialog";
 
 export type TaskFormDialogState =
   | { mode: "create"; defaultParent?: string | null; defaultProject?: string | null }
-  | { mode: "edit"; taskId: string }
+  // The row and not its id: the task can be deleted while it is edited.
+  | { mode: "edit"; task: TaskRow }
   | null;
 
 export function TasksDialogs({
   source,
   formDialog,
-  editingTask,
   givingUpTask,
   deletingTask,
   projectOptions,
@@ -28,7 +28,6 @@ export function TasksDialogs({
 }: {
   source?: string;
   formDialog: TaskFormDialogState;
-  editingTask: TaskRow | undefined;
   givingUpTask: TaskRow | undefined;
   deletingTask: TaskRow | undefined;
   projectOptions: ProjectOption[];
@@ -50,7 +49,7 @@ export function TasksDialogs({
         <TaskFormDialog
           source={source}
           mode={formDialog.mode}
-          task={editingTask}
+          task={formDialog.mode === "edit" ? formDialog.task : undefined}
           defaultParent={formDialog.mode === "create" ? formDialog.defaultParent : undefined}
           defaultProject={formDialog.mode === "create" ? formDialog.defaultProject : undefined}
           projects={projectOptions}
