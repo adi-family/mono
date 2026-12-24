@@ -164,7 +164,15 @@ export async function invalidateAfterAction(client: QueryClient): Promise<void> 
 /**
  * Keeps only the fields the chat reads. The combined value is structurally shared,
  * so it stays referentially stable across background refetches that change nothing.
+ *
+ * `isFailing` is whether the last finished read failed. `error` cannot say that of a query that never
+ * had an answer: React Query drops it, and the query is pending, each time it is read again.
  */
 export function queryOutcomes<T>(results: UseQueryResult<T>[]) {
-  return results.map(({ data, error, isPending }) => ({ data, error, isPending }));
+  return results.map(({ data, error, isPending, isFetched, isPlaceholderData }) => ({
+    data,
+    error,
+    isPending,
+    isFailing: error !== null || (isFetched && (isPending || isPlaceholderData)),
+  }));
 }

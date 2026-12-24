@@ -36,8 +36,10 @@ export function SidebarEmptyState({
   onOpenFindAgent: () => void;
   onChangeFilter: () => void;
 }) {
+  // A machine that never answered is loading again at every poll.
+  const loading = isLoading && !indexFailing;
   let message: ReactNode;
-  if (isLoading && conversationCount === 0) {
+  if (loading && conversationCount === 0) {
     message = "Loading conversations…";
   } else if (hasQuery) {
     message = "No conversations match your search.";
@@ -67,10 +69,10 @@ export function SidebarEmptyState({
   return (
     <p
       className="text-muted-foreground px-2 py-3 text-xs leading-relaxed"
-      role={isLoading ? "status" : undefined}
+      role={loading ? "status" : undefined}
     >
       {message}
-      {!isLoading && !hasQuery && indexFailing && (
+      {!hasQuery && indexFailing && (
         <span className="mt-1 flex flex-wrap gap-x-3">
           <SidebarRetryButton />
           <Link
@@ -82,7 +84,7 @@ export function SidebarEmptyState({
           </Link>
         </span>
       )}
-      {!isLoading && !hasQuery && !indexFailing && filter !== "all" && (
+      {!loading && !hasQuery && !indexFailing && filter !== "all" && (
         <button
           type="button"
           className="focus-visible:ring-ring mt-1 block rounded underline underline-offset-4 outline-none focus-visible:ring-2"

@@ -18,6 +18,7 @@ import { HomeFreeformCanvas } from "../components/home/HomeFreeformCanvas";
 import { HomeStrictGrid } from "../components/home/HomeStrictGrid";
 import { useHomeGridDrag } from "../components/home/useHomeGridDrag";
 import { useHomeLayoutActions } from "../components/home/useHomeLayoutActions";
+import { useReadReport } from "../lib/app-chat/reports";
 import { useChatSelection } from "../lib/app-chat-selection";
 import { hasSource } from "../lib/app-chat-sources";
 import { reportEvent } from "../lib/event-log";
@@ -138,13 +139,13 @@ export function Home() {
       )
     : shownApps;
   const loading = (sources.local && local.isPending) || (remote && fleet.isPending);
-  const localError = sources.local && local.isError ? local.error.message : null;
-  const fleetError = remote && fleet.isError ? fleet.error.message : null;
   // A machine's trouble in a saved catalog is old news: it is logged once this visit has read it.
   const issues = shown.filter((item) => item.issue && !item.saved);
   const issueKey = JSON.stringify(issues.map((item) => [item.id, item.issue]));
 
   // Record catalog and machine issues in the event log instead of showing error texts on Home.
+  useReadReport(local, ["home-apps", "local"], { area: "Apps", source: "" }, sources.local);
+  useReadReport(fleet, ["home-apps", "fleet"], { area: "Apps", source: "fleet" }, remote);
   useEffect(() => {
     for (const item of issues)
       reportEvent({
@@ -154,28 +155,6 @@ export function Home() {
         message: item.issue ?? "",
       });
   }, [issueKey]);
-
-  useEffect(() => {
-    if (localError) {
-      reportEvent({
-        level: "error",
-        source: "",
-        area: "Apps",
-        message: localError,
-      });
-    }
-  }, [localError]);
-
-  useEffect(() => {
-    if (fleetError) {
-      reportEvent({
-        level: "error",
-        source: "fleet",
-        area: "Apps",
-        message: fleetError,
-      });
-    }
-  }, [fleetError]);
 
   useEffect(() => {
     document.title = "Home — ADI";

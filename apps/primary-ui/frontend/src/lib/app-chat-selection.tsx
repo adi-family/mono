@@ -33,6 +33,7 @@ import {
   type ConversationRef,
   type UserConfigChange,
 } from "./app-chat";
+import { useReadReport } from "./app-chat/reports";
 import { useLiveEndpoint, useLiveEndpoints, useRemoteGraphqlStates } from "./live-ws";
 import { errorText } from "./app-chat-errors";
 import {
@@ -154,9 +155,7 @@ function useSelectionState() {
   });
   const fleetError = fleetQuery.error ? errorText(fleetQuery.error) : null;
   // The fleet is polled on every page; a failure goes to the event log once per outage.
-  useEffect(() => {
-    if (fleetError) reportEvent({ level: "error", area: "Fleet", message: fleetError });
-  }, [fleetError]);
+  useReadReport(fleetQuery, chatQueryKeys.fleet, { area: "Fleet" });
   const userConfigQuery = useQuery({
     queryKey: chatQueryKeys.userConfig,
     queryFn: ({ signal }) => getUserConfig(signal),
@@ -473,7 +472,6 @@ function useSelectionState() {
     agentResults,
     newChatAgents: agentsBySource.flat(),
     agentsLoading: agentResults.some((result) => result.isPending) || userConfigQuery.isPending,
-    activeAgentsPending: agentResults[activeSourceIndex]?.isPending === true,
     personalAgentOverrides: overrides,
     setAgentOverride: <K extends keyof Agent>(item: Agent, field: K, value: Agent[K] | undefined) =>
       setOverride(entityOverrideKey("agent", item.name, item.source), field, value),

@@ -24,8 +24,10 @@ import {
   type AgentPeek,
   type AgentTurn,
 } from "./app-chat";
+import { useReadReport } from "./app-chat/reports";
 import { useLiveGraphql } from "./live-ws";
 import { errorText, useScopedErrors } from "./app-chat-errors";
+import { patchAnswers } from "./app-chat-model";
 import {
   busyThreadPollMs,
   chatQueryKeys,
@@ -35,7 +37,6 @@ import {
 } from "./app-chat-queries";
 import { useChatSelection } from "./app-chat-selection";
 import { hasSource } from "./app-chat-sources";
-import { reportEvent } from "./event-log";
 
 function useThreadState() {
   const {
@@ -106,13 +107,13 @@ function useThreadState() {
   }, [active, snapshot, runId, activeSource, limit, client, rememberRunAgent]);
 
   // A transcript refresh that fails is logged, not shown over a transcript that is already there.
-  // The error stays until a poll succeeds, so steady failure reports once per outage.
   const threadError =
     active && !invalidSource && snapshotQuery.error ? errorText(snapshotQuery.error) : null;
-  useEffect(() => {
-    if (threadError)
-      reportEvent({ level: "error", area: "Chat", source: activeSource, message: threadError });
-  }, [threadError, selectionKey, activeSource]);
+  useReadReport(snapshotQuery, snapshotKey, {
+    area: "Chat",
+    source: activeSource,
+    id: selectionKey,
+  });
 
   /** A mutation's response holds only the first page, so it must not replace a longer one. */
   function adoptResponse(response: AgentPeek) {
@@ -203,7 +204,7 @@ function useThreadState() {
     actionErrors.dismiss(key);
     try {
       const awaits = await cancelAwait(target, id);
-      client.setQueryData<AgentPeek>(cacheKey, (current) => current && { ...current, awaits });
+      patchAnswers<AgentPeek>(client, cacheKey, (current) => ({ ...current, awaits }));
     } catch (error) {
       // An await that fired or was dropped elsewhere is refused; say that rather than relay the refusal.
       const fresh = await getConversation(target).catch(() => undefined);

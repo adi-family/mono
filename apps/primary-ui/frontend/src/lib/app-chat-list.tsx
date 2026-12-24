@@ -31,6 +31,7 @@ import {
   type ConversationIndexOptions,
   type ConversationRef,
 } from "./app-chat";
+import { fileReport } from "./app-chat/reports";
 import { ACTIVE_THREAD_RECENT_MS, matchesConversationFilter } from "./app-chat-sidebar";
 import { useLiveEndpoints, useLiveGraphqlMany } from "./live-ws";
 import { persistedEndpointOptions, useStableList } from "./local-model-store";
@@ -39,7 +40,6 @@ import {
   buildSourceRows,
   clearOverlayField,
   indexRows,
-  machineReport,
   mergeAgentsInfo,
   patchAnswers,
   patchIndex,
@@ -47,7 +47,6 @@ import {
   rememberRows,
   type ChatOverlay,
   type ChatOverlays,
-  type MachineReport,
 } from "./app-chat-model";
 import {
   agentLoadMoreSize,
@@ -91,11 +90,9 @@ function featuredAgentsForSource(featured: readonly string[], source?: string): 
 
 /** `queryOutcomes`, and whether the view has been read since it was opened. */
 const indexOutcomes = (results: UseQueryResult<ConversationIndex>[]) =>
-  results.map(({ data, error, isPending, isFetchedAfterMount }) => ({
-    data,
-    error,
-    isPending,
-    isFetchedAfterMount,
+  queryOutcomes(results).map((outcome, position) => ({
+    ...outcome,
+    isFetchedAfterMount: results[position].isFetchedAfterMount,
   }));
 
 function useListState() {
@@ -110,7 +107,7 @@ function useListState() {
     featuredAgents,
     agentsBySource,
     agentResults,
-    activeAgentsPending,
+    activeSource,
     isCurrentSelection,
     openConversation,
     rememberRunAgent,
@@ -403,21 +400,19 @@ function useListState() {
   // A machine's polls fail in the background, so a failure goes to the event log rather than
   // the page: once when it starts, once more if the reason changes, and a note when the machine
   // answers again. A machine that is deselected keeps its report, for when it is selected again.
-  const machineReports = useRef(new Map<string, MachineReport>());
   useEffect(() => {
     sourceList.forEach((source, position) => {
-      const key = sourceKey(source);
-      const before = machineReports.current.get(key);
       // Only the cache counts the failures. `agentResults` is what runs this after each of them.
       const agents = client.getQueryState(chatQueryKeys.agents(source))!;
-      const report = machineReport(indexResults[position], agents, before);
-      machineReports.current.set(key, report);
-      if (report.error && report.error !== before?.error)
-        reportEvent({ level: "error", area: "Chats", source, message: report.error });
-      else if (!report.error && before?.error)
-        reportEvent({ level: "info", area: "Chats", source, message: "Responding again." });
+      fileReport(client, { area: "Chats", source }, indexResults[position], agents);
     });
   }, [client, sourceList, indexResults, agentResults]);
+
+  /** What there is to wait for before the list can say that it has no conversations. */
+  const awaited = [
+    ...indexResults,
+    ...agentResults.filter((_, position) => sourceList[position] === activeSource),
+  ];
 
   function loadMore(source?: string, groupKey?: string) {
     const key = sourceKey(source);
@@ -600,9 +595,14 @@ function useListState() {
     hideChat,
     undoHideChat,
     starChat,
-    isLoading: activeAgentsPending || indexResults.some((result) => result.isPending),
-    /** Whether any selected machine is failing to answer; the messages themselves are in the event log. */
-    indexFailing: sourceStates.some((state) => state.error),
+    isLoading: awaited.some((read) => read.isPending),
+    /**
+     * Whether any selected machine is failing to answer, also while it is asked again; `false` until
+     * all have been asked. The messages themselves are in the event log.
+     */
+    indexFailing:
+      [...indexResults, ...agentResults].some((read) => read.isFailing) &&
+      awaited.every((read) => read.isFailing || !read.isPending),
     mutationError,
     dismissMutationError: () => setMutationError(null),
     hiddenUndo: hiddenUndoStack[hiddenUndoStack.length - 1] ?? null,
