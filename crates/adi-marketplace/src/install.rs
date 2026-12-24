@@ -1,6 +1,6 @@
 //! Install — clone an app's repository at the commit its manifest pins — and the two acts that
-//! follow it: start, which is what lets somebody else's code run, and update, which moves the
-//! clone onto a newer pin.
+//! follow it: start, which is what lets somebody else's code run, and update, which follows the
+//! pin when the manifest moves it.
 //!
 //! Three things about an install are deliberate, and each one is the answer to how the first
 //! version of this got it wrong:
@@ -625,14 +625,20 @@ pub fn start(market: &Marketplace, id: &str) -> Result<Started> {
 
 /// Move an installed app onto the commit its marketplace now pins.
 ///
-/// A fast-forward, never a reset: an operator's own commits on top of an installed app are the
-/// point of it being a clone. Uncommitted work stops the update outright, and `force` is the
-/// deliberate second ask that resets onto the pin and loses it.
+/// An operator's own work on top of an installed app is the point of it being a clone, so an update
+/// carries it over ([`git::move_to`]), and `force` is the deliberate second ask that resets onto the
+/// pin and loses it.
+///
+/// The pin can also go back: a publisher withdraws a release by pinning an earlier commit again. An
+/// untouched copy goes back with it. One with work on top of the withdrawn release is refused: the
+/// commits up there may be ones the operator pulled rather than wrote, and nothing here can tell
+/// the two apart to carry only the work over.
 ///
 /// # Errors
 /// [`Error::NotInstalled`] for an id that is not an installed app, [`Error::UnknownSource`] /
 /// [`Error::NotSynced`] / [`Error::UnknownApp`] when the entry it came from is no longer listed,
-/// [`Error::Dirty`] for uncommitted work, and [`Error::Git`] for anything git refused.
+/// [`Error::MergeConflict`] for local work the new pin conflicts with, and [`Error::Git`] for a
+/// withdrawn release with work on top of it and for anything git refused.
 pub fn update(market: &Marketplace, id: &str, force: bool) -> Result<Updated> {
     let config = market.config();
     let id = id.trim();
@@ -654,6 +660,16 @@ pub fn update(market: &Marketplace, id: &str, force: bool) -> Result<Updated> {
             started: is_started(&dir),
         });
     }
+    // Settled before the first write, so that a refusal leaves the tree exactly as it was.
+    let goes_back = !force && git::withdrawn(&dir, &from, &to);
+    if goes_back && (git::dirty(&dir) || git::head(&dir).as_deref() != Some(from.as_str())) {
+        let (from, to) = (git::short(&from), git::short(&to));
+        return Err(Error::Git(format!(
+            "the marketplace took {from} back and pins the earlier {to} again, but {id} has local \
+             changes — ask your ADI agent to move them onto {to}, or force the update to reset \
+             onto the pin and lose them"
+        )));
+    }
     // The generated entry points come back under git's eye for the move — they are the pin's, not
     // the panel's, while a merge or rebase is walking the tree — and go back to being ignored after
     // it.
@@ -663,7 +679,11 @@ pub fn update(market: &Marketplace, id: &str, force: bool) -> Result<Updated> {
         .branch()
         .or(record.branch.as_deref())
         .map(str::to_string);
-    let pin = git::move_to(&dir, &to, branch.as_deref(), force);
+    let pin = if goes_back {
+        git::go_back(&dir, &to).map_err(git::MoveError::Git)
+    } else {
+        git::move_to(&dir, &to, branch.as_deref(), force)
+    };
     git::ignore_generated(&dir);
     let pin = pin.map_err(|e| match e {
         git::MoveError::Conflict(_) => Error::MergeConflict(id.to_string()),
@@ -972,6 +992,122 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&extra).expect("local"), "keep me\n");
         assert_eq!(read_record(&dir).expect("record").commit, second);
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// Run git in `dir` as the operator who installed the copy there.
+    fn operator_git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=The Operator"])
+            .args(["-c", "user.email=operator@example"])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// [`fixture`], installed at the second commit as `crm`, with the marketplace then pinning the
+    /// first again. Answers the market, the copy's directory and the two commits, oldest first.
+    fn withdrawn(tag: &str) -> (Marketplace, PathBuf, String, String) {
+        let (market, first, second) = fixture(tag);
+        let repo = cached_apps(market.config())[0].repo.clone();
+        synced(&market, &repo, &second);
+        install(&market, "adi/crm", "CRM", false).expect("install");
+        synced(&market, &repo, &first);
+        let dir = market.dashboards_dir().join("crm");
+        (market, dir, first, second)
+    }
+
+    #[test]
+    fn a_pin_that_goes_back_takes_an_untouched_copy_with_it() {
+        let (market, dir, first, second) = withdrawn("withdrawn");
+        let panel = dir.join("frontend").join("modules").join("contacts.ts");
+        assert_eq!(std::fs::read_to_string(&panel).expect("panel"), "v2\n");
+
+        let done = update(&market, "crm", false).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            (done.changed, done.from.as_str(), done.to.as_str()),
+            (true, second.as_str(), first.as_str())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&panel).expect("panel"),
+            "v1\n",
+            "the withdrawn release is off the disk, not only off the record"
+        );
+        assert_eq!(git::head(&dir).as_deref(), Some(first.as_str()));
+        assert_eq!(git::branch(&dir).as_deref(), Some("main"));
+        assert_eq!(read_record(&dir).expect("record").commit, first);
+        assert!(!cached_apps(market.config())[0].installs[0].outdated);
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    #[test]
+    fn a_pin_that_goes_back_under_local_work_is_refused_and_says_why() {
+        let (market, dir, first, second) = withdrawn("withdrawn-edited");
+        let panel = dir.join("frontend").join("modules").join("contacts.ts");
+        // Restamped by the control panel: not the operator's work, and still not the refusal's to
+        // put back.
+        let shell = dir.join("frontend").join("index.html");
+        std::fs::write(&shell, "<!-- restamped -->\n").expect("shell");
+        let refused = |what: &str| {
+            let head = git::head(&dir);
+            let err = update(&market, "crm", false).expect_err(what);
+            assert!(matches!(err, Error::Git(_)), "{what}: {err}");
+            let why = err.to_string();
+            assert!(
+                why.contains(&git::short(&first)) && why.contains("force"),
+                "{what}: names the older pin and the way past: {why}"
+            );
+            assert_eq!(git::head(&dir), head, "{what}: HEAD stays");
+            assert_eq!(read_record(&dir).expect("record").commit, second, "{what}");
+            assert_eq!(
+                std::fs::read_to_string(&panel).expect("panel"),
+                "mine\n",
+                "{what}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&shell).expect("shell"),
+                "<!-- restamped -->\n",
+                "{what}"
+            );
+        };
+
+        std::fs::write(&panel, "mine\n").expect("edit");
+        refused("an uncommitted edit");
+        operator_git(&dir, &["commit", "--quiet", "-am", "mine"]);
+        refused("a local commit");
+
+        let done = update(&market, "crm", true).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(done.to, first);
+        assert_eq!(std::fs::read_to_string(&panel).expect("panel"), "v1\n");
+        assert_eq!(git::head(&dir).as_deref(), Some(first.as_str()));
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// What the refusal asks for: the operator, or their agent, carries the work over by hand. The
+    /// update after that has nothing to take back and only has to write the record.
+    #[test]
+    fn local_work_already_moved_onto_the_older_pin_is_kept() {
+        let (market, dir, first, second) = withdrawn("withdrawn-moved");
+        let note = dir.join("custom-note.txt");
+        std::fs::write(&note, "keep me\n").expect("edit");
+        operator_git(&dir, &["add", "custom-note.txt"]);
+        operator_git(&dir, &["commit", "--quiet", "-m", "mine"]);
+        update(&market, "crm", false).expect_err("refused while it sits on the withdrawn release");
+
+        git::unignore_generated(&dir);
+        operator_git(&dir, &["rebase", "--quiet", "--onto", &first, &second]);
+        let mine = git::head(&dir);
+        let done = update(&market, "crm", false).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(done.to, first);
+        assert_eq!(
+            git::head(&dir),
+            mine,
+            "the operator's commit is still there"
+        );
+        assert_eq!(std::fs::read_to_string(&note).expect("note"), "keep me\n");
+        assert_eq!(read_record(&dir).expect("record").commit, first);
         let _ = std::fs::remove_dir_all(market.config().root());
     }
 

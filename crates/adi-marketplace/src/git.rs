@@ -160,6 +160,10 @@ impl std::fmt::Display for MoveError {
 /// left untouched. `force` — the deliberate second ask — resets onto the pin and throws local work
 /// away.
 ///
+/// Unforced, it only goes forward. A `HEAD` already past `commit` stays where it is and is answered
+/// as standing on it, which holds for local commits on top of the pin and not for a pin that went
+/// back to an earlier release.
+///
 /// # Errors
 /// [`MoveError::Conflict`] when rebasing local changes onto `commit` hits a merge conflict, or
 /// [`MoveError::Git`] for a fetch that failed, a commit the remote does not carry, or a checkout
@@ -241,6 +245,33 @@ pub fn move_to(
             )))
         }
     }
+}
+
+/// Whether the working copy still carries a release its pin has gone back on: `to` is an earlier
+/// commit than `from`, the one the copy was last moved onto, and some of what lies between the two
+/// is in `HEAD`'s history.
+///
+/// Asked before [`move_to`], which cannot tell. Git answers a merge of an earlier commit with
+/// "already up to date", and for a `HEAD` that is the pin plus local commits that is the right
+/// answer; only the commit on record separates one from the other.
+pub(crate) fn withdrawn(dir: &Path, from: &str, to: &str) -> bool {
+    is_ancestor(dir, to, from)
+        && run(Some(dir), &["merge-base", "HEAD", from])
+            .is_ok_and(|shared| !is_ancestor(dir, &shared, to))
+}
+
+/// Take the branch the working copy is on back to `commit`, an earlier one than its `HEAD` — the
+/// direction [`move_to`] only goes when it is forced.
+///
+/// For a copy with no work of its own, which is the caller's to establish. `reset --keep` and not a
+/// forced checkout, because it holds the caller to that: a file edited since is a refusal rather
+/// than an edit lost, and commits on a branch the copy is not on stay where they are.
+///
+/// # Errors
+/// A sentence when git refused, or when the reset ended somewhere other than `commit`.
+pub(crate) fn go_back(dir: &Path, commit: &str) -> std::result::Result<Pin, String> {
+    run(Some(dir), &["reset", "--quiet", "--keep", commit])?;
+    current_pin(dir, commit)
 }
 
 /// Git `-c` flags providing a fallback committer identity when the repository and user config do
@@ -633,6 +664,94 @@ mod tests {
             "my custom notes\n"
         );
         assert!(is_ancestor(&dest, &second, "HEAD"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Commit whatever `dir` holds, as whoever `who` is, and answer the new `HEAD`.
+    fn commit_all(dir: &Path, who: &str) -> String {
+        run(Some(dir), &["add", "-A"]).expect("add");
+        let (name, email) = (
+            format!("user.name={who}"),
+            format!("user.email={who}@example"),
+        );
+        run(
+            Some(dir),
+            &["-c", &name, "-c", &email, "commit", "--quiet", "-m", who],
+        )
+        .expect("commit");
+        head(dir).expect("sha")
+    }
+
+    #[test]
+    fn a_withdrawn_release_is_told_apart_from_local_work_on_the_pin() {
+        let root = scratch("withdrawn");
+        let (repo, first, second) = upstream(&root);
+        let publisher = root.join("upstream");
+        std::fs::write(publisher.join("app.ts"), "// v3\n").expect("v3");
+        let third = commit_all(&publisher, "publisher");
+        let dest = root.join("app");
+        clone_pinned(&repo, &third, None, &dest).expect("clone");
+        let stand_at = |commit: &str| {
+            run(Some(&dest), &["reset", "--quiet", "--hard", commit]).expect("reset");
+        };
+        let add_local_work = || {
+            std::fs::write(dest.join("notes.txt"), "mine\n").expect("write");
+            commit_all(&dest, "operator");
+        };
+
+        assert!(withdrawn(&dest, &third, &second), "standing on it");
+        add_local_work();
+        assert!(withdrawn(&dest, &third, &second), "with local work on top");
+        stand_at(&second);
+        assert!(
+            withdrawn(&dest, &third, &first),
+            "only part of the way back"
+        );
+
+        assert!(!withdrawn(&dest, &third, &second), "already back");
+        add_local_work();
+        assert!(
+            !withdrawn(&dest, &third, &second),
+            "local work on the pin is not the publisher's"
+        );
+        stand_at(&first);
+        assert!(
+            !withdrawn(&dest, &third, &second),
+            "not even at the pin yet"
+        );
+        assert!(
+            !withdrawn(&dest, &first, &third),
+            "a newer pin went forward"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn going_back_leaves_a_late_edit_and_the_other_branches_alone() {
+        let root = scratch("go-back");
+        let (repo, first, second) = upstream(&root);
+        let dest = root.join("app");
+        clone_pinned(&repo, &second, None, &dest).expect("clone");
+        std::fs::write(dest.join("notes.txt"), "mine\n").expect("write");
+        let mine = commit_all(&dest, "operator");
+        run(Some(&dest), &["checkout", "--quiet", "-b", "try", &second]).expect("branch");
+
+        std::fs::write(dest.join("app.ts"), "// saved a moment ago\n").expect("edit");
+        go_back(&dest, &first).expect_err("the edit is in the way");
+        assert_eq!(head(&dest).as_deref(), Some(second.as_str()));
+        assert_eq!(
+            std::fs::read_to_string(dest.join("app.ts")).expect("tree"),
+            "// saved a moment ago\n"
+        );
+
+        run(Some(&dest), &["checkout", "--", "app.ts"]).expect("drop the edit");
+        let pin = go_back(&dest, &first).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((pin.commit, pin.branch), (first, "try".to_string()));
+        assert_eq!(
+            std::fs::read_to_string(dest.join("app.ts")).expect("tree"),
+            "// v1\n"
+        );
+        assert_eq!(run(Some(&dest), &["rev-parse", "main"]), Ok(mine));
         let _ = std::fs::remove_dir_all(&root);
     }
 

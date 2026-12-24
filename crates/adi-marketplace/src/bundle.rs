@@ -682,9 +682,12 @@ impl Renames {
     }
 }
 
-/// Update `<marketplace>/<slug>`: fast-forward the bundle's own internal clone onto its manifest's
-/// current pin, then re-apply every ledgered element from that clone into its live location — per
-/// element, not all-or-nothing.
+/// Update `<marketplace>/<slug>`: move the bundle's own internal clone onto its manifest's current
+/// pin, then re-apply every ledgered element from that clone into its live location — per element,
+/// not all-or-nothing.
+///
+/// The clone is **reset** onto the pin, as an install does it: none of the operator's work is in
+/// it, and only a reset can follow a publisher back to an earlier commit.
 ///
 /// A flat-file or script element whose live fingerprint still matches what was last written is
 /// fast-forwarded; one that has drifted (the operator edited it) is left alone and reported, unless
@@ -701,9 +704,9 @@ impl Renames {
 ///
 /// # Errors
 /// [`Error::BundleNotInstalled`] when nothing is installed from this address yet, whatever
-/// [`entry_of`] and [`BundleEntry::validate`] refuse, and [`Error::Git`] when the internal clone's
-/// own fast-forward fails. Anything one element's own relanding can fail on is reported in that
-/// element's own [`ElementUpdateOutcome::note`] instead — the rest of the ledger still updates.
+/// [`entry_of`] and [`BundleEntry::validate`] refuse, and [`Error::Git`] when the internal clone
+/// cannot be moved onto the pin. Anything one element's own relanding can fail on is reported in
+/// that element's own [`ElementUpdateOutcome::note`] instead — the rest of the ledger still updates.
 pub fn update(
     market: &Marketplace,
     marketplace: &str,
@@ -718,13 +721,18 @@ pub fn update(
     entry.validate()?;
 
     let clone_dir = bundle_dir(market, marketplace, slug, scope);
-    let from = ledger.commit.clone();
     let to = entry.pin();
+    // A ledger already at the pin does not settle that nothing has to move. An element installed
+    // later was read from wherever the clone stood by then ([`ensure_clone`]), and that can be a
+    // release the pin has since gone back on.
+    let from = git::head(&clone_dir)
+        .filter(|_| ledger.commit.eq_ignore_ascii_case(&to))
+        .unwrap_or_else(|| ledger.commit.clone());
     let branch = entry
         .branch()
         .or(ledger.branch.as_deref())
         .map(str::to_string);
-    let pin = git::move_to(&clone_dir, &to, branch.as_deref(), false)
+    let pin = git::move_to(&clone_dir, &to, branch.as_deref(), true)
         .map_err(|e| Error::Git(e.to_string()))?;
 
     if pin.commit.eq_ignore_ascii_case(&from) {
@@ -4651,6 +4659,82 @@ mod tests {
             agent.manifest.starred,
             "fast-forwarded onto the new pin's content"
         );
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// The tags of an installed agent: what the tests below read a release's own content off.
+    fn agent_tags(market: &Marketplace, id: &str) -> Vec<String> {
+        adi_agents::Agents::with_config(market.config().clone())
+            .get(id)
+            .expect("get")
+            .expect("present")
+            .manifest
+            .tags
+    }
+
+    #[test]
+    fn a_pin_that_goes_back_takes_the_landed_elements_with_it() {
+        let (market, repo, first) = fixture("upd-back", "upd-back-bundle", |root| {
+            write_agent(root, "sales-bot", "tags = [\"first\"]\n");
+        });
+        unwrap_bundle(
+            install(&market, "adi/upd-back-bundle", "", false, &Scope::Global).expect("install"),
+        );
+        let second = advance(&market, "upd-back-bundle", &repo, |root| {
+            write_agent(root, "sales-bot", "tags = [\"withdrawn\"]\n");
+        });
+        update(&market, "adi", "upd-back-bundle", &Scope::Global, &[]).expect("update");
+        assert_eq!(agent_tags(&market, "sales-bot"), ["withdrawn"]);
+
+        // The publisher pins the earlier commit again; the later one is still on the branch.
+        synced(&market, "upd-back-bundle", &repo, &first);
+        let done = update(&market, "adi", "upd-back-bundle", &Scope::Global, &[]).expect("update");
+        assert_eq!(
+            (done.changed, done.from.as_str(), done.to.as_str()),
+            (true, second.as_str(), first.as_str())
+        );
+        assert!(done.elements[0].changed, "{:?}", done.elements);
+        assert_eq!(agent_tags(&market, "sales-bot"), ["first"]);
+        let clone = bundle_dir_of(&market, "upd-back-bundle");
+        assert_eq!(git::head(&clone).as_deref(), Some(first.as_str()));
+        let ledger =
+            read_ledger(&market, "adi", "upd-back-bundle", &Scope::Global).expect("ledger");
+        assert_eq!(ledger.commit, first);
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// Installing one more element moves the clone and leaves the ledger's commit where it was, so
+    /// a pin that comes back to that commit is not a no-op: the late element was read from the
+    /// withdrawn release.
+    #[test]
+    fn a_pin_that_goes_back_to_the_ledgers_commit_still_takes_a_later_element_with_it() {
+        let (market, repo, first) = fixture("upd-back-late", "upd-back-late", |root| {
+            write_agent(root, "sales-bot", "tags = [\"first\"]\n");
+            write_agent(root, "late-bot", "tags = [\"first\"]\n");
+        });
+        let install_one = |name: &str| {
+            let spec = format!("adi/upd-back-late/agents/{name}");
+            unwrap_bundle(install(&market, &spec, "", false, &Scope::Global).expect("install"));
+        };
+        install_one("sales-bot");
+        let second = advance(&market, "upd-back-late", &repo, |root| {
+            write_agent(root, "sales-bot", "tags = [\"withdrawn\"]\n");
+            write_agent(root, "late-bot", "tags = [\"withdrawn\"]\n");
+        });
+        install_one("late-bot");
+        assert_eq!(agent_tags(&market, "late-bot"), ["withdrawn"]);
+
+        synced(&market, "upd-back-late", &repo, &first);
+        let done = update(&market, "adi", "upd-back-late", &Scope::Global, &[]).expect("update");
+        assert_eq!(
+            (done.changed, done.from.as_str(), done.to.as_str()),
+            (true, second.as_str(), first.as_str())
+        );
+        assert_eq!(agent_tags(&market, "late-bot"), ["first"]);
+        assert_eq!(agent_tags(&market, "sales-bot"), ["first"]);
+
+        let again = update(&market, "adi", "upd-back-late", &Scope::Global, &[]).expect("again");
+        assert!(!again.changed, "and now it is one: {again:?}");
         let _ = std::fs::remove_dir_all(market.config().root());
     }
 
