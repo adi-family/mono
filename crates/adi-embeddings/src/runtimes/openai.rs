@@ -88,28 +88,30 @@ impl Embedder for OpenAiEmbedder {
         }
         super::install_tls_provider();
         let key = self.api_key()?;
-        let client = reqwest::blocking::Client::builder()
-            .timeout(TIMEOUT)
-            .build()
-            .map_err(|e| EmbedError::Embedding(format!("building the http client: {e}")))?;
         let url = format!("{}/v1/embeddings", self.base_url.trim_end_matches('/'));
-        let response = client
-            .post(&url)
-            .bearer_auth(key)
-            .json(&json!({"model": self.model, "input": texts}))
-            .send()
-            .map_err(|e| EmbedError::Embedding(format!("{url}: {e}")))?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().unwrap_or_default();
-            return Err(EmbedError::Embedding(format!(
-                "{url}: {status}: {}",
-                text.trim()
-            )));
-        }
-        let answer: serde_json::Value = response
-            .json()
-            .map_err(|e| EmbedError::Embedding(format!("{url}: reading the answer: {e}")))?;
+        let answer: serde_json::Value = super::on_own_thread(|| {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(TIMEOUT)
+                .build()
+                .map_err(|e| EmbedError::Embedding(format!("building the http client: {e}")))?;
+            let response = client
+                .post(&url)
+                .bearer_auth(key)
+                .json(&json!({"model": self.model, "input": texts}))
+                .send()
+                .map_err(|e| EmbedError::Embedding(format!("{url}: {e}")))?;
+            if !response.status().is_success() {
+                let status = response.status();
+                let text = response.text().unwrap_or_default();
+                return Err(EmbedError::Embedding(format!(
+                    "{url}: {status}: {}",
+                    text.trim()
+                )));
+            }
+            response
+                .json()
+                .map_err(|e| EmbedError::Embedding(format!("{url}: reading the answer: {e}")))
+        })?;
         let data = answer["data"].as_array().ok_or_else(|| {
             EmbedError::Embedding(format!("{url}: no `data` array in the answer"))
         })?;

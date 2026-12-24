@@ -37,8 +37,9 @@ toml = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
-# The `ollama` and `openai` runtimes talk plain HTTP. Blocking, and no tokio: every embedder in
-# this tree runs synchronously on a blocking pool, never inside the async runtime.
+# The `ollama` and `openai` runtimes talk plain HTTP. Blocking, because `Embedder` is a synchronous
+# trait; callers may still sit inside an async runtime, as the indexer does, because each request
+# gets a thread of its own. See `runtimes::on_own_thread`.
 reqwest = { workspace = true, features = ["blocking"] }
 # reqwest is taken workspace-wide with `rustls-no-provider`, so a client cannot be built until
 # somebody installs a crypto provider process-wide. See `runtimes::install_tls_provider`.
@@ -46,6 +47,7 @@ rustls = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
 
 [lints]
 workspace = true

@@ -134,16 +134,18 @@ impl Embedder for OllamaEmbedder {
             return Ok(vec![]);
         }
         super::install_tls_provider();
-        let client = reqwest::blocking::Client::builder()
-            .timeout(TIMEOUT)
-            .build()
-            .map_err(|e| EmbedError::Embedding(format!("building the http client: {e}")))?;
-        let url = format!("{}/api/embed", self.host.trim_end_matches('/'));
-        let mut out = Vec::with_capacity(texts.len());
-        for chunk in texts.chunks(self.batch_size.max(1)) {
-            out.extend(self.embed_batch(&client, &url, chunk)?);
-        }
-        Ok(out)
+        super::on_own_thread(|| {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(TIMEOUT)
+                .build()
+                .map_err(|e| EmbedError::Embedding(format!("building the http client: {e}")))?;
+            let url = format!("{}/api/embed", self.host.trim_end_matches('/'));
+            let mut out = Vec::with_capacity(texts.len());
+            for chunk in texts.chunks(self.batch_size.max(1)) {
+                out.extend(self.embed_batch(&client, &url, chunk)?);
+            }
+            Ok(out)
+        })
     }
 
     fn dimensions(&self) -> u32 {
@@ -156,14 +158,14 @@ impl Embedder for OllamaEmbedder {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
     use super::*;
 
-    fn spawn_mock_ollama(
+    pub(in crate::runtimes) fn spawn_mock_ollama(
         responses: Vec<(&'static str, String)>,
     ) -> (String, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ollama");
