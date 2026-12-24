@@ -376,18 +376,10 @@ pub(crate) async fn proxy(
     filename: Option<&str>,
     body: &[u8],
 ) -> Response {
-    if let Err(response) = node::require_paired(node) {
-        return response;
-    }
-    let Some(credential) = credentials(secrets).remove(node) else {
-        return handlers::error(
-            401,
-            &format!(
-                "{node} is locked here — give this machine its password on the Fleet page first"
-            ),
-        );
+    let auth = match held_auth(secrets, node) {
+        Ok(auth) => auth,
+        Err(e) => return handlers::error(e.status, &e.message),
     };
-    let auth = credential.auth();
 
     // Periodic reads use a shorter timeout than user-initiated writes; MCP App tool calls and
     // catalog/resource fetches can legitimately run up to 45s on the remote node.
@@ -429,6 +421,31 @@ pub(crate) async fn proxy(
     }
 }
 
+/// POST JSON to a paired node, for a caller that acts on a refusal instead of relaying it: the
+/// error, unlike the answer of [`proxy`], says whether it was the node that refused.
+pub(crate) async fn post(
+    secrets: &Secrets,
+    gateway: std::net::SocketAddr,
+    node: &str,
+    path: &str,
+    body: Vec<u8>,
+) -> Result<String, node::CallError> {
+    let auth = held_auth(secrets, node)?;
+    node::post_at(gateway, node, path, &auth, body, CONTROL_TIMEOUT).await
+}
+
+/// The credential held for a paired node, or why this machine will not dial it.
+fn held_auth(secrets: &Secrets, node: &str) -> Result<String, node::CallError> {
+    node::require_paired_in(secrets.config(), node)?;
+    authorization(secrets, node).ok_or_else(|| node::CallError {
+        status: 401,
+        message: format!(
+            "{node} is locked here — give this machine its password on the Fleet page first"
+        ),
+        node_status: None,
+    })
+}
+
 /// Forward a binary GET (e.g. a dashboard icon) to a paired node, preserving its Content-Type.
 pub(crate) async fn proxy_bytes(
     secrets: &Secrets,
@@ -459,6 +476,7 @@ pub(crate) async fn grant_self(
     let us = node::local_key().ok_or_else(|| node::CallError {
         status: 500,
         message: "this machine's own mesh identity could not be read".to_string(),
+        node_status: None,
     })?;
     let fleet = node::get(petname, "/api/fleet", auth, CONTROL_TIMEOUT).await?;
     let (me, _) = find_me(&fleet, &us).ok_or_else(|| node::CallError {
@@ -467,6 +485,7 @@ pub(crate) async fn grant_self(
             "{petname} does not have this machine's key on file, so it has no peer to grant — \
              pair again"
         ),
+        node_status: None,
     })?;
 
     let grant = FleetGrantRef {
@@ -476,6 +495,7 @@ pub(crate) async fn grant_self(
     let payload = serde_json::to_vec(&grant).map_err(|e| node::CallError {
         status: 500,
         message: format!("building the grant: {e}"),
+        node_status: None,
     })?;
     node::post(
         petname,
@@ -642,6 +662,11 @@ fn credentials(secrets: &Secrets) -> Credentials {
     })
 }
 
+/// The `Authorization` header for `node`, if this machine holds its password.
+pub(crate) fn authorization(secrets: &Secrets, node: &str) -> Option<String> {
+    credentials(secrets).get(node).map(Credential::auth)
+}
+
 /// Supply held credentials to outgoing mesh-gateway requests.
 /// Read the store on every call so locking a node takes effect on the next connection.
 #[derive(Debug)]
@@ -649,9 +674,7 @@ pub(crate) struct HeldCredentials;
 
 impl adi_mesh::gateway::NodeCredentials for HeldCredentials {
     fn authorization(&self, node: &str) -> Option<String> {
-        credentials(&Secrets::open())
-            .get(node)
-            .map(Credential::auth)
+        authorization(&Secrets::open(), node)
     }
 }
 
@@ -674,6 +697,24 @@ fn save(secrets: &Secrets, held: &Credentials) -> Result<(), String> {
         )
         .map(|_| ())
         .map_err(|e| format!("storing the node credentials: {e}"))
+}
+
+/// Make the machine behind `secrets` one that is paired with `node` and holds its password.
+#[cfg(test)]
+pub(crate) fn pair_unlocked(secrets: &Secrets, node: &str) {
+    let mut registry = FleetRegistry::default();
+    let record = adi_mesh::fleet::NodeRecord::default();
+    registry.nodes.insert(node.to_string(), record);
+    registry.save_to(secrets.config()).expect("paired");
+    let credential = Credential {
+        user: None,
+        password: "hunter2".to_string(),
+    };
+    save(
+        secrets,
+        &Credentials::from([(node.to_string(), credential)]),
+    )
+    .expect("unlocked");
 }
 
 #[cfg(test)]

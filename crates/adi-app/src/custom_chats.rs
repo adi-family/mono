@@ -2,19 +2,23 @@
 //!
 //! Custom chat rooms are stored on this machine (`<config>/custom-chats/<id>.json`), which acts
 //! as the hub: local agents run against `app.agents`, while remote paired-node agents (`source:
-//! Some(node)`) are launched, replied to, and synced over the mesh via [`viewer::proxy`] using
-//! the standard `/api/agents/run`, `/api/agents/run/reply`, and `/api/agents/run/peek` endpoints
-//! (so remote nodes do not even need custom-chat endpoints of their own).
+//! Some(node)`) are launched and replied to via [`viewer::post`], and synced via
+//! [`viewer::proxy`], over the mesh using the standard `/api/agents/run`, `/api/agents/run/reply`,
+//! and `/api/agents/run/peek` endpoints (so remote nodes do not even need custom-chat endpoints of
+//! their own).
 //!
 //! When an agent reply explicitly `@mentions` another participating agent (or `@all`), that target
 //! agent is automatically dispatched into the room (excluding the author itself and bounded by
 //! [`handlers::MAX_AGENT_RELAY_HOPS`] relay rounds since the last human message).
 
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use adi_agents::Marker;
+use adi_agents::{Agents, Marker};
+use adi_mesh::gateway;
+use adi_secrets::Secrets;
 use adi_webapp_api::handlers::{
     self, CUSTOM_CHAT_SYSTEM_SENDER_ID, CustomChatPendingQuestion, CustomChatRoomViewEnvelope,
     FleetSender, Response, error, ok_json,
@@ -163,7 +167,8 @@ fn response_error_detail(resp: &Response) -> String {
 }
 
 async fn dispatch_remote_agent(
-    app: &Arc<App>,
+    secrets: &Secrets,
+    gateway: SocketAddr,
     node: &str,
     agent_name: &str,
     existing_run_id: Option<String>,
@@ -177,17 +182,9 @@ async fn dispatch_remote_agent(
             "message": prompt,
         }))
         .map_err(|e| format!("could not encode reply for @{node}:{agent_name}: {e}"))?;
-        let resp = tokio::time::timeout(
+        let replied = tokio::time::timeout(
             REMOTE_DISPATCH_TIMEOUT,
-            viewer::proxy(
-                &app.secrets,
-                "POST",
-                node,
-                "/api/agents/run/reply",
-                Some("application/json"),
-                None,
-                &body,
-            ),
+            viewer::post(secrets, gateway, node, "/api/agents/run/reply", body),
         )
         .await
         .map_err(|_| {
@@ -196,14 +193,18 @@ async fn dispatch_remote_agent(
                 REMOTE_DISPATCH_TIMEOUT.as_secs()
             )
         })?;
-        if resp.status == 200 {
-            return Ok((run_id, true));
-        }
-        // Only fall back to launching a fresh run when the prior run no longer exists (404).
-        // Never duplicate runs on timeouts, locked nodes (401/403), rate limits (429), or 5xx.
-        if resp.status != 404 {
-            let detail = response_error_detail(&resp);
-            return Err(format!("could not reply to @{node}:{agent_name}: {detail}"));
+        match replied {
+            Ok(_) => return Ok((run_id, true)),
+            // Only fall back to launching a fresh run when the node says the prior run no longer
+            // exists (404). Never duplicate runs on timeouts, unpaired or locked nodes, a node too
+            // old to take replies, rate limits (429), or 5xx.
+            Err(e) if e.node_status == Some(404) => {}
+            Err(e) => {
+                return Err(format!(
+                    "could not reply to @{node}:{agent_name}: {}",
+                    e.message
+                ));
+            }
         }
     }
 
@@ -212,17 +213,9 @@ async fn dispatch_remote_agent(
         "message": fresh_prompt,
     }))
     .map_err(|e| format!("could not encode launch for @{node}:{agent_name}: {e}"))?;
-    let resp = tokio::time::timeout(
+    let launched = tokio::time::timeout(
         REMOTE_DISPATCH_TIMEOUT,
-        viewer::proxy(
-            &app.secrets,
-            "POST",
-            node,
-            "/api/agents/run",
-            Some("application/json"),
-            None,
-            &body,
-        ),
+        viewer::post(secrets, gateway, node, "/api/agents/run", body),
     )
     .await
     .map_err(|_| {
@@ -230,12 +223,9 @@ async fn dispatch_remote_agent(
             "timed out launching @{node}:{agent_name} after {}s",
             REMOTE_DISPATCH_TIMEOUT.as_secs()
         )
-    })?;
-    if resp.status != 200 {
-        let detail = response_error_detail(&resp);
-        return Err(format!("could not launch @{node}:{agent_name}: {detail}"));
-    }
-    let parsed: RemoteRunId = serde_json::from_str(&resp.body)
+    })?
+    .map_err(|e| format!("could not launch @{node}:{agent_name}: {}", e.message))?;
+    let parsed: RemoteRunId = serde_json::from_str(&launched)
         .map_err(|e| format!("unexpected response from @{node}:{agent_name}: {e}"))?;
     if parsed.run_id.trim().is_empty() {
         return Err(format!(
@@ -247,8 +237,11 @@ async fn dispatch_remote_agent(
 
 /// Dispatch one or more participating agents (local and/or remote) concurrently against `room`.
 /// Returns `(dispatched_count, dispatch_errors)`.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_participants(
-    app: &Arc<App>,
+    agents: &Agents,
+    secrets: &Secrets,
+    gateway: SocketAddr,
     room: &mut CustomChatRoom,
     participants: Vec<CustomChatParticipant>,
     markers: &[Marker],
@@ -270,7 +263,7 @@ async fn dispatch_participants(
         match participant.source.as_deref() {
             None => {
                 match handlers::dispatch_local_custom_chat_agent_scoped(
-                    &app.agents,
+                    agents,
                     room,
                     &participant.id,
                     markers,
@@ -322,11 +315,12 @@ async fn dispatch_participants(
         let mut set = JoinSet::new();
         for (participant, existing_idx, existing_run_id, reply_prompt, fresh_prompt) in remote_jobs
         {
-            let app = Arc::clone(app);
+            let secrets = secrets.clone();
             set.spawn(async move {
                 let node = participant.source.clone().unwrap_or_default();
                 let res = dispatch_remote_agent(
-                    &app,
+                    &secrets,
+                    gateway,
                     &node,
                     &participant.id,
                     existing_run_id,
@@ -551,7 +545,9 @@ async fn sync_room(app: &Arc<App>, room: &mut CustomChatRoom) -> SyncRoomResult 
             if rounds < handlers::MAX_AGENT_RELAY_HOPS {
                 record_relay_round(room, rounds + 1);
                 let (dispatched, relay_errors) = dispatch_participants(
-                    app,
+                    &app.agents,
+                    &app.secrets,
+                    gateway::configured_addr(),
                     room,
                     relay_targets,
                     &[],
@@ -837,7 +833,9 @@ pub(crate) async fn message(
     let markers = handlers::custom_chat_sender_markers(sender);
     let user_scope = handlers::custom_chat_user_scope(app.agents.config(), sender);
     let (dispatched_count, dispatch_errors) = dispatch_participants(
-        app,
+        &app.agents,
+        &app.secrets,
+        gateway::configured_addr(),
         &mut room,
         triggered,
         &markers,
@@ -969,6 +967,7 @@ pub(crate) async fn delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::fake;
     use adi_webapp_api::types::CustomChatMessage;
 
     fn sample_room(id: &str, human_id: &str) -> CustomChatRoom {
@@ -1032,6 +1031,145 @@ mod tests {
             reply_to: None,
         });
         assert_eq!(current_relay_rounds(&room), 0);
+        remove_room_runtime_state(&room.id);
+    }
+
+    /// A room whose `beta`, on the node `studio`, has been talked to in the run `r-1`.
+    fn room_talking_to_beta(id: &str) -> CustomChatRoom {
+        let mut room = sample_room(id, "h-1");
+        room.agent_links.push(CustomChatAgentLink {
+            agent: "beta".to_string(),
+            source: Some("studio".to_string()),
+            run_id: "r-1".to_string(),
+            synced_turn_seq: 7,
+            last_prompted_msg_idx: 0,
+        });
+        room
+    }
+
+    /// Send what is new in `room` to `beta`, from the machine whose store is `hub`.
+    async fn prompt_beta(
+        hub: &fake::Store,
+        gateway: SocketAddr,
+        room: &mut CustomChatRoom,
+    ) -> (usize, Vec<String>) {
+        let beta = room.participants[1].clone();
+        dispatch_participants(
+            &Agents::with_config(hub.0.clone()),
+            &Secrets::with_config(hub.0.clone()),
+            gateway,
+            room,
+            vec![beta],
+            &[],
+            None,
+            None,
+            &mut Vec::new(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_run_its_node_no_longer_has_is_replaced_by_one_fresh_run() {
+        let (hub, studio) = (
+            fake::Store::new("chat-gone-hub"),
+            fake::Store::new("chat-gone-node"),
+        );
+        viewer::pair_unlocked(&Secrets::with_config(hub.0.clone()), "studio");
+        let agents = Agents::with_config(studio.0.clone());
+        let beta = br#"{"name":"beta","backend":"harness:adi"}"#;
+        assert_eq!(handlers::save_agent(&agents, beta, None).status, 200);
+        // The fresh run is only named here: launching it would start an agent.
+        let node = fake::Node::start(move |req| match req.path.as_str() {
+            "/api/agents/run" => ok_json(&serde_json::json!({ "run_id": "r-2" })),
+            "/api/agents/run/reply" => {
+                let asked: serde_json::Value = serde_json::from_slice(&req.body).expect("json");
+                if asked["run_id"] == "r-2" {
+                    ok_json(&serde_json::json!({}))
+                } else {
+                    handlers::reply_run(&agents, &req.body, None)
+                }
+            }
+            _ => error(404, "no such API endpoint"),
+        })
+        .await;
+        let before = room_talking_to_beta("cc-run-gone");
+        handlers::save_custom_chat_room(&hub.0, &before).expect("save");
+
+        let mut room = before.clone();
+        let sent = prompt_beta(&hub, node.gateway, &mut room).await;
+        assert_eq!(sent, (1, vec![]));
+        assert_eq!(
+            node.served(),
+            ["POST /api/agents/run/reply 404", "POST /api/agents/run 200"]
+        );
+        let fresh = CustomChatAgentLink {
+            agent: "beta".to_string(),
+            source: Some("studio".to_string()),
+            run_id: "r-2".to_string(),
+            synced_turn_seq: 0,
+            last_prompted_msg_idx: 1,
+        };
+        assert_eq!(room.agent_links, [fresh]);
+
+        handlers::merge_and_save_custom_chat_room(&hub.0, &before, &room).expect("merge");
+        let mut room = handlers::load_custom_chat_room(&hub.0, &before.id)
+            .expect("load")
+            .expect("room");
+        let sent = prompt_beta(&hub, node.gateway, &mut room).await;
+        assert_eq!(sent, (1, vec![]));
+        assert_eq!(
+            node.served(),
+            ["POST /api/agents/run/reply 200"],
+            "the room goes on in the run that replaced the lost one"
+        );
+        remove_room_runtime_state(&room.id);
+    }
+
+    /// The router's 404 has the status of a lost run, and the run may be alive behind it.
+    #[tokio::test]
+    async fn a_node_with_no_reply_route_is_not_given_another_run() {
+        let hub = fake::Store::new("chat-no-route-hub");
+        viewer::pair_unlocked(&Secrets::with_config(hub.0.clone()), "studio");
+        let node = fake::Node::start(|req| match req.path.as_str() {
+            "/api/agents/run" => ok_json(&serde_json::json!({ "run_id": "r-2" })),
+            _ => error(404, "no such API endpoint"),
+        })
+        .await;
+        let mut room = room_talking_to_beta("cc-no-reply-route");
+        let before = room.agent_links.clone();
+
+        let (sent, errors) = prompt_beta(&hub, node.gateway, &mut room).await;
+        assert_eq!(node.served(), ["POST /api/agents/run/reply 404"]);
+        assert_eq!(sent, 0);
+        assert_eq!(
+            errors,
+            [
+                "could not reply to @studio:beta: studio has no /api/agents/run/reply endpoint — \
+                 its adi is older than this one, so update it first"
+            ]
+        );
+        assert_eq!(room.agent_links, before);
+        remove_room_runtime_state(&room.id);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_is_not_paired_is_neither_replied_to_nor_given_a_run() {
+        let hub = fake::Store::new("chat-unpaired-hub");
+        let node = fake::Node::start(|_| ok_json(&serde_json::json!({ "run_id": "r-2" }))).await;
+        let mut room = room_talking_to_beta("cc-unpaired");
+        let before = room.agent_links.clone();
+
+        let (sent, errors) = prompt_beta(&hub, node.gateway, &mut room).await;
+        assert!(node.served().is_empty());
+        assert_eq!(sent, 0);
+        assert_eq!(
+            errors,
+            [
+                "could not reply to @studio:beta: no node named \"studio\" is paired with this \
+                 machine"
+            ]
+        );
+        assert_eq!(room.agent_links, before);
         remove_room_runtime_state(&room.id);
     }
 

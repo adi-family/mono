@@ -4,6 +4,7 @@
 //! Credentials are supplied by the caller and enforced by the node's Basic-auth gate.
 //! Errors distinguish node refusals from the local gateway's error pages.
 
+use adi_config::Config;
 use adi_mesh::fleet::FleetRegistry;
 use adi_webapp_api::handlers::{self, Response};
 use adi_webapp_api::types::{ApiError, Reach};
@@ -30,26 +31,40 @@ const UNKNOWN_ENDPOINT: &str = "no such API endpoint";
 pub(crate) struct CallError {
     pub(crate) status: u16,
     pub(crate) message: String,
+    /// What the node itself answered about the request, for a caller that acts on it.
+    ///
+    /// `None` when nothing answered for the node, and when its router answered that it has no such
+    /// route. `status` cannot stand in for this: a node that is not paired with this machine and a
+    /// missing route are a 404 there too, and neither says that the run or the lease a request
+    /// named is gone.
+    pub(crate) node_status: Option<u16>,
 }
 
 /// Reject invalid or unpaired names before dialing, so callers receive JSON errors.
 pub(crate) fn require_paired(node: &str) -> Result<(), Response> {
+    require_paired_in(&Config::open(), node).map_err(|e| handlers::error(e.status, &e.message))
+}
+
+/// [`require_paired`] against an explicit store.
+pub(crate) fn require_paired_in(store: &Config, node: &str) -> Result<(), CallError> {
+    let not_asked = |status, message| CallError {
+        status,
+        message,
+        node_status: None,
+    };
     if !adi_mesh::fleet::valid_name(node) {
-        return Err(handlers::error(
+        return Err(not_asked(
             400,
-            &format!("{node:?} is not a node name (one lowercase DNS label)"),
+            format!("{node:?} is not a node name (one lowercase DNS label)"),
         ));
     }
-    match FleetRegistry::load() {
+    match FleetRegistry::load_from(store) {
         Ok(registry) if registry.get(node).is_some() => Ok(()),
-        Ok(_) => Err(handlers::error(
+        Ok(_) => Err(not_asked(
             404,
-            &format!("no node named {node:?} is paired with this machine"),
+            format!("no node named {node:?} is paired with this machine"),
         )),
-        Err(e) => Err(handlers::error(
-            500,
-            &format!("reading the fleet registry: {e}"),
-        )),
+        Err(e) => Err(not_asked(500, format!("reading the fleet registry: {e}"))),
     }
 }
 
@@ -89,7 +104,26 @@ pub(crate) async fn get(
     auth: &str,
     timeout: std::time::Duration,
 ) -> Result<String, CallError> {
-    call(node, reqwest::Method::GET, path, auth, None, timeout).await
+    get_at(
+        adi_mesh::gateway::configured_addr(),
+        node,
+        path,
+        auth,
+        timeout,
+    )
+    .await
+}
+
+/// [`get`] through the gateway at an explicit address.
+pub(crate) async fn get_at(
+    gateway: std::net::SocketAddr,
+    node: &str,
+    path: &str,
+    auth: &str,
+    timeout: std::time::Duration,
+) -> Result<String, CallError> {
+    let method = reqwest::Method::GET;
+    call_at(gateway, node, method, path, auth, None, timeout).await
 }
 
 /// GET raw bytes and their `Content-Type` from a paired node (used for binary assets like
@@ -125,6 +159,7 @@ async fn get_bytes_at(
         .map_err(|e| CallError {
             status: 500,
             message: format!("building the HTTP client: {e}"),
+            node_status: None,
         })?;
     let response = client
         .get(format!("http://{gateway}{path}"))
@@ -144,15 +179,13 @@ async fn get_bytes_at(
         let bytes = response.bytes().await.map_err(|e| CallError {
             status: 502,
             message: format!("reading response from {node}: {e}"),
+            node_status: None,
         })?;
         return Ok((content_type, bytes.to_vec()));
     }
     let html = content_type.starts_with("text/html");
     let body = response.text().await.unwrap_or_default();
-    Err(CallError {
-        status: relayed_status(status, html),
-        message: refusal(node, path, status, html, &body),
-    })
+    Err(refused(node, path, status, html, &body))
 }
 
 pub(crate) async fn post(
@@ -162,7 +195,28 @@ pub(crate) async fn post(
     payload: Vec<u8>,
     timeout: std::time::Duration,
 ) -> Result<String, CallError> {
-    call(
+    post_at(
+        adi_mesh::gateway::configured_addr(),
+        node,
+        path,
+        auth,
+        payload,
+        timeout,
+    )
+    .await
+}
+
+/// [`post`] through the gateway at an explicit address.
+pub(crate) async fn post_at(
+    gateway: std::net::SocketAddr,
+    node: &str,
+    path: &str,
+    auth: &str,
+    payload: Vec<u8>,
+    timeout: std::time::Duration,
+) -> Result<String, CallError> {
+    call_at(
+        gateway,
         node,
         reqwest::Method::POST,
         path,
@@ -187,7 +241,8 @@ pub(crate) async fn post_bytes(
     payload: Vec<u8>,
     timeout: std::time::Duration,
 ) -> Result<String, CallError> {
-    call(
+    call_at(
+        adi_mesh::gateway::configured_addr(),
         node,
         reqwest::Method::POST,
         path,
@@ -208,26 +263,6 @@ struct Payload<'a> {
     filename: Option<&'a str>,
 }
 
-async fn call(
-    node: &str,
-    method: reqwest::Method,
-    path: &str,
-    auth: &str,
-    payload: Option<Payload<'_>>,
-    timeout: std::time::Duration,
-) -> Result<String, CallError> {
-    call_at(
-        adi_mesh::gateway::configured_addr(),
-        node,
-        method,
-        path,
-        auth,
-        payload,
-        timeout,
-    )
-    .await
-}
-
 async fn call_at(
     gateway: std::net::SocketAddr,
     node: &str,
@@ -245,6 +280,7 @@ async fn call_at(
         .map_err(|e| CallError {
             status: 500,
             message: format!("building the HTTP client: {e}"),
+            node_status: None,
         })?;
 
     let mut request = client
@@ -276,10 +312,16 @@ async fn call_at(
         return Ok(body);
     }
     debug!(%node, %path, status, "node: the node refused");
-    Err(CallError {
+    Err(refused(node, path, status, html, &body))
+}
+
+/// What a caller is told about a node's answer that was not a `200`.
+fn refused(node: &str, path: &str, status: u16, html: bool, body: &str) -> CallError {
+    CallError {
         status: relayed_status(status, html),
-        message: refusal(node, path, status, html, &body),
-    })
+        message: refusal(node, path, status, html, body),
+        node_status: (!html && !lacks_route(status, body)).then_some(status),
+    }
 }
 
 /// The status a caller is given for a node's answer that was not a `200`.
@@ -306,17 +348,20 @@ fn unreachable(node: &str, gateway: std::net::SocketAddr, e: &reqwest::Error) ->
                 "the mesh gateway is not listening on {gateway}, so nothing here can reach \
                  {node} — start the mesh from the Mesh page and try again"
             ),
+            node_status: None,
         };
     }
     if e.is_timeout() {
         return CallError {
             status: 504,
             message: format!("{node} did not answer in time"),
+            node_status: None,
         };
     }
     CallError {
         status: 502,
         message: format!("reaching {node}: {e}"),
+        node_status: None,
     }
 }
 
@@ -331,18 +376,27 @@ fn refusal(node: &str, path: &str, status: u16, html: bool, body: &str) -> Strin
              paired, that its mesh daemon is up, and that it has granted this machine `http:app`"
         );
     }
-    let said = serde_json::from_str::<ApiError>(body).ok().map(|e| e.error);
-    if status == 404 && said.as_deref() == Some(UNKNOWN_ENDPOINT) {
+    if lacks_route(status, body) {
         return format!(
             "{node} has no {path} endpoint — its adi is older than this one, so update it first"
         );
     }
-    let detail = said.unwrap_or_else(|| body.chars().take(300).collect());
+    let detail = said(body).unwrap_or_else(|| body.chars().take(300).collect());
     if detail.trim().is_empty() {
         format!("{node} answered {status}")
     } else {
         format!("{node} answered {status}: {detail}")
     }
+}
+
+/// Whether it was the node's router that answered, for a path no handler there serves.
+fn lacks_route(status: u16, body: &str) -> bool {
+    status == 404 && said(body).as_deref() == Some(UNKNOWN_ENDPOINT)
+}
+
+/// The `error` of a JSON error body.
+fn said(body: &str) -> Option<String> {
+    serde_json::from_str::<ApiError>(body).ok().map(|e| e.error)
 }
 
 /// Probe the node; even a `401` proves it answered.
@@ -399,6 +453,76 @@ fn classify(status: u16, html: bool, body: &str) -> Reach {
         Reach::Refused
     } else {
         Reach::Unreachable
+    }
+}
+
+/// For the tests of code that calls a node: the node, and the machine that is paired with it.
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex};
+
+    use adi_config::Config;
+    use adi_webapp_api::handlers::Response;
+    use adi_webapp_api::http::{self, Request};
+
+    /// A socket where the mesh gateway would be, with one node behind it.
+    pub(crate) struct Node {
+        pub(crate) gateway: SocketAddr,
+        served: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Node {
+        /// Give each request to `answer`, one at a time, for as long as the test's runtime lives.
+        pub(crate) async fn start(
+            mut answer: impl FnMut(&Request) -> Response + Send + 'static,
+        ) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let gateway = listener.local_addr().expect("addr");
+            let served = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&served);
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let Ok(Some(req)) = http::read_request(&mut stream).await else {
+                        continue;
+                    };
+                    let Response { status, body } = answer(&req);
+                    log.lock()
+                        .expect("log")
+                        .push(format!("{} {} {status}", req.method, req.path));
+                    let _ = http::write_json(&mut stream, status, &body).await;
+                }
+            });
+            Self { gateway, served }
+        }
+
+        /// Every request answered since the last call, oldest first, as `METHOD path status`.
+        pub(crate) fn served(&self) -> Vec<String> {
+            std::mem::take(&mut *self.served.lock().expect("log"))
+        }
+    }
+
+    /// A store of its own, deleted when the test is done with it.
+    pub(crate) struct Store(pub(crate) Config);
+
+    impl Store {
+        pub(crate) fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "adi-app-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id(),
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            Self(Config::with_root(root))
+        }
+    }
+
+    impl Drop for Store {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.root());
+        }
     }
 }
 
@@ -804,15 +928,55 @@ mod tests {
         )
         .await;
 
-        assert_eq!(
-            refused.status, 409,
-            "the lease worker re-unlocks on a 404 or a 409 and on nothing else: {}",
-            refused.message
-        );
+        assert_eq!(refused.status, 409, "{}", refused.message);
         assert_eq!(
             refused.message,
             "laptop-b answered 409: unknown epoch, re-unlock"
         );
+    }
+
+    #[tokio::test]
+    async fn only_an_answer_about_the_request_itself_has_a_node_status() {
+        let json = "application/json; charset=utf-8";
+        for (line, content_type, body, node_status) in [
+            (
+                "404 Not Found",
+                json,
+                r#"{"ok":false,"error":"no such agent: beta: no conversation r-1"}"#,
+                Some(404),
+            ),
+            (
+                "409 Conflict",
+                json,
+                r#"{"ok":false,"error":"unknown epoch, re-unlock"}"#,
+                Some(409),
+            ),
+            (
+                "503 Service Unavailable",
+                json,
+                r#"{"ok":false,"error":"the store is busy"}"#,
+                Some(503),
+            ),
+            (
+                "404 Not Found",
+                json,
+                r#"{"ok":false,"error":"no such API endpoint"}"#,
+                None,
+            ),
+            (
+                "404 Not Found",
+                "text/html; charset=utf-8",
+                "<html>no such service</html>",
+                None,
+            ),
+        ] {
+            let refused = refused_with(line, content_type, body, "/api/agents/run/reply").await;
+            assert_eq!(refused.node_status, node_status, "{line}: {body}");
+        }
+
+        let store = fake::Store::new("node-status-unpaired");
+        let refused = require_paired_in(&store.0, "laptop-b").expect_err("not paired");
+        assert_eq!((refused.status, refused.node_status), (404, None));
     }
 
     #[tokio::test]
