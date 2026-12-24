@@ -27,9 +27,10 @@ const MAX_POLL: Duration = Duration::from_secs(5);
 /// A turn that ran this long is still answered if it ever ends inside the window; past it the
 /// watcher gives up rather than holding a thread forever on a run that wedged.
 const GIVE_UP_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
-/// How long a run may sit stopped with no new assistant turn before that is taken as the answer
-/// (a launch that failed without writing anything) rather than a turn that hasn't started yet —
-/// a message queued behind a busy run reads exactly like this for its first moments.
+/// How long a run may sit stopped with the message neither queued nor answered before that is taken
+/// as the answer (a launch that failed without writing anything) rather than a turn that hasn't
+/// started yet — a message leaves the queue a moment before its turn is recorded, and reads exactly
+/// like this in between.
 const NO_ANSWER_GRACE: Duration = Duration::from_secs(60);
 
 /// Everything one watch needs, owned, so it can move onto its own thread.
@@ -65,6 +66,11 @@ fn claim(run_id: &str, at: u64) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
     Wait,
+    /// The message has not been asked yet: it is in the run's queue, behind the answer being
+    /// written or held there by a full run cap. However long that lasts it is not a failure, and
+    /// nobody else would post its answer — or even start its turn, where nothing else reads the
+    /// run: a queue moves only when somebody does.
+    Queued,
     /// The turn is over; post this answer (text, and when it was recorded) if any, and stop.
     Done(Option<(String, u64)>),
 }
@@ -78,12 +84,18 @@ enum Step {
 /// again the second may have finished too (ADI-MONO-124, live: both replies carried the second
 /// answer). The run's state only matters while there's no answer yet — once there is, the run may
 /// well be `Running` again on the *next* message.
+///
+/// While the message is still in the queue it has no turn, and the second of those anchors is not
+/// tried: one turn takes only so much of a long queue, so another message can be asked and answered
+/// while this one waits.
 fn step(state: Option<RunLifecycle>, turns: &[Turn], since_ms: u64, text: &str) -> Step {
     let mine = |t: &&Turn| t.role == "user" && !t.pending && t.at >= since_ms;
-    let own = turns
-        .iter()
-        .position(|t| mine(&t) && t.text.trim() == text.trim())
-        .or_else(|| turns.iter().position(|t| mine(&t)));
+    let said = |t: &Turn| t.text.trim() == text.trim();
+    let own = turns.iter().position(|t| mine(&t) && said(t));
+    if own.is_none() && turns.iter().any(|t| t.queued && said(t)) {
+        return Step::Queued;
+    }
+    let own = own.or_else(|| turns.iter().position(|t| mine(&t)));
     let answer = own.and_then(|i| {
         turns[i + 1..]
             .iter()
@@ -95,6 +107,23 @@ fn step(state: Option<RunLifecycle>, turns: &[Turn], since_ms: u64, text: &str) 
         (None, None) => Step::Done(None),
         (None, Some(_)) => Step::Wait,
     }
+}
+
+/// Whether the watch ends at this look with nothing to post: the run has sat stopped for all of
+/// [`NO_ANSWER_GRACE`] with the message neither queued nor answered. `stopped_since` is when that
+/// began, carried from one look to the next and cleared by any look that finds the answer still on
+/// its way.
+fn gives_up(
+    step: &Step,
+    state: Option<RunLifecycle>,
+    stopped_since: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if *step != Step::Wait || state == Some(RunLifecycle::Running) {
+        *stopped_since = None;
+        return false;
+    }
+    now.duration_since(*stopped_since.get_or_insert(now)) > NO_ANSWER_GRACE
 }
 
 /// Watch on a thread of its own and return at once — [`crate::dispatch::handle`] runs on the
@@ -132,15 +161,12 @@ fn run(agents: &Agents, watch: &Watch) {
         } else {
             Vec::new()
         };
-        match step(state, &turns, watch.since_ms, &watch.text) {
-            Step::Done(answer) => break answer,
-            Step::Wait if state.is_some_and(|s| s != RunLifecycle::Running) => {
-                let since = *stopped_since.get_or_insert_with(Instant::now);
-                if since.elapsed() > NO_ANSWER_GRACE {
-                    break None;
-                }
-            }
-            Step::Wait => stopped_since = None,
+        let look = step(state, &turns, watch.since_ms, &watch.text);
+        if let Step::Done(answer) = look {
+            break answer;
+        }
+        if gives_up(&look, state, &mut stopped_since, Instant::now()) {
+            break None;
         }
     };
     let answer = answer.and_then(|(text, at)| claim(&watch.run_id, at).then_some(text));
@@ -170,9 +196,19 @@ fn post(watch: &Watch, answer: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use adi_agents::store::{QueueMode, now_ms};
+    use adi_agents::{AgentManifest, Backend, Launch, RunLimits, Sent, SimBlock};
 
     fn turn(role: &str, text: &str, at: u64) -> Turn {
         serde_json::from_value(serde_json::json!({ "role": role, "text": text, "at": at })).unwrap()
+    }
+
+    /// A message as the transcript lists it while it waits: flagged, and with no recorded moment.
+    fn queued(text: &str) -> Turn {
+        Turn {
+            queued: true,
+            ..turn("user", text, 0)
+        }
     }
 
     fn done(text: &str, at: u64) -> Step {
@@ -232,6 +268,92 @@ mod tests {
         );
     }
 
+    /// `Waiting` covers both a run holding this message in its queue and one stopped on something
+    /// else after the message was dropped, by a person or by a launch that failed. Only the first
+    /// will ever answer it.
+    #[test]
+    fn a_message_still_in_the_queue_is_told_apart_from_one_that_left_it() {
+        let turns = [
+            turn("user", "one", 100),
+            turn("assistant", "you said one", 300),
+            queued("two"),
+        ];
+        assert_eq!(
+            step(Some(RunLifecycle::Waiting), &turns, 200, "two"),
+            Step::Queued
+        );
+        assert_eq!(
+            step(Some(RunLifecycle::Waiting), &turns, 200, "dropped"),
+            Step::Wait
+        );
+    }
+
+    /// One turn takes only so much of a long queue, so the turn ahead of a message can be recorded
+    /// after its dispatch, and answered, while the message is still waiting for its own.
+    #[test]
+    fn a_turn_that_ran_while_a_message_was_queued_is_not_its_answer() {
+        let mut turns = vec![
+            turn("user", "one", 300),
+            turn("assistant", "you said one", 400),
+            queued("two"),
+        ];
+        assert_eq!(
+            step(Some(RunLifecycle::Waiting), &turns, 200, "two"),
+            Step::Queued
+        );
+        turns.pop();
+        turns.extend([
+            turn("user", "two", 500),
+            turn("assistant", "you said two", 600),
+        ]);
+        assert_eq!(
+            step(Some(RunLifecycle::Finished), &turns, 200, "two"),
+            done("you said two", 600)
+        );
+    }
+
+    #[test]
+    fn only_a_run_stopped_without_the_message_runs_out_the_grace() {
+        let gave_up = |step: Step, state: RunLifecycle| {
+            let start = Instant::now();
+            let mut stopped_since = None;
+            assert!(!gives_up(&step, Some(state), &mut stopped_since, start));
+            gives_up(
+                &step,
+                Some(state),
+                &mut stopped_since,
+                start + NO_ANSWER_GRACE * 2,
+            )
+        };
+        assert!(gave_up(Step::Wait, RunLifecycle::Finished));
+        assert!(
+            gave_up(Step::Wait, RunLifecycle::Waiting),
+            "stopped on a question or an await, with the message gone"
+        );
+        assert!(!gave_up(Step::Wait, RunLifecycle::Running));
+        assert!(!gave_up(Step::Queued, RunLifecycle::Waiting));
+    }
+
+    /// Time spent stopped before the message was seen in the queue is no evidence against the turn
+    /// it is waiting for.
+    #[test]
+    fn a_look_that_finds_the_message_queued_starts_the_grace_over() {
+        let start = Instant::now();
+        let mut stopped_since = None;
+        let mut gives_up_after = |waited: Duration, step: Step| {
+            gives_up(
+                &step,
+                Some(RunLifecycle::Waiting),
+                &mut stopped_since,
+                start + waited,
+            )
+        };
+        assert!(!gives_up_after(Duration::ZERO, Step::Wait));
+        assert!(!gives_up_after(NO_ANSWER_GRACE / 2, Step::Queued));
+        assert!(!gives_up_after(NO_ANSWER_GRACE * 2, Step::Wait));
+        assert!(gives_up_after(NO_ANSWER_GRACE * 4, Step::Wait));
+    }
+
     #[test]
     fn an_answer_from_before_dispatch_is_not_this_messages_answer() {
         let turns = [
@@ -276,5 +398,112 @@ mod tests {
     #[test]
     fn a_run_that_vanished_ends_the_watch_with_nothing_to_say() {
         assert_eq!(step(None, &[], 20, "hi"), Step::Done(None));
+    }
+
+    /// Agents in a store of this test's own, removed with it.
+    struct Store {
+        agents: Agents,
+        root: std::path::PathBuf,
+    }
+
+    impl Drop for Store {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl Store {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "adi-channels-turn-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id(),
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            Self {
+                agents: Agents::with_config(adi_config::Config::with_root(root.clone())),
+                root,
+            }
+        }
+
+        /// Open a run of `agent` with a person in the model's seat: a real conversation that starts
+        /// no engine, and counts against the run cap until [`Self::answer`] ends its turn.
+        fn open(&self, agent: &str, message: &str) -> String {
+            self.agents
+                .save(
+                    agent,
+                    AgentManifest::<serde_json::Value> {
+                        backend: Some(Backend::HarnessAdi),
+                        arguments: serde_json::json!({}),
+                        ..AgentManifest::default()
+                    },
+                )
+                .unwrap();
+            let Launch::Process { run_id, .. } = self.agents.simulate(agent, message).unwrap()
+            else {
+                panic!("a simulated run is not a terminal");
+            };
+            run_id
+        }
+
+        fn answer(&self, agent: &str, run_id: &str, text: &str) {
+            self.agents
+                .simulate_turn(agent, run_id, &[SimBlock::Text(text.into())])
+                .unwrap();
+        }
+    }
+
+    /// The run cap stays full for longer than the grace while a follow-up waits its turn. The watch
+    /// has to outlast that: nothing else posts the answer once the turn has finally run.
+    #[test]
+    fn a_follow_up_held_in_the_queue_by_a_full_cap_is_still_answered() {
+        let store = Store::new("full-cap");
+        store
+            .agents
+            .set_limits(RunLimits {
+                max_concurrent_runs: 1,
+                ..RunLimits::default()
+            })
+            .unwrap();
+        let run_id = store.open("solver", "one");
+        store.answer("solver", &run_id, "you said one");
+        let busy = store.open("busy", "hold the only slot");
+
+        let since_ms = now_ms();
+        let sent = store
+            .agents
+            .reply_as("solver", &run_id, "two", &[], &[], QueueMode::Asap)
+            .unwrap();
+        assert_eq!(sent, Sent::Queued { place: 1 });
+
+        // The two reads `run` makes each time round, and what they come to.
+        let look = || {
+            let agent = store.agents.get("solver").unwrap().unwrap();
+            let runs = store.agents.runs(&agent);
+            let state = runs.iter().find(|r| r.run_id == run_id).map(|r| r.state);
+            let turns = store.agents.transcript(&agent, &run_id);
+            (state, step(state, &turns, since_ms, "two"))
+        };
+        let start = Instant::now();
+        let mut stopped_since = None;
+        for waited in [Duration::ZERO, NO_ANSWER_GRACE * 2] {
+            let (state, found) = look();
+            assert_eq!(state, Some(RunLifecycle::Waiting));
+            assert!(
+                !gives_up(&found, state, &mut stopped_since, start + waited),
+                "gave up on a message still in the queue after {waited:?}"
+            );
+        }
+
+        // The slot frees, and the watcher's own look is what starts the queued turn.
+        store.answer("busy", &busy, "done");
+        assert_eq!(look(), (Some(RunLifecycle::Running), Step::Wait));
+
+        store.answer("solver", &run_id, "you said two");
+        let (_, found) = look();
+        assert!(
+            matches!(&found, Step::Done(Some((text, _))) if text == "you said two"),
+            "got: {found:?}"
+        );
     }
 }

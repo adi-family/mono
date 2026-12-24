@@ -567,6 +567,7 @@ What one look at the run decided.
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
     Wait,
+    Queued,
     Done(Option<(String, u64)>),
 }
 ```
