@@ -56,6 +56,9 @@ anyhow = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# `test-util` for the paused clock: the tests on senders that stop halfway cover a minute of
+# waiting without sitting through it.
+tokio = { workspace = true, features = ["test-util"] }
 x25519-dalek = { workspace = true }
 
 [lints]

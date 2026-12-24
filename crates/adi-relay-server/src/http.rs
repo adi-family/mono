@@ -9,12 +9,27 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
+};
 use tokio::net::TcpStream;
+
+use crate::{Response, err};
 
 const MAX_HEAD: usize = 16 * 1024;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long a chunked body may take in all. [`READ_TIMEOUT`] bounds a single read, and with chunks
+/// around it a body can be stretched over far more reads than it has bytes.
+const CHUNKED_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The longest line that a chunk's size needs: the 16 digits of the biggest one, and a CRLF.
+const SIZE_LINE: usize = 16 + 2;
+
+/// How much a refused sender may go on sending before the connection is closed on it (see
+/// [`refuse`]). More than the body of a webhook is likely to be: GitHub's stop at 25 MB.
+const MAX_UNREAD: u64 = 32 << 20;
 
 /// A parsed request, headers lowercase, query string left inside `path`.
 #[derive(Debug)]
@@ -48,14 +63,17 @@ impl Request {
 
 /// Read one request, enforcing `max_body_bytes` on the body (the mode's own limit, not a fixed
 /// constant, since public and enterprise instances disagree on it). `Ok(None)` means either the
-/// peer closed while idle, or the body declared by `Content-Length` was over the limit, answered
-/// with `413 payload_too_large` inline here, before the body is even read, rather than left to
-/// the caller: the alternative (bailing with an `Err` and leaving the connection to just close)
-/// is indistinguishable from a crash to the client, and over a reverse proxy (Caddy in front of
-/// this in every deployment) surfaces as a bare `502` instead.
+/// peer closed while idle, or the request was refused, because its body is over the limit or its
+/// end cannot be told. A refusal is answered inline here, without waiting for the rest of the body,
+/// rather than left to the caller: the alternative (bailing with an `Err` and leaving the
+/// connection to just close) is indistinguishable from a crash to the client, and over a reverse
+/// proxy (Caddy in front of this in every deployment) surfaces as a bare `502` instead.
+///
+/// A chunked body comes out decoded, and the headers then describe it as it is: with its length,
+/// and with no word of chunks that whoever replays the request would look for in it.
 ///
 /// # Errors
-/// I/O, a timeout, an oversized head, or a connection closed mid-head.
+/// I/O, a timeout, an oversized head, or a connection closed before the whole request arrived.
 pub async fn read_request(
     stream: &mut TcpStream,
     max_body_bytes: u64,
@@ -77,33 +95,25 @@ pub async fn read_request(
         anyhow::ensure!(buf.len() <= MAX_HEAD, "request head too large");
     };
 
-    let (method, path, headers) = parse_head(&buf[..head_end]);
+    let (method, path, mut headers) = parse_head(&buf[..head_end]);
 
-    let content_length = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-    if content_length > max_body_bytes {
-        write_json(
-            stream,
-            413,
-            r#"{"error":"payload_too_large","message":"request is over this relay's body limit"}"#,
-        )
-        .await?;
-        return Ok(None);
-    }
-    #[allow(clippy::cast_possible_truncation)]
-    let content_length = content_length as usize;
-    let body_start = head_end + 4; // past the "\r\n\r\n"
-    let mut body = buf.get(body_start..).unwrap_or(&[]).to_vec();
-    while body.len() < content_length {
-        let n = tokio::time::timeout(READ_TIMEOUT, stream.read(&mut chunk)).await??;
-        if n == 0 {
-            break;
+    let early = &buf[head_end + 4..]; // past the "\r\n\r\n"
+    let incoming = BufReader::new(early.chain(&mut *stream));
+    let body = match read_body(&headers, incoming, max_body_bytes).await {
+        Ok(body) => body,
+        Err(BodyError::Refused(refusal)) => {
+            refuse(stream, &refusal).await?;
+            return Ok(None);
         }
-        body.extend_from_slice(&chunk[..n]);
+        Err(BodyError::Lost(error)) => return Err(error),
+    };
+    let chunked = headers.remove("transfer-encoding").is_some();
+    if chunked {
+        headers.remove("trailer");
     }
-    body.truncate(content_length);
+    if chunked || headers.contains_key("content-length") {
+        headers.insert("content-length".to_string(), body.len().to_string());
+    }
 
     Ok(Some(Request {
         method,
@@ -111,6 +121,184 @@ pub async fn read_request(
         headers,
         body,
     }))
+}
+
+/// Why there is no body to hand on.
+#[derive(Debug)]
+enum BodyError {
+    /// The request is not taken, and this is what its sender is told.
+    Refused(Response),
+    /// The connection failed, went silent or closed before the whole body had arrived.
+    Lost(anyhow::Error),
+}
+
+impl From<anyhow::Error> for BodyError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Lost(error)
+    }
+}
+
+fn bad_request(message: &str) -> BodyError {
+    BodyError::Refused(err(400, "bad_request", message))
+}
+
+fn broken_chunks() -> BodyError {
+    bad_request("the request's chunked framing is broken, or longer than this relay reads")
+}
+
+fn too_large() -> BodyError {
+    BodyError::Refused(err(
+        413,
+        "payload_too_large",
+        "request is over this relay's body limit",
+    ))
+}
+
+/// The body of a request with these `headers`, out of what is `incoming` after its head.
+///
+/// A length that cannot be told is never taken for zero, nor a body that stops short for a whole
+/// one: the webhook would be queued without its payload, or with half of it, and its sender told
+/// that all went well. Chunks are decoded, where `adi-webapp-api`'s reader asks for a length
+/// instead, because the senders here are other people's services, which nobody can ask to change.
+async fn read_body(
+    headers: &HashMap<String, String>,
+    mut incoming: impl AsyncBufRead + Unpin,
+    max_body_bytes: u64,
+) -> Result<Vec<u8>, BodyError> {
+    let length = headers.get("content-length");
+    let coding = headers.get("transfer-encoding");
+    match (length, coding) {
+        (None, None) => Ok(Vec::new()),
+        (Some(length), None) => {
+            let length = declared_length(length)
+                .ok_or_else(|| bad_request("the request's Content-Length is not one number"))?;
+            if length > max_body_bytes {
+                return Err(too_large());
+            }
+            let mut body = Vec::new();
+            read_exactly(&mut incoming, length, &mut body).await?;
+            Ok(body)
+        }
+        (None, Some(coding)) if coding.eq_ignore_ascii_case("chunked") => {
+            let decoding = read_chunks(&mut incoming, max_body_bytes);
+            tokio::time::timeout(CHUNKED_TIMEOUT, decoding)
+                .await
+                .map_err(anyhow::Error::from)?
+        }
+        (None, Some(_)) => Err(BodyError::Refused(err(
+            501,
+            "not_implemented",
+            "the only Transfer-Encoding this relay takes is chunked",
+        ))),
+        (Some(_), Some(_)) => Err(bad_request(
+            "the request has both a Content-Length and a Transfer-Encoding",
+        )),
+    }
+}
+
+/// The one length that a `Content-Length` names, however often it repeats it (RFC 9110 §8.6).
+fn declared_length(value: &str) -> Option<u64> {
+    let mut lengths = value.split(',').map(|length| number(length.trim(), 10));
+    let length = lengths.next()??;
+    lengths.all(|other| other == Some(length)).then_some(length)
+}
+
+/// `digits` in base `radix`, if that is all they are: `from_str_radix` alone would take a `+`. What
+/// is too big for a `u64` comes out as the biggest one, which is over any limit as well.
+fn number(digits: &str, radix: u32) -> Option<u64> {
+    let plain = !digits.is_empty() && digits.chars().all(|c| c.is_digit(radix));
+    plain.then(|| u64::from_str_radix(digits, radix).unwrap_or(u64::MAX))
+}
+
+/// Decode a chunked body (RFC 9112 §7.1), leaving out its extensions and trailers.
+async fn read_chunks(
+    incoming: &mut (impl AsyncBufRead + Unpin),
+    max_body_bytes: u64,
+) -> Result<Vec<u8>, BodyError> {
+    let mut body = Vec::new();
+    // What the extensions and trailers may take, all of them together. Each chunk gives back what
+    // its size line needs, or a body in many small ones would run out without having any of either.
+    let mut spare = MAX_HEAD;
+    loop {
+        let line = framing_line(incoming, &mut spare).await?;
+        let size = chunk_size(&line).ok_or_else(broken_chunks)?;
+        if size == 0 {
+            break;
+        }
+        if size > max_body_bytes - body.len() as u64 {
+            return Err(too_large());
+        }
+        read_exactly(incoming, size + 2, &mut body).await?;
+        if !body.ends_with(b"\r\n") {
+            return Err(broken_chunks());
+        }
+        body.truncate(body.len() - 2);
+        spare = MAX_HEAD.min(spare + SIZE_LINE);
+    }
+    while !framing_line(incoming, &mut spare).await?.is_empty() {}
+    Ok(body)
+}
+
+/// The size in a chunk's first line, ahead of any extension.
+fn chunk_size(line: &[u8]) -> Option<u64> {
+    let size = std::str::from_utf8(line.split(|&b| b == b';').next()?).ok()?;
+    number(size.trim_end_matches([' ', '\t']), 16)
+}
+
+/// The next line of chunked framing, without the CRLF that ends it, paid for out of `spare`.
+async fn framing_line(
+    incoming: &mut (impl AsyncBufRead + Unpin),
+    spare: &mut usize,
+) -> Result<Vec<u8>, BodyError> {
+    let mut line = Vec::new();
+    while !line.ends_with(b"\n") {
+        let piece = arrived(incoming).await?;
+        let end = piece.iter().position(|&b| b == b'\n');
+        let taken = end.map_or(piece.len(), |lf| lf + 1);
+        *spare = spare.checked_sub(taken).ok_or_else(broken_chunks)?;
+        line.extend_from_slice(&piece[..taken]);
+        incoming.consume(taken);
+    }
+    if !line.ends_with(b"\r\n") {
+        return Err(broken_chunks());
+    }
+    line.truncate(line.len() - 2);
+    Ok(line)
+}
+
+/// Append the next `length` bytes to `body`.
+async fn read_exactly(
+    incoming: &mut (impl AsyncBufRead + Unpin),
+    length: u64,
+    body: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let mut rest = incoming.take(length);
+    while rest.limit() > 0 {
+        let piece = arrived(&mut rest).await?;
+        let taken = piece.len();
+        body.extend_from_slice(piece);
+        rest.consume(taken);
+    }
+    Ok(())
+}
+
+/// What has arrived of a body that is not over yet, once there is any.
+async fn arrived(incoming: &mut (impl AsyncBufRead + Unpin)) -> anyhow::Result<&[u8]> {
+    let piece = tokio::time::timeout(READ_TIMEOUT, incoming.fill_buf()).await??;
+    anyhow::ensure!(!piece.is_empty(), "connection closed mid-body");
+    Ok(piece)
+}
+
+/// Answer a request that goes no further, then read and drop what its sender is still sending, up
+/// to [`MAX_UNREAD`] and [`READ_TIMEOUT`]. Closing a socket with bytes unread resets the
+/// connection, and a sender in the middle of its body would see that in place of the answer
+/// (RFC 9112 §9.6).
+async fn refuse(stream: &mut TcpStream, refusal: &Response) -> anyhow::Result<()> {
+    write_json(stream, refusal.status, &refusal.body).await?;
+    let mut unread = stream.take(MAX_UNREAD);
+    let mut sink = tokio::io::sink();
+    let _ = tokio::time::timeout(READ_TIMEOUT, tokio::io::copy(&mut unread, &mut sink)).await;
+    Ok(())
 }
 
 fn find_head_end(buf: &[u8]) -> Option<usize> {
@@ -124,10 +312,22 @@ fn parse_head(head: &[u8]) -> (String, String, HashMap<String, String>) {
     let method = request_line.next().unwrap_or_default().to_string();
     let path = request_line.next().unwrap_or("/").to_string();
 
-    let mut headers = HashMap::new();
+    let mut headers: HashMap<String, String> = HashMap::new();
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim();
+            // A repeated header keeps its last value. These two say where the body ends, so of them
+            // `read_body` has to see every one, as the list that RFC 9110 §5.3 makes of them.
+            let value = match headers.get(&name) {
+                Some(earlier)
+                    if matches!(name.as_str(), "content-length" | "transfer-encoding") =>
+                {
+                    format!("{earlier}, {value}")
+                }
+                _ => value.to_string(),
+            };
+            headers.insert(name, value);
         }
     }
     (method, path, headers)
@@ -216,6 +416,7 @@ fn reason_phrase(status: u16) -> &'static str {
         413 => "Payload Too Large",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         _ => "Unknown",
     }
 }
@@ -255,8 +456,173 @@ mod tests {
         );
         assert!(text.contains("payload_too_large"), "got: {text}");
 
+        drop(client);
         // The server side sees this as "nothing more to do" (it already answered), not an error.
         assert!(matches!(server.await.expect("task"), Ok(None)));
+    }
+
+    /// How `request` is read, and what its sender is answered: one that looks for an answer only
+    /// once it has sent everything.
+    async fn exchange(request: &str) -> (anyhow::Result<Option<Request>>, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut sender = TcpStream::connect(addr).await.expect("connect");
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let reading = async move { read_request(&mut stream, 10).await };
+        let sending = async move {
+            sender.write_all(request.as_bytes()).await.expect("send");
+            let mut answer = String::new();
+            sender.read_to_string(&mut answer).await.expect("read");
+            answer
+        };
+        tokio::join!(reading, sending)
+    }
+
+    /// Closing on a sender in the middle of its body resets its connection, and it reports that
+    /// instead of the answer.
+    #[tokio::test]
+    async fn a_refusal_reaches_a_sender_that_is_still_sending_its_body() {
+        // More than the socket buffers hold, so the answer is written before the body is.
+        let body = "b".repeat(8 << 20);
+        for framing in [
+            format!("Content-Length: {}\r\n\r\n", body.len()),
+            format!("Transfer-Encoding: chunked\r\n\r\n{:x}\r\n", body.len()),
+        ] {
+            let request = format!("POST /h/wh_x HTTP/1.1\r\n{framing}{body}");
+            let (read, answer) = exchange(&request).await;
+            assert!(answer.starts_with("HTTP/1.1 413 "), "got: {answer}");
+            assert!(matches!(read, Ok(None)));
+        }
+    }
+
+    /// A chunked body never says how long it is going to be. The sender of this one is not done,
+    /// and waits for an answer before it goes on.
+    #[tokio::test]
+    async fn a_chunked_body_is_refused_as_soon_as_its_chunks_add_up_to_too_much() {
+        let request = "POST /h/wh_x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
+                       6\r\nhello \r\n5\r\nwo";
+        let (read, answer) = exchange(request).await;
+        assert!(answer.starts_with("HTTP/1.1 413 "), "got: {answer}");
+        assert!(answer.contains("payload_too_large"), "got: {answer}");
+        assert!(matches!(read, Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn a_length_given_twice_is_handed_on_once() {
+        for lengths in ["5\r\ncontent-length: 5", "5, 5"] {
+            let request =
+                format!("POST /h/wh_x HTTP/1.1\r\nContent-Length: {lengths}\r\n\r\nhello");
+            let (read, _) = exchange(&request).await;
+            let request = read.expect("read").expect("a request");
+            assert_eq!(request.body, b"hello");
+            assert_eq!(request.header("content-length"), Some("5"));
+        }
+    }
+
+    /// What `wire` decodes to as a chunked body of at most ten thousand bytes that arrives
+    /// `at_once` bytes at a time, or the status it is refused with.
+    async fn decoded(wire: &str, at_once: usize) -> Result<String, u16> {
+        let incoming = BufReader::with_capacity(at_once, wire.as_bytes());
+        match read_body(&chunked(), incoming, 10_000).await {
+            Ok(body) => Ok(String::from_utf8(body).expect("text")),
+            Err(BodyError::Refused(refusal)) => Err(refusal.status),
+            Err(BodyError::Lost(error)) => panic!("{wire:.40?}: {error}"),
+        }
+    }
+
+    fn chunked() -> HashMap<String, String> {
+        HashMap::from([("transfer-encoding".to_string(), "chunked".to_string())])
+    }
+
+    #[tokio::test]
+    async fn a_chunked_body_is_decoded_however_its_bytes_are_cut_into_reads() {
+        for (wire, body) in [
+            ("0\r\n\r\n", ""),
+            ("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", "hello world"),
+            (
+                "005;a=\"b\";c\r\nhello\r\n1 \t\r\n!\r\n00;d\r\n\r\n",
+                "hello!",
+            ),
+            ("1\r\n!\r\n0\r\nX-Sum: 1\r\nX-More: 2\r\n\r\n", "!"),
+            // Data that looks like framing, and a second request behind the end of this one.
+            ("9\r\n0\r\n\r\n5\r\nx\r\n0\r\n\r\n", "0\r\n\r\n5\r\nx"),
+            ("1\r\n!\r\n0\r\n\r\nGET / HTTP/1.1\r\n\r\n", "!"),
+        ] {
+            for at_once in [1, 2, 3, 5, 8192] {
+                assert_eq!(
+                    decoded(wire, at_once).await,
+                    Ok(body.to_string()),
+                    "{wire:?}, {at_once} at once"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn broken_chunked_framing_is_refused() {
+        for (wire, status) in [
+            ("\r\nhello\r\n0\r\n\r\n", 400),
+            (";5\r\nhello\r\n0\r\n\r\n", 400),
+            ("five\r\nhello\r\n0\r\n\r\n", 400),
+            ("+5\r\nhello\r\n0\r\n\r\n", 400),
+            ("0x5\r\nhello\r\n0\r\n\r\n", 400),
+            ("5 5\r\nhello\r\n0\r\n\r\n", 400),
+            ("5\nhello\r\n0\r\n\r\n", 400),
+            ("5\r\nhello\n0\r\n\r\n", 400),
+            ("5\r\nhello world\r\n0\r\n\r\n", 400),
+            ("5\r\nhello\r\n0\r\nX-Sum: 1\n\r\n", 400),
+            // Sizes that are well-formed, up to one that no integer here can hold.
+            ("2711\r\nhello\r\n0\r\n\r\n", 413),
+            ("ffffffffffffffff\r\nhello\r\n0\r\n\r\n", 413),
+            ("10000000000000005\r\nhello\r\n0\r\n\r\n", 413),
+        ] {
+            assert_eq!(decoded(wire, 8192).await, Err(status), "{wire:?}");
+        }
+    }
+
+    /// Extensions and trailers are nothing but bytes to be read for nobody, so there is an end to
+    /// them. The framing that a body needs is another matter, however much there is of it.
+    #[tokio::test]
+    async fn only_framing_that_a_body_does_not_need_can_be_too_much() {
+        let small_chunks = "1\r\nx\r\n".repeat(10_000);
+        let body = decoded(&format!("{small_chunks}0\r\n\r\n"), 8192).await;
+        assert_eq!(body, Ok("x".repeat(10_000)));
+
+        let padding = "p".repeat(100);
+        let trailers = format!("X: {padding}\r\n").repeat(200);
+        for flood in [
+            format!("1;{padding}\r\nx\r\n").repeat(200) + "0\r\n\r\n",
+            format!("0\r\n{trailers}\r\n"),
+            // Chunks do not save up for trailers.
+            format!("{small_chunks}0\r\n{trailers}\r\n"),
+            // Lines without an end.
+            format!("1;{}", padding.repeat(200)),
+            format!("0\r\n{}", padding.repeat(200)),
+            "0".repeat(20_000),
+        ] {
+            assert_eq!(decoded(&flood, 8192).await, Err(400), "{flood:.20?}");
+        }
+    }
+
+    /// Every chunk is in time for [`READ_TIMEOUT`], and there could be ten thousand of them. The
+    /// clock is paused and both ends are in memory, so nothing here waits or races.
+    #[tokio::test(start_paused = true)]
+    async fn a_chunked_body_that_trickles_in_is_given_up_on() {
+        let (mut sender, incoming) = tokio::io::duplex(64);
+        let trickling = async {
+            loop {
+                sender.write_all(b"1\r\nx\r\n").await.expect("send");
+                tokio::time::sleep(READ_TIMEOUT / 2).await;
+            }
+        };
+        let headers = chunked();
+        let began = tokio::time::Instant::now();
+        let read = tokio::select! {
+            read = read_body(&headers, BufReader::new(incoming), 10_000) => read,
+            () = trickling => unreachable!("it never stops"),
+        };
+        assert!(matches!(read, Err(BodyError::Lost(_))), "{read:?}");
+        assert!(began.elapsed() < CHUNKED_TIMEOUT + READ_TIMEOUT);
     }
 
     #[test]

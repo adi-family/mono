@@ -157,9 +157,9 @@ fn is_long_poll(method: &str, path: &str) -> bool {
 }
 
 /// How much a client may send behind its request before a long-poll gives up on it. A node sends
-/// nothing there, and a proxy at most the end of an empty chunked body. Nothing else bounds it:
-/// `max_body_bytes` covers only a declared body, and since every read spends the tokio budget
-/// that the poll's own timer needs, an endless stream would hold the poll past its deadline.
+/// nothing there, and neither does a proxy in front of the relay. Nothing else bounds it:
+/// `max_body_bytes` covers only the request's own body, and since every read spends the tokio
+/// budget that the poll's own timer needs, an endless stream would hold the poll past its deadline.
 const MAX_STRAY_BYTES: usize = 4 * 1024;
 
 /// Resolves once the peer has closed its end of `stream`, the socket has failed, or more than
@@ -315,6 +315,24 @@ mod tests {
         let (status, body) = raw_request(addr, "GET /healthz HTTP/1.1\r\nHost: x", b"").await;
         assert_eq!(status, 200);
         assert_eq!(body, "ok");
+    }
+
+    /// Polls, health checks and browsers have no body to send, and a proxy on the way may put that
+    /// into words of its own.
+    #[tokio::test]
+    async fn a_request_without_a_body_is_answered_however_it_says_so() {
+        let addr = start_server().await;
+        for rest in [
+            "\r\n",
+            "Content-Length: 0\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        ] {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            let request = format!("GET /healthz HTTP/1.1\r\nHost: x\r\n{rest}");
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let answer = read_response(&mut stream).await;
+            assert_eq!(answer, (200, "ok".to_string()), "{rest:?}");
+        }
     }
 
     #[tokio::test]
@@ -597,12 +615,16 @@ Host: relay"
             }
         }
 
-        /// One bodyless request on a fresh connection, sent but not yet handled: the client's end,
-        /// and what the accept loop would hand to [`handle`].
-        async fn connect(&self, head: &str) -> (TcpStream, (TcpStream, SocketAddr)) {
+        /// A fresh connection: the client's end, and what the accept loop would hand to [`handle`].
+        async fn open(&self) -> (TcpStream, (TcpStream, SocketAddr)) {
             let addr = self.listener.local_addr().expect("addr");
-            let mut client = TcpStream::connect(addr).await.expect("connect");
-            let accepted = self.listener.accept().await.expect("accept");
+            let client = TcpStream::connect(addr).await.expect("connect");
+            (client, self.listener.accept().await.expect("accept"))
+        }
+
+        /// [`Self::open`], with one bodyless request sent but not yet handled.
+        async fn connect(&self, head: &str) -> (TcpStream, (TcpStream, SocketAddr)) {
+            let (mut client, accepted) = self.open().await;
             client
                 .write_all(
                     format!("{head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
@@ -683,6 +705,33 @@ Host: relay"
                 .expect("a hang-up is not a connection error");
         }
 
+        /// Give `signing`'s node the endpoint `id`, sealed to [`sealing_secret`].
+        fn endpoint(&self, signing: &SigningKey, id: &str) {
+            let owner = fingerprint(signing);
+            self.state
+                .store
+                .insert_endpoint(id, owner.as_str(), "k", &sealing_key_b64(), 300, 1000)
+                .unwrap();
+        }
+
+        /// A webhook for `id`, with `rest` following its request line, from a sender that is done
+        /// once all of it is sent. What the sender is answered, and how [`handle`] ended.
+        async fn webhook(&self, id: &str, rest: &str) -> (String, anyhow::Result<()>) {
+            let (mut sender, (stream, peer)) = self.open().await;
+            let sending = async {
+                let request = format!("POST /h/{id} HTTP/1.1\r\n{rest}");
+                sender.write_all(request.as_bytes()).await.expect("send");
+                sender.shutdown().await.expect("finish sending");
+                let mut answer = String::new();
+                sender
+                    .read_to_string(&mut answer)
+                    .await
+                    .expect("read the answer");
+                answer
+            };
+            tokio::join!(sending, handle(stream, peer, &self.state))
+        }
+
         /// A signed poll of `path` by a client that stays for the answer: the records it got.
         async fn poll(&self, signing: &SigningKey, path: &str) -> Vec<serde_json::Value> {
             let (mut client, _handler) =
@@ -700,10 +749,13 @@ Host: relay"
         adi_relay::openssh::Fingerprint::of_key(&signing.verifying_key())
     }
 
+    fn sealing_secret() -> x25519_dalek::StaticSecret {
+        x25519_dalek::StaticSecret::from([13u8; 32])
+    }
+
     fn sealing_key_b64() -> String {
-        let secret = x25519_dalek::StaticSecret::from([13u8; 32]);
         base64::engine::general_purpose::STANDARD
-            .encode(x25519_dalek::PublicKey::from(&secret).as_bytes())
+            .encode(x25519_dalek::PublicKey::from(&sealing_secret()).as_bytes())
     }
 
     /// A node's HTTP timeout (or its restart, or a proxy giving up) closes the connection while
@@ -836,6 +888,128 @@ Host: relay"
             .await
             .expect("the handler task joins")
             .expect("cutting a client off is not a connection error");
+    }
+
+    /// A sender that crashed, or whose connection dropped, sends its webhook again. The part that
+    /// came first must not fire the trigger as if it were the whole.
+    #[tokio::test]
+    async fn a_webhook_cut_off_in_its_body_is_not_queued() {
+        let relay = Relay::start().await;
+        relay.endpoint(&SigningKey::from_bytes(&[49u8; 32]), "wh_d");
+        for rest in [
+            "Content-Length: 32\r\n\r\n",
+            "Content-Length: 32\r\n\r\n{\"event\":\"push\"",
+            "Transfer-Encoding: chunked\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n2",
+            "Transfer-Encoding: chunked\r\n\r\n20\r\n{\"event\":\"push\"",
+            "Transfer-Encoding: chunked\r\n\r\nf\r\n{\"event\":\"push\"\r\n",
+            "Transfer-Encoding: chunked\r\n\r\nf\r\n{\"event\":\"push\"\r\n0\r\n",
+        ] {
+            let (answer, handled) = relay.webhook("wh_d", rest).await;
+            assert_eq!(answer, "", "{rest:?}");
+            let error = handled.expect_err("only part of the webhook arrived");
+            assert_eq!(error.to_string(), "connection closed mid-body", "{rest:?}");
+        }
+        assert_eq!(relay.state.store.pending_count("wh_d").unwrap(), 0);
+    }
+
+    /// GitHub, Stripe and the rest sign a body before it is put into chunks, so their signature is
+    /// good only for the very bytes that went in.
+    #[tokio::test]
+    async fn a_chunked_webhook_is_queued_as_the_body_its_sender_signed() {
+        let relay = Relay::start().await;
+        let signing = SigningKey::from_bytes(&[50u8; 32]);
+        relay.endpoint(&signing, "wh_e");
+        let (answer, handled) = relay
+            .webhook(
+                "wh_e",
+                "Host: relay\r\nX-Hub-Signature-256: sha256=abc\r\nTrailer: X-Sum\r\n\
+                 Transfer-Encoding: Chunked\r\n\r\n\
+                 9\r\n{\"event\":\r\n0A;part=\"2;\"\r\n\"push\",\r\n\"\r\n5 \r\na\":1}\r\n\
+                 0\r\nX-Sum: 1\r\n\r\n",
+            )
+            .await;
+        assert!(answer.starts_with("HTTP/1.1 202 "), "{answer}");
+        handled.expect("answered");
+
+        let queued = relay
+            .state
+            .store
+            .pull(fingerprint(&signing).as_str(), 10)
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        let opened =
+            adi_relay::seal::open(&sealing_secret(), "wh_e", queued[0].id, &queued[0].sealed)
+                .expect("opens");
+        let record: serde_json::Value = serde_json::from_slice(&opened).unwrap();
+        let body = base64::engine::general_purpose::STANDARD
+            .decode(record["body_b64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            "{\"event\":\"push\",\r\n\"a\":1}"
+        );
+        assert_eq!(
+            record["headers"],
+            serde_json::json!({
+                "host": "relay",
+                "x-hub-signature-256": "sha256=abc",
+                "content-length": "24",
+            }),
+            "nothing may say that the body is still in chunks"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_webhook_whose_length_cannot_be_told_is_refused_and_not_queued() {
+        let relay = Relay::start().await;
+        relay.endpoint(&SigningKey::from_bytes(&[51u8; 32]), "wh_f");
+        for (framing, status) in [
+            ("Content-Length: abc", 400),
+            ("Content-Length:", 400),
+            ("Content-Length: +5", 400),
+            ("Content-Length: 5\r\nContent-Length: 7", 400),
+            ("Content-Length: 7\r\ncontent-length: 5", 400),
+            ("Content-Length: 5, 7", 400),
+            ("Content-Length: 5\r\nTransfer-Encoding: chunked", 400),
+            ("Transfer-Encoding: chunked\r\nContent-Length: 5", 400),
+            ("Transfer-Encoding: gzip, chunked", 501),
+            ("Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked", 501),
+        ] {
+            let rest = format!("{framing}\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+            let (answer, handled) = relay.webhook("wh_f", &rest).await;
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{framing:?}: {answer}"
+            );
+            handled.expect("answered");
+        }
+        assert_eq!(relay.state.store.pending_count("wh_f").unwrap(), 0);
+    }
+
+    /// A chunked body has no length to run out, so when its sender goes silent only the clock is
+    /// left to end it.
+    #[tokio::test]
+    async fn a_sender_that_goes_silent_in_a_chunked_body_is_given_up_on() {
+        let relay = Relay::start().await;
+        relay.endpoint(&SigningKey::from_bytes(&[52u8; 32]), "wh_g");
+        let (mut sender, (stream, peer)) = relay.open().await;
+        let request = b"POST /h/wh_g HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel";
+        sender.write_all(request).await.expect("send");
+        let mut arrived = [0; 128];
+        while stream.peek(&mut arrived).await.expect("peek") < request.len() {
+            tokio::task::yield_now().await;
+        }
+
+        // Nothing is left on its way, so a paused clock goes straight to the next timeout: the one
+        // for a single read, well before the minute that the whole body has.
+        tokio::time::pause();
+        let given_up = std::time::Duration::from_secs(20);
+        tokio::time::timeout(given_up, handle(stream, peer, &relay.state))
+            .await
+            .expect("a silent sender must not hold its connection")
+            .expect_err("the webhook never arrived whole");
+        assert_eq!(relay.state.store.pending_count("wh_g").unwrap(), 0);
     }
 
     #[test]

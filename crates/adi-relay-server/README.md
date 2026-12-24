@@ -157,12 +157,21 @@ JSON throughout, snake_case fields. Every non-2xx response:
 
 Codes: `bad_signature`, `stale_timestamp`, `replayed_nonce`, `unknown_key` (self-host: not in
 `authorized_keys`), `licence_lapsed` (register only), `rate_limited`, `payload_too_large`,
-`too_many_endpoints`, `not_found`, `forbidden` (delete: this endpoint belongs to a different key).
+`too_many_endpoints`, `not_found`, `forbidden` (delete: this endpoint belongs to a different key),
+`bad_request`, `not_implemented`.
+
+The last two also answer a request whose body has no certain end, before any route sees it:
+`400 bad_request` to a `Content-Length` that isn't a number, to two that disagree, to one next to a
+`Transfer-Encoding`, and to broken chunks; `501 not_implemented` to any transfer coding other than
+`chunked`. A request that stops halfway has no effect and gets no answer, whether its connection
+closes or goes silent for 15 seconds. A chunked body has 60 seconds in all.
 
 ### `POST|GET|PUT|PATCH|DELETE /h/<endpoint-id>` — sender ingress, unauthenticated
 
 Any method is accepted and stored verbatim — the relay doesn't interpret the request, it captures
-it, the same stance `/api/hooks/<name>` already takes.
+it, the same stance `/api/hooks/<name>` already takes. Only `Transfer-Encoding: chunked` is undone:
+the record holds the body as it was before it was put into chunks, which is what a sender signs, and
+its length in place of the `Transfer-Encoding`. Chunk extensions and trailers are left out.
 
 - `202 { "ok": true }` immediately.
 - `404 not_found` — unknown, deleted, or never-registered endpoint id.

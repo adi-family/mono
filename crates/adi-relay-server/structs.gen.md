@@ -4,13 +4,13 @@
 
 > The webhook relay service (ADI-MONO-220/222): a small self-hostable binary that answers unauthenticated sender webhooks at /h/<endpoint-id> and a signed, polled pull API for the node that owns them. One binary, one relay.toml, three modes (public/enterprise/self-host) differing only in whose key is accepted. Deliberately not built on adi-db or adi-config — a self-hosting customer has neither installed.
 
-30 structs · 4 enums · 1 type alias across 7 files.
+30 structs · 5 enums · 1 type alias across 7 files.
 
 ## Index
 
 - [`src/auth.rs`](#srcauthrs) — `AuthOutcome`, `AuthorizedKeys`, `KeysState`
 - [`src/config.rs`](#srcconfigrs) — `Mode`, `Limits`, `CallbackLimits`, `LicenceConfig`, `SelfHostConfig`, `RawConfig`, `RawLimits`, `RawCallbackLimits`, `Config`
-- [`src/http.rs`](#srchttprs) — `Request`
+- [`src/http.rs`](#srchttprs) — `Request`, `BodyError`
 - [`src/lib.rs`](#srclibrs) — `AppState`, `SharedState`, `Response`
 - [`src/licence.rs`](#srclicencers) — `BeamRequest`, `BeamResponse`, `VerdictFields`, `LicenceOutcome`, `LicenceError`, `LicenceClient`
 - [`src/routes.rs`](#srcroutesrs) — `IngressAck`, `RegisterRequest`, `RegisterResponse`, `RegisterCallbackRequest`, `RegisterCallbackResponse`
@@ -222,6 +222,18 @@ pub struct Request {
     pub path: String,
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
+}
+```
+
+### enum `BodyError`
+
+Why there is no body to hand on.
+
+```rust
+#[derive(Debug)]
+enum BodyError {
+    Refused(Response),
+    Lost(anyhow::Error),
 }
 ```
 
