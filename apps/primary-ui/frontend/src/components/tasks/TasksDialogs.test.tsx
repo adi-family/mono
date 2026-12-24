@@ -5,8 +5,10 @@ import { test, type TestContext } from "node:test";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
 
 import type { TaskRow } from "../../lib/tasks";
+import { readTasksSource, setTasksSource } from "../../lib/tasks-source";
 import { TasksDialogs, type TaskFormDialogState } from "./TasksDialogs";
 
 const task: TaskRow = {
@@ -34,6 +36,7 @@ class FakeNode {
   // Attributes are kept as properties, which is where React puts some of them itself.
   name?: string;
   role?: string;
+  href?: string;
   "aria-label"?: string;
   parentNode?: FakeNode;
   children: FakeNode[] = [];
@@ -88,11 +91,14 @@ class FakeNode {
   }
 }
 
-/** Opens a dialog of a Tasks page whose list no longer has the task, on a server with one answer. */
+/**
+ * Opens a dialog of the Tasks page of `source`, whose list no longer has the task, on a server with
+ * one answer.
+ */
 async function openDialog(
   context: TestContext,
   opened: TaskFormDialogState,
-  { refusal = null }: { refusal?: string | null } = {},
+  { refusal = null, source }: { refusal?: string | null; source?: string } = {},
 ) {
   const document = {
     nodeType: 9,
@@ -127,6 +133,7 @@ async function openDialog(
     };
     return (
       <TasksDialogs
+        source={source}
         formDialog={formDialog}
         givingUpTask={undefined}
         deletingTask={undefined}
@@ -146,8 +153,11 @@ async function openDialog(
     );
   }
   const root = createRoot(page as unknown as Element);
+  setTasksSource(source);
   context.after(async () => {
     await act(async () => root.unmount());
+    // The module that holds a tab's machine is shared by every test file of a run.
+    setTasksSource();
     for (const [name, original] of originals) {
       if (original) Object.defineProperty(globalThis, name, original);
       else Reflect.deleteProperty(globalThis, name);
@@ -156,7 +166,9 @@ async function openDialog(
   await act(async () =>
     root.render(
       <QueryClientProvider client={new QueryClient()}>
-        <Page />
+        <MemoryRouter>
+          <Page />
+        </MemoryRouter>
       </QueryClientProvider>,
     ),
   );
@@ -178,7 +190,12 @@ async function openDialog(
       await field(name).fire("focusout");
     },
     click: (label: string) =>
-      get(`a button ${label}`, (node) => node["aria-label"] === label).fire("click"),
+      get(
+        `a button ${label}`,
+        (node) =>
+          node["aria-label"] === label || (node.tagName === "button" && node.textContent === label),
+      ).fire("click"),
+    link: () => get("a link", (node) => node.tagName === "a"),
     save: () => get("a form", (node) => node.tagName === "form").fire("submit"),
   };
 }
@@ -220,3 +237,17 @@ test("a new task is created from what the form holds", async (context) => {
   assert.deepEqual(dialog.sent, [{ create: { title: "Write the notes", parent: "T-9" } }]);
   assert.equal(dialog.isOpen(), false);
 });
+
+for (const { source, href } of [
+  { source: "studio", href: "/tasks/T-9?node=studio" },
+  { source: undefined, href: "/tasks/T-9" },
+])
+  test(`a reference in the preview stays on the page's machine: ${source ?? "this one"}`, async (context) => {
+    const dialog = await openDialog(context, { mode: "create" }, { source });
+    await dialog.fill("details", "After [[adi:task:T-9]]");
+    await dialog.click("Preview");
+    assert.equal(dialog.link().href, href);
+    // The page starts over, without the form, when the machine of its tasks changes.
+    await dialog.link().fire("click");
+    assert.equal(readTasksSource(), source);
+  });

@@ -574,7 +574,7 @@ export function TaskFormDialog({
                   className="min-h-[124px] px-3.5 py-2.5 text-sm leading-relaxed"
                 >
                   {watchedDetails.trim() ? (
-                    <ChatMarkdown>{watchedDetails}</ChatMarkdown>
+                    <ChatMarkdown source={source}>{watchedDetails}</ChatMarkdown>
                   ) : (
                     <p className="text-muted-foreground text-xs italic">Nothing to preview yet.</p>
                   )}
