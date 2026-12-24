@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 
 import {
   slackAdapter,
@@ -488,6 +488,69 @@ describe("slack resolveSenderName", () => {
     );
     const fromB = await slackAdapter.resolveSenderName!("U-cross-1", { botToken: "xoxb-cross-b" });
     expect(fromB).toBe("Workspace B's Carl");
+  });
+
+  describe("forgets", () => {
+    const TEN_MINUTES = 10 * 60 * 1000;
+
+    /** Each test starts an hour after the last one, when every name that is held has expired. */
+    let now = Date.now();
+    /** Whom Slack was asked about. It answers with the name they have at the time. */
+    let asked: string[] = [];
+    let currentName = "Carl";
+
+    beforeEach(() => {
+      now += 60 * 60 * 1000;
+      vi.setSystemTime(now);
+      asked = [];
+      const usersInfo = async (url: string) => {
+        asked.push(new URL(url).searchParams.get("user")!);
+        return Response.json({ ok: true, user: { profile: { display_name: currentName } } });
+      };
+      vi.stubGlobal("fetch", vi.fn(usersInfo));
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const resolve = (sender: string) =>
+      slackAdapter.resolveSenderName!(sender, { botToken: "xoxb-forgets" });
+
+    it("a name after ten minutes, so that a new one shows", async () => {
+      expect(await resolve("U-renamed")).toBe("Carl");
+      currentName = "Caroline";
+      vi.setSystemTime(now + TEN_MINUTES - 1);
+      expect(await resolve("U-renamed")).toBe("Carl");
+      vi.setSystemTime(now + TEN_MINUTES);
+      expect(await resolve("U-renamed")).toBe("Caroline");
+    });
+
+    it("the oldest name once there are more than a thousand", async () => {
+      for (let i = 1; i <= 1000; i++) await resolve(`U-${i}`);
+      asked = [];
+      await resolve("U-1");
+      expect(asked).toEqual([]);
+
+      await resolve("U-1001");
+      await resolve("U-2");
+      await resolve("U-1");
+      expect(asked).toEqual(["U-1001", "U-1"]);
+    });
+
+    it("all names that have expired as soon as it learns another", async () => {
+      await resolve("U-asked-again");
+      await resolve("U-gone");
+      vi.setSystemTime(now + TEN_MINUTES);
+      await resolve("U-asked-again");
+
+      // Back to when neither had expired: a name that was only out of date would be used again.
+      vi.setSystemTime(now);
+      asked = [];
+      await resolve("U-asked-again");
+      await resolve("U-gone");
+      expect(asked).toEqual(["U-gone"]);
+    });
   });
 });
 

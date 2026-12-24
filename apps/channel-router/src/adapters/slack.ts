@@ -22,7 +22,7 @@
  *   `normalize` has no credential to reach, so `router.ts` calls this afterwards, once it has
  *   fetched the connection and resolved its bot token anyway. Cached in-memory, keyed by the bot
  *   token and sender id together (so two workspaces never collide on the same short Slack user
- *   id), for `SENDER_NAME_CACHE_TTL_MS`.
+ *   id), for `SENDER_NAME_CACHE_TTL_MS` and up to `MAX_CACHED_SENDER_NAMES`.
  * - install/link: real OAuth (`GET /link/slack` *is* used here, unlike Telegram) -- see
  *   `slackInstallUrl`/`slackExchangeCode`, called from `router.ts` rather than through the
  *   `ChannelAdapter` interface, same precedent `telegramInstallUrl` already set.
@@ -56,12 +56,28 @@ const SIGNATURE_MAX_AGE_SECONDS = 300;
  * that a renamed account catches up the same day. */
 const SENDER_NAME_CACHE_TTL_MS = 10 * 60 * 1000;
 
+/** The most names held at once, which is a few hundred kilobytes. One isolate serves every
+ * workspace, so their age alone would not limit how many there are. */
+const MAX_CACHED_SENDER_NAMES = 1000;
+
 /** In-memory only -- a cold start just means the next message re-resolves (§8: zero-copy, this
  * holds nothing a redeploy or eviction couldn't lose for free). Keyed by `<bot token>:<user id>`
  * rather than the user id alone: two different workspaces each have their own bot token, so this
  * can never hand one workspace's cached name back for another's (Enterprise Grid shared-channel)
  * same-looking id. */
 const senderNameCache = new Map<string, { name: string; expiresAt: number }>();
+
+/** Keep a name, and let go of all that have expired and of the oldest beyond the limit. */
+function cacheSenderName(key: string, name: string): void {
+  const now = Date.now();
+  // A key that is only set again keeps its place, and the loop needs them in the order they expire.
+  senderNameCache.delete(key);
+  senderNameCache.set(key, { name, expiresAt: now + SENDER_NAME_CACHE_TTL_MS });
+  for (const [oldest, { expiresAt }] of senderNameCache) {
+    if (expiresAt > now && senderNameCache.size <= MAX_CACHED_SENDER_NAMES) break;
+    senderNameCache.delete(oldest);
+  }
+}
 
 interface SlackEventBase {
   type: string;
@@ -316,8 +332,7 @@ export const slackAdapter: ChannelAdapter = {
     if (cached && cached.expiresAt > Date.now()) return cached.name;
 
     const name = await usersInfo(botToken, senderId);
-    if (name)
-      senderNameCache.set(cacheKey, { name, expiresAt: Date.now() + SENDER_NAME_CACHE_TTL_MS });
+    if (name) cacheSenderName(cacheKey, name);
     return name;
   },
 };
