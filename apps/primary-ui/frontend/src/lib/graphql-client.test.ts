@@ -2,6 +2,8 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 
+import { parse, visit } from "graphql";
+
 import {
   AgentsDocument,
   ConversationDocument,
@@ -11,6 +13,7 @@ import {
   TaskDetailDocument,
 } from "../graphql/generated/graphql";
 import { APP_API_BASE } from "./app-api";
+import { graphqlAgentsWire } from "./graphql-chat";
 import {
   GraphqlApiError,
   graphqlEndpoint,
@@ -18,6 +21,7 @@ import {
   isRemoteGraphqlUnavailable,
   resetRemoteGraphqlCache,
 } from "./graphql-client";
+import { loadKnowledgeAgents } from "./knowledge";
 
 const originalFetch = globalThis.fetch;
 
@@ -25,6 +29,70 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   resetRemoteGraphqlCache();
 });
+
+/** Every field name a GraphQL document selects, fragment bodies included. */
+function selectedFields(query: string): string[] {
+  const names = new Set<string>();
+  visit(parse(query), {
+    Field(node) {
+      names.add(node.name.value);
+    },
+  });
+  return [...names].sort();
+}
+
+// The chat polls this selection every few seconds for each selected machine, so a field added
+// to it is serialised, proxied through the mesh and parsed on every poll, and one that an older
+// paired node does not know fails that node's whole catalog.
+const agentCatalogSelection = [
+  "agents",
+  "avatar",
+  "avatarUrl",
+  "backend",
+  "caps",
+  "createdBy",
+  "id",
+  "image",
+  "name",
+  "project",
+  "runnable",
+  "running",
+  "starred",
+  "state",
+  "tags",
+];
+
+/** Replaces `fetch` with a node that answers every request with a catalog of `names`. */
+function serveAgentCatalog(names: string[]): { queries: string[] } {
+  const queries: string[] = [];
+  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    queries.push((JSON.parse(String(init?.body ?? "{}")) as { query: string }).query);
+    return new Response(
+      JSON.stringify({
+        data: {
+          agents: names.map((name) => ({
+            id: name,
+            name,
+            image: "/api/agents/avatar/3f2a9c.png",
+            project: "adi",
+            avatar: "upload:3f2a9c.png",
+            avatarUrl: "/api/agents/avatar/3f2a9c.png",
+            starred: true,
+            backend: "harness:claude-sdk",
+            runnable: true,
+            running: true,
+            state: "running",
+            tags: ["core"],
+            createdBy: "human",
+            caps: { answerable: true },
+          })),
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+  return { queries };
+}
 
 test("graphqlEndpoint targets local and paired node API bases", () => {
   assert.equal(graphqlEndpoint(), `${APP_API_BASE}/graphql`);
@@ -236,6 +304,43 @@ test("typed Knowledge, Agents, Conversation, and SendMessage documents execute c
   });
   assert.equal(sent.sendMessage.running, true);
   assert.equal(seenQueries.length, 4);
+});
+
+test("graphqlAgentsWire asks a node for the chat's agent fields, not whole definitions", async () => {
+  const served = serveAgentCatalog(["solver"]);
+
+  const wire = await graphqlAgentsWire(undefined);
+
+  assert.equal(served.queries.length, 1);
+  assert.deepEqual(selectedFields(served.queries[0]!), agentCatalogSelection);
+  assert.deepEqual(wire, {
+    agents: [
+      {
+        name: "solver",
+        project: "adi",
+        avatar: "upload:3f2a9c.png",
+        avatar_url: "/api/agents/avatar/3f2a9c.png",
+        created_by: "human",
+        runnable: true,
+        backend: "harness:claude-sdk",
+        caps: { answerable: true },
+        starred: true,
+        running: true,
+        state: "running",
+        tags: ["core"],
+      },
+    ],
+  });
+});
+
+test("loadKnowledgeAgents reads agent names from the same narrow catalog", async () => {
+  const served = serveAgentCatalog(["solver", "  ", "reviewer"]);
+
+  const agents = await loadKnowledgeAgents()({ signal: new AbortController().signal });
+
+  assert.equal(served.queries.length, 1);
+  assert.deepEqual(selectedFields(served.queries[0]!), agentCatalogSelection);
+  assert.deepEqual(agents, [{ name: "solver" }, { name: "reviewer" }]);
 });
 
 test("treats viewer.rs 502 missing /api/graphql as remote unavailable and avoids repeat calls", async () => {

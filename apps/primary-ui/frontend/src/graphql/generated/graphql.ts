@@ -201,6 +201,27 @@ export type AgentsQuery = {
   }>;
 };
 
+export type ChatAgentsQueryVariables = Exact<{ [key: string]: never }>;
+
+export type ChatAgentsQuery = {
+  agents: Array<{
+    id: string;
+    name: string;
+    image: string | null;
+    project: string | null;
+    avatar: string | null;
+    avatarUrl: string | null;
+    starred: boolean;
+    backend: string;
+    runnable: boolean;
+    running: boolean;
+    state: string | null;
+    tags: Array<string>;
+    createdBy: string;
+    caps: unknown;
+  }>;
+};
+
 export type AgentsStateQueryVariables = Exact<{ [key: string]: never }>;
 
 export type AgentsStateQuery = {
@@ -2064,6 +2085,28 @@ export const AgentsDocument = new TypedDocumentString(`
   atRunLimit
   caps
 }`) as unknown as TypedDocumentString<AgentsQuery, AgentsQueryVariables>;
+export const ChatAgentsDocument = new TypedDocumentString(`
+    query ChatAgents {
+  agents {
+    ...ConversationAgentInfo
+  }
+}
+    fragment ConversationAgentInfo on Agent {
+  id
+  name
+  image
+  project
+  avatar
+  avatarUrl
+  starred
+  backend
+  runnable
+  running
+  state
+  tags
+  createdBy
+  caps
+}`) as unknown as TypedDocumentString<ChatAgentsQuery, ChatAgentsQueryVariables>;
 export const AgentsStateDocument = new TypedDocumentString(`
     query AgentsState {
   agentsState {

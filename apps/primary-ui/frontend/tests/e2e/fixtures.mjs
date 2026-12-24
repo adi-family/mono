@@ -583,6 +583,7 @@ export function createPlatformFixture({
       case "Health":
         return { data: { health: { ok: true, service: "adi-app", version: "1.65.0", uptimeSecs: 420 } } };
       case "Agents":
+      case "ChatAgents":
         return { data: { agents: state.agents.map(mapAgentGql) } };
       case "AgentsState":
         return {

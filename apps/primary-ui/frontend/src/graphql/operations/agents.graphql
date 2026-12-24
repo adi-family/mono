@@ -41,6 +41,15 @@ query Agents {
   }
 }
 
+# The chat polls this every few seconds for each selected machine and reads only these fields,
+# while `AgentFields` carries each agent's whole definition. Every field here is one
+# `Conversations` also asks for, so a paired node that can list its chats can answer this too.
+query ChatAgents {
+  agents {
+    ...ConversationAgentInfo
+  }
+}
+
 query AgentsState {
   agentsState {
     agents {

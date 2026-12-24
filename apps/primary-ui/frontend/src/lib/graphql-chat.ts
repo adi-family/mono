@@ -1,8 +1,8 @@
 import {
   ActiveThreadsDocument,
-  AgentsDocument,
   AnswerQuestionDocument,
   CancelQueuedMessageDocument,
+  ChatAgentsDocument,
   ConversationDocument,
   ConversationsDocument,
   HideConversationDocument,
@@ -135,7 +135,7 @@ export async function graphqlAgentsWire(
   source: string | undefined,
   signal?: AbortSignal,
 ): Promise<JsonObject> {
-  const { agents } = await graphqlRequest(source, AgentsDocument, undefined, signal);
+  const { agents } = await graphqlRequest(source, ChatAgentsDocument, undefined, signal);
   return {
     agents: agents.map((a) => ({
       name: a.name,

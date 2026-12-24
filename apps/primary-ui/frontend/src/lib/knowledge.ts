@@ -1,6 +1,6 @@
 import {
   AddKnowledgeNoteDocument,
-  AgentsDocument,
+  ChatAgentsDocument,
   CreateKnowledgeBaseDocument,
   EditKnowledgeNoteDocument,
   KnowledgeDocument,
@@ -366,7 +366,7 @@ export const loadKnowledgeAgents =
   (source?: string) =>
   async ({ signal }: { signal: AbortSignal }): Promise<KnowledgeAgentOption[]> => {
     try {
-      const { agents } = await graphqlRequest(source, AgentsDocument, undefined, signal);
+      const { agents } = await graphqlRequest(source, ChatAgentsDocument, undefined, signal);
       return agents.filter((a) => a.name.trim().length > 0).map((a) => ({ name: a.name }));
     } catch (cause) {
       if (isRemoteGraphqlUnavailable(source, cause)) {
