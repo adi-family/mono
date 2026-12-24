@@ -1553,7 +1553,7 @@ describe("a node that goes silent", () => {
     for (const socket of sockets.splice(0)) socket.close(1000, "test done");
   });
 
-  /** Put a node on the line that answers every call, and give it a client. */
+  /** Put a node on the line that answers as a real one does, until it sleeps. Give it a client. */
   async function bringUp(name: string) {
     const grant = { node_id: `node-${name}`, grant_id: `grant-${name}` };
     const paired = await post("/node/pair", grant, now);
@@ -1576,30 +1576,41 @@ describe("a node that goes silent", () => {
         method: "POST",
         body: JSON.stringify({ ...grant, ...body }),
       });
+    let asleep = false;
+    const fallAsleep = () => {
+      asleep = true;
+    };
     const dialIn = async () => {
+      asleep = false;
       const socket = (await connect(node_token, now)).webSocket!;
       sockets.push(socket);
       socket.addEventListener("message", ({ data }) => {
+        if (asleep) return;
         const frame = JSON.parse(String(data)) as { type: string; id: string };
+        // Every release does this, even those that never ping by themselves.
+        if (frame.type === "ping") socket.send(JSON.stringify({ type: "pong" }));
         if (frame.type !== "rpc_request") return;
         const body = { jsonrpc: "2.0", id: 1, result: {} };
         socket.send(JSON.stringify({ type: "rpc_response", id: frame.id, status: 200, body }));
       });
       return socket;
     };
-    const callTool = async (name: string) => {
-      const call = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name } };
+    /** Send a request as the client. */
+    const request = async (method: string, params: object = {}) => {
+      const call = { jsonrpc: "2.0", id: 1, method, params };
       const answer = await post("/mcp", call, now, accessToken);
       // Read to the end, because the shard does not hibernate before its answers are.
       return { status: answer.status, body: await answer.json() };
     };
+    const callTool = (name: string) => request("tools/call", { name });
     const isOnline = async () => {
       const { result } = (await callTool("adi_nodes_list")).body as {
         result: { structuredContent: { nodes: { online: boolean }[] } };
       };
       return result.structuredContent.nodes[0].online;
     };
-    return { shard, askShard, node: await dialIn(), dialIn, callTool, isOnline };
+    const node = await dialIn();
+    return { shard, askShard, node, dialIn, fallAsleep, request, callTool, isOnline };
   }
 
   function nextEvent(node: WebSocket, type: "message" | "close"): Promise<MessageEvent> {
@@ -1616,17 +1627,52 @@ describe("a node that goes silent", () => {
   }
 
   it("is offline once three pings are missing", async () => {
-    const { node, isOnline } = await bringUp("asleep");
+    const { node, fallAsleep, isOnline } = await bringUp("asleep");
     await ping(node);
+    fallAsleep();
     elapse(85);
     expect(await isOnline()).toBe(true);
     elapse(95);
     expect(await isOnline()).toBe(false);
   });
 
-  it("fails a call at once, and is back as soon as it dials again", async () => {
-    const { askShard, node, dialIn, callTool } = await bringUp("asleep-called");
+  it("is offline just as soon when it fell asleep before its first ping", async () => {
+    const { fallAsleep, isOnline } = await bringUp("asleep-at-once");
+    fallAsleep();
+    elapse(85);
+    expect(await isOnline()).toBe(true);
+    elapse(95);
+    expect(await isOnline()).toBe(false);
+  });
+
+  it("keeps its connection when it has just woken up, and gets every request", async () => {
+    const { node, request } = await bringUp("woken-up");
     await ping(node);
+    elapse(600);
+    // Its time to answer never runs out, so the answer itself has to end the wait.
+    vi.spyOn(globalThis, "setTimeout").mockReturnValue(0);
+    // A client opens a chat with these two. For a node that is offline, the router has answers of
+    // its own, and then the chat goes without the tools of the node.
+    const answers = await Promise.all([request("initialize"), request("tools/list")]);
+    const fromNode = { status: 200, body: { jsonrpc: "2.0", id: 1, result: {} } };
+    expect(answers).toEqual([fromNode, fromNode]);
+  });
+
+  it("is online if it dials again while the router waits for its answer", async () => {
+    const { node, dialIn, fallAsleep, isOnline } = await bringUp("redialling");
+    fallAsleep();
+    elapse(95);
+    const asked = nextEvent(node, "message");
+    const online = isOnline();
+    await asked;
+    await dialIn();
+    expect(await online).toBe(true);
+  });
+
+  it("fails a call within seconds, and is back as soon as it dials again", async () => {
+    const { askShard, node, dialIn, fallAsleep, callTool } = await bringUp("asleep-called");
+    await ping(node);
+    fallAsleep();
     elapse(95);
     const hungUp = nextEvent(node, "close");
     // Straight to the shard: `/mcp` asks it whether the node is online first, and that hangs up too.
@@ -1648,10 +1694,11 @@ describe("a node that goes silent", () => {
   });
 
   it("is not silent while it answers calls, and its shard knows that after hibernating", async () => {
-    const { node, shard, callTool, isOnline } = await bringUp("answering");
+    const { node, shard, fallAsleep, callTool, isOnline } = await bringUp("answering");
     await ping(node);
     elapse(80);
     expect(await callTool("adi_status")).toMatchObject({ status: 200 });
+    fallAsleep();
     await evictDurableObject(shard);
     elapse(80 + 85);
     expect(await isOnline()).toBe(true);
