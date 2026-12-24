@@ -235,29 +235,62 @@ pub(crate) fn load(tx: &Connection) -> Result<TasksDoc, Error> {
             seq.insert(key, value);
         }
     }
-    let mut tasks = Vec::new();
-    {
-        let mut stmt = tx
-            .prepare(&format!(
-                "SELECT {TASK_COLUMNS} FROM tasks ORDER BY created_at, id"
-            ))
-            .map_err(|e| sql_err("read the task table in", e))?;
-        let mut rows = stmt
-            .query([])
-            .map_err(|e| sql_err("read the task table in", e))?;
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| sql_err("read the task table in", e))?
-        {
-            tasks
-                .push(row_to_task(row).map_err(|e| sql_err("read a row of the task table in", e))?);
-        }
-    }
     Ok(TasksDoc {
         next_id,
         seq,
-        tasks,
+        tasks: read_tasks(tx, "", [])?,
     })
+}
+
+/// The number of direct children, finished ones included, of each task that has any, by its id.
+pub(crate) type ChildTotals = Vec<(String, usize)>;
+
+/// What a listing only open tasks can match needs: those tasks, and the totals to go with them.
+/// The totals come off the `tasks_parent` index, so no finished task is read for them.
+///
+/// Takes a transaction, not any connection, because the two have to be of one commit: a child
+/// created in between would be counted without being among the open tasks, and pass for finished.
+pub(crate) fn load_open(tx: &rusqlite::Transaction<'_>) -> Result<(Vec<Task>, ChildTotals), Error> {
+    let open = read_tasks(
+        tx,
+        "WHERE status NOT IN (?1, ?2, ?3)",
+        crate::task::TaskStatus::NOT_OPEN,
+    )?;
+    let child_totals = tx
+        .prepare("SELECT parent, COUNT(*) FROM tasks WHERE parent IS NOT NULL GROUP BY parent")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
+        .map_err(|e| sql_err("count the children in", e))?;
+    Ok((open, child_totals))
+}
+
+/// The rows of the task table that `condition` keeps, by creation time and then id.
+///
+/// Put in that order here, not by the statement: no index has it, and SQLite sorts whole rows,
+/// through a temporary file once they pass 2 MB. On a store of 2,000 tasks that is 11 MB written
+/// per listing, and the dispatcher lists once a second.
+fn read_tasks(
+    tx: &Connection,
+    condition: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<Task>, Error> {
+    let mut stmt = tx
+        .prepare(&format!("SELECT {TASK_COLUMNS} FROM tasks {condition}"))
+        .map_err(|e| sql_err("read the task table in", e))?;
+    let mut rows = stmt
+        .query(params)
+        .map_err(|e| sql_err("read the task table in", e))?;
+    let mut tasks = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| sql_err("read the task table in", e))?
+    {
+        tasks.push(row_to_task(row).map_err(|e| sql_err("read a row of the task table in", e))?);
+    }
+    tasks.sort_unstable_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    Ok(tasks)
 }
 
 /// Whether the store has never held anything: no task, and neither id counter ever advanced. The

@@ -47,6 +47,12 @@ impl TaskStatus {
             _ => TaskStatus::Open,
         }
     }
+
+    /// Every label [`parse`](Self::parse) reads as something other than `open`, for a query that
+    /// is after open tasks alone. It has to name what to leave out, since a label `parse` does not
+    /// know is open too. A label missing here costs that query rows it did not need; one that
+    /// `parse` reads as `open` would hide open tasks from it.
+    pub(crate) const NOT_OPEN: [&'static str; 3] = ["done", "archived", "cancelled"];
 }
 
 /// A task's *computed* status, derived from its stored status and direct children. Never stored.

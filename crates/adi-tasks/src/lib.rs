@@ -29,6 +29,10 @@
 //! writer lock, that read would wait out every save ahead of it, and fail once `busy_timeout` ran
 //! out.
 //!
+//! That listing also has to stay cheap while finished tasks pile up, so `list` loads the open ones
+//! alone when no others can match its filter. And rows are sorted here rather than in SQL, where a
+//! sort goes through a temporary file once the rows outgrow SQLite's cache.
+//!
 //! ```
 //! # let tmp = std::env::temp_dir().join(format!("adi-tasks-doctest-{}", std::process::id()));
 //! # let _ = std::fs::remove_dir_all(&tmp);
@@ -202,24 +206,36 @@ impl Tasks {
         Ok(result)
     }
 
-    /// Run a read-only `f` over the current working set, saving nothing back. Like
-    /// [`with_doc`](Self::with_doc) it deals with a waiting `tasks.json` first, so a store nobody
-    /// has written to since the old `tasks.json` days still shows its tasks on its very first
-    /// `list`/`get`. Unlike it, the working set is then loaded from a read snapshot
-    /// ([`db::begin_read`]) rather than under the writer lock — the import has committed by the
-    /// time the snapshot is taken, so there is nothing left for a read to serialize against — and
-    /// `f` runs on the loaded copy once that snapshot is released.
+    /// Run a read-only `f` in one read snapshot ([`db::begin_read`]), so that everything it reads
+    /// is of the same commit. Like [`with_doc`](Self::with_doc) it deals with a waiting
+    /// `tasks.json` first, so a store nobody has written to since the old `tasks.json` days still
+    /// shows its tasks on its very first `list`/`get`. Unlike it, it does not take the writer lock
+    /// — the import has committed by the time the snapshot is taken, so there is nothing left for
+    /// a read to serialize against.
+    ///
+    /// # Errors
+    /// Whatever `f` returns, plus any transaction or store I/O failure.
+    fn with_snapshot<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let conn = self.conn()?;
+        self.migrate(&conn)?;
+        let tx = db::begin_read(&conn)?;
+        let read = f(&tx)?;
+        tx.commit()
+            .map_err(|e| db::sql_err("commit a transaction in", e))?;
+        Ok(read)
+    }
+
+    /// Run a read-only `f` over the current working set, saving nothing back. It is loaded in a
+    /// snapshot of its own ([`with_snapshot`](Self::with_snapshot)), and `f` runs on the loaded
+    /// copy once that snapshot is released.
     ///
     /// # Errors
     /// Whatever `f` returns, plus any transaction or store I/O failure.
     fn with_doc_readonly<T>(&self, f: impl FnOnce(&TasksDoc) -> Result<T>) -> Result<T> {
-        let conn = self.conn()?;
-        self.migrate(&conn)?;
-        let tx = db::begin_read(&conn)?;
-        let doc = db::load(&tx)?;
-        tx.commit()
-            .map_err(|e| db::sql_err("commit a transaction in", e))?;
-        f(&doc)
+        f(&self.with_snapshot(|tx| db::load(tx))?)
     }
 
     /// Deal with a legacy `tasks.json` (the current module's own, or else the pre-removal `mcp`
@@ -484,29 +500,42 @@ impl Tasks {
     ) -> Result<Vec<TaskView>> {
         let project = clean(project);
         let tag = clean(tag);
-        self.with_doc_readonly(|doc| {
-            let by_parent = children_by_parent(&doc.tasks);
-            let views = doc
-                .tasks
-                .iter()
-                .filter(|t| {
-                    status.is_none_or(|s| t.status == s)
-                        && project
-                            .as_deref()
-                            .is_none_or(|p| t.project.as_deref() == Some(p))
-                        && tag.as_deref().is_none_or(|g| t.tag.as_deref() == Some(g))
-                })
-                .filter_map(|t| {
-                    let children = by_parent.get(t.id.as_str()).copied().unwrap_or_default();
-                    // Decided from the counts, before the clone: the dispatcher asks for `ready`
-                    // once a second and keeps a fraction of a table that is mostly finished work.
-                    effective
-                        .is_none_or(|e| effective_status(t.status, children) == e)
-                        .then(|| TaskView::with_children(t.clone(), children))
-                })
-                .collect();
-            Ok(views)
-        })
+        let only_open = status == Some(TaskStatus::Open)
+            || matches!(
+                effective,
+                Some(EffectiveStatus::Ready | EffectiveStatus::Blocked)
+            );
+        let (tasks, child_totals) = self.with_snapshot(|tx| {
+            if only_open {
+                db::load_open(tx)
+            } else {
+                Ok((db::load(tx)?.tasks, Vec::new()))
+            }
+        })?;
+        let mut by_parent = children_by_parent(&tasks);
+        // A count over the open tasks alone has missed the finished children.
+        for (parent, total) in &child_totals {
+            by_parent.entry(parent).or_default().total = *total;
+        }
+        let views = tasks
+            .iter()
+            .filter(|t| {
+                status.is_none_or(|s| t.status == s)
+                    && project
+                        .as_deref()
+                        .is_none_or(|p| t.project.as_deref() == Some(p))
+                    && tag.as_deref().is_none_or(|g| t.tag.as_deref() == Some(g))
+            })
+            .filter_map(|t| {
+                let children = by_parent.get(t.id.as_str()).copied().unwrap_or_default();
+                // Decided from the counts, before the clone: the dispatcher asks for `ready`
+                // once a second and keeps a fraction of a table that is mostly finished work.
+                effective
+                    .is_none_or(|e| effective_status(t.status, children) == e)
+                    .then(|| TaskView::with_children(t.clone(), children))
+            })
+            .collect();
+        Ok(views)
     }
 
     /// Get one task view by id.
@@ -557,10 +586,7 @@ impl Tasks {
     pub fn workflow_run_signature(&self, workflow_run: &str) -> Result<Vec<TaskSignatureRow>> {
         let conn = self.conn()?;
         let mut stmt = conn
-            .prepare(
-                "SELECT id, status, result, give_up_reason FROM tasks \
-                 WHERE workflow_run = ?1 ORDER BY id",
-            )
+            .prepare("SELECT id, status, result, give_up_reason FROM tasks WHERE workflow_run = ?1")
             .map_err(|e| db::sql_err("read a workflow run's task signature in", e))?;
         let rows = stmt
             .query_map([workflow_run], |row| {
@@ -574,8 +600,13 @@ impl Tasks {
                 ))
             })
             .map_err(|e| db::sql_err("read a workflow run's task signature in", e))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| db::sql_err("read a workflow run's task signature in", e))
+        let mut rows = rows
+            .collect::<rusqlite::Result<Vec<TaskSignatureRow>>>()
+            .map_err(|e| db::sql_err("read a workflow run's task signature in", e))?;
+        // Not by the statement, which would sort the results along with the ids: see `read_tasks`
+        // in `db`.
+        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok(rows)
     }
 
     /// Edit a task's fields (never its status). Reparenting is validated against the tree.
@@ -2071,6 +2102,166 @@ mod tests {
         discard(&[&store, &whole]);
     }
 
+    /// How many bytes this thread's connection to `store` writes to temporary files while `f` runs.
+    #[allow(unsafe_code)]
+    fn spilled(store: &Tasks, f: impl FnOnce()) -> i32 {
+        let conn = store.conn().expect("open");
+        let so_far = || {
+            let (mut bytes, mut peak) = (0, 0);
+            // SAFETY: the handle is `conn`'s own, which outlives the call, and both out-pointers
+            // are to live locals.
+            let status = unsafe {
+                rusqlite::ffi::sqlite3_db_status(
+                    conn.handle(),
+                    rusqlite::ffi::SQLITE_DBSTATUS_TEMPBUF_SPILL,
+                    &raw mut bytes,
+                    &raw mut peak,
+                    0,
+                )
+            };
+            assert_eq!(status, rusqlite::ffi::SQLITE_OK);
+            bytes
+        };
+        let before = so_far();
+        f();
+        so_far() - before
+    }
+
+    /// SQLite sorts whole rows, and through a temporary file once they outgrow its cache. The
+    /// dispatcher lists once a second, and the workflow engine reads the signature of every
+    /// unfinished run as often: a sort like that in either is megabytes written every second for
+    /// as long as the app is up.
+    #[test]
+    fn no_call_writes_a_temporary_file() {
+        type Call = fn(&Tasks) -> Result<()>;
+        let calls: [(&str, Call); 7] = [
+            ("list ready", |s| {
+                s.list(None, None, None, Some(EffectiveStatus::Ready))
+                    .map(drop)
+            }),
+            ("list", |s| s.list(None, None, None, None).map(drop)),
+            ("get", |s| s.get("t1").map(drop)),
+            ("find_step", |s| s.find_step("run1", "1").map(drop)),
+            ("workflow_run_signature", |s| {
+                s.workflow_run_signature("run1").map(drop)
+            }),
+            ("list_comments", |s| s.list_comments("t1").map(drop)),
+            ("complete", |s| s.complete("t1", None).map(drop)),
+        ];
+
+        // 3 MB of results, and as much again in comments, where SQLite sorts 2 MB in memory.
+        let result = serde_json::Value::from("x".repeat(64 * 1024));
+        let step = |n: u64| Task {
+            id: format!("t{n}"),
+            result: Some(result.clone()),
+            workflow_run: Some("run1".into()),
+            step_key: Some(n.to_string()),
+            ..TaskView::example().task
+        };
+        let doc = TasksDoc {
+            tasks: (1..=48).map(step).collect(),
+            ..TasksDoc::default()
+        };
+        let store = scratch("temp-file");
+        save_in_full(&store, &doc).expect("write the fixture");
+        let conn = store.conn().expect("open");
+        conn.execute_batch(
+            "INSERT INTO task_comments (id, task_id, body) SELECT id, 't1', result FROM tasks",
+        )
+        .expect("comment on t1");
+
+        // No index has this order, so SQLite cannot get out of sorting for these two.
+        let sorts = ["tasks", "task_comments"].map(|table| {
+            let sql = format!("SELECT * FROM {table} ORDER BY created_at DESC, id DESC");
+            spilled(&store, || conn.execute_batch(&sql).expect("sort"))
+        });
+        let by_call = calls.map(|(name, call)| {
+            let bytes = spilled(&store, || call(&store).expect(name));
+            (name, bytes)
+        });
+        drop(conn);
+        discard(&[&store]);
+
+        assert!(
+            sorts.iter().all(|bytes| *bytes > 0),
+            "the fixture is small enough to sort in memory, so no call could fail: {sorts:?}"
+        );
+        assert_eq!(
+            by_call,
+            calls.map(|(name, _)| (name, 0)),
+            "bytes written to temporary files by each call"
+        );
+    }
+
+    /// Nothing prunes finished tasks, so a listing none of them can match must not pay for them.
+    /// The finished one here has a title that is not text, which fails any call that reads it.
+    #[test]
+    fn a_listing_of_open_tasks_does_not_read_the_finished_ones() {
+        let store = scratch("finished-unread");
+        mk(&store, "root", None);
+        mk(&store, "child", Some("t1"));
+        store.complete("t2", None).expect("complete");
+        store
+            .conn()
+            .expect("open")
+            .execute("UPDATE tasks SET title = x'00' WHERE id = 't2'", [])
+            .expect("spoil the finished task");
+        assert!(store.list(None, None, None, None).is_err());
+
+        for (status, effective, expected) in [
+            (Some(TaskStatus::Open), None, 1),
+            (None, Some(EffectiveStatus::Ready), 1),
+            (None, Some(EffectiveStatus::Blocked), 0),
+        ] {
+            let listed = store.list(None, None, status, effective).expect("list");
+            assert_eq!(listed.len(), expected, "{status:?}, {effective:?}");
+        }
+
+        discard(&[&store]);
+    }
+
+    /// Rows are put in order here and not by SQLite, which is only the same order if both compare
+    /// ids alike. These would come out differently compared by number, by case or by locale.
+    #[test]
+    fn rows_come_back_in_the_order_sqlite_would_sort_them() {
+        let store = scratch("row-order");
+        let ids = [
+            "t10", "T2", "t9", "ADI-9", "é1", "adi-1", "t1", "ADI-10", "z1", "ADI-1",
+        ];
+        let tasks = ids.iter().zip(0..).map(|(id, n)| Task {
+            id: (*id).into(),
+            created_at: 1_700_000_000 + n % 2,
+            workflow_run: Some("run1".into()),
+            step_key: Some((*id).into()),
+            ..TaskView::example().task
+        });
+        let doc = TasksDoc {
+            tasks: tasks.collect(),
+            ..TasksDoc::default()
+        };
+        save_in_full(&store, &doc).expect("write the fixture");
+
+        let sorted_by = |columns: &str| {
+            let conn = store.conn().expect("open");
+            conn.prepare(&format!("SELECT id FROM tasks ORDER BY {columns}"))
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |row| row.get(0))?
+                        .collect::<rusqlite::Result<Vec<String>>>()
+                })
+                .expect("sort")
+        };
+        for status in [None, Some(TaskStatus::Open)] {
+            let listed = store.list(None, None, status, None).expect("list");
+            let listed: Vec<String> = listed.into_iter().map(|v| v.task.id).collect();
+            assert_eq!(listed, sorted_by("created_at, id"), "status {status:?}");
+        }
+        let signature = store.workflow_run_signature("run1").expect("signature");
+        let signature: Vec<String> = signature.into_iter().map(|(id, ..)| id).collect();
+        assert_eq!(signature, sorted_by("id"));
+
+        discard(&[&store]);
+    }
+
     #[test]
     fn effective_status_derives_from_direct_children() {
         let store = scratch("effective");
@@ -2236,7 +2427,18 @@ mod tests {
             tasks: tree_of_every_shape(),
             ..TasksDoc::default()
         };
-        db::save(&store.conn().expect("open"), &doc).expect("write the fixture");
+        let conn = store.conn().expect("open");
+        db::save(&conn, &doc).expect("write the fixture");
+        for label in TaskStatus::NOT_OPEN {
+            assert_ne!(TaskStatus::parse(label), TaskStatus::Open, "{label}");
+        }
+        // Half the rows under a label this build reads and never writes: the older name of
+        // `archived`, and one it does not know, which reads as `open`.
+        conn.execute_batch(
+            "UPDATE tasks SET status = 'cancelled' WHERE status = 'archived' AND rowid % 2;
+             UPDATE tasks SET status = 'paused' WHERE status = 'open' AND rowid % 2;",
+        )
+        .expect("relabel");
 
         let by_definition = |task: &Task| {
             let children: Vec<&Task> = doc

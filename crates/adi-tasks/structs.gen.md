@@ -4,14 +4,27 @@
 
 > The adi task tree: a persistent tree of work items (SQLite under ~/.adi/mono/tasks) with a minimal stored status and a computed effective status. Pure library.
 
-17 structs · 4 enums · 2 type aliases across 4 files.
+17 structs · 4 enums · 3 type aliases across 5 files.
 
 ## Index
 
+- [`src/db.rs`](#srcdbrs) — `ChildTotals`
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
 - [`src/events.rs`](#srceventsrs) — `TaskCreated`, `TaskUpdated`, `TaskCompleted`, `TaskArchived`, `TaskReopened`, `TaskGaveUp`, `TaskCommented`
 - [`src/lib.rs`](#srclibrs) — `TaskSignatureRow`, `Tasks`
 - [`src/task.rs`](#srctaskrs) — `TaskStatus`, `EffectiveStatus`, `Task`, `TaskView`, `TaskDeleted`, `TaskComment`, `TaskCommentDeleted`, `TasksDoc`, `NewTask`, `TaskPatch`, `ParentChange`, `Children`
+
+---
+
+## `src/db.rs`
+
+### type `ChildTotals`
+
+The number of direct children, finished ones included, of each task that has any, by its id.
+
+```rust
+pub(crate) type ChildTotals = Vec<(String, usize)>;
+```
 
 ---
 
