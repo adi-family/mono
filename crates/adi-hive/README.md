@@ -59,7 +59,9 @@ services:
 - **A connection carries one request** on such a host, because the next one may be for the
   other service. Both ends are told `Connection: close`; an upgrade (a WebSocket) is the
   exception. That takes the whole request head, so one longer than 32 KiB, which is nearly
-  always cookies, is answered with a `431`. A host one service owns passes it on.
+  always cookies, is answered with a `431`. A host one service owns passes it on. Being told
+  is all there is: a client that sends its next request without waiting for the answer still
+  gets it answered by the first one's service, if that ignores `close` as Bun does.
 
 The point is that the page never learns its own address: it uses relative URLs only, and
 therefore works unchanged under `nosh.adi`, under `nosh.laptop-b.n.adi` over the mesh,

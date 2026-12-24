@@ -1887,7 +1887,8 @@ mod tests {
 
     /// A client may send its next request without waiting for the answer to this one. On a host two
     /// services share it must not reach the service this one was for, however long the head of this
-    /// one is: the client is to find the connection closed, and ask again on another.
+    /// one is: the client is to find the connection closed, and ask again on another. The stand-in
+    /// closes when it is told to; a service that does not would still answer both.
     #[tokio::test]
     async fn the_request_behind_a_long_head_is_not_answered_by_the_wrong_service() {
         const NEXT: &str = "GET /api/things HTTP/1.1\r\nHost: nosh.adi\r\n\r\n";
