@@ -832,25 +832,26 @@ for (const [wait, hold] of Object.entries(waitsOfAShare)) {
     for (let block = 0; block < 20; block += 1) call.speak();
     assert.ok(call.sockets[0]!.sent.every((sent) => typeof sent === "string"));
   });
+
+  test(`a share goes on although the next one was refused before ${wait}, and the page says why`, async (context) => {
+    const call = await joinWithoutMicrophone(context);
+    const finishFirst = hold(call);
+    void call.client.setScreen(true);
+    await call.requests[1]!.grant("tab");
+    void call.client.setScreen(true);
+    await call.requests[2]!.refuse();
+    await finishFirst();
+    assert.deepEqual(call.open(), ["tab", "tab's sound"]);
+    assert.deepEqual(call.heard(), ["tab's sound"]);
+    assert.deepEqual([call.snapshot.screen, call.told().screen], [true, true]);
+    assert.match(call.snapshot.error ?? "", /^Could not capture the selected screen/);
+
+    void call.client.setScreen(true);
+    await call.requests[3]!.grant("window");
+    assert.deepEqual(call.open(), ["window", "window's sound"]);
+    assert.equal(call.snapshot.error, null);
+  });
 }
-
-test("a share goes on when the next one cannot be had, and the page says why", async (context) => {
-  const call = await joinCall(context);
-  const startPicture = call.holdPicture();
-  void call.client.setScreen(true);
-  await call.requests[1]!.grant("tab");
-  void call.client.setScreen(true);
-  await call.requests[2]!.refuse();
-  await startPicture();
-  assert.deepEqual(call.open(), ["built-in", "tab", "tab's sound"]);
-  assert.deepEqual([call.snapshot.screen, call.told().screen], [true, true]);
-  assert.match(call.snapshot.error ?? "", /^Could not capture the selected screen/);
-
-  void call.client.setScreen(true);
-  await call.requests[3]!.grant("window");
-  assert.deepEqual(call.open(), ["built-in", "window", "window's sound"]);
-  assert.equal(call.snapshot.error, null);
-});
 
 test("a picker stays open when the share before it ends, but not after Stop share", async (context) => {
   const call = await joinCall(context);
