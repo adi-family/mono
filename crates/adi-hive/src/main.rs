@@ -404,6 +404,10 @@ const RELOAD_INTERVAL: Duration = Duration::from_secs(3);
 /// `None` if it could not be read (a half-written file mid-edit, say) — in which case the caller
 /// keeps what it has rather than tearing every service down (or dropping every route) over a
 /// transient parse error.
+///
+/// `None` is for the top-level file alone. An import or a port lease that cannot be read stands as
+/// it was last read, in the load itself, so that one broken project neither loses its services nor
+/// holds up a change to any other.
 fn reload_config(
     path: &Path,
     ports_manager: &adi_ports_manager::Ports,
@@ -415,7 +419,7 @@ fn reload_config(
     let mut hive = match Hive::load(path) {
         Ok(hive) => hive,
         Err(e) => {
-            warn!(error = %e, "could not reload config; keeping the running services and routes");
+            warn!(error = %format_args!("{e:#}"), "could not reload config; keeping the running services and routes");
             return None;
         }
     };
@@ -511,5 +515,60 @@ fn ensure_loopback_alias(ip: IpAddr) {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = ip; // 127.0.0.0/8 is already loopback on Linux/Windows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a tick hands `reconcile` and the route swap must not move because a read failed. An
+    /// import that will not parse looks like a project removed and a lease that cannot be read like
+    /// a service changed: healthy runners are stopped, the changed one is restarted without `PORT`,
+    /// and all of it is undone a tick later.
+    #[test]
+    fn a_reload_that_cannot_read_an_import_or_a_lease_changes_nothing() {
+        let base = std::env::temp_dir().join(format!(
+            "adi-hive-reload-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("projects/proj/.adi");
+        std::fs::create_dir_all(&project).unwrap();
+        let import = project.join("hive.yaml");
+        std::fs::write(
+            &import,
+            "services:\n  app:\n    proxy: { host: proj.adi }\n    rollout: { recreate: { ports: { http: 9161 } } }\n    runner: { type: script, script: { run: \"echo hi\" } }\n",
+        )
+        .unwrap();
+        // `web` declares no port, so the hive leases one for it on every load.
+        let path = base.join("hive.yaml");
+        std::fs::write(
+            &path,
+            format!(
+                "imports:\n  - {}/projects/*/.adi/hive.yaml\nservices:\n  web:\n    proxy: {{ host: web.adi }}\n    runner: {{ type: script, script: {{ run: \"echo hi\" }} }}\n",
+                base.display()
+            ),
+        )
+        .unwrap();
+        let registry = base.join("ports/registry.json");
+        let ports = adi_ports_manager::Ports::with_config(adi_ports_manager::Config {
+            registry_path: registry.clone(),
+            ..adi_ports_manager::Config::default()
+        });
+        let reload = || reload_config(&path, &ports, &base).expect("the top-level file reads");
+
+        let before = reload();
+        assert_eq!(before.1.len(), 2, "both services are routed: {before:?}");
+
+        std::fs::write(&import, "services: [unterminated\n").unwrap();
+        std::fs::write(&registry, b"{ not json").unwrap();
+        assert_eq!(
+            reload(),
+            before,
+            "a failed read must reach the supervisor and the proxy as no change at all"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

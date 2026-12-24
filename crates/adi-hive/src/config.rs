@@ -2,16 +2,17 @@
 //! fields and the fields needed to run a service locally. Unknown hive.yaml fields are
 //! accepted-but-ignored (no `deny_unknown_fields`).
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use adi_ports_manager::Ports;
 use anyhow::Context as _;
 use serde::Deserialize;
-use tracing::warn;
+use tracing::{info, warn};
 
 /// The store module the hive config lives under, and the raw config file within it.
 const HIVE_MODULE: &str = "hive";
@@ -463,20 +464,97 @@ pub struct RunnerSpec {
     pub route: Option<String>,
 }
 
+// MARK: failed reads — what a load goes on with when it cannot read something
+
+/// The last read of something that worked, and the error it is failing with now.
+#[derive(Debug)]
+struct LastGood<T> {
+    value: Option<T>,
+    failing: Option<String>,
+}
+
+/// What this process last read, by where it was read from. Kept here rather than by the caller,
+/// because there is more than one: a hive's reload loop, and the mesh gateway's.
+type LastReads<K, T> = Mutex<BTreeMap<K, LastGood<T>>>;
+
+/// What `read` returned or, if it failed, what the last read of `key` that worked did. `None` when
+/// none has: a first load has nothing to go on with, and is best-effort.
+///
+/// A config, its imports and its leases are read again every few seconds, and a read fails for
+/// reasons that say nothing about the thing read: a registry lock held too long, a full disk, a
+/// process out of descriptors, a file caught half-written. Passed on as "not there", such a failure
+/// is indistinguishable from an edit, and the supervisor carries it out: it stops the healthy
+/// process of a service that is missing or has lost its port, and starts it again when the next
+/// read works.
+///
+/// `report` is given the error and the value that stands in for the read when `key` starts to fail
+/// or fails differently, and no error when it can be read again. It is not called on every load,
+/// because each warning is also a write to the diagnostics store.
+fn or_last_good<K: Ord, T: Clone>(
+    reads: &LastReads<K, T>,
+    key: K,
+    read: Result<T, String>,
+    report: impl FnOnce(Option<&str>, Option<&T>),
+) -> Option<T> {
+    let mut reads = reads.lock().unwrap_or_else(PoisonError::into_inner);
+    let last = reads.entry(key).or_insert(LastGood {
+        value: None,
+        failing: None,
+    });
+    let error = match read {
+        Ok(value) => {
+            last.value = Some(value);
+            None
+        }
+        Err(error) => Some(error),
+    };
+    let news = last.failing != error;
+    last.failing.clone_from(&error);
+    let value = last.value.clone();
+    // Released before reporting: the write a warning makes can wait on another process.
+    drop(reads);
+    if news {
+        report(error.as_deref(), value.as_ref());
+    }
+    value
+}
+
+/// Every service's HTTP lease, as last read. By registry file as well as by service, because a
+/// lease is one registry's: two installs, or two tests, can share a process and a service name.
+static LEASES: LastReads<(PathBuf, String), u16> = Mutex::new(BTreeMap::new());
+
+/// `service`'s HTTP lease from `manager` or, when it cannot be had, the port it was last leased.
+fn lease_or_last(manager: &Ports, service: &str) -> Option<u16> {
+    or_last_good(
+        &LEASES,
+        (manager.config().registry_path.clone(), service.to_string()),
+        manager
+            .reserve(service, HTTP_PORT_KEY)
+            .map_err(|e| e.to_string()),
+        |error, last| match (error, last) {
+            (None, _) => info!(%service, "port lease readable again"),
+            (Some(error), Some(port)) => {
+                warn!(%service, port, %error, "could not read the port lease; keeping the port it had");
+            }
+            (Some(error), None) => warn!(%service, %error, "could not allocate a port"),
+        },
+    )
+}
+
 impl Hive {
     /// For each proxied/script-runner service without an HTTP port, reserve a stable one from the ports manager and fill it in; returns the `(service, port)` pairs allocated.
+    ///
+    /// While a lease cannot be read, the port the service was last leased stands in for it, and
+    /// that pair is returned like any other.
     pub fn allocate_missing_ports(&mut self, manager: &Ports) -> Vec<(String, u16)> {
         let mut allocated = Vec::new();
         for (name, svc) in &mut self.services {
             if !svc.needs_http_port() || svc.http_port().is_some() {
                 continue;
             }
-            match manager.reserve(name, HTTP_PORT_KEY) {
-                Ok(port) => {
-                    svc.set_http_port(port);
-                    allocated.push((name.clone(), port));
-                }
-                Err(e) => warn!(service = %name, error = %e, "could not allocate a port"),
+            if let Some(port) = lease_or_last(manager, name) {
+                svc.set_http_port(port);
+                allocated.push((name.clone(), port));
             }
         }
         allocated
@@ -890,21 +968,82 @@ fn expand_vars(pattern: &str) -> String {
 /// within this window rather than within one tick.
 const IMPORT_DISCOVERY_TTL: Duration = Duration::from_secs(60);
 
-/// Resolved `**` patterns, with the instant each was resolved. Keyed by the expanded pattern, so
+/// What an import pattern last resolved to.
+#[derive(Debug, Clone)]
+struct Discovered {
+    at: Instant,
+    files: Vec<PathBuf>,
+    /// What cut that pass short, if anything did. See [`Pass`].
+    failing: Option<String>,
+}
+
+/// What every import pattern last resolved to: what a `**` pattern is answered from between walks,
+/// and what any pattern falls back on when a pass is cut short. Keyed by the expanded pattern, so
 /// two hives in one process (or a config that imports two roots) never share an entry.
-static IMPORT_CACHE: LazyLock<Mutex<HashMap<String, (Instant, Vec<PathBuf>)>>> =
+static IMPORT_CACHE: LazyLock<Mutex<HashMap<String, Discovered>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Whether a directory entry is a directory, following a symlink but nothing else.
+/// Whether an error says that nothing is at a path, as opposed to saying nothing about it.
+fn says_gone(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(error.kind(), NotFound | NotADirectory)
+}
+
+/// Whether nothing is at `path` any more. A failure to find out is not a yes.
+fn is_gone(path: &Path) -> bool {
+    std::fs::metadata(path).is_err_and(|e| says_gone(&e))
+}
+
+/// One pass of import discovery, and the first path it could not look at.
 ///
-/// `file_type` is answered by the directory entry itself on Unix, so the common case costs no
-/// `stat` — the syscall that dominated the import walk's profile. A symlink is the one case that
-/// still needs one, because a project may legitimately be linked into the projects dir.
-fn entry_is_dir(entry: &std::fs::DirEntry) -> bool {
-    match entry.file_type() {
-        Ok(kind) if kind.is_symlink() => entry.path().is_dir(),
-        Ok(kind) => kind.is_dir(),
-        Err(_) => entry.path().is_dir(),
+/// With such a path the pass is *partial*: a file it did not find may still be there. Listing a
+/// directory takes a descriptor, so a process that has run out of them finds every directory empty
+/// — which, taken at its word, is every project deleted at once.
+#[derive(Debug, Default)]
+struct Pass {
+    cut_short: OnceCell<String>,
+}
+
+impl Pass {
+    /// Note that `path` could not be looked at — unless it is simply not there, which is an answer.
+    fn missed(&self, path: &Path, error: &std::io::Error) {
+        if !says_gone(error) {
+            self.cut_short
+                .get_or_init(|| format!("{}: {error}", path.display()));
+        }
+    }
+
+    /// The entries of `dir`.
+    fn list(&self, dir: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
+        let missed = move |error: std::io::Error| self.missed(dir, &error);
+        std::fs::read_dir(dir)
+            .map_err(missed)
+            .into_iter()
+            .flatten()
+            .filter_map(move |entry| entry.map_err(missed).ok())
+    }
+
+    /// Whether what is at `path` is `wanted`. No, and noted, when that cannot be told.
+    fn check(&self, path: &Path, wanted: impl FnOnce(&std::fs::Metadata) -> bool) -> bool {
+        match std::fs::metadata(path) {
+            Ok(meta) => wanted(&meta),
+            Err(error) => {
+                self.missed(path, &error);
+                false
+            }
+        }
+    }
+
+    /// Whether a directory entry is a directory, following a symlink but nothing else.
+    ///
+    /// `file_type` is answered by the directory entry itself on Unix, so the common case costs no
+    /// `stat` — the syscall that dominated the import walk's profile. A symlink is the one case
+    /// that still needs one, because a project may legitimately be linked into the projects dir.
+    fn entry_is_dir(&self, entry: &std::fs::DirEntry) -> bool {
+        match entry.file_type() {
+            Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+            _ => self.check(&entry.path(), std::fs::Metadata::is_dir),
+        }
     }
 }
 
@@ -918,21 +1057,16 @@ fn entry_is_dir(entry: &std::fs::DirEntry) -> bool {
 ///
 /// Only a whole segment may be `*`; a partial wildcard (`proj-*`) is not supported, and says so
 /// rather than silently matching nothing.
-fn expand_star_pattern(pattern: &str) -> Vec<PathBuf> {
+fn expand_star_pattern(pattern: &str, pass: &Pass) -> Vec<PathBuf> {
     let root = if pattern.starts_with('/') { "/" } else { "" };
     let mut heads = vec![PathBuf::from(root)];
     for segment in pattern.split('/').filter(|s| !s.is_empty()) {
         if segment == "*" {
             heads = heads
                 .iter()
-                .filter_map(|dir| std::fs::read_dir(dir).ok())
-                .flat_map(|entries| {
-                    entries
-                        .flatten()
-                        .filter(entry_is_dir)
-                        .map(|entry| entry.path())
-                        .collect::<Vec<_>>()
-                })
+                .flat_map(|dir| pass.list(dir))
+                .filter(|entry| pass.entry_is_dir(entry))
+                .map(|entry| entry.path())
                 .collect();
         } else {
             if segment.contains('*') {
@@ -948,8 +1082,7 @@ fn expand_star_pattern(pattern: &str) -> Vec<PathBuf> {
         }
     }
     // Only the files: a `*` level can land on a directory that has no such config in it.
-    heads.retain(|p| p.is_file());
-    heads.sort();
+    heads.retain(|p| pass.check(p, std::fs::Metadata::is_file));
     heads
 }
 
@@ -962,29 +1095,64 @@ fn expand_star_pattern(pattern: &str) -> Vec<PathBuf> {
 ///   its result is cached for [`IMPORT_DISCOVERY_TTL`], because the walk is proportional to a tree
 ///   that is not ours to bound.
 /// * a plain path — included if it exists.
+///
+/// A pass that was cut short (see [`Pass`]) can add to what the pattern last resolved to, and takes
+/// away only the files that are certainly gone.
 fn find_imports(pattern: &str) -> Vec<PathBuf> {
-    if let Some((base, filename)) = pattern.split_once("/**/") {
-        // A poisoned lock would mean a panic inside the walk; there is nothing to recover, and
-        // falling back to walking is strictly better than propagating it into a reload tick.
-        if let Ok(cache) = IMPORT_CACHE.lock()
-            && let Some((walked_at, files)) = cache.get(pattern)
-            && walked_at.elapsed() < IMPORT_DISCOVERY_TTL
-        {
-            return files.clone();
-        }
-        let mut out = Vec::new();
-        walk_collect(Path::new(base), filename, &mut out);
-        out.sort();
-        if let Ok(mut cache) = IMPORT_CACHE.lock() {
-            cache.insert(pattern.to_string(), (Instant::now(), out.clone()));
-        }
-        out
-    } else if pattern.contains('*') {
-        expand_star_pattern(pattern)
-    } else {
-        let p = PathBuf::from(pattern);
-        if p.exists() { vec![p] } else { Vec::new() }
+    let recursive = pattern.split_once("/**/");
+    let last = IMPORT_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(pattern)
+        .cloned();
+    if recursive.is_some()
+        && let Some(last) = &last
+        && last.at.elapsed() < IMPORT_DISCOVERY_TTL
+    {
+        return last.files.clone();
     }
+
+    let pass = Pass::default();
+    let mut files = Vec::new();
+    if let Some((base, filename)) = recursive {
+        walk_collect(Path::new(base), filename, &mut files, &pass);
+    } else if pattern.contains('*') {
+        files = expand_star_pattern(pattern, &pass);
+    } else if pass.check(Path::new(pattern), |_| true) {
+        files.push(PathBuf::from(pattern));
+    }
+
+    let failing = pass.cut_short.into_inner();
+    let (known, was_failing) = last
+        .map(|last| (last.files, last.failing))
+        .unwrap_or_default();
+    if failing.is_some() {
+        files.extend(known.into_iter().filter(|file| !is_gone(file)));
+    }
+    files.sort();
+    files.dedup();
+
+    // What is handed out is what is remembered, partial or not. Remembering only complete passes
+    // would leave nothing to fall back on wherever one directory can never be listed.
+    IMPORT_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(
+            pattern.to_string(),
+            Discovered {
+                at: Instant::now(),
+                files: files.clone(),
+                failing: failing.clone(),
+            },
+        );
+    if failing != was_failing {
+        if let Some(error) = failing {
+            warn!(pattern, %error, "import discovery was cut short; keeping the imports already known");
+        } else {
+            info!(pattern, "import discovery complete again");
+        }
+    }
+    files
 }
 
 /// Directory names the import walk never descends into.
@@ -1009,17 +1177,14 @@ const PRUNED_DIRS: [&str; 7] = [
 ];
 
 /// Recursively collect files named `filename` under `dir`, skipping [`PRUNED_DIRS`].
-fn walk_collect(dir: &Path, filename: &str, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+fn walk_collect(dir: &Path, filename: &str, out: &mut Vec<PathBuf>, pass: &Pass) {
+    for entry in pass.list(dir) {
         let name = entry.file_name();
-        if entry_is_dir(&entry) {
+        if pass.entry_is_dir(&entry) {
             if PRUNED_DIRS.iter().any(|pruned| name == *pruned) {
                 continue;
             }
-            walk_collect(&entry.path(), filename, out);
+            walk_collect(&entry.path(), filename, out, pass);
         } else if name == *filename {
             out.push(entry.path());
         }
@@ -1057,6 +1222,38 @@ fn import_namespace(file: &Path) -> String {
         || "import".to_string(),
         |n| n.to_string_lossy().into_owned(),
     )
+}
+
+/// Every import file, as it last parsed. By path alone: what depends on the hive that imports it,
+/// such as whether its runners are dropped, is applied as the file is merged, after this.
+static IMPORTED: LastReads<PathBuf, Hive> = Mutex::new(BTreeMap::new());
+
+/// What the import at `file` declares or, while it cannot be read, what it last declared. `None`
+/// when it has never been read here, and when it is gone: deleting an import is an edit.
+fn import_or_last(file: &Path) -> Option<Hive> {
+    let read = Hive::parse_file(file).map_err(|e| format!("{e:#}"));
+    if read.is_err() && is_gone(file) {
+        return None;
+    }
+    or_last_good(&IMPORTED, file.to_path_buf(), read, |error, last| {
+        let file = file.display();
+        match (error, last) {
+            (None, _) => info!(%file, "import readable again"),
+            (Some(error), Some(_)) => {
+                warn!(%file, %error, "could not read an import; keeping the services it last declared");
+            }
+            (Some(error), None) => warn!(%file, %error, "skipping unreadable import"),
+        }
+    })
+}
+
+/// Drop what is remembered of imports that are gone, so that a broken file written later to a
+/// deleted project's path has nothing to bring back.
+fn forget_deleted_imports() {
+    IMPORTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|file, _| !is_gone(file));
 }
 
 /// Whether this hive runs as root — i.e. is the machine front door, which routes services but
@@ -1196,7 +1393,9 @@ impl Hive {
     ///
     /// # Errors
     /// Fails only on *this* file: unreadable, or not valid hive YAML. An import that is either is
-    /// logged and skipped — one broken project must not take the whole front door down with it.
+    /// logged, and stands as it was last read by this process, or is skipped if it never was — one
+    /// broken project must not take the whole front door down with it, and one failed read must not
+    /// take the project down.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let mut hive = Self::parse_file(path)?;
         hive.apply_imports(path);
@@ -1243,7 +1442,7 @@ impl Hive {
     /// pointed at. Dropping the runner here as well keeps an imported service's shape honest for
     /// anything that reads `services` directly rather than going through `runners`.
     ///
-    /// Best-effort: an unreadable or unparsable import is logged and skipped, never fatal.
+    /// Best-effort: an unreadable or unparsable import is never fatal (see [`import_or_last`]).
     fn apply_imports(&mut self, base: &Path) {
         // The declared intent wins; root still implies it, so a config that predates the key
         // behaves exactly as before.
@@ -1254,24 +1453,21 @@ impl Hive {
                 if same_file(&file, base) {
                     continue;
                 }
-                match Self::parse_file(&file) {
-                    Ok(child) => {
-                        // Imported services resolve their relative paths against their project root
-                        // (the dir that holds `.adi/`) — the same base adi-app uses, not this
-                        // importer's base_dir. See [`import_base_dir`].
-                        self.merge_import(
-                            child,
-                            &import_namespace(&file),
-                            strip_runners,
-                            import_base_dir(&file).as_deref(),
-                        );
-                    }
-                    Err(e) => {
-                        warn!(file = %file.display(), error = %e, "skipping unreadable import");
-                    }
-                }
+                let Some(child) = import_or_last(&file) else {
+                    continue;
+                };
+                // Imported services resolve their relative paths against their project root
+                // (the dir that holds `.adi/`) — the same base adi-app uses, not this
+                // importer's base_dir. See [`import_base_dir`].
+                self.merge_import(
+                    child,
+                    &import_namespace(&file),
+                    strip_runners,
+                    import_base_dir(&file).as_deref(),
+                );
             }
         }
+        forget_deleted_imports();
     }
 
     /// Merge one imported hive's services under `ns`, dropping their runners when
@@ -1965,6 +2161,352 @@ services:
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A scratch directory of the calling test's own.
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "adi-hive-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// One importable project file: a routed, runnable service whose port is `port` as written —
+    /// a literal, or a port command.
+    fn project_yaml(host: &str, port: &str) -> String {
+        format!(
+            "services:\n  app:\n    proxy: {{ host: {host} }}\n    rollout: {{ recreate: {{ ports: {{ http: {port} }} }} }}\n    runner: {{ type: script, script: {{ run: \"echo hi\" }} }}\n"
+        )
+    }
+
+    /// Write `<base>/projects/<id>/.adi/hive.yaml` and return its path.
+    fn write_project(base: &Path, id: &str, yaml: &str) -> PathBuf {
+        let dir = base.join("projects").join(id).join(".adi");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("hive.yaml");
+        std::fs::write(&file, yaml).unwrap();
+        file
+    }
+
+    /// A hive importing every project under `<base>/projects`, in the bounded `*` form the
+    /// generated configs use.
+    fn write_importer(base: &Path) -> PathBuf {
+        let parent = base.join("parent.yaml");
+        std::fs::write(
+            &parent,
+            format!(
+                "imports:\n  - {}/projects/*/.adi/hive.yaml\n",
+                base.display()
+            ),
+        )
+        .unwrap();
+        parent
+    }
+
+    /// What a load of `parent` hands the supervisor and the proxy. Equal before and after is what
+    /// "the reload changed nothing" means: `reconcile` stops no runner and no route is swapped.
+    fn handed_over(parent: &Path) -> (Vec<RunnerSpec>, Vec<ResolvedRoute>) {
+        let hive = Hive::load(parent).expect("the importing file itself still loads");
+        (
+            hive.runners_for(Path::new("/unused"), false),
+            hive.resolve().routes,
+        )
+    }
+
+    /// The port `service` is routed to by a fresh load of `parent`, if it is routed at all.
+    fn routed_port(parent: &Path, service: &str) -> Option<u16> {
+        let (_, routes) = handed_over(parent);
+        routes
+            .iter()
+            .find(|route| route.service == service)
+            .map(|route| route.upstream.port())
+    }
+
+    /// The WARN lines logged on this thread while `f` runs, each as its message and fields.
+    fn warnings_during(f: impl FnOnce()) -> Vec<String> {
+        use std::sync::Arc;
+        use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
+
+        struct Line(String);
+        impl tracing::field::Visit for Line {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write as _;
+                let _ = write!(self.0, " {}={value:?}", field.name());
+            }
+        }
+
+        struct Warnings(Arc<Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> Layer<S> for Warnings {
+            fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    let mut line = Line(String::new());
+                    event.record(&mut line);
+                    self.0.lock().unwrap().push(line.0);
+                }
+            }
+        }
+
+        // A second dispatcher, which hears nothing. With only one registered, `tracing` settles
+        // whether a log line is wanted by asking the thread that reaches it first, so a test on
+        // another thread, with no subscriber, could switch the line off for this one too.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(Warnings(Arc::clone(&lines)));
+        tracing::subscriber::with_default(subscriber, f);
+        lines.lock().unwrap().clone()
+    }
+
+    /// The reload tick re-reads every import, and a read that fails is not an edit. Were such an
+    /// import to drop out of the load, the supervisor would stop every service of that project, and
+    /// start them again on the next tick that can read the file.
+    #[test]
+    fn an_import_that_stops_parsing_keeps_the_services_it_last_declared() {
+        let base = scratch("lastgood");
+        let one = write_project(&base, "one", &project_yaml("one.adi", "9141"));
+        let two = write_project(&base, "two", &project_yaml("two.adi", "9142"));
+        let parent = write_importer(&base);
+
+        let before = handed_over(&parent);
+        assert_eq!(before.0.len(), 2, "both projects are supervised");
+
+        std::fs::write(&one, "services: [unterminated\n").unwrap();
+        assert_eq!(
+            handed_over(&parent),
+            before,
+            "a file that cannot be read is not a project that was removed"
+        );
+
+        // Per import, not all or nothing: a broken file must not hold back an edit to another.
+        std::fs::write(&two, project_yaml("two.adi", "9143")).unwrap();
+        assert_eq!(routed_port(&parent, "two/app"), Some(9143));
+        assert_eq!(routed_port(&parent, "one/app"), Some(9141));
+
+        // Once the file parses again, what it says replaces what was remembered.
+        std::fs::write(&one, project_yaml("one.adi", "9144")).unwrap();
+        assert_eq!(routed_port(&parent, "one/app"), Some(9144));
+
+        // Deleting an import is an edit, and takes its services with it…
+        std::fs::remove_file(&one).unwrap();
+        assert_eq!(routed_port(&parent, "one/app"), None);
+        // …for good: a broken file written to that path later has nothing to fall back on.
+        std::fs::write(&one, "services: [unterminated\n").unwrap();
+        let warnings = warnings_during(|| {
+            for _ in 0..3 {
+                assert_eq!(
+                    routed_port(&parent, "one/app"),
+                    None,
+                    "a deleted project's services must not come back through a file that never parsed"
+                );
+            }
+        });
+        assert_eq!(
+            warnings.len(),
+            1,
+            "a skipped import is said once, not on every reload: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// How an unchanged import comes to fail in the first place: its port command could not reach
+    /// the registry. The service must keep the port the command returned last time, and the log
+    /// must name the cause — when it starts and when it changes, because the tick repeats every
+    /// three seconds and every warning is also a write to the diagnostics store.
+    #[test]
+    fn an_import_whose_port_command_fails_keeps_its_port_and_says_why_once() {
+        let base = scratch("portcmd");
+        let registry = base.join("ports/registry.json");
+        let manager = adi_ports_manager::Ports::with_config(adi_ports_manager::Config {
+            registry_path: registry.clone(),
+            ..adi_ports_manager::Config::default()
+        });
+        let project = write_project(
+            &base,
+            "demo",
+            &project_yaml("demo.adi", "bash`ports-manager.get('demo/app')`"),
+        );
+        let parent = write_importer(&base);
+        let load = || adi_ports_manager::with_ports(manager.clone(), || handed_over(&parent));
+
+        let before = load();
+        assert_eq!(before.1.len(), 1, "the command leased a port: {before:?}");
+
+        std::fs::write(&registry, b"{ not json").unwrap();
+        let warnings = warnings_during(|| {
+            for _ in 0..3 {
+                assert_eq!(
+                    load(),
+                    before,
+                    "a port command that failed is not a project that was removed"
+                );
+            }
+            // The same import, failing for another reason.
+            std::fs::write(&project, "services: [unterminated\n").unwrap();
+            for _ in 0..3 {
+                assert_eq!(load(), before);
+            }
+        });
+        assert_eq!(
+            warnings.len(),
+            2,
+            "said when a failure starts and when it changes, not on every reload: {warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("corrupt"),
+            "the warning must carry the cause, not only the file it was reading: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Keeping a last good copy must not outlive the file. Under a `**` pattern a deleted file
+    /// stays on the cached discovery list for a minute, so the only thing that retires its
+    /// services is telling "gone" from "unreadable".
+    #[test]
+    fn a_deleted_import_takes_its_services_while_discovery_still_lists_it() {
+        let base = scratch("gone");
+        let file = write_project(&base, "proj", &project_yaml("proj.adi", "9145"));
+        let parent = base.join("parent.yaml");
+        std::fs::write(
+            &parent,
+            format!("imports:\n  - {}/projects/**/hive.yaml\n", base.display()),
+        )
+        .unwrap();
+        assert_eq!(routed_port(&parent, "proj/app"), Some(9145));
+
+        std::fs::remove_file(&file).unwrap();
+        let warnings = warnings_during(|| {
+            assert_eq!(
+                routed_port(&parent, "proj/app"),
+                None,
+                "a deleted import must not be answered from memory"
+            );
+        });
+        assert!(
+            warnings.is_empty(),
+            "nor reported: deleting one is an edit, not a read that failed: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Run `f` while `dir` has mode `mode`. The mode is put back before anything is asserted, so a
+    /// failure cannot leave behind a directory that nothing is able to clear.
+    #[cfg(unix)]
+    fn with_mode<R>(dir: &Path, mode: u32, f: impl FnOnce() -> R) -> R {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        assert!(
+            !running_as_root(),
+            "root reads a directory whatever its mode; run this as a normal user"
+        );
+        let set_mode = |mode: u32| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(mode);
+        let seen = f();
+        set_mode(0o755);
+        seen
+    }
+
+    /// Discovery fails for reasons that say nothing about what is there — most often the process is
+    /// out of descriptors, which stops `read_dir` and not `stat`. Mode `0o300` reproduces exactly
+    /// that: the directory cannot be listed, and every file under it is still reachable. Taken at
+    /// its word, the empty listing is every project deleted at once.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_be_listed_keeps_the_imports_it_had() {
+        let base = scratch("unlisted");
+        let file = write_project(&base, "proj", &project_yaml("proj.adi", "9146"));
+        let parent = write_importer(&base);
+        let projects = base.join("projects");
+        let star = format!("{}/projects/*/.adi/hive.yaml", base.display());
+        let recursive = format!("{}/projects/**/hive.yaml", base.display());
+        // Put the recursive pattern's last walk outside the TTL, so the next call walks again.
+        let expire = || {
+            let mut cache = IMPORT_CACHE.lock().unwrap();
+            let last = cache.get_mut(&recursive).expect("walked before");
+            last.at = last
+                .at
+                .checked_sub(IMPORT_DISCOVERY_TTL)
+                .expect("the machine has been up for longer than the discovery TTL");
+        };
+        let discover = || {
+            expire();
+            (
+                routed_port(&parent, "proj/app"),
+                find_imports(&star),
+                find_imports(&recursive),
+            )
+        };
+        let there = (Some(9146), vec![file.clone()], vec![file.clone()]);
+        assert_eq!(find_imports(&recursive), std::slice::from_ref(&file));
+        assert_eq!(discover(), there);
+
+        assert_eq!(
+            with_mode(&projects, 0o300, discover),
+            there,
+            "a listing that failed says nothing about the files under it"
+        );
+        assert_eq!(
+            with_mode(&projects.join("proj"), 0o000, discover),
+            there,
+            "nor does a project that cannot be looked into"
+        );
+
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(
+            with_mode(&projects, 0o300, discover),
+            (None, Vec::new(), Vec::new()),
+            "a file that is really gone still goes, listing or no listing"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// One directory that can never be listed — a container's data, owned by root — must not leave
+    /// the rest of the tree without a fallback: what a partial pass found is remembered like what
+    /// a complete one did.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_partial_pass_found_is_kept_through_the_next() {
+        let base = scratch("partial");
+        let write_in = |group: &str| {
+            let dir = base.join(group).join("proj");
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("hive.yaml");
+            std::fs::write(&file, "services: {}\n").unwrap();
+            file
+        };
+        let (in_a, in_b) = (write_in("a"), write_in("b"));
+        let pattern = format!("{}/*/*/hive.yaml", base.display());
+        let without = |group: &str| with_mode(&base.join(group), 0o300, || find_imports(&pattern));
+
+        let warnings = warnings_during(|| {
+            for _ in 0..3 {
+                assert_eq!(
+                    without("a"),
+                    std::slice::from_ref(&in_b),
+                    "nothing says that `a` holds a file"
+                );
+            }
+        });
+        assert_eq!(
+            warnings.len(),
+            1,
+            "a directory that is never listable is said once: {warnings:?}"
+        );
+        assert!(
+            warnings[0].contains(&base.join("a").display().to_string()),
+            "and named: {warnings:?}"
+        );
+
+        assert_eq!(
+            without("b"),
+            [in_a, in_b],
+            "no pass has been complete, and `b`'s file must still not be taken for deleted"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// The root front door's half of the import contract: keep the route, drop the runner, so
     /// a root hive never spawns a user process. Exercised through [`Hive::merge_import`]
     /// directly — the branch is uid-gated, and the suite does not run as root.
@@ -2273,6 +2815,79 @@ services:
 
         assert!(hive.allocate_missing_ports(&manager).is_empty());
         let _ = std::fs::remove_dir_all(registry.parent().unwrap());
+    }
+
+    /// A lease that cannot be read is not a lease that was withdrawn. Left without its port, a
+    /// service gets a different `RunnerSpec` and no route: the supervisor restarts a healthy
+    /// process without `PORT`, and restarts it again once the registry answers.
+    #[test]
+    fn a_lease_that_cannot_be_read_keeps_the_port_the_service_had() {
+        let dir = scratch("lease");
+        let manager_at = |install: &str| {
+            adi_ports_manager::Ports::with_config(adi_ports_manager::Config {
+                registry_path: dir.join(install).join("registry.json"),
+                ..adi_ports_manager::Config::default()
+            })
+        };
+        // Parsed afresh for every load, as a reload does: the hive never carries the port over.
+        let parse = || -> Hive {
+            serde_yaml_ng::from_str(
+                "services:\n  app:\n    proxy: { host: app.adi }\n    runner: { type: script, script: { run: adi-app } }\n",
+            )
+            .unwrap()
+        };
+        let handed_over = |hive: &Hive| {
+            (
+                hive.runners_for(Path::new("/x"), false),
+                hive.resolve().routes,
+            )
+        };
+        let make_unreadable = |manager: &Ports| {
+            let registry = &manager.config().registry_path;
+            std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
+            std::fs::write(registry, b"{ not json").unwrap();
+            assert!(
+                manager.reserve("app", HTTP_PORT_KEY).is_err(),
+                "the lease must really be unreadable for this to test anything"
+            );
+        };
+
+        let manager = manager_at("mine");
+        let mut hive = parse();
+        let leased = hive.allocate_missing_ports(&manager);
+        assert_eq!(leased.len(), 1);
+        let before = handed_over(&hive);
+
+        make_unreadable(&manager);
+        // Remembered per registry: the same service name under another install's registry is a
+        // different lease, and must not be handed this one's port.
+        let other = manager_at("theirs");
+        make_unreadable(&other);
+        let warnings = warnings_during(|| {
+            for _ in 0..3 {
+                let mut reloaded = parse();
+                assert_eq!(
+                    reloaded.allocate_missing_ports(&manager),
+                    leased,
+                    "the port it was last leased, not no port at all"
+                );
+                assert_eq!(
+                    handed_over(&reloaded),
+                    before,
+                    "nothing the supervisor or the proxy compares may move"
+                );
+
+                let mut elsewhere = parse();
+                assert!(elsewhere.allocate_missing_ports(&other).is_empty());
+                assert_eq!(elsewhere.services["app"].http_port(), None);
+            }
+        });
+        assert_eq!(
+            warnings.len(),
+            2,
+            "each failing lease is said once, not on every reload: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
