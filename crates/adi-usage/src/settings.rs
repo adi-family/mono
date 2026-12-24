@@ -13,7 +13,8 @@ pub use adi_config::analytics::{
     set_enabled,
 };
 
-/// Guards [`ENV_VAR`]/[`DO_NOT_TRACK_ENV`] across every test in this crate that touches either.
+/// Guards [`ENV_VAR`]/[`DO_NOT_TRACK_ENV`] and [`RELAY_URL_ENV`](crate::RELAY_URL_ENV) across every
+/// test in this crate that touches one of them.
 #[cfg(test)]
 pub(crate) static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

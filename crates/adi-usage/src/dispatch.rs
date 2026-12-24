@@ -8,6 +8,7 @@
 //! ever serializes a payload wholesale into a queued event's properties.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use adi_agents::Agents;
@@ -61,6 +62,8 @@ pub struct Usage {
     agents: Agents,
     projects: Projects,
     version: String,
+    /// Set while the settings cannot be read and the log has been told why.
+    told_unreadable: AtomicBool,
     shutdown: watch::Sender<bool>,
     done: watch::Sender<bool>,
 }
@@ -88,6 +91,7 @@ impl Usage {
             agents,
             projects,
             version: version.into(),
+            told_unreadable: AtomicBool::new(false),
             shutdown,
             done,
         });
@@ -114,6 +118,27 @@ impl Usage {
 
     fn module(&self) -> Module {
         self.config.module(MODULE)
+    }
+
+    /// [`settings::effective`], with a line in the log when the settings cannot be read: nothing
+    /// else says why usage events have stopped.
+    fn is_on(&self, module: &Module) -> bool {
+        if let Some(e) = self.newly_unreadable(module) {
+            tracing::warn!(
+                error = %e,
+                "couldn't read the usage-events settings, so they count as off"
+            );
+        }
+        settings::effective(module)
+    }
+
+    /// Why the settings cannot be read, once each time that starts: every tick and flush asks.
+    fn newly_unreadable(&self, module: &Module) -> Option<adi_config::Error> {
+        let error = settings::Settings::try_load(module).err();
+        let told = self
+            .told_unreadable
+            .swap(error.is_some(), Ordering::Relaxed);
+        error.filter(|_| !told)
     }
 
     async fn run_loop(self: Arc<Self>, mut rx: watch::Receiver<bool>) {
@@ -146,7 +171,7 @@ impl Usage {
 
     async fn maybe_flush(&self) {
         let module = self.module();
-        if !settings::effective(&module) {
+        if !self.is_on(&module) {
             return;
         }
         let Some(install_id) = State::load(&module).install_id else {
@@ -173,7 +198,7 @@ impl Usage {
             return;
         }
 
-        if settings::effective(&module) {
+        if self.is_on(&module) {
             let mut state = State::load(&module);
             let install_id = self.ensure_install_id(&module, &mut state);
             self.roll_day_if_needed(&module, &mut state);
@@ -472,6 +497,7 @@ mod tests {
             agents: Agents::with_config(config.clone()),
             projects: Projects::with_config(config.clone()),
             version: "1.30.0-test".to_string(),
+            told_unreadable: AtomicBool::new(false),
             shutdown,
             done,
         };
@@ -510,6 +536,63 @@ mod tests {
             1,
             "the event is still caught up on, so it never floods in once switched on"
         );
+    }
+
+    /// The operator opted out by hand and got the next line wrong.
+    #[tokio::test]
+    #[allow(unsafe_code)]
+    async fn nothing_is_queued_or_sent_while_the_settings_cannot_be_read() {
+        let h = harness("unreadable");
+        let invite = || {
+            h.usage
+                .events
+                .emit("adi.fleet.invite.created", "{}")
+                .expect("emit");
+        };
+        enable(&h);
+        invite();
+        h.usage.tick_blocking();
+        let waiting = queued(&h);
+        assert!(!waiting.is_empty(), "there is something to send");
+
+        h.usage
+            .module()
+            .write_raw("settings.toml", b"enabled = false\nagent_reports = no\n")
+            .expect("write");
+        invite();
+        h.usage.tick_blocking();
+        assert_eq!(queued(&h), waiting, "the second invite was queued");
+
+        let relay = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        relay.set_nonblocking(true).expect("nonblocking");
+        let url = format!("http://{}", relay.local_addr().expect("address"));
+        unsafe { std::env::set_var(client::RELAY_URL_ENV, url) };
+        h.usage.maybe_flush().await;
+        unsafe { std::env::remove_var(client::RELAY_URL_ENV) };
+        let called = relay.accept().map(|_| ()).map_err(|e| e.kind());
+        assert_eq!(called, Err(std::io::ErrorKind::WouldBlock), "it was sent");
+        let _ = std::fs::remove_dir_all(h.usage.config.root());
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_are_news_once_each_time_they_break() {
+        let h = harness("news");
+        let module = h.usage.module();
+        assert!(h.usage.newly_unreadable(&module).is_none(), "no file yet");
+        for (toml, is_news) in [
+            ("enabled = no", true),
+            ("enabled = no", false),
+            ("enabled = false", false),
+            ("enabled = no", true),
+        ] {
+            module
+                .write_raw("settings.toml", toml.as_bytes())
+                .expect("write");
+            let news = h.usage.newly_unreadable(&module).map(|e| e.to_string());
+            assert_eq!(news.is_some(), is_news, "{toml}: {news:?}");
+            assert!(news.is_none_or(|e| e.contains("settings.toml")));
+        }
+        let _ = std::fs::remove_dir_all(h.usage.config.root());
     }
 
     #[test]

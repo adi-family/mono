@@ -4,6 +4,9 @@
 //! Lives in `adi-config` so both `adi-usage` (the usage-events collector) and `adi-agents` (the
 //! `ReportToAdi` agent tool) read the exact same file and override rules without creating a
 //! dependency cycle.
+//!
+//! Both are on by default, but only where there is no such file. A file that is there and cannot be
+//! read may well say "off", so that is how it reads.
 
 use serde::{Deserialize, Serialize};
 
@@ -51,9 +54,12 @@ pub fn module(config: &Config) -> Module {
 
 /// `analytics/settings.toml`'s shape: usage events (telemetry) and agent bug/feedback reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct Settings {
     /// Anonymous usage events (telemetry) on/off switch. On by default.
+    ///
+    /// Off, not the default, in a file that does not mention it. Every save writes it, so that file
+    /// may have lost what it said: a save in place on a full disk can leave an empty one.
+    #[serde(default)]
     pub enabled: bool,
     /// Platform-wide override for agent bug/feedback reporting (`ReportToAdi`).
     ///
@@ -81,6 +87,16 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// What to go by while the file cannot be read: whatever it may forbid is forbidden.
+    ///
+    /// `agent_reports` is not `None`, which follows usage events: [`ENV_VAR`] can have those on, and
+    /// a stored "no reports" outranks it.
+    const UNREADABLE: Self = Self {
+        enabled: false,
+        agent_reports: Some(false),
+        agent_reports_confirm: true,
+    };
+
     /// Load from disk, materializing defaults on first read so there is a file for the operator
     /// to edit by hand if they want to.
     #[must_use]
@@ -88,16 +104,22 @@ impl Settings {
         module
             .file(SETTINGS_FILE)
             .load_or_create()
-            .unwrap_or_default()
+            // The error may also come from creating it, and then the defaults still hold.
+            .unwrap_or_else(|_| Self::load_readonly(module))
     }
 
     /// Load from disk without creating the file if it does not exist yet.
     #[must_use]
     pub fn load_readonly(module: &Module) -> Self {
-        module
-            .file(SETTINGS_FILE)
-            .load_or_default()
-            .unwrap_or_default()
+        Self::try_load(module).unwrap_or(Self::UNREADABLE)
+    }
+
+    /// [`load_readonly`](Self::load_readonly) for a caller that can say why the file cannot be read.
+    ///
+    /// # Errors
+    /// [`crate::Error::Io`] or [`crate::Error::Parse`], and either names the file.
+    pub fn try_load(module: &Module) -> Result<Self> {
+        module.file(SETTINGS_FILE).load_to_report()
     }
 
     /// # Errors
@@ -334,12 +356,13 @@ mod tests {
 
     #[test]
     fn a_change_to_a_file_that_does_not_parse_is_refused_and_leaves_the_file_alone() {
+        type Setter = fn(&Module) -> Result<()>;
         let m = scratch("broken");
         let broken = "enabled = false\nagent_reports = no\n";
         m.write_raw(SETTINGS_FILE, broken.as_bytes())
             .expect("write");
 
-        let setters: [(&str, fn(&Module) -> Result<()>); 3] = [
+        let setters: [(&str, Setter); 3] = [
             ("enabled", |m| set_enabled(m, true)),
             ("agent_reports", |m| set_agent_reports(m, Some(true))),
             ("confirm", |m| set_agent_reports_confirm(m, true)),
@@ -351,6 +374,86 @@ mod tests {
             let error = result.expect_err(setting).to_string();
             assert!(error.contains(SETTINGS_FILE), "{setting}: {error}");
         }
+        let _ = std::fs::remove_dir_all(m.dir().parent().expect("root"));
+    }
+
+    const NO_ENV: [(&str, Option<&str>); 3] = [
+        (ENV_VAR, None),
+        (DO_NOT_TRACK_ENV, None),
+        (AGENT_REPORTS_ENV, None),
+    ];
+
+    /// What such a file says is not known, and here it says "off".
+    #[test]
+    fn a_file_that_cannot_be_read_does_not_count_as_consent() {
+        let m = scratch("unreadable");
+        with_env(&NO_ENV, || {
+            for (unreadable, bytes) in [
+                ("a typo", &b"enabled = false\nagent_reports = no\n"[..]),
+                ("not text", &b"enabled = false # \xff\n"[..]),
+            ] {
+                m.write_raw(SETTINGS_FILE, bytes).expect("write");
+                assert!(!effective(&m), "{unreadable}: usage events are on");
+                assert!(
+                    !agent_reports_effective(&m),
+                    "{unreadable}: agent reports are on"
+                );
+                assert_eq!(
+                    m.read_raw(SETTINGS_FILE).expect("read").as_deref(),
+                    Some(bytes),
+                    "{unreadable}: reading it changed it"
+                );
+            }
+        });
+        let _ = std::fs::remove_dir_all(m.dir().parent().expect("root"));
+    }
+
+    #[test]
+    fn an_env_override_leaves_the_rest_of_a_file_that_cannot_be_read_off() {
+        let m = scratch("unreadable-env");
+        m.write_raw(SETTINGS_FILE, b"agent_reports = no\n")
+            .expect("write");
+        with_env(
+            &[
+                (ENV_VAR, Some("1")),
+                (DO_NOT_TRACK_ENV, None),
+                (AGENT_REPORTS_ENV, None),
+            ],
+            || {
+                assert!(effective(&m));
+                assert!(!agent_reports_effective(&m), "the file may forbid them");
+            },
+        );
+        with_env(
+            &[
+                (ENV_VAR, None),
+                (DO_NOT_TRACK_ENV, None),
+                (AGENT_REPORTS_ENV, Some("1")),
+            ],
+            || {
+                assert!(agent_reports_effective(&m));
+                assert!(agent_reports_confirm(&m), "the file may ask for it");
+            },
+        );
+        let _ = std::fs::remove_dir_all(m.dir().parent().expect("root"));
+    }
+
+    #[test]
+    fn whatever_is_left_of_a_saved_opt_out_reads_as_off() {
+        let m = scratch("cut-short");
+        set_enabled(&m, false).expect("opt out");
+        let saved = m.read_raw(SETTINGS_FILE).expect("read").expect("saved");
+        with_env(&NO_ENV, || {
+            for end in 0..=saved.len() {
+                m.write_raw(SETTINGS_FILE, &saved[..end]).expect("write");
+                let left = String::from_utf8_lossy(&saved[..end]);
+                assert!(!effective(&m), "usage events are on with {left:?} left");
+                assert!(
+                    !agent_reports_effective(&m),
+                    "agent reports are on with {left:?} left"
+                );
+            }
+        });
         let _ = std::fs::remove_dir_all(m.dir().parent().expect("root"));
     }
 

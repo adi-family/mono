@@ -146,11 +146,7 @@ fn to_rfc3339(ms: u64) -> String {
 mod tests {
     use super::*;
     use crate::queue::enqueue;
-
-    /// Every test below sets [`RELAY_URL_ENV`] (process-global), and `cargo test` runs a crate's
-    /// tests on multiple threads by default — this serializes them against each other the same
-    /// way `settings::ENV_TEST_LOCK` does for its own two vars.
-    static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use crate::settings::ENV_TEST_LOCK;
 
     fn scratch(tag: &str) -> Module {
         let root = std::env::temp_dir().join(format!(

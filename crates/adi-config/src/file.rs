@@ -104,6 +104,18 @@ impl<T: DeserializeOwned + Default> ConfigFile<T> {
             Err(e) => Err(e.into()),
         }
     }
+
+    /// [`load_or_default`](Self::load_or_default) for a caller that passes the error on to a person.
+    /// On its own an I/O error does not say which file it is about, and that is the one to mend.
+    pub(crate) fn load_to_report(&self) -> Result<T> {
+        self.load_or_default().map_err(|error| match error {
+            Error::Io(e) => Error::Io(std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}", self.path.display()),
+            )),
+            names_the_file => names_the_file,
+        })
+    }
 }
 
 impl<T: Serialize> ConfigFile<T> {
@@ -148,15 +160,7 @@ impl<T: Serialize + DeserializeOwned + Default> ConfigFile<T> {
     /// [`Error::Io`], which names the file, if it cannot be read, [`Error::Parse`] on invalid TOML,
     /// and whatever [`save`](Self::save) returns.
     pub fn edit(&self, change: impl FnOnce(&mut T)) -> Result<T> {
-        let mut value = self.load_or_default().map_err(|error| match error {
-            // On its own it does not say which file it is about, and nobody can change the
-            // setting until that file is mended.
-            Error::Io(e) => Error::Io(std::io::Error::new(
-                e.kind(),
-                format!("{}: {e}", self.path.display()),
-            )),
-            names_the_file => names_the_file,
-        })?;
+        let mut value = self.load_to_report()?;
         change(&mut value);
         self.save(&value)?;
         Ok(value)

@@ -46,6 +46,7 @@ pub struct Usage {
     agents: Agents,
     projects: Projects,
     version: String,
+    told_unreadable: AtomicBool,
     shutdown: watch::Sender<bool>,
     done: watch::Sender<bool>,
 }
