@@ -98,7 +98,8 @@ pub struct Manifest {
 /// as JSON; it is built from disk, never deserialized, so no `Deserialize`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Tool {
-    /// The tool id — its directory name under `~/.adi/mono/tools/` (a generated UUID).
+    /// The tool id — its directory name under `~/.adi/mono/tools/`: minted from the name, or a UUID
+    /// on a tool from before that.
     pub id: String,
     /// The parsed `config.toml` manifest.
     pub manifest: Manifest,
@@ -142,7 +143,8 @@ impl Tool {
     }
 
     /// The `.bin` shim file name agents invoke this tool by — a filesystem-safe slug of its name,
-    /// falling back to the short id when the name has no usable characters, or only dots.
+    /// falling back to the id, or the leading segment of a uuid, when the name has no usable
+    /// characters, or only dots.
     #[must_use]
     pub fn bin_name(&self) -> String {
         let slug = bin_slug(self.display_name());
@@ -161,15 +163,15 @@ pub(crate) fn validate_id(id: &str) -> Result<()> {
     adi_config::validate_name(id, Error::InvalidId)
 }
 
-/// The leading segment of a uuid — enough to recognize a tool without its full id. An id that
-/// starts with a dash has an empty one, and is taken whole.
+/// The leading segment of a uuid — enough to recognize a tool without its full id. Any other id is
+/// taken whole, because ids minted from names are told apart by their end: the leading segment of
+/// `tool-2` is `tool`, and of two tools with the same command only one gets it.
 #[must_use]
 pub(crate) fn short_id(id: &str) -> String {
-    id.split('-')
-        .next()
-        .filter(|head| !head.is_empty())
-        .unwrap_or(id)
-        .to_string()
+    let is_uuid = id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && id.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit());
+    let short = if is_uuid { &id[..8] } else { id };
+    short.to_string()
 }
 
 /// Fold a display name into a filesystem-safe `.bin` shim name: lowercased, whitespace and any
@@ -285,8 +287,11 @@ mod tests {
         assert!(!tool.is_linked());
         assert_eq!(tool.runtime(), RUNTIME_SH);
 
-        // Nothing comes before the first dash of this one, and a shim can't be called nothing.
-        tool.id = "-x".to_string();
-        assert_eq!(tool.bin_name(), "-x");
+        // Up to the first dash, `tool-2` is another tool's id and `-x` is nothing at all. The last
+        // one has the segments of a uuid and is a name all the same.
+        for id in ["tool-2", "-x", "validate-user-name-from-certificates"] {
+            tool.id = id.to_string();
+            assert_eq!(tool.bin_name(), id);
+        }
     }
 }

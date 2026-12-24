@@ -1532,32 +1532,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(store.config().root());
     }
 
-    /// Any text can be a tool's name, and no file can be called `..` or by more than 255 characters.
-    /// Such a tool has a command all the same, and every other tool keeps its own. Registering a
-    /// global tool syncs the common directory and fails if that does, so there it is tried for the
-    /// tool itself and for the next one.
+    /// Any text can be a tool's name, but no file can be called `..` or by more than 255 characters,
+    /// and a command keeps no letter of a name in Cyrillic. Such a tool has one all the same, and of
+    /// its own: where two share a command, an agent that has both gets only the first. Registering a
+    /// global tool syncs the common directory and fails if that does, so all of them are registered
+    /// there as well.
     #[test]
-    fn a_name_no_file_can_have_costs_no_tool_its_command() {
+    fn a_tool_with_an_unusable_name_has_a_command_of_its_own() {
         let too_long = "m".repeat(256);
-        for (name, command) in [
-            (".", "tool"),
-            ("..", "tool"),
-            (too_long.as_str(), &too_long[..255]),
-        ] {
-            let (store, ids) = store_with("unusable-name", &[name, "greet"]);
-            let dir = store
-                .sync_agent_bin("solver", &ids)
-                .unwrap_or_else(|e| panic!("{name:?}: {e}"));
-            assert_eq!(names_in(&dir), ["greet", command]);
+        let cut = &too_long[..255];
+        let names = [".", "..", "...", "Инструмент", &too_long, "greet"];
+        let (store, ids) = store_with("unusable-name", &names);
 
-            for registered in [name, "greet"] {
-                store
-                    .create_file(registered, None, "sh", None, None)
-                    .unwrap_or_else(|e| panic!("{registered:?} after {name:?}: {e}"));
-            }
-            assert_eq!(names_in(&store.bin_dir()), ["greet", command]);
-            let _ = std::fs::remove_dir_all(store.config().root());
+        let dir = store.sync_agent_bin("solver", &ids).expect("agent bin");
+        let commands = ["greet", cut, "tool", "tool-2", "tool-3", "tool-4"];
+        assert_eq!(names_in(&dir), commands);
+        let told = store.help_for(&ids).into_iter().map(|tool| tool.name);
+        assert_eq!(told.collect::<Vec<_>>(), commands);
+
+        for name in names {
+            store
+                .create_file(name, None, "sh", None, None)
+                .unwrap_or_else(|e| panic!("{name:?}: {e}"));
         }
+        let commands = ["greet", cut, "tool-5", "tool-6", "tool-7", "tool-8"];
+        assert_eq!(names_in(&store.bin_dir()), commands);
+        let _ = std::fs::remove_dir_all(store.config().root());
     }
 
     /// A tool whose shim cannot be written is an error, and no other tool's loss: neither of one a
@@ -1590,6 +1590,19 @@ mod tests {
 
         assert!(matches!(store.write_shims(&dir, &tools), Err(Error::Io(_))));
         assert_eq!(names_in(&dir), [longest.as_str(), "x", "z"]);
+        let _ = std::fs::remove_dir_all(store.config().root());
+    }
+
+    /// An agent launch goes by this error, so `sync_agent_bin` has to hand it on.
+    #[test]
+    fn a_sync_that_fails_says_so() {
+        let store = scratch("blocked-sync");
+        let dir = store.agent_bin_dir("solver");
+        write_file(&dir, "").expect("a file in the directory's place");
+        assert!(matches!(
+            store.sync_agent_bin("solver", &[]),
+            Err(Error::Io(_))
+        ));
         let _ = std::fs::remove_dir_all(store.config().root());
     }
 
