@@ -940,6 +940,56 @@ try {
     await open(main, "Mock main answer");
   });
 
+  await check("a closed view is as tall as its content, not as its expanded frame", async () => {
+    const saved = copy(snapshots.get(idOf(other)));
+    const next = copy(saved);
+    // Grows once it is expanded. An app built with the MCP Apps SDK sends a height only if it differs
+    // from the last one; a snippet's own bridge would send it again after the close.
+    const growing = `<form style="height:200px"><input name="item"></form>
+<script>
+const host = window.parent;
+let sent;
+window.parent = { postMessage(message) {
+  if (message.method === "ui/notifications/size-changed") {
+    if (message.params.height === sent) return;
+    sent = message.params.height;
+  }
+  host.postMessage(message, "*");
+} };
+addEventListener("message", ({ data }) => {
+  if (data?.params?.displayMode === "fullscreen") document.querySelector("form").style.height = "400px";
+});
+</script>`;
+    const filling = '<style>body { min-height: 100vh }</style><p>As tall as its frame</p>';
+    next.turns.push(
+      user("Mock list request", 2), assistant(`\`\`\`adi-ui title="Packing list"\n${growing}\n\`\`\``, 3),
+      user("Mock page request", 4), assistant(`\`\`\`adi-ui title="Full page"\n${filling}\n\`\`\``, 5),
+    );
+    next.total_turns = next.turns.length;
+    snapshots.set(idOf(other), next);
+    // Each iframe keeps the height that its view reported last, as the page heard it.
+    await evaluate(`void addEventListener("message", ({ source, data }) => {
+      const view = [...document.querySelectorAll("iframe")].find((each) => each.contentWindow === source);
+      if (view && data?.method === "ui/notifications/size-changed") view.reported = data.params.height;
+    })`);
+    await open(other, "Full page");
+
+    for (const [title, grows] of [["Packing list", true], ["Full page", false]]) {
+      const frame = `${chat} [data-frame-key^="inline:${title}:"]`;
+      const app = q(`${frame} iframe`);
+      const settled = (when) => until(() => evaluate(`${app}.style.height === ${app}.reported + "px" && ${app}.reported`), `${title} is as tall as it reports ${when}`);
+      const before = await settled("at first");
+      await click(`${frame} [aria-label="Expand view"]`);
+      await until(() => evaluate(`${app}.reported > ${before}`), `${title} reports another height once it is expanded`);
+      await key("Escape");
+      const after = await settled("after the close");
+      assert.equal(after > before, grows, `${title} was ${before}px tall and closed to ${after}px`);
+    }
+
+    snapshots.set(idOf(other), saved);
+    await open(main, "Mock main answer");
+  });
+
   await check("drafts remain attached to their own conversation", async () => {
     await type(composer, "Main draft retained");
     await open(other, "Mock other answer");

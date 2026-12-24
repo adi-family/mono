@@ -51,6 +51,8 @@ const MAX_IN_FLIGHT_CALLS = 24;
 const MIN_INLINE_HEIGHT = 48;
 const DEFAULT_INLINE_HEIGHT = 84;
 const MAX_INLINE_HEIGHT = 800;
+/** How long after a close an app's silence comes to mean that the size it last reported holds. */
+const CLOSE_REPORT_WAIT_MS = 250;
 const UI_MESSAGE_MOUNT_GUARD_MS = 500;
 const UI_MESSAGE_COOLDOWN_MS = 1_000;
 const UI_MESSAGE_WINDOW_MS = 30_000;
@@ -63,6 +65,15 @@ function hashText(input: string): string {
     hash = Math.imul(hash, 16777619);
   }
   return (hash >>> 0).toString(36);
+}
+
+function inlineHeight(reported: number): number {
+  return Math.max(MIN_INLINE_HEIGHT, Math.min(MAX_INLINE_HEIGHT, Math.ceil(reported)));
+}
+
+/** Whether a reported height is only that of the frame, give or take the rounding on both sides. */
+function fillsFrame(reported: number, frameHeight: number): boolean {
+  return Math.abs(reported - frameHeight) <= 2;
 }
 
 type JsonRpcMessage = {
@@ -165,6 +176,8 @@ export function SandboxedUiFrame({
   const [displayMode, setDisplayMode] = useState<McpAppDisplayMode>(initialDisplayMode);
   const isFullscreen = displayMode === "fullscreen";
   const [height, setHeight] = useState<number>(DEFAULT_INLINE_HEIGHT);
+  /** The app's last report while expanded and its frame's height then, until it reports inline. */
+  const expandedReportRef = useRef<{ height: number; frameHeight: number } | null>(null);
   const [mountReady, setMountReady] = useState(
     () => typeof window === "undefined" || typeof window.requestAnimationFrame !== "function",
   );
@@ -191,6 +204,7 @@ export function SandboxedUiFrame({
     hasCommunicatedRef.current = false;
     docMountedAtRef.current = Date.now();
     frameInteractedRef.current = false;
+    expandedReportRef.current = null;
     setPendingMessageConfirm(null);
   }, [frameKey, preparedHtml, reloadNonce]);
 
@@ -319,6 +333,20 @@ export function SandboxedUiFrame({
     });
   }, [displayMode, postToFrame]);
 
+  // An app built with the MCP Apps SDK reports a size only if it differs from the last one it sent.
+  // One that changed while it was expanded is therefore silent after a close, and what it said then
+  // is still true. One whose size follows its frame speaks up at once, unless it is out of sight:
+  // browsers do not render such a frame, so its silence says nothing yet.
+  useEffect(() => {
+    if (isFullscreen || !isVisible || !tabVisible || !expandedReportRef.current) return;
+    const timer = window.setTimeout(() => {
+      const last = expandedReportRef.current;
+      expandedReportRef.current = null;
+      if (last && !fillsFrame(last.height, last.frameHeight)) setHeight(inlineHeight(last.height));
+    }, CLOSE_REPORT_WAIT_MS);
+    return () => window.clearTimeout(timer);
+  }, [isFullscreen, isVisible, tabVisible]);
+
   // Dismiss fullscreen modal on Escape.
   useEffect(() => {
     if (!isFullscreen) return;
@@ -425,9 +453,17 @@ export function SandboxedUiFrame({
 
       if (method === "ui/notifications/size-changed") {
         const reported = Number(params.height);
-        if (Number.isFinite(reported) && reported > 0 && displayModeRef.current === "inline") {
-          setHeight(Math.max(MIN_INLINE_HEIGHT, Math.min(MAX_INLINE_HEIGHT, Math.ceil(reported))));
+        if (!Number.isFinite(reported) || reported <= 0) return;
+        if (displayModeRef.current !== "inline") {
+          const frameHeight = iframeRef.current?.clientHeight ?? 0;
+          expandedReportRef.current = { height: reported, frameHeight };
+          return;
         }
+        // An app that fills its frame may measure it once more before the smaller size gets there.
+        const expanded = expandedReportRef.current;
+        if (expanded && fillsFrame(reported, expanded.frameHeight)) return;
+        expandedReportRef.current = null;
+        setHeight(inlineHeight(reported));
         return;
       }
 
