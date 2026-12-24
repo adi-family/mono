@@ -89,9 +89,9 @@ pub struct Entry {
     /// refused the connection — so a running service is never asked to start again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<u64>,
-    /// Unix milliseconds of the most recent request routed here. This is the half the idle stop
-    /// needs: without it a supervisor that routes nothing sees no traffic at all and stops a
-    /// service somebody is using.
+    /// Unix milliseconds of the last time this route was in use: a request routed here, or a
+    /// connection still open. This is the half the idle stop needs: without it a supervisor that
+    /// routes nothing sees no traffic at all and stops a service somebody is using.
     pub activity: u64,
 }
 
@@ -123,8 +123,8 @@ impl Wake {
         }
     }
 
-    /// Say that a request just landed on `route`, and — when `wake` — that the service behind it
-    /// needs starting.
+    /// Say that `route` is in use — a request just landed on it, or a connection to it is still
+    /// open — and, when `wake`, that the service behind it needs starting.
     ///
     /// A wake reaches the disk immediately: somebody is on a holding page waiting for it. A plain
     /// activity stamp waits for the next flush, at most [`ACTIVITY_REFRESH`] away.

@@ -61,6 +61,13 @@ pub const START_WINDOW: Duration = Duration::from_millis(1500);
 /// How often the start window retries the upstream.
 const START_RETRY: Duration = Duration::from_millis(50);
 
+/// How often an open connection says that the on-demand service behind it is in use.
+///
+/// This only has to be well inside an idle window, which is minutes. An `idle_stop` under half a
+/// minute can still run out on an open connection: a beat that crosses to another hive may not be
+/// written until the next one (see [`crate::shared`]).
+const KEEP_ALIVE_BEAT: Duration = Duration::from_secs(10);
+
 /// One entry of the routing table, keyed by `(host, path prefix)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Route {
@@ -405,7 +412,7 @@ async fn handle<S: ClientStream>(
     };
     let (upstream, carved, wanted, service_label) = match router.route(&host, target_str) {
         Decision::Service(upstream) => {
-            // Every request for an on-demand service stamps the activity that keeps it alive, and
+            // A request for an on-demand service stamps the activity that keeps it alive, and
             // starts it when it is down — in this process when this hive supervises the service,
             // through the shared wake file when another hive does. `Wanted::No` for everything
             // else, so this line changes nothing for a config that never asked for the policy.
@@ -580,6 +587,27 @@ async fn handle<S: ClientStream>(
         bytes_out += tokio::io::copy(&mut sread, &mut cwrite).await.unwrap_or(0);
         let _ = cwrite.shutdown().await;
         (status, bytes_out)
+    };
+    // Only the request that opened this connection was stamped. What follows is bytes nobody looks
+    // at: a WebSocket, an event stream, a long download, every later request on a kept-alive
+    // socket. So the open connection has to say that its on-demand service is in use, or the idle
+    // stop cuts off whoever is using it.
+    //
+    // Open means the service's half. A client may hold on to a socket the service has hung up on,
+    // and nobody is using the service through that.
+    //
+    // Polled by reference, because `select!` drops the futures it was given once one of them is
+    // done: by value, the first beat would cut the connection.
+    tokio::pin!(server_to_client);
+    let server_to_client = async {
+        loop {
+            tokio::select! {
+                ended = &mut server_to_client => break ended,
+                () = tokio::time::sleep(KEEP_ALIVE_BEAT), if wanted.is_on_demand() => {
+                    demand.keep_alive(&upstream_label, &wanted);
+                }
+            }
+        }
     };
     let (bytes_in, (status, bytes_out)) = tokio::join!(client_to_server, server_to_client);
     record_proxy_access(
@@ -1034,6 +1062,7 @@ fn error_page(code: u16, reason: &str, message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_IDLE_STOP;
 
     fn route(host: &str, path: Option<&str>, upstream: &str) -> ResolvedRoute {
         named_route(host, host, path, upstream)
@@ -1820,6 +1849,112 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), supervised.wait_for_activity())
             .await
             .expect("a proxied request stamps the activity too");
+    }
+
+    /// A connection to `watch.adi`, which this hive supervises on demand, with `service` playing the
+    /// upstream: the visitor's end, the supervisor's, and the proxy between them.
+    ///
+    /// For tests on a paused clock, so neither side may wait on a timer while bytes are in the
+    /// kernel: the runtime sees nothing to do then, and jumps straight to the timer.
+    async fn visiting<F>(
+        service: impl FnOnce(TcpStream) -> F + Send + 'static,
+    ) -> (
+        tokio::io::DuplexStream,
+        crate::demand::Handle,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    )
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, _) = upstream.accept().await.unwrap();
+            service(sock).await;
+        });
+
+        let router = Router::new(
+            &[named_route("watch", "watch.adi", None, &addr.to_string())],
+            None,
+        );
+        let demand = Arc::new(Demand::default());
+        let supervised = demand.register("watch", Some("watch.adi".to_string()));
+        let (visitor, front) = tokio::io::duplex(16 * 1024);
+        let served = tokio::spawn(async move { handle(front, &router, &demand).await });
+        (visitor, supervised, served)
+    }
+
+    /// A page with a live-reload WebSocket is one connection for as long as its tab is open. While
+    /// only its handshake counted, the dev server behind it was stopped under the page an hour
+    /// later, and started again when the page reconnected.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_held_open_keeps_its_on_demand_service_in_use() {
+        const REQUEST: &[u8] = b"GET /hmr HTTP/1.1\r\nHost: watch.adi\r\n\
+                                 Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        const SWITCHING: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\n\
+                                   Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        let (mut page, mut supervised, served) = visiting(|mut sock| async move {
+            let mut request = vec![0; REQUEST.len()];
+            sock.read_exact(&mut request).await.unwrap();
+            sock.write_all(SWITCHING).await.unwrap();
+            // Past the handshake, whatever the page says comes back to it.
+            let (mut said, mut answer) = sock.split();
+            let _ = tokio::io::copy(&mut said, &mut answer).await;
+        })
+        .await;
+        page.write_all(REQUEST).await.unwrap();
+        let mut switched = vec![0; SWITCHING.len()];
+        page.read_exact(&mut switched).await.unwrap();
+        assert_eq!(switched, SWITCHING);
+        // The one request there is. Seen here, so whatever is seen later came from a beat.
+        tokio::time::timeout(Duration::from_millis(1), supervised.wait_for_activity())
+            .await
+            .expect("the handshake is a request");
+
+        tokio::time::sleep(DEFAULT_IDLE_STOP).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), supervised.wait_for_activity())
+                .await
+                .is_err(),
+            "an open connection is not another request"
+        );
+        let idle = supervised.idle_for();
+        assert!(
+            idle < KEEP_ALIVE_BEAT * 2,
+            "idle for {idle:?}, with the page still open"
+        );
+
+        // And an hour of beats has not cost the connection anything, in either direction.
+        page.write_all(b"still here").await.unwrap();
+        let mut echoed = [0; 10];
+        page.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"still here");
+        drop(page);
+        served.await.unwrap().expect("handled");
+    }
+
+    /// Only the service's end counts. A client may keep a socket the service has hung up on until it
+    /// next looks at it, which in a connection pool can be never, and such a socket must not keep a
+    /// service running that nobody is using.
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_the_service_has_hung_up_on_does_not_keep_it_in_use() {
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: watch.adi\r\n\r\n";
+        let (mut pooled, mut supervised, served) = visiting(|mut sock| async move {
+            let mut request = vec![0; REQUEST.len()];
+            sock.read_exact(&mut request).await.unwrap();
+            sock.write_all(OK).await.unwrap();
+        })
+        .await;
+        pooled.write_all(REQUEST).await.unwrap();
+        let mut answered = Vec::new();
+        pooled.read_to_end(&mut answered).await.unwrap();
+        assert_eq!(answered, OK);
+
+        tokio::time::sleep(DEFAULT_IDLE_STOP).await;
+        assert!(!served.is_finished(), "the client still has its end open");
+        assert!(supervised.idle_for() >= DEFAULT_IDLE_STOP);
+        drop(pooled);
+        served.await.unwrap().expect("handled");
     }
 
     /// The name a request lands on, which is what the front door wakes. It follows the same

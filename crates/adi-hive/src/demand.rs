@@ -2,8 +2,10 @@
 //!
 //! A `start: on-demand` service is not launched at boot. It exists as a *route* and nothing else
 //! until a request arrives for its host; the front door then [`touch`](Demand::touch)es it, which
-//! both starts it (if it is down) and stamps the activity that keeps it up. When no request has
-//! arrived for the service's idle window, the supervisor stops it again — see [`crate::runner`].
+//! both starts it (if it is down) and stamps the activity that keeps it up. The connection the
+//! request came on goes on stamping it while it is open ([`keep_alive`](Demand::keep_alive)). When
+//! nothing has stamped it for the service's idle window, the supervisor stops it again — see
+//! [`crate::runner`].
 //!
 //! The two halves are deliberately not wired to each other. The proxy knows only "a request landed
 //! on this service name"; the supervisor knows only "this service was wanted at this instant". A
@@ -23,10 +25,12 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::watch;
+// Not std's: this is the clock a test can pause, and the window measured on it is an hour.
+use tokio::time::Instant;
 use tracing::warn;
 
 use crate::shared;
@@ -231,8 +235,9 @@ impl Demand {
         true
     }
 
-    /// Carry an activity stamp from another process into this service's idle clock: the service was
-    /// last used `idle_for` ago, wherever that was observed.
+    /// Carry into this service's idle clock a use that is not a request arriving here — a stamp
+    /// from another process, a connection still open: the service was last used `idle_for` ago,
+    /// wherever that was observed.
     ///
     /// It moves the clock **forward only, and silently**. Forward only, because the newest stamp
     /// from any process is the one a service is judged on, and a poll that re-reads a file must not
@@ -277,6 +282,24 @@ impl Demand {
             bridge.wake.stamp(route, phase != Phase::Running);
         }
         Wanted::Elsewhere(route.to_string())
+    }
+
+    /// Say that a connection to `service` is still open: it is in use, however long ago the request
+    /// that opened the connection was. `wanted` is what [`Self::wanted`] answered for that request.
+    ///
+    /// It moves the idle clock, in whichever hive that clock is, and does nothing else: an open
+    /// connection is not somebody waiting. Read as a request, one that is still open while a reload
+    /// replaces its service would start the new instance for nobody.
+    pub fn keep_alive(&self, service: &str, wanted: &Wanted) {
+        match wanted {
+            Wanted::No => {}
+            Wanted::Here => self.extend(service, Duration::ZERO),
+            Wanted::Elsewhere(route) => {
+                if let Some(bridge) = &self.bridge {
+                    bridge.wake.stamp(route, false);
+                }
+            }
+        }
     }
 
     /// Ask outright for the service behind `route` to be started: the front door tried the upstream
@@ -450,7 +473,8 @@ impl Handle {
         &self.name
     }
 
-    /// How long it has been since the last request for this service.
+    /// How long it has been since this service was last in use: since the last request for it, or
+    /// since a connection to it was last known to be open.
     ///
     /// Reading it also marks what it read as seen, which is what makes
     /// [`wait_for_activity`](Self::wait_for_activity) mean "a request I have not accounted for yet"
@@ -739,6 +763,53 @@ mod tests {
             .is_err(),
             "an activity stamp must not wake the supervisor task"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Long enough to be stopped for. The tests that let it pass pause the clock.
+    const QUIET: Duration = crate::config::DEFAULT_IDLE_STOP;
+
+    /// Whether the supervisor has a request to answer that it has not seen yet.
+    async fn asked_for(handle: &mut Handle) -> bool {
+        tokio::time::timeout(Duration::from_millis(1), handle.wait_for_activity())
+            .await
+            .is_ok()
+    }
+
+    /// An open connection is use, so the clock follows it — and it is not a request, so a service
+    /// that is down stays down.
+    #[tokio::test(start_paused = true)]
+    async fn an_open_connection_moves_the_idle_clock_without_asking_for_the_service() {
+        let demand = local();
+        let mut handle = demand.register("web", None);
+        tokio::time::sleep(QUIET).await;
+        assert!(handle.idle_for() >= QUIET);
+
+        demand.keep_alive("web", &Wanted::Here);
+        // Asked first: reading the idle time would mark a request as seen.
+        assert!(!asked_for(&mut handle).await, "nobody is waiting for it");
+        assert!(handle.idle_for() < QUIET, "but it is in use");
+
+        // A connection can outlive the service's place in the config.
+        demand.forget("web");
+        demand.keep_alive("web", &Wanted::Here);
+        assert_eq!(demand.phase("web"), None);
+    }
+
+    /// The same when the connection is open in the hive that only routes: what crosses is activity,
+    /// and never a wake, although the service is down.
+    #[tokio::test(start_paused = true)]
+    async fn an_open_connection_crosses_to_the_hive_that_runs_as_activity_alone() {
+        let dir = scratch("open");
+        let (router, supervisor) = split(&dir);
+        let mut handle = supervisor.register("proj/web", Some("web.adi".to_string()));
+        tokio::time::sleep(QUIET).await;
+        assert!(handle.idle_for() >= QUIET);
+
+        router.keep_alive("proj/web", &Wanted::Elsewhere("web.adi".to_string()));
+        supervisor.absorb();
+        assert!(!asked_for(&mut handle).await, "nobody is waiting for it");
+        assert!(handle.idle_for() < QUIET, "but it is in use");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
