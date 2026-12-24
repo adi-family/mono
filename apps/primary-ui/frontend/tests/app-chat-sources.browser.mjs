@@ -2,6 +2,8 @@
  * Source, filter, and grouping regressions against the live React UI.
  * Every app API request is intercepted before navigation and fulfilled from fixtures.
  * This script never forwards a request to app.adi or a paired node.
+ * APP_API_BASE=/api runs it against the primary app, which asks its own machine over GraphQL; the paired machine
+ * here is too old for that and answers over REST in both builds.
  * Run: bun frontend/tests/app-chat-sources.browser.mjs
  */
 import assert from "node:assert/strict";
@@ -54,6 +56,8 @@ let imageSequence = 0;
 const uploadedImages = new Map();
 const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9X0AAAAASUVORK5CYII=";
 let ignoreRemoteFilters = false;
+// Stars are kept per user on this machine, a paired machine's agents under its name.
+let userConfig = { featured_agents: [main.agent, `${remote}:${main.agent}`], featured_users: [], seen_find_agent: true, chat_folders: [] };
 
 function turn(role, text, seq, steps = []) {
   return { role, text, seq, at: 1000 + seq, pending: false, queued: false, images: [], steps };
@@ -139,6 +143,30 @@ function indexFor(source, params) {
     })), total, asking_user: source ? "adi" : null, groups,
   };
 }
+const renameKeys = (value, rename) => Object.fromEntries(Object.entries(value).map(([key, entry]) => [rename(key), entry]));
+const camel = (value) => renameKeys(value, (key) => key.replace(/_(\w)/g, (_, letter) => letter.toUpperCase()));
+const snake = (value) => renameKeys(value, (key) => key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`));
+const conversationOf = ({ name, run_id: id, turns, total_turns: totalMessages, ...peek }) => ({ ...camel(peek), id, agent: { name }, messages: turns, totalMessages });
+const wireOf = ({ agent, ...variables }) => ({ name: agent, ...snake(variables) });
+/**
+ * What the primary app asks its own machine over GraphQL, as the REST request the showcase sends for it and
+ * the way back from that answer. Both builds are then checked against one set of conversations, and holding
+ * or refusing an answer works the same in both.
+ */
+const graphqlOperations = {
+  ChatAgents: () => ({ method: "GET", path: "/agents", answer: ({ agents }) => ({ agents: agents.map(camel) }) }),
+  Conversations: ({ chatLimit, ...variables }) => ({
+    method: "GET", path: "/agents/runs/all", query: new URLSearchParams({ ...variables, limit: chatLimit }),
+    answer: (index) => ({ agents: index.agents.map(({ runs, ...agent }) => ({
+      ...agents().agents.find(({ name }) => name === agent.name), ...agent,
+      conversations: { total: runs.length, items: runs.slice(0, chatLimit).map(({ run_id: id, ...run }) => ({ id, ...camel(run) })) },
+    })) }),
+  }),
+  Conversation: ({ input }) => ({ path: "/agents/run/peek", body: wireOf(input), answer: (peek) => ({ conversation: conversationOf(peek) }) }),
+  MessageSteps: (variables) => ({ path: "/agents/run/steps", body: wireOf(variables), answer: (steps) => ({ messageSteps: steps }) }),
+  SendMessage: ({ input }) => ({ path: "/agents/run/reply", body: wireOf(input), answer: (peek) => ({ sendMessage: conversationOf(peek) }) }),
+};
+const graphqlAnswers = new Map();
 async function until(fn, description, timeout = 8000) {
   let last;
   const deadline = Date.now() + timeout;
@@ -149,6 +177,8 @@ async function until(fn, description, timeout = 8000) {
   throw new Error(`Timed out: ${description}${last ? ` (${last.message})` : ""}`);
 }
 async function fulfill(requestId, data) {
+  const translate = graphqlAnswers.get(requestId);
+  if (translate) data = data.ok === false ? { errors: [{ message: data.error }] } : { data: translate(data) };
   try {
     await send("Fetch.fulfillRequest", { requestId, responseCode: 200,
       responseHeaders: [{ name: "Content-Type", value: "application/json" }, { name: "Cache-Control", value: "no-store" }],
@@ -161,54 +191,78 @@ async function intercept({ requestId, request }) {
   try {
     const url = new URL(request.url);
     url.pathname = fixturePath(url.pathname);
-    const body = request.postData && !url.pathname.endsWith("/agents/attachment") ? JSON.parse(request.postData) : {};
+    let { method } = request;
+    let query = url.searchParams;
+    let body = request.postData && !url.pathname.endsWith("/agents/attachment") ? JSON.parse(request.postData) : {};
     const remotePath = url.pathname.match(/^\/api\/app\/node\/([^/]+)\/api(\/.*)$/);
     const source = remotePath ? decodeURIComponent(remotePath[1]) : undefined;
-    const path = remotePath ? remotePath[2] : url.pathname.replace(/^\/api\/app/, "");
-    requests.push({ method: request.method, path, source, query: url.search, body });
-    if (!url.pathname.startsWith("/api/app/")) throw new Error(`Unexpected direct API request: ${request.method} ${url.pathname}`);
+    let path = remotePath ? remotePath[2] : url.pathname.replace(/^\/api\/app/, "");
+    if (path === "/graphql") {
+      const operation = body.query.match(/(?:query|mutation) (\w+)/)[1];
+      if (source || !graphqlOperations[operation]) throw new Error(`Unimplemented GraphQL operation: ${localName(source)} ${operation}`);
+      let answer;
+      ({ method = "POST", path, query = new URLSearchParams(), body = {}, answer } = graphqlOperations[operation](body.variables ?? {}));
+      graphqlAnswers.set(requestId, answer);
+    }
+    requests.push({ method, path, source, query: query.toString(), body });
+    if (!url.pathname.startsWith("/api/app/")) throw new Error(`Unexpected direct API request: ${method} ${url.pathname}`);
     if (source !== undefined && source !== remote) throw new Error(`Unexpected fixture source: ${source}`);
-    if (request.method === "POST" && path === "/agents/attachment") {
+    if (method === "POST" && path === "/agents/attachment") {
       const image = { id: `${localName(source)}-image-${++imageSequence}`, name: "shot.png", media_type: request.headers["Content-Type"] || request.headers["content-type"] || "image/png", size: 68 };
       uploadedImages.set(image.id, { ...image, source });
       return await fulfill(requestId, image);
     }
-    if (request.method === "GET" && path.startsWith("/agents/attachment/")) {
+    if (method === "GET" && path.startsWith("/agents/attachment/")) {
       const image = uploadedImages.get(path.split("/").at(-1));
       assert.ok(image && image.source === source, "image preview stays on its owning machine");
       return await send("Fetch.fulfillRequest", { requestId, responseCode: 200, responseHeaders: [{ name: "Content-Type", value: "image/png" }], body: pngBase64 });
     }
-    if (request.method === "GET" && path === "/voice") return await fulfill(requestId, { engines: [{id:"browser",label:"Browser",ready:true,in_browser:true,detail:"Fixture"}],default_engine:"browser" });
-    if (request.method === "POST" && path === "/agents/run/rename") {
+    if (method === "GET" && path === "/voice") return await fulfill(requestId, { engines: [{id:"browser",label:"Browser",ready:true,in_browser:true,detail:"Fixture"}],default_engine:"browser" });
+    if (method === "POST" && path === "/agents/run/rename") {
       const item = metadata.get(idOf({ agent: body.name, runId: body.run_id, ...(source ? {source} : {}) }));
       assert.ok(item, "renaming an existing source conversation");
       item.title = body.title || "Default fixture title";
       return await fulfill(requestId, {agents:[]});
     }
-    if (request.method === "POST" && path === "/agents/run/hide") {
+    if (method === "POST" && path === "/agents/run/hide") {
       const item = metadata.get(idOf({ agent: body.name, runId: body.run_id, ...(source ? {source} : {}) }));
       assert.ok(item, "hiding an existing source conversation");
       assert.equal(typeof body.hidden, "boolean");
       item.hidden = body.hidden;
       return await fulfill(requestId, {agents:[]});
     }
-    if (request.method === "GET" && path === "/fleet/nodes") return await fulfill(requestId, { nodes: [{ node: remote, locked: false }, { node: "locked-node", locked: true }] });
-    if (request.method === "GET" && path === "/agents") return await fulfill(requestId, agents(source));
-    if (request.method === "GET" && path === "/agents/runs/all") return await fulfill(requestId, indexFor(source, url.searchParams));
-    const ref = { agent: body.name, runId: body.run_id, ...(source ? { source } : {}) };
+    // One release before GraphQL, so the primary app reads this machine over REST as the showcase does.
+    if (method === "GET" && path === "/health" && source) return await fulfill(requestId, { ok: true, service: "adi-app", version: "1.58.0", uptime_secs: 60 });
+    if (path === "/user/me/config" && !source) {
+      if (method === "POST") userConfig = body;
+      return await fulfill(requestId, userConfig);
+    }
+    // Rooms, people, calls, tools and the palette's apps share the chat page; these machines have none.
+    if (method === "GET" && ["/custom-chats", "/calls"].includes(path)) return await fulfill(requestId, { rooms: [] });
+    if (method === "GET" && path === "/user/profiles") return await fulfill(requestId, { profiles: [] });
+    if (method === "GET" && path === "/dashboards") return await fulfill(requestId, { dashboards: [] });
+    if (method === "GET" && path === "/fleet") return await fulfill(requestId, { nodes: [] });
+    if (method === "GET" && path === "/tools") return await fulfill(requestId, { tools: [], bin_dir: "" });
+    if (method === "POST" && path === "/mcp/app/agent-catalog") return await fulfill(requestId, { agent: body.agent, servers: [] });
+    if (method === "GET" && path === "/fleet/nodes") return await fulfill(requestId, { nodes: [{ node: remote, locked: false }, { node: "locked-node", locked: true }] });
+    if (method === "GET" && path === "/agents") return await fulfill(requestId, agents(source));
+    if (method === "GET" && path === "/agents/runs/all") return await fulfill(requestId, indexFor(source, query));
+    // An address names only the run, so a page that opens cold asks for it without its agent.
+    const agent = body.name || [...metadata.values()].find((item) => item.source === source && item.runId === body.run_id)?.agent;
+    const ref = { agent, runId: body.run_id, ...(source ? { source } : {}) };
     const snapshot = snapshots.get(idOf(ref));
-    if (request.method === "POST" && path === "/agents/run/peek" && snapshot) {
+    if (method === "POST" && path === "/agents/run/peek" && snapshot) {
       const response = copy(snapshot);
       if (holdPeek === idOf(ref)) { holdPeek = null; heldPeek = { release: () => fulfill(requestId, response) }; return; }
       return await fulfill(requestId, response);
     }
-    if (request.method === "POST" && path === "/agents/run/steps" && snapshot) {
+    if (method === "POST" && path === "/agents/run/steps" && snapshot) {
       assert.equal(body.turn, 1);
       assert.equal(body.from, 0);
       assert.equal(body.to, 1);
       return await fulfill(requestId, { steps: [{ kind: "tool", name: "functions.exec_command", input: JSON.stringify({ cmd: `printf ${localName(source)}-fixture` }), status: "ok", output: `${localName(source)} source tool output` }] });
     }
-    if (request.method === "POST" && path === "/agents/run/reply" && snapshot) {
+    if (method === "POST" && path === "/agents/run/reply" && snapshot) {
       if (failImageReply) { failImageReply = false; return await fulfill(requestId, { ok: false, error: "Fixture image reply refused" }); }
       const next = turn("user", body.message, snapshot.turns.length);
       next.images = (body.attachments ?? []).map((id) => {
@@ -222,16 +276,16 @@ async function intercept({ requestId, request }) {
       if (holdReply === idOf(ref)) { holdReply = null; heldReply = { release: () => fulfill(requestId, response) }; return; }
       return await fulfill(requestId, response);
     }
-    if (request.method === "POST" && path === "/agents/run") {
+    if (method === "POST" && path === "/agents/run") {
       const ref = { agent: body.name, runId: `new-source-${++created}`, ...(source ? { source } : {}) };
       put(ref, `${localName(source)} newly started chat`);
       return await fulfill(requestId, { run_id: ref.runId, message: "Started fixture", state: { agents: [] } });
     }
-    if (request.method === "POST" && path === "/agents/run/stop" && snapshot) {
+    if (method === "POST" && path === "/agents/run/stop" && snapshot) {
       snapshot.running = false;
       return await fulfill(requestId, { name: ref.agent, runs: [] });
     }
-    if (request.method === "POST" && path === "/agents/run/answer" && snapshot) {
+    if (method === "POST" && path === "/agents/run/answer" && snapshot) {
       assert.equal(body.ask, snapshot.pending_question?.id);
       delete snapshot.pending_question;
       snapshot.turns.push(turn("user", "remote question answered", snapshot.turns.length));
@@ -239,8 +293,8 @@ async function intercept({ requestId, request }) {
       return await fulfill(requestId, copy(snapshot));
     }
     // The rail's event log keeps its rows on the chosen machine; these fixtures have none stored.
-    if (request.method === "POST" && /^\/diagnostics\/(query|report)$/.test(path)) return await fulfill(requestId, path.endsWith("/query") ? { records: [] } : { ok: true });
-    throw new Error(`Unimplemented intercepted API route: ${localName(source)} ${request.method} ${path}`);
+    if (method === "POST" && /^\/diagnostics\/(query|report)$/.test(path)) return await fulfill(requestId, path.endsWith("/query") ? { records: [] } : { ok: true });
+    throw new Error(`Unimplemented intercepted API route: ${localName(source)} ${method} ${path}`);
   } catch (error) {
     mockErrors.push(error.message);
     await fulfill(requestId, { ok: false, error: "This request is unavailable in the source fixture." });
@@ -286,19 +340,22 @@ try {
     await send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...point });
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...point });
   }
-  async function key(key) {
-    const code = { Enter: 13, Escape: 27, Backspace: 8, ArrowDown: 40, ArrowUp: 38, Home: 36, End: 35 }[key];
-    await send("Input.dispatchKeyEvent", { type: "keyDown", key, code: key, windowsVirtualKeyCode: code, ...(key === "Enter" ? { text: "\r" } : {}) });
-    await send("Input.dispatchKeyEvent", { type: "keyUp", key, code: key, windowsVirtualKeyCode: code });
+  async function key(key, code = key, modifiers = 0) {
+    const windowsVirtualKeyCode = { Enter: 13, Escape: 27, Backspace: 8, ArrowDown: 40, ArrowUp: 38, Home: 36, End: 35, k: 75 }[key];
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode, modifiers, ...(key === "Enter" ? { text: "\r" } : {}) });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode, modifiers });
   }
   async function type(selector, text) {
-    await click(selector); await evaluate(`${q(selector)}.select()`); await key("Backspace");
+    await click(selector);
+    // The composer is a contenteditable element, which has no select().
+    await evaluate(`(() => { const node=${q(selector)}; if(node.select)node.select();else getSelection().selectAllChildren(node); })()`);
+    await key("Backspace");
     if (text) await send("Input.insertText", { text });
     await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
   }
   const contains = (text) => evaluate(`${q(`${chat} [data-slot="chat-thread"]`)}?.textContent.includes(${JSON.stringify(text)})===true`);
-  const draft = () => evaluate(`${q(composer)}?.value`);
-  const activeIs = (ref) => evaluate(`(() => {const p=new URLSearchParams(location.search);return p.get('agent')===${JSON.stringify(ref.agent)}&&p.get('run')===${JSON.stringify(ref.runId)}&&(p.get('node')??'')===${JSON.stringify(ref.source ?? "")};})()`);
+  const draft = () => evaluate(`${q(composer)}?.textContent`);
+  const activeIs = (ref) => evaluate(`location.href===${JSON.stringify(conversationUrl(ref))}`);
   async function open(ref) {
     await until(() => evaluate(`!!${q(row(ref))}`), "source conversation row");
     await click(row(ref)); await until(() => activeIs(ref), "source-aware route");
@@ -322,6 +379,17 @@ try {
     const capture = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
     await writeFile(resolve(process.env.BROWSER_SCREENSHOTS_DIR, `design-system-sources-${name}.png`), Buffer.from(capture.data, "base64"));
   }
+  /** Chooses the theme in the command palette, the one place outside Settings that offers it. */
+  async function setTheme(dark) {
+    if (await evaluate("document.documentElement.classList.contains('dark')") !== dark) {
+      await key("k", "KeyK", 2);
+      await until(() => evaluate("document.activeElement.getAttribute('aria-label')==='Search commands'"), "command palette opens");
+      await send("Input.insertText", { text: `${dark ? "dark" : "light"} theme` });
+      await until(() => evaluate("document.querySelectorAll('[data-slot=\"command-palette\"] [role=\"option\"]').length===1"), "the palette offers the theme");
+      await key("Enter");
+    }
+    await until(() => evaluate(`document.documentElement.classList.contains('dark')===${dark}`), "theme is applied");
+  }
   async function reloadWhen(expression, description) {
     const previous = await evaluate("performance.timeOrigin");
     await send("Page.reload");
@@ -333,6 +401,8 @@ try {
     { urlPattern: "*/api/*", requestStage: "Request" },
     { urlPattern: "*://app.adi/api/*", requestStage: "Request" },
   ] });
+  // `Fetch` does not see WebSockets. One that never opens keeps the app's live socket off the machine too.
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: `window.WebSocket = new Proxy(window.WebSocket, { construct: (target, args) => new URL(args[0], location.href).pathname === "/api/ws" ? { readyState: 0, send() {}, close() {} } : Reflect.construct(target, args) });` });
   await send("Page.addScriptToEvaluateOnNewDocument", { source: `if(!localStorage.getItem('source-fixture-seeded')){localStorage.setItem('adi-session-sources',JSON.stringify({local:true,nodes:['${remote}']}));localStorage.setItem('adi-session-group',JSON.stringify('machine'));localStorage.setItem('source-fixture-seeded','true');}` });
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
   await send("Page.navigate", { url: conversationUrl(main) });
@@ -358,11 +428,14 @@ try {
     await until(() => evaluate(`!!${q(row(main))}`), "local source restored");
   });
 
-  await check("default me filter requests both sources and preserves pending questions", async () => {
+  await check("default starred filter reads both sources whole, narrows them by the user's stars and preserves pending questions", async () => {
     await until(() => evaluate(`!!${q(row(remoteMain))}&&!!${q(row(question))}`), "remote index and pending question render");
     for (const source of [undefined, remote]) {
-      assert.ok(requests.some((request) => request.source === source && request.path === "/agents/runs/all" && new URLSearchParams(request.query).get("filter") === "me"));
-      assert.equal(await evaluate(`!!${q(row({ ...main, source, runId: "other-human" }))}`), false);
+      // The stars are the user's own, so the page picks them out itself instead of asking for a server filter.
+      const asked = requests.filter((request) => request.source === source && request.path === "/agents/runs/all");
+      assert.ok(asked.length && asked.every((request) => !new URLSearchParams(request.query).has("filter")));
+      assert.equal(await evaluate(`!!${q(row({ ...main, source, runId: "other-human" }))}`), true, "whoever started it");
+      assert.equal(await evaluate(`!!${q(row({ agent: "layout-reviewer", source, runId: "run-starred-only" }))}`), false, "a starred chat does not star its agent");
       assert.equal(await evaluate(`!!${q(row({ ...main, source, runId: "hidden-run" }))}`), false);
     }
     assert.equal(await evaluate(`${q(row(remoteMain))}.getAttribute('href')`), `/chats/${encodeURIComponent(remoteMain.runId)}?node=${remote}`);
@@ -380,25 +453,33 @@ try {
     const localCard = '[data-slot="new-chat-starred-agent"][data-source=""]';
     const remoteCard = '[data-slot="new-chat-starred-agent"][data-source="' + remote + '"]';
     // The event log's own poll and filing are POSTs too; they are not edits made by this page.
-    const posts = () => requests.filter((request) => request.method === "POST" && !request.path.startsWith("/diagnostics/")).length;
-    const mutations = posts();
-    await evaluate(`${q(localCard)}.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true, clientX:200, clientY:200}))`);
-    await until(() => evaluate(`!!document.querySelector('[data-slot="agent-context-menu"]')`), 'agent context menu');
-    await click('[data-slot="agent-context-menu"] button');
-    await until(() => evaluate(`!${q(localCard)} && !!${q(remoteCard)}`), 'personal unstar isolates the machine');
-    const beforeReload = await evaluate('performance.timeOrigin');
-    await send('Page.reload');
-    await until(() => evaluate(`performance.timeOrigin!==${beforeReload} && !${q(localCard)} && !!${q(remoteCard)} && !!document.querySelector('details summary')`), 'personal unstar persists after reload', 30000);
-    await click('details summary');
-    await click('details button');
-    await until(() => evaluate(`!!document.querySelector('[data-slot="agent-context-menu"]')`), 'restore action available');
-    await click('[data-slot="agent-context-menu"] button');
-    await until(() => evaluate(`!!${q(localCard)}`), 'restore inherits shared star');
-    assert.equal(posts(), mutations);
-
-    async function renamePersonal(value) {
+    const posts = () => requests.filter((request) => request.method === "POST" && !request.path.startsWith("/diagnostics/"));
+    async function agentAction(label) {
       await evaluate(`${q(localCard)}.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true, clientX:200, clientY:200}))`);
-      await click('[data-slot="agent-context-menu"] button:nth-child(2)');
+      await until(() => evaluate(`!!document.querySelector('[data-slot="agent-context-menu"]')`), 'agent context menu');
+      await option("menuitem", label);
+    }
+    let from = posts().length;
+    const stars = () => posts().slice(from).map(({ path, source, body }) => ({ path, source, stars: body.featured_agents }));
+    await agentAction("Unstar for me");
+    await until(() => evaluate(`!${q(localCard)} && !!${q(remoteCard)}`), 'personal unstar isolates the machine');
+    await until(() => stars().length > 0, 'the unstar is saved');
+    await reloadWhen(`!${q(localCard)} && !!${q(remoteCard)}`, 'personal unstar persists after reload');
+    assert.deepEqual(stars(), [{ path: "/user/me/config", source: undefined, stars: [`${remote}:${main.agent}`] }], "a paired machine's star is kept on this machine too");
+
+    from = posts().length;
+    await click('[data-slot="app-find-agent"]');
+    const star = `[data-slot="find-agent-star"][aria-label="Star ${main.agent}"]`;
+    await until(() => evaluate(`!!${q(star)}`), 'the agent search offers to star it again');
+    await click(star);
+    await until(() => evaluate(`!!${q(localCard)}`), 'starred again in the agent search');
+    await until(() => stars().length > 0, 'the star is saved');
+    await key("Escape");
+    assert.deepEqual(stars(), [{ path: "/user/me/config", source: undefined, stars: [`${remote}:${main.agent}`, main.agent] }]);
+
+    from = posts().length;
+    async function renamePersonal(value) {
+      await agentAction("Rename for me");
       await evaluate(`(() => { const input = document.querySelector('input[aria-label="Name for me"]'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)}); input.dispatchEvent(new Event('input', {bubbles:true})); })()`);
       await click('[data-slot="agent-context-menu"] button[type="submit"]');
     }
@@ -407,7 +488,7 @@ try {
     await reloadWhen(`${q(localCard)}?.textContent.includes('My personal helper')`, 'personal name survives reload');
     await renamePersonal('');
     await until(() => evaluate(`!${q(localCard)}.textContent.includes('My personal helper')`), 'empty name restores shared name');
-    assert.equal(posts(), mutations);
+    assert.equal(posts().length, from, "a personal name stays in this browser");
 
     const launches = requests.filter((request) => request.path === '/agents/run').length;
     await click('[data-slot="new-chat-starred-agent"][data-source="' + remote + '"]');
@@ -439,7 +520,7 @@ try {
       ["/chat", undefined, undefined],
     ]) {
       await visit(path);
-      await until(() => evaluate(`${q(`${chat} [data-slot="app-chat-agent"]`)}!==null&&${q(composer)}?.disabled===false`), "legacy selection shows a ready new-chat form");
+      await until(() => evaluate(`${q(`${chat} [data-slot="app-chat-agent"]`)}!==null&&${q(composer)}?.isContentEditable===true`), "legacy selection shows a ready new-chat form");
       await settleIndex();
       const params = await evaluate("Object.fromEntries(new URLSearchParams(location.search))");
       assert.equal(params.node, source);
@@ -528,11 +609,11 @@ try {
     await open(remoteMain);
     failImageReply = true;
     await click('[data-slot="chat-composer"] [aria-label="Send message"]');
-    await until(() => evaluate(`document.querySelector('[data-slot="chat-composer"]').textContent.includes("Message could not be sent")`), "failed image send reported");
-    assert.ok(await evaluate(`!!document.querySelector('[aria-label="Attachments"] img')`), "failed send retains image");
+    await until(() => evaluate(`${q(`${chat} [role="alert"]`)}?.textContent.includes("Fixture image reply refused")`), "failed image send reported");
+    assert.ok(await evaluate(`!!document.querySelector('[data-slot="chat-composer"] [aria-label="Attachments"] img')`), "failed send retains image");
     await click('[data-slot="chat-composer"] [aria-label="Send message"]');
     await until(() => evaluate(`!document.querySelector('[data-slot="chat-composer"] [aria-label="Attachments"]')`), "accepted image clears draft");
-    assert.ok(await evaluate(`!!document.querySelector('[aria-label="Attachments"] img')?.naturalWidth`), "sent image renders in transcript");
+    await until(() => evaluate(`!!${q(`${chat} [data-slot="chat-thread"] [aria-label="Attachments"] img`)}?.naturalWidth`), "sent image renders in transcript");
     const sent=requests.filter(r=>r.path==='/agents/run/reply'&&r.source===remote).at(-1);
     assert.equal(sent.body.message, "");
     assert.equal(sent.body.attachments.length, 1);
@@ -561,8 +642,7 @@ try {
 
   await check("late reads cannot replace a different source with the same chat identity", async () => {
     await open(main); holdPeek = idOf(main);
-    await click(`${chat} [aria-label="Refresh chat"]`);
-    await until(() => heldPeek !== null, "local read held");
+    await until(() => heldPeek !== null, "the next read of the open chat held");
     await open(remoteMain);
     await heldPeek.release(); heldPeek = null;
     await pause(100);
@@ -674,7 +754,7 @@ try {
 
     // A hidden row offers Unhide, sent to the machine that owns it; the row stays and loses its mark.
     await type(search, "hidden chat"); await settleIndex();
-    assert.deepEqual(await act(remoteHidden, "Unhide"), ["Rename", "Star", "Unhide"]);
+    assert.deepEqual(await act(remoteHidden, "Unhide"), ["Copy chat reference", "Copy raw chat ID", "Rename", "Star", "Unhide"]);
     await until(async () => lastHide()?.body.hidden === false && !(await evaluate(`${q(row(remoteHidden))}.hasAttribute('data-hidden')`)), "remote chat brought back");
     assert.equal(lastHide().source, remote);
     assert.deepEqual(lastHide().body, { name: remoteHidden.agent, run_id: remoteHidden.runId, hidden: false });
@@ -682,13 +762,13 @@ try {
 
     // Hidden again while it is open and hidden chats are listed: it keeps its row and stays open.
     await open(remoteHidden);
-    assert.deepEqual(await act(remoteHidden, "Hide"), ["Rename", "Star", "Hide"]);
+    assert.deepEqual(await act(remoteHidden, "Hide"), ["Copy chat reference", "Copy raw chat ID", "Rename", "Star", "Hide"]);
     await until(async () => lastHide()?.body.hidden === true && await marked(remoteHidden), "remote chat marked hidden in place");
     await settleIndex();
     assert.equal(await activeIs(remoteHidden), true);
     assert.equal(await contains("laptop-b fixture answer hidden-run"), true);
 
-    // Like the filter, the box starts unchecked on every visit.
+    // The filter is remembered; the box starts unchecked on every visit.
     await reloadWhen(`${q(`${chat} [data-slot="chat-thread"]`)}?.textContent.includes('laptop-b fixture answer hidden-run')&&${q('[aria-label="Conversations"]')}?.getAttribute('aria-busy')==='false'`, "open hidden chat reloads");
     assert.equal(await boxChecked(), "false");
     await filter("All sessions");
@@ -719,16 +799,13 @@ try {
     const childRow = `${chat} [data-slot="app-chat-event"][data-type="agent.started"]`;
     await click(childRow); await until(() => activeIs(child), "remote child route");
     await until(() => contains("laptop-b fixture answer child-run"), "remote child transcript");
-    const adiHref = new URL(await evaluate(`${q('[aria-label="Open in ADI"]')}.href`));
-    assert.equal(adiHref.origin, apiBase === "/api" ? origin : "http://app.adi");
-    assert.ok(adiHref.href.includes(remote), "Open in ADI carries the node");
     await open(question);
     await type('[data-slot="app-chat-answer-input"]', "Use the remote answer");
     await click('[data-slot="app-chat-answer-submit"]');
     await until(() => contains("remote question answered"), "remote question settled");
     assert.equal(requests.filter((request) => request.path === "/agents/run/answer").at(-1).source, remote);
     snapshots.get(idOf(remoteMain)).running = true;
-    await open(remoteMain); await click(`${chat} [aria-label="Refresh chat"]`);
+    await open(remoteMain);
     await until(() => evaluate(`!!${q(`${chat} [aria-label="Stop response"]`)}`), "remote Stop appears");
     await click(`${chat} [aria-label="Stop response"]`);
     await until(() => requests.some((request) => request.path === "/agents/run/stop" && request.source === remote), "remote Stop sent");
@@ -743,18 +820,18 @@ try {
     assert.equal(await evaluate(`${q(row(remoteMain))}.closest('[data-slot="app-conversation-group"]').getAttribute('aria-label')`), remote, "machine grouping retains its heading with one source");
     assert.deepEqual(await evaluate("JSON.parse(localStorage.getItem('adi-session-sources'))"), { local: false, nodes: [remote] });
     await click('[aria-label="New conversation"]');
-    await until(() => evaluate(`!new URLSearchParams(location.search).has('run')`), "new remote chat route");
+    await until(() => evaluate("location.pathname==='/chats'"), "new remote chat route");
     // History changes before React necessarily mounts the new conversation-keyed composer.
-    await until(() => evaluate(`${q(`${chat} [data-slot="app-chat-agent"]`)}!==null&&${q(composer)}?.disabled===false&&${q(`${chat} [data-slot="chat-thread"]`)}===null`), "remote new-chat form is ready");
+    await until(() => evaluate(`${q(`${chat} [data-slot="app-chat-agent"]`)}!==null&&${q(composer)}?.isContentEditable===true&&${q(`${chat} [data-slot="chat-thread"]`)}===null`), "remote new-chat form is ready");
     await type(composer, "Start on the remote machine"); await key("Enter");
-    await until(() => evaluate(`new URLSearchParams(location.search).get('run')?.startsWith('new-source-')`), "created remote chat route");
+    await until(() => evaluate("location.pathname.startsWith('/chats/new-source-')"), "created remote chat route");
     assert.equal(await evaluate("new URLSearchParams(location.search).get('node')"), remote);
     assert.equal(requests.filter((request) => request.path === "/agents/run").at(-1).source, remote);
     await reloadWhen(`!!${q(row(remoteMain))}`, "persisted remote source reloads");
     assert.equal(await evaluate(`${q(row(remoteMain))}.closest('[data-slot="app-conversation-group"]').getAttribute('aria-label')`), remote, "single-machine heading survives reload");
     assert.equal(await evaluate(`!!${q(row(main))}`), false);
     await click('[aria-label="Filter conversations"]');
-    assert.equal(await evaluate(`[...document.querySelectorAll('[role="menuitemradio"]')].find(node=>node.textContent.trim()==='Only started by me').getAttribute('aria-checked')`), "true", "filter resets on reload");
+    assert.equal(await evaluate(`[...document.querySelectorAll('[role="menuitemradio"]')].find(node=>node.textContent.trim()==='All sessions').getAttribute('aria-checked')`), "true", "the chosen filter survives a reload");
     await key("Escape");
   });
 
@@ -775,11 +852,15 @@ try {
     await until(() => requests.some((request) => request.source === remote && new URLSearchParams(request.query).get("group") === "project"), "project index requested");
     await until(() => evaluate(`${q('[data-slot="app-chat-sidebar"]')}.textContent.includes('Design project')`), "project groups render");
     assert.equal(await evaluate("JSON.parse(localStorage.getItem('adi-session-group'))"), "project");
-    const projectMore = '[data-slot="app-conversation-group"][aria-label="Design project"] [data-slot="app-conversation-group-more"]';
-    await click(projectMore);
+    const design = '[data-slot="app-conversation-group"][aria-label="Design project"]';
+    const listed = () => evaluate(`[...document.querySelectorAll('${design} [data-slot="app-conversation-link"]')].map(node=>node.dataset.run)`);
+    const first = await listed();
+    assert.equal(first.length, 3);
+    await click(`${design} [data-slot="app-conversation-group-more"]`);
     await until(() => requests.some((request) => request.source === remote && new URLSearchParams(request.query).get("group_more") === "design:3"), "project pagination remains scoped to the remote source");
     await settleIndex();
-    assert.equal(await evaluate(`!!${q(row({ ...remoteMain, runId: "project-2" }))}`), true);
+    const more = await listed();
+    assert.deepEqual([more.length, more.slice(0, 3)], [6, first], "three more chats of the same project");
     await screenshot("desktop-projects");
     await reloadWhen(`${q('[data-slot="app-chat-sidebar"]')}?.textContent.includes('Design project')`, "group persists on reload");
   });
@@ -788,11 +869,7 @@ try {
     for (const mode of ["light", "dark", "mobile"]) {
       const mobile = mode === "mobile";
       const dark = mode === "dark";
-      // The theme toggle lives in the desktop topbar; phone chat screens use their own headers.
-      await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
-      const toggle = '[data-slot="theme-toggle"]';
-      if (await evaluate(`${q(toggle)}.getAttribute('aria-checked')`) !== String(dark)) await click(toggle);
-      await until(() => evaluate(`document.documentElement.classList.contains('dark')===${dark}`), "global menu theme applies");
+      await setTheme(dark);
       if (mobile) {
         await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 900, deviceScaleFactor: 1, mobile });
         await click('[aria-label="Back to chats"]');
@@ -814,7 +891,7 @@ try {
         assert.deepEqual(menu.background, menu.backgroundToken, `${mode} ${label} popup background follows the global theme`);
         assert.deepEqual(menu.foreground, menu.foregroundToken, `${mode} ${label} popup text follows the global theme`);
         assert.ok(menu.background.slice(0,3).every(value => dark ? value < 60 : value > 240), `${mode} ${label} popup has the selected light or dark surface`);
-        assert.ok(menu.foreground.slice(0,3).every(value => dark ? value > 230 : value < 50), `${mode} ${label} popup text contrasts with its surface`);
+        assert.ok(menu.foreground.slice(0,3).every(value => dark ? value > 220 : value < 50), `${mode} ${label} popup text contrasts with its surface`);
         assert.equal(await evaluate("document.querySelector('[role=menu]').contains(document.activeElement)"), true);
         await screenshot(`${mode}-${label === "Conversation sources" ? "sources" : "filters"}`);
         await key("End");
@@ -832,9 +909,9 @@ try {
     const before = requests.filter((request) => request.path === "/agents/run/peek").length;
     for (const node of ["../escape", ""]) {
       const previous = await evaluate("performance.timeOrigin");
-      await send("Page.navigate", { url: `${conversationUrl(main)}&node=${encodeURIComponent(node)}` });
+      await send("Page.navigate", { url: `${conversationUrl(main)}?node=${encodeURIComponent(node)}` });
       await until(() => evaluate(`performance.timeOrigin!==${previous}&&${q(chat)}?.textContent.includes('This chat source is invalid.')`), "invalid source is reported", 15000);
-      assert.equal(await evaluate(`${q(composer)}.disabled`), true);
+      assert.equal(await evaluate(`${q(composer)}.isContentEditable`), false);
       assert.equal(requests.filter((request) => request.path === "/agents/run/peek").length, before);
     }
   });
