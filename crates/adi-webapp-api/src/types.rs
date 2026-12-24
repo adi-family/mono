@@ -5307,6 +5307,10 @@ pub struct FileContent {
     /// Last-modified time as Unix epoch seconds, when the platform reports it.
     #[serde(default)]
     pub modified: Option<u64>,
+    /// Which content this is, for [`WriteFile::base_version`]. A hash of the file's bytes; `None`
+    /// from a server too old to answer one.
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 /// Request body for saving a file — `POST /api/projects/file/write`. Writes are atomic and
@@ -5319,6 +5323,14 @@ pub struct WriteFile {
     pub path: String,
     /// The new UTF-8 text contents.
     pub content: String,
+    /// The `version` that the new contents were made from. When the file has another one by now, or
+    /// is gone, the save is a 409 and changes nothing. Without it, whatever is there is replaced.
+    ///
+    /// A file that already has the new contents is no conflict, so that a save whose answer got
+    /// lost can be sent again. No lock keeps other programs out: what one of them writes in the
+    /// milliseconds between the comparison and the write is still replaced.
+    #[serde(default)]
+    pub base_version: Option<String>,
 }
 
 // ---- the ADI store browser (~/.adi/mono, jailed) ---------------------------------------
@@ -5359,6 +5371,9 @@ pub struct FsContent {
     /// Last-modified time as Unix epoch seconds, when the platform reports it.
     #[serde(default)]
     pub modified: Option<u64>,
+    /// Which content this is, for [`FsWrite::base_version`]; see [`FileContent::version`].
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 /// Request body for `POST /api/fs/git-base` — fetch a text file's contents at a git ref (default
@@ -5437,6 +5452,9 @@ pub struct FsWrite {
     pub path: String,
     /// The new UTF-8 text contents.
     pub content: String,
+    /// The `version` that the new contents were made from; see [`WriteFile::base_version`].
+    #[serde(default)]
+    pub base_version: Option<String>,
 }
 
 /// `POST /api/fs/create` — create one empty file or directory within the ADI store. Creates
@@ -5461,6 +5479,9 @@ pub struct FsBinaryContent {
     /// Last-modified time as Unix epoch seconds, when the platform reports it.
     #[serde(default)]
     pub modified: Option<u64>,
+    /// Which content this is, for [`FsWriteBinary::base_version`]; see [`FileContent::version`].
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 /// Request body for `POST /api/fs/write-binary` — atomically save base64-encoded binary bytes.
@@ -5470,6 +5491,9 @@ pub struct FsWriteBinary {
     pub path: String,
     /// Standard base64-encoded file bytes.
     pub base64: String,
+    /// The `version` that the new contents were made from; see [`WriteFile::base_version`].
+    #[serde(default)]
+    pub base_version: Option<String>,
 }
 
 /// Request body for `POST /api/fs/sqlite/tables` and `POST /api/fs/sqlite/schema`.

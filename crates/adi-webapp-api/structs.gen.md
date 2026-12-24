@@ -4,7 +4,7 @@
 
 > The wire contract and server handlers for the adi webapp: serde DTO types (compiled everywhere, incl. wasm) plus the /api/* logic over adi-ports-manager behind the `server` feature.
 
-524 structs · 28 enums · 3 type aliases across 21 files.
+525 structs · 28 enums · 3 type aliases across 21 files.
 
 ## Index
 
@@ -22,7 +22,7 @@
 - [`src/handlers/response.rs`](#srchandlersresponsers) — `Response`
 - [`src/handlers/services.rs`](#srchandlersservicesrs) — `HiveDoc`, `YamlService`, `HiveProxy`, `HiveRollout`, `HiveRecreate`, `HiveRunner`, `HiveScript`, `HiveDocker`, `DemandPhases`
 - [`src/handlers/shared_assets.rs`](#srchandlersshared_assetsrs) — `Settings`
-- [`src/handlers/software.rs`](#srchandlerssoftwarers) — `AuthSessionState`
+- [`src/handlers/software.rs`](#srchandlerssoftwarers) — `AuthSessionState`, `agy_login_tests::FakeAgy`
 - [`src/handlers/update.rs`](#srchandlersupdaters) — `Installing`
 - [`src/handlers/usage_events.rs`](#srchandlersusage_eventsrs) — `DashboardCreated`, `MarketplaceInstalled`, `FleetInviteCreated`
 - [`src/handlers/voice.rs`](#srchandlersvoicers) — `Wire`, `Engine`, `AgentProvider`
@@ -1382,6 +1382,16 @@ struct AuthSessionState {
     token_saved: bool,
     secret_name: Option<String>,
     error: Option<String>,
+}
+```
+
+### struct `agy_login_tests::FakeAgy`
+
+A store whose Antigravity CLI is a script. For every `login --status` it adds a line to the file `asked`, waits for as long as there is a file `hold`, and answers with the account that the file `account` named when it was asked. A file `later` becomes `account` after that.
+
+```rust
+pub(crate) struct FakeAgy {
+    pub(crate) config: Config,
 }
 ```
 

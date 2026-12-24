@@ -19,11 +19,11 @@ use crate::types::{
     FsSqliteQuery, FsSqliteRef, FsSqliteSchema, FsSqliteTables, FsWrite, FsWriteBinary,
 };
 
-use super::files::{MAX_TEXT_BYTES, normalize_rel, parent_rel};
+use super::files::{MAX_TEXT_BYTES, normalize_rel, parent_rel, save, version_of};
 use super::response::{FromBody, Response, clean, error, ok_json};
 
 /// Maximum binary file size accepted by `/api/fs/read-binary` and `/api/fs/write-binary` (25 MiB).
-const MAX_BINARY_BYTES: u64 = 25 * 1024 * 1024;
+pub(super) const MAX_BINARY_BYTES: u64 = 25 * 1024 * 1024;
 
 /// `POST /api/fs/list` — list a directory inside the ADI store. `path` is relative to the store
 /// root (`""` is the root).
@@ -57,8 +57,9 @@ pub fn fs_read(store: &Projects, body: &[u8]) -> Response {
 }
 
 /// `POST /api/fs/write` — atomically save one text file inside the ADI store, creating any
-/// missing parents within it. Returns the fresh [`FsContent`] (re-read from disk) so the client
-/// updates its size/modified in one round-trip.
+/// missing parents within it. Returns the [`FsContent`] as saved, so the client updates its
+/// size/modified/version in one round-trip. Answers a 409, and changes nothing, when the file no
+/// longer is the [`FsWrite::base_version`] that the request names.
 #[must_use]
 pub fn fs_write(store: &Projects, body: &[u8]) -> Response {
     let req = require!(body, FsWrite);
@@ -68,12 +69,18 @@ pub fn fs_write(store: &Projects, body: &[u8]) -> Response {
             &format!("file too large to save (max {MAX_TEXT_BYTES} bytes)"),
         );
     }
-    let jail = store_jail(store);
-    if let Err(e) = jail.write(&req.path, req.content.as_bytes()) {
-        return Response::from(&e);
+    let content = req.content.as_bytes();
+    let base = req.base_version.as_deref();
+    match save(&store_jail(store), &req.path, content, base) {
+        Ok(saved) => ok_json(&FsContent {
+            path: normalize_rel(&req.path),
+            content: req.content,
+            size: saved.meta.size,
+            modified: saved.meta.modified,
+            version: Some(saved.version),
+        }),
+        Err(refused) => refused,
     }
-    // Re-read so the response carries the authoritative size/modified after the write.
-    read_content(&jail, &req.path)
 }
 
 /// `POST /api/fs/create` — create one empty file (`kind: "file"`) or directory (`kind: "dir"`)
@@ -375,8 +382,9 @@ pub fn fs_read_binary(store: &Projects, body: &[u8]) -> Response {
 }
 
 /// `POST /api/fs/write-binary` — decode base64 and atomically save one binary file inside the
-/// ADI store. Returns the fresh [`FsBinaryContent`] (re-read metadata) so the client updates its
-/// size/modified in one round-trip.
+/// ADI store. Returns the [`FsBinaryContent`] as saved, so the client updates its
+/// size/modified/version in one round-trip. Answers a 409, and changes nothing, when the file no
+/// longer is the [`FsWriteBinary::base_version`] that the request names.
 #[must_use]
 pub fn fs_write_binary(store: &Projects, body: &[u8]) -> Response {
     let req = require!(body, FsWriteBinary);
@@ -390,20 +398,17 @@ pub fn fs_write_binary(store: &Projects, body: &[u8]) -> Response {
             &format!("file too large to save (max {MAX_BINARY_BYTES} bytes)"),
         );
     }
-    let jail = store_jail(store);
-    if let Err(e) = jail.write(&req.path, &bytes) {
-        return Response::from(&e);
+    let base = req.base_version.as_deref();
+    match save(&store_jail(store), &req.path, &bytes, base) {
+        Ok(saved) => ok_json(&FsBinaryContent {
+            path: normalize_rel(&req.path),
+            base64: req.base64,
+            size: saved.meta.size,
+            modified: saved.meta.modified,
+            version: Some(saved.version),
+        }),
+        Err(refused) => refused,
     }
-    let meta = match jail.metadata(&req.path) {
-        Ok(m) => m,
-        Err(e) => return Response::from(&e),
-    };
-    ok_json(&FsBinaryContent {
-        path: normalize_rel(&req.path),
-        base64: req.base64,
-        size: meta.size,
-        modified: meta.modified,
-    })
 }
 
 /// `POST /api/fs/sqlite/tables` — list tables and views of an arbitrary SQLite file inside the
@@ -554,6 +559,7 @@ fn read_binary_content(jail: &Jail, rel: &str) -> Response {
             base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
             size: meta.size,
             modified: meta.modified,
+            version: Some(version_of(&bytes)),
         }),
         Err(e) => Response::from(&e),
     }
@@ -580,6 +586,7 @@ fn read_content(jail: &Jail, rel: &str) -> Response {
     match jail.read_to_string(rel) {
         Ok(content) => ok_json(&FsContent {
             path: normalize_rel(rel),
+            version: Some(version_of(content.as_bytes())),
             content,
             size: meta.size,
             modified: meta.modified,
@@ -604,7 +611,8 @@ impl FromBody for FsRef {
 }
 
 impl FromBody for FsWrite {
-    const EXPECTED: &'static str = "expected JSON body { \"path\": \"…\", \"content\": \"…\" }";
+    const EXPECTED: &'static str =
+        "expected JSON body { \"path\": \"…\", \"content\": \"…\", \"base_version\"?: \"…\" }";
 
     fn is_complete(&self) -> bool {
         !self.path.trim().is_empty()
@@ -637,7 +645,8 @@ impl FromBody for FsGitLogRef {
 }
 
 impl FromBody for FsWriteBinary {
-    const EXPECTED: &'static str = "expected JSON body { \"path\": \"…\", \"base64\": \"…\" }";
+    const EXPECTED: &'static str =
+        "expected JSON body { \"path\": \"…\", \"base64\": \"…\", \"base_version\"?: \"…\" }";
 
     fn is_complete(&self) -> bool {
         !self.path.trim().is_empty()
@@ -658,5 +667,173 @@ impl FromBody for FsSqliteQuery {
 
     fn is_complete(&self) -> bool {
         !self.path.trim().is_empty() && !self.sql.trim().is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::handlers::{read_file, write_file};
+
+    type Handler = fn(&Projects, &[u8]) -> Response;
+
+    /// The two endpoints through which a page opens `notes.md` of the project `demo` and saves it.
+    struct Editor {
+        read: Handler,
+        write: Handler,
+        /// What names the file, in the body of either.
+        file: Value,
+        binary: bool,
+    }
+
+    fn editors() -> [Editor; 3] {
+        let in_store = json!({"path": "projects/demo/notes.md"});
+        [
+            Editor {
+                read: fs_read,
+                write: fs_write,
+                file: in_store.clone(),
+                binary: false,
+            },
+            Editor {
+                read: fs_read_binary,
+                write: fs_write_binary,
+                file: in_store,
+                binary: true,
+            },
+            Editor {
+                read: read_file,
+                write: write_file,
+                file: json!({"id": "demo", "path": "notes.md"}),
+                binary: false,
+            },
+        ]
+    }
+
+    impl Editor {
+        /// Open the file, and return its version.
+        fn open(&self, store: &Projects) -> Value {
+            version(&(self.read)(store, self.file.to_string().as_bytes()))
+        }
+
+        /// Save `text`. With no `base` the body does not mention one, as those of older pages.
+        fn save(&self, store: &Projects, text: &str, base: Option<&Value>) -> Response {
+            let mut body = self.file.clone();
+            if self.binary {
+                body["base64"] = base64::engine::general_purpose::STANDARD
+                    .encode(text)
+                    .into();
+            } else {
+                body["content"] = text.into();
+            }
+            if let Some(base) = base {
+                body["base_version"] = base.clone();
+            }
+            (self.write)(store, body.to_string().as_bytes())
+        }
+    }
+
+    fn version(answer: &Response) -> Value {
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        let answer: Value = serde_json::from_str(&answer.body).expect("json");
+        answer["version"].clone()
+    }
+
+    fn on_disk(notes: &Path) -> String {
+        std::fs::read_to_string(notes).expect("read notes.md")
+    }
+
+    /// Run `check` for every editor, each on a store of its own in which `notes.md` says `one`.
+    fn for_each_editor(check: impl Fn(&Editor, &Projects, &Path)) {
+        for editor in editors() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = Projects::with_config(adi_config::Config::with_root(dir.path()));
+            store
+                .create_with_id("demo", None, None, None)
+                .expect("create demo");
+            let notes = dir.path().join("projects/demo/notes.md");
+            std::fs::write(&notes, "one").expect("write notes.md");
+            check(&editor, &store, &notes);
+        }
+    }
+
+    /// An agent writes to the file while somebody has it open.
+    #[test]
+    fn a_save_does_not_replace_what_was_written_since_the_file_was_opened() {
+        for_each_editor(|editor, store, notes| {
+            let opened = editor.open(store);
+            // As long as before and within the same second: neither size nor time shows it.
+            std::fs::write(notes, "two").expect("write as an agent does");
+
+            let refused = editor.save(store, "mine", Some(&opened));
+            assert_eq!(refused.status, 409, "{}", refused.body);
+            assert!(
+                refused
+                    .body
+                    .contains("notes.md changed on disk since it was opened"),
+                "{}",
+                refused.body
+            );
+            assert_eq!(on_disk(notes), "two");
+        });
+    }
+
+    #[test]
+    fn a_save_does_not_bring_back_a_file_that_is_gone() {
+        for_each_editor(|editor, store, notes| {
+            let opened = editor.open(store);
+            std::fs::remove_file(notes).expect("remove notes.md");
+
+            let refused = editor.save(store, "mine", Some(&opened));
+            assert_eq!(refused.status, 409, "{}", refused.body);
+            assert!(
+                refused
+                    .body
+                    .contains("notes.md was moved or deleted since it was opened"),
+                "{}",
+                refused.body
+            );
+            assert!(!notes.exists());
+        });
+    }
+
+    #[test]
+    fn a_save_answers_the_version_that_the_next_one_starts_from() {
+        for_each_editor(|editor, store, notes| {
+            let opened = editor.open(store);
+            assert!(opened.is_string(), "{opened}");
+            let mut base = opened.clone();
+            for text in ["two", "", "three"] {
+                let saved = version(&editor.save(store, text, Some(&base)));
+                assert_eq!(on_disk(notes), text);
+                assert_ne!(saved, base);
+                assert_eq!(saved, editor.open(store));
+                base = saved;
+            }
+            assert_eq!(editor.save(store, "four", Some(&opened)).status, 409);
+            assert_eq!(on_disk(notes), "three");
+        });
+    }
+
+    /// Older pages, other machines' pages and scripts.
+    #[test]
+    fn a_save_that_names_no_version_replaces_whatever_is_there() {
+        for_each_editor(|editor, store, notes| {
+            for base in [None, Some(&Value::Null)] {
+                std::fs::write(notes, "two").expect("write as an agent does");
+                let saved = editor.save(store, "mine", base);
+                assert_eq!(saved.status, 200, "{}", saved.body);
+                assert_eq!(on_disk(notes), "mine");
+
+                std::fs::remove_file(notes).expect("remove notes.md");
+                let saved = editor.save(store, "mine", base);
+                assert_eq!(saved.status, 200, "{}", saved.body);
+                assert_eq!(on_disk(notes), "mine");
+            }
+        });
     }
 }
