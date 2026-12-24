@@ -79,9 +79,9 @@ never travels with a checkout, so point git at them once:
 scripts/install-hooks.sh
 ```
 
-`pre-commit` refreshes the `structs.gen.md` pages and stages the ones that moved,
-whenever a commit touches `crates/*/src/**.rs` or a crate manifest. Skip it for one
-commit with `git commit --no-verify`.
+`pre-commit` formats the staged TypeScript and Rust, then refreshes and stages the
+`structs.gen.md` of each crate whose sources or manifest the commit changes. Skip it for
+one commit with `git commit --no-verify`.
 
 ## Common commands
 
