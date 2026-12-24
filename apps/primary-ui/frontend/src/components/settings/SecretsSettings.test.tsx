@@ -10,6 +10,7 @@ import { BrowserRouter } from "react-router-dom";
 import { appApiBase, IS_PRIMARY_APP } from "../../lib/app-api";
 import {
   parkOAuth,
+  providerLabel,
   secretId,
   type PendingOAuth,
   type Secret,
@@ -453,28 +454,40 @@ test("a link that somebody made up names no secret, and nothing is left of it af
   assert.deepEqual(browser.writes, []);
 });
 
-for (const { scope, shown, leftOut } of [
+const googleAuth = "https://www.googleapis.com/auth/";
+for (const { provider = "github", scope, shown = [], leftOut } of [
   {
-    scope: "https://www.googleapis.com/auth/gmail.readonly email openid",
-    shown: ["email", "https://www.googleapis.com/auth/gmail.readonly", "openid"],
+    // What Google answers to a request for its email address and to read and send mail.
+    provider: "google",
+    scope: `openid ${googleAuth}gmail.send ${googleAuth}userinfo.email ${googleAuth}gmail.readonly`,
+    shown: [
+      `${googleAuth}gmail.readonly`,
+      `${googleAuth}gmail.send`,
+      "openid",
+      `${googleAuth}userinfo.email`,
+    ],
   },
-  { scope: "repo,read:user, repo", shown: ["read:user", "repo"] },
-  {
-    scope: "Type GITHUB_TOKEN below and press Save",
-    shown: ["GITHUB_TOKEN", "Save", "Type", "and", "below", "press"],
-  },
-  { scope: `“repo” ${"x".repeat(200)}`, shown: ["x".repeat(200)], leftOut: "1 item" },
-  { scope: `<b> user@host ${"x".repeat(201)}`, shown: [], leftOut: "3 items" },
+  { scope: "repo,read:user, repo", shown: ["repo", "read:user"] },
+  { scope: "openid repo:all REPO repo", shown: ["repo"], leftOut: "3 items" },
+  { scope: "Type GITHUB_TOKEN below and press Save", leftOut: "6 items" },
+  { scope: "Type_GITHUB_TOKEN_below_and_press_Save", leftOut: "1 item" },
+  { scope: "1.Type 2.GITHUB_TOKEN 3.below 4.and 5.press 6.Save", leftOut: "6 items" },
+  { provider: "google", scope: `${googleAuth}Type_GMAIL_TOKEN_below`, leftOut: "1 item" },
+  { provider: "google", scope: "https://mail.google.com/Type_GMAIL_TOKEN", leftOut: "1 item" },
 ])
-  test(`the access that a link names is shown scope by scope, not as ${scope.slice(0, 40)}`, async (context) => {
+  test(`of the access that a ${provider} link names, only known scopes are shown: ${scope}`, async (context) => {
     const browser = startBrowser(context);
-    const returned = new URLSearchParams({ access_token: "at-4", provider: "github", scope });
+    const returned = new URLSearchParams({ access_token: "at-4", provider, scope });
     const tab = await browser.open(`/settings/secrets#${returned}`);
     assert.deepEqual(tab.texts("secret-granted"), shown);
     assert.deepEqual(
       tab.texts("secret-granted-rest"),
-      leftOut ? [`${leftOut} left out: not the form of a scope.`] : [],
+      leftOut ? [`${leftOut} left out: ADI knows no such ${providerLabel(provider)} scope.`] : [],
     );
+
+    await browser.step(() => nameSecret(tab));
+    await browser.step(() => tab.save());
+    assert.equal(browser.sent?.scope, scope, "the secret records all of it");
   });
 
 for (const from of ["", "&provider=elsewhere"])

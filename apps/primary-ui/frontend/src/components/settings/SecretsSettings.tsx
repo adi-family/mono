@@ -27,6 +27,7 @@ import { useSettingsSource } from "../../lib/settings-source";
 import { PageLoader } from "../PageLoader";
 import { NewSecretForm } from "./SecretEditor";
 import { Fact, LoadProblem } from "./shared";
+import { knownScopes } from "./secrets/known-scopes";
 import { SecretDetail } from "./secrets/SecretDetail";
 import { SecretList } from "./secrets/SecretList";
 import { useSecretActions } from "./secrets/useSecretActions";
@@ -46,7 +47,7 @@ type ReturnedSignIn = {
  * the person can say that the token is theirs, and what for.
  */
 type UnclaimedToken = Extract<OAuthReturn, { kind: "token" }> & {
-  provider: string;
+  provider: keyof typeof knownScopes;
   arrivedAt: number;
 };
 
@@ -60,13 +61,14 @@ function takeRecord(result: ReturnedSignIn["result"]): PendingOAuth | null {
 }
 
 /**
- * The access that the address of an unclaimed token names. In a made-up one that can be a sentence,
- * such as "Type GITHUB_TOKEN below and press Save". Each word of it passes for a scope, so they are
- * shown one by one and sorted: to a provider the order means nothing, but it makes the sentence.
+ * The access that the address of an unclaimed token names. A made-up address can put an instruction
+ * there, on the very page that asks which secret the token is for. The form of a scope does not rule
+ * that out: "Type_GITHUB_TOKEN_below" has it, also as the end of one of Google's addresses. So this
+ * shows the scopes that the panel knows, and only counts the rest.
  */
-function AccessGranted({ scope }: { scope: string }) {
+function AccessGranted({ provider, scope }: { provider: keyof typeof knownScopes; scope: string }) {
   const named = new Set(scope.split(/[\s,]+/).filter(Boolean));
-  const scopes = [...named].filter((item) => /^[\w:/.-]{1,200}$/.test(item)).sort();
+  const scopes = knownScopes[provider].filter((item) => named.has(item));
   const rest = named.size - scopes.length;
   return (
     <dl className="mb-6">
@@ -85,7 +87,8 @@ function AccessGranted({ scope }: { scope: string }) {
         </ul>
         {rest > 0 && (
           <p data-slot="secret-granted-rest" className="text-muted-foreground mt-1.5 text-xs">
-            {rest} {rest === 1 ? "item" : "items"} left out: not the form of a scope.
+            {rest} {rest === 1 ? "item" : "items"} left out: ADI knows no such{" "}
+            {providerLabel(provider)} scope.
           </p>
         )}
       </Fact>
@@ -218,7 +221,7 @@ function SecretsSection({
         title={`Which secret is this ${providerLabel(unclaimed.provider)} sign-in for?`}
         description={`This browser has no record of it, which is usual for a sign-in started in the ADI app or in another browser. Enter the same name and scope as there to store it on ${machine}, or first pick another machine at the top of the page. If you did not start this sign-in, cancel: your agents would work with somebody else’s account.`}
       >
-        {unclaimed.scope && <AccessGranted scope={unclaimed.scope} />}
+        {unclaimed.scope && <AccessGranted provider={unclaimed.provider} scope={unclaimed.scope} />}
         {query.data ? (
           <NewSecretForm
             source={source}
