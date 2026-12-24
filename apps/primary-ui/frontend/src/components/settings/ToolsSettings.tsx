@@ -71,6 +71,8 @@ import {
 } from "../../lib/tools";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { Disclosure, LoadProblem, Messages } from "./shared";
+import { LeaveFileDialog } from "./shared/SettingsPrimitives";
+import { useFileEditor } from "./useProjectFileEditor";
 
 const RUNTIME_OPTIONS = [
   { value: "sh", label: "sh — Shell script" },
@@ -81,18 +83,6 @@ const LINK_RUNTIME_OPTIONS = [
   { value: "", label: "Auto-detect from extension" },
   ...RUNTIME_OPTIONS,
 ] as const;
-
-type EditorState = {
-  id: string;
-  name: string;
-  runtime: string;
-  path: string;
-  original: string;
-  buffer: string;
-  loading: boolean;
-  saving: boolean;
-  error: string | null;
-};
 
 type RunPanelState = {
   id: string;
@@ -150,7 +140,14 @@ function ToolsSection({ source }: { source?: string }) {
   const [formError, setFormError] = useState<string | null>(null);
 
   // Script editor & run panel
-  const [editor, setEditor] = useState<EditorState | null>(null);
+  const scriptEditor = useFileEditor({
+    keyOf: (id) => JSON.stringify([source, id]),
+    read: (id) => readToolScript(source, id),
+    write: (id, content) => writeToolScript(source, id, content),
+    onSaved: (name) => setNotice(`Saved script for “${name}”.`),
+    onError: setError,
+  });
+  const { file: script, dirty: scriptDirty, saving: scriptSaving } = scriptEditor;
   const [runPanel, setRunPanel] = useState<RunPanelState | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<ToolDto | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -283,7 +280,7 @@ function ToolsSection({ source }: { source?: string }) {
     try {
       const next = await removeTool(source, confirmDelete.id);
       applyToolsState(next);
-      if (editor?.id === confirmDelete.id) setEditor(null);
+      if (script?.path === confirmDelete.id) scriptEditor.discard();
       if (runPanel?.id === confirmDelete.id) setRunPanel(null);
       setNotice(`Deleted tool “${confirmDelete.name}”.`);
       setConfirmDelete(null);
@@ -294,68 +291,16 @@ function ToolsSection({ source }: { source?: string }) {
     }
   }
 
-  async function openScriptEditor(tool: Pick<ToolDto, "id" | "name" | "runtime">) {
+  function openScriptEditor(tool: Pick<ToolDto, "id" | "name">) {
     setError(null);
-    setEditor({
-      id: tool.id,
-      name: tool.name,
-      runtime: tool.runtime,
-      path: "",
-      original: "",
-      buffer: "",
-      loading: true,
-      saving: false,
-      error: null,
-    });
+    scriptEditor.open(tool.id, tool.name);
     scrollToTop();
-    try {
-      const script = await readToolScript(source, tool.id);
-      setEditor((cur) =>
-        cur && cur.id === tool.id
-          ? {
-              ...cur,
-              path: script.path,
-              runtime: script.runtime,
-              original: script.content,
-              buffer: script.content,
-              loading: false,
-              error: null,
-            }
-          : cur,
-      );
-    } catch (cause) {
-      const message = cause instanceof Error ? cause.message : "Could not read tool script.";
-      setEditor((cur) =>
-        cur && cur.id === tool.id ? { ...cur, loading: false, error: message } : cur,
-      );
-    }
   }
 
-  async function handleSaveScript() {
-    if (!editor) return;
-    setEditor((cur) => (cur ? { ...cur, saving: true, error: null } : cur));
+  function handleSaveScript() {
     setError(null);
     setNotice(null);
-    try {
-      const saved = await writeToolScript(source, editor.id, editor.buffer);
-      setEditor((cur) =>
-        cur && cur.id === editor.id
-          ? {
-              ...cur,
-              path: saved.path,
-              runtime: saved.runtime,
-              original: saved.content,
-              buffer: saved.content,
-              saving: false,
-              error: null,
-            }
-          : cur,
-      );
-      setNotice(`Saved script for “${editor.name}”.`);
-    } catch (cause) {
-      const message = cause instanceof Error ? cause.message : "Failed to save tool script.";
-      setEditor((cur) => (cur ? { ...cur, saving: false, error: message } : cur));
-    }
+    void scriptEditor.save();
   }
 
   async function executeTool(
@@ -417,8 +362,6 @@ function ToolsSection({ source }: { source?: string }) {
     ],
     [projects],
   );
-
-  const editorDirty = editor ? editor.buffer !== editor.original : false;
 
   return (
     <div ref={topRef}>
@@ -634,19 +577,19 @@ function ToolsSection({ source }: { source?: string }) {
         )}
 
         {/* Script Editor Panel */}
-        {editor && (
+        {script && (
           <Card data-slot="tool-editor-panel" className="mb-5 gap-4 py-4 shadow-none">
             <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 px-4">
               <div className="flex min-w-0 flex-wrap items-center gap-2">
                 <Code2 className="text-muted-foreground size-4 shrink-0" aria-hidden="true" />
-                <CardTitle className="text-base">Script — {editor.name}</CardTitle>
-                {editor.path && (
+                <CardTitle className="text-base">Script — {script.name}</CardTitle>
+                {script.answer && (
                   <span className="text-muted-foreground max-w-md truncate font-mono text-xs">
-                    {editor.path}
+                    {script.answer.path}
                   </span>
                 )}
-                <Badge variant={editorDirty ? "warning" : "muted"}>
-                  {editorDirty ? "Unsaved changes" : "Saved"}
+                <Badge variant={scriptDirty ? "warning" : "muted"}>
+                  {scriptDirty ? "Unsaved changes" : "Saved"}
                 </Badge>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
@@ -654,15 +597,9 @@ function ToolsSection({ source }: { source?: string }) {
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={editor.loading || editor.saving}
+                  disabled={script.loading || scriptSaving}
                   disabledReason="Wait for script operation to finish."
-                  onClick={() =>
-                    void openScriptEditor({
-                      id: editor.id,
-                      name: editor.name,
-                      runtime: editor.runtime,
-                    })
-                  }
+                  onClick={() => openScriptEditor({ id: script.path, name: script.name })}
                 >
                   <RefreshCw className="size-3.5" aria-hidden="true" />
                   Reload
@@ -670,52 +607,34 @@ function ToolsSection({ source }: { source?: string }) {
                 <Button
                   type="button"
                   size="sm"
-                  disabled={editor.loading || editor.saving || !editorDirty || !!editor.error}
-                  disabledReason={
-                    editor.error
-                      ? "Cannot save while the script failed to load."
-                      : !editorDirty
-                        ? "No unsaved changes."
-                        : "Saving script…"
-                  }
-                  onClick={() => void handleSaveScript()}
+                  disabled={script.loading || scriptSaving || !scriptDirty}
+                  disabledReason={scriptDirty ? "Saving script…" : "No unsaved changes."}
+                  onClick={handleSaveScript}
                 >
                   <Save className="size-3.5" aria-hidden="true" />
-                  {editor.saving ? "Saving…" : "Save"}
+                  {scriptSaving ? "Saving…" : "Save"}
                 </Button>
-                <Button type="button" size="sm" variant="ghost" onClick={() => setEditor(null)}>
+                <Button type="button" size="sm" variant="ghost" onClick={scriptEditor.close}>
                   <X className="size-3.5" aria-hidden="true" />
                   Close
                 </Button>
               </div>
             </CardHeader>
             <CardContent className="px-4">
-              {editor.loading ? (
+              {script.answer ? (
+                <CodeEditor
+                  aria-label={`Script for ${script.name}`}
+                  label={script.answer.path}
+                  language={toolCodeLanguage(script.answer.runtime)}
+                  rows={16}
+                  value={script.buffer}
+                  onValueChange={scriptEditor.edit}
+                />
+              ) : (
                 <p className="text-muted-foreground flex items-center gap-2 py-8 text-sm">
                   <LoaderCircle className="size-4 motion-safe:animate-spin" aria-hidden="true" />
                   Loading script…
                 </p>
-              ) : editor.error ? (
-                <div className="space-y-2 rounded-lg border p-4">
-                  <p role="alert" className="text-destructive text-sm">
-                    {editor.error}
-                  </p>
-                  <p className="text-muted-foreground text-xs leading-relaxed">
-                    The tool script could not be read. For a linked tool, verify the target file
-                    still exists at its original path.
-                  </p>
-                </div>
-              ) : (
-                <CodeEditor
-                  aria-label={`Script for ${editor.name}`}
-                  label={editor.path || `${editor.name}.${editor.runtime}`}
-                  language={toolCodeLanguage(editor.runtime)}
-                  rows={16}
-                  value={editor.buffer}
-                  onValueChange={(next) =>
-                    setEditor((cur) => (cur ? { ...cur, buffer: next } : cur))
-                  }
-                />
               )}
             </CardContent>
           </Card>
@@ -1049,7 +968,7 @@ function ToolsSection({ source }: { source?: string }) {
                               type="button"
                               size="sm"
                               variant="outline"
-                              onClick={() => void openScriptEditor(tool)}
+                              onClick={() => openScriptEditor(tool)}
                             >
                               <Code2 className="size-3.5" aria-hidden="true" />
                               Edit
@@ -1168,6 +1087,8 @@ function ToolsSection({ source }: { source?: string }) {
             )}
           </div>
         )}
+
+        {script && <LeaveFileDialog editor={scriptEditor} name={script.name} />}
 
         {confirmDelete && (
           <ConfirmDialog

@@ -115,7 +115,8 @@ import { useSettingsSource } from "../../lib/settings-source";
 import { PageLoader } from "../PageLoader";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { Disclosure, Fact, LoadProblem, Messages } from "./shared";
-import { useProjectFileEditor } from "./useProjectFileEditor";
+import { LeaveFileDialog } from "./shared/SettingsPrimitives";
+import { useProjectFileEditor, type FileEditor } from "./useProjectFileEditor";
 
 const HOOK_TEMPLATE_OPTIONS = [
   { value: "blank", label: "blank" },
@@ -927,32 +928,11 @@ function ProjectServicesTab({
 
 // ---- File editors --------------------------------------------------------------------------
 
-/** Asks before an editor drops text that is not saved, or not yet. */
-function LeaveFileDialog({ editor }: { editor: ReturnType<typeof useProjectFileEditor> }) {
-  const { file, leaving } = editor;
-  if (!file || !leaving) return null;
-  const verb = leaving.to === file.path ? "Reload" : "Leave";
-  const name = fileNameOf(file.path);
-  // Not what was typed during the save: that is lost even if the save succeeds.
-  const beingSaved = file.sent === file.buffer;
-  return (
-    <ConfirmDialog
-      title={`${verb} “${name}” ${beingSaved ? "before it is saved" : "without saving"}?`}
-      confirmLabel={beingSaved ? `${verb} anyway` : "Discard changes"}
-      busy={false}
-      onConfirm={editor.discard}
-      onClose={editor.stay}
-    >
-      {beingSaved ? "If the save fails, your" : "Your"} changes to this file will be lost.
-    </ConfirmDialog>
-  );
-}
-
 /** Why Save is off while `RefusedSave` asks. */
 const refusedReason = "Choose below what to do about the change on disk.";
 
 /** Says that the open file is no longer what was opened, and asks which version is to stay. */
-function RefusedSave({ editor }: { editor: ReturnType<typeof useProjectFileEditor> }) {
+function RefusedSave({ editor }: { editor: FileEditor }) {
   const { file, refused } = editor;
   if (!file || !refused) return null;
   const gone = file.original === null;
@@ -1779,7 +1759,7 @@ function ProjectWorkspacesTab({
         </CardContent>
       </Card>
 
-      <LeaveFileDialog editor={hookEditor} />
+      {hookFile && <LeaveFileDialog editor={hookEditor} name={fileNameOf(hookFile.path)} />}
 
       {confirmRemoveWs && (
         <ConfirmDialog
@@ -2045,7 +2025,7 @@ function ProjectFilesTab({
         </CardContent>
       </Card>
 
-      <LeaveFileDialog editor={editor} />
+      {openFile && <LeaveFileDialog editor={editor} name={fileNameOf(openFile.path)} />}
     </div>
   );
 }

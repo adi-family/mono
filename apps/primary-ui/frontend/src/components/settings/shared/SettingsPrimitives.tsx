@@ -4,6 +4,8 @@ import { ChevronDown, ChevronRight } from "lucide-react";
 import { Badge, Button, cn } from "@design-system/ui";
 
 import { NotificationPopover } from "../../NotificationPopover";
+import { ConfirmDialog } from "../ConfirmDialog";
+import type { FileEditor } from "../useProjectFileEditor";
 
 export interface LoadProblemQuery {
   error: unknown;
@@ -81,6 +83,32 @@ export function Messages({ actions, quiet = false, slotPrefix }: MessagesProps) 
       onDismissNotice={() => actions.clear("notice")}
       onDismissError={() => actions.clear("error")}
     />
+  );
+}
+
+export interface LeaveFileDialogProps {
+  editor: FileEditor;
+  /** What the page calls the open file. */
+  name: string;
+}
+
+/** Asks before an editor drops text that is not saved, or not yet. */
+export function LeaveFileDialog({ editor, name }: LeaveFileDialogProps) {
+  const { file, leaving } = editor;
+  if (!file || !leaving) return null;
+  const verb = leaving.to?.path === file.path ? "Reload" : "Leave";
+  // Not what was typed during the save: that is lost even if the save succeeds.
+  const beingSaved = file.sent === file.buffer;
+  return (
+    <ConfirmDialog
+      title={`${verb} “${name}” ${beingSaved ? "before it is saved" : "without saving"}?`}
+      confirmLabel={beingSaved ? `${verb} anyway` : "Discard changes"}
+      busy={false}
+      onConfirm={editor.discard}
+      onClose={editor.stay}
+    >
+      {beingSaved ? "If the save fails, your" : "Your"} changes to this file will be lost.
+    </ConfirmDialog>
   );
 }
 
