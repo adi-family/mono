@@ -15,8 +15,8 @@
  *
  * export default workflow(async (ctx, input) => {
  *   const draft = await ctx.step({ key: "draft", fn: () => writeDraft(input.topic) });
- *   await ctx.task({ key: "review", person: "igor", instructions: "approve?", input: draft,
- *                    output: z.object({ approved: z.boolean() }) });
+ *   await ctx.task({ key: "review", title: "Review the draft", person: "igor", input: draft,
+ *                    instructions: "approve?", output: z.object({ approved: z.boolean() }) });
  *   return { posted: true };
  * });
  * ```
@@ -88,8 +88,15 @@ export interface Ctx {
    * workflows.md`) teach check-before-act / dedupe keys for exactly this reason. Prefer `ctx.task`
    * when the effect is "ask an agent or a person", since a task is itself idempotent by
    * construction (its own `stepId`); reach for `ctx.step` for a plain computation or an API call.
+   *
+   * The value is saved as JSON, which has no `undefined`: a `fn` that returns nothing resolves to
+   * `null`, on the attempt that ran it as on every replay.
    */
-  step<T>(opts: { key: string; fn: () => T | Promise<T>; retry?: number }): Promise<T>;
+  step<T>(opts: {
+    key: string;
+    fn: () => T | Promise<T>;
+    retry?: number;
+  }): Promise<T extends void ? null : T>;
   /**
    * Create a real task (once, by `stepId`) and wait for it. Resolves to the validated result, or
    * `{ timed_out: true }` once `timeout` (milliseconds) elapses with the task still open — never
@@ -244,7 +251,11 @@ export function createCtx(opts: { runId: string; dir: string; slot: string }): C
       let lastError: unknown;
       for (let attempt = 0; attempt <= retries; attempt++) {
         try {
-          const value = await fn();
+          const returned = await fn();
+          // JSON has no form for `undefined`, a function or a symbol, so a replay can only answer
+          // `null` for one. This attempt has to answer the same, or the body could take another
+          // branch when it resumes than it takes now.
+          const value = JSON.stringify(returned) === undefined ? null : returned;
           await rpc({ type: "step_save", key, value });
           return value;
         } catch (err) {

@@ -1136,6 +1136,48 @@ mod tests {
         assert_eq!(marks, "x");
     }
 
+    /// A step that only acts has nothing to save, and one that returns a function has nothing that
+    /// can be saved. The body writes down what it is handed on each attempt: an answer that is
+    /// different on a replay can send it down another branch than the one it has already taken.
+    #[test]
+    fn a_step_that_returns_nothing_runs_once_and_answers_the_same_on_a_replay() {
+        let config = scratch("step-nothing");
+        let engine = Engine::with_config(config.clone());
+        engine.bootstrap().expect("bootstrap");
+        write_workflow(
+            &config,
+            "mailer.ts",
+            "import { manual, workflow } from \"@adi/workflows\";\n\
+             import { appendFileSync } from \"node:fs\";\n\
+             export const on = manual();\n\
+             export default workflow(async (ctx, input) => {\n\
+             \x20 const note = (file, text) => appendFileSync(`${ctx.dir}/${file}`, text);\n\
+             \x20 const sent = await ctx.step({ key: \"send\", fn: async () => { note(\"sent\", \"x\"); } });\n\
+             \x20 const made = await ctx.step({ key: \"make\", fn: () => () => 1 });\n\
+             \x20 note(\"handed\", `${sent} ${made}\\n`);\n\
+             \x20 await ctx.task({ key: \"gate\", title: \"review\", person: \"igor\" });\n\
+             \x20 return { after: await ctx.step({ key: \"after\", fn: () => 2 }) };\n\
+             });\n",
+        );
+        let started = engine
+            .start_manual("mailer", &json!({}), "req-1")
+            .expect("start");
+        let tasks = Tasks::with_config(config.clone());
+
+        assert_eq!(engine.run_tick()[0].outcome, Outcome::Suspended);
+        complete_person_steps(&tasks, &started.run_key, &["review"]);
+        assert_eq!(
+            engine.run_tick()[0].outcome,
+            Outcome::Completed(json!({"after": 2}))
+        );
+
+        let run_dir = ensure_run_dir_for_test(&config, &started.run_key);
+        let written = |file: &str| std::fs::read_to_string(run_dir.join(file)).expect(file);
+        assert_eq!(written("sent"), "x");
+        assert_eq!(written("handed"), "null null\nnull null\n");
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
     /// A key reused within one execution pass fails the whole attempt, with a message the TS
     /// `ctx` library's own `claim()` wrote — never silently papered over by a cache hit, since a
     /// genuine replay never reaches the second use of the same key on the very same pass that

@@ -4,7 +4,7 @@
 
 > The WORKFLOWS engine (ADI-MONO-141 §E): discovers the TypeScript workflow files under `workflows/` and `projects/<id>/workflows/`, starts a run when their `on: schedule(cron, tz) | event(pattern, where?) | manual()` fires, pours its row + root task + `adi.workflows.run.started` event, and drives it — a fresh `bun` process per attempt, relaying each `ctx` checkpoint (step/task/run/waitFor/sleep/ask) over a line-delimited JSON pipe, journaling every resolution so replay is instant and an unresolved checkpoint just suspends the attempt cleanly — through to `adi.workflows.run.completed/failed`. See the crate docs.
 
-21 structs · 9 enums · 1 type alias across 13 files.
+23 structs · 9 enums · 1 type alias across 13 files.
 
 ## Index
 
@@ -20,7 +20,7 @@
 - [`src/source.rs`](#srcsourcers) — `WorkflowScheduleSource`
 - [`src/starters.rs`](#srcstartersrs) — `Started`, `EventPattern`
 - [`src/status.rs`](#srcstatusrs) — `WaitingOn`
-- [`src/store.rs`](#srcstorers) — `RunRow`, `WorkflowStore`, `StepKind`, `StepOutcome`, `StepRecord`
+- [`src/store.rs`](#srcstorers) — `Shared`, `Guard`, `RunRow`, `WorkflowStore`, `StepKind`, `StepOutcome`, `StepRecord`
 
 ---
 
@@ -373,6 +373,7 @@ pub enum Request {
     #[serde(rename = "step_save")]
     StepSave {
         key: String,
+        #[serde(default)]
         value: Value,
     },
     #[serde(rename = "task")]
@@ -425,6 +426,7 @@ pub enum Request {
     },
     #[serde(rename = "result")]
     Result {
+        #[serde(default)]
         value: Value,
     },
     #[serde(rename = "error")]
@@ -507,6 +509,26 @@ pub enum WaitingOn {
 
 ## `src/store.rs`
 
+### struct `Shared`
+
+The one connection a process keeps to a `workflows.db`. Every `WorkflowStore` on that file shares it: the first call that needs it opens it, and it closes with the last of those handles. A service holds one for life, in its `Engine`; a command leaves none behind.
+
+```rust
+#[derive(Debug)]
+struct Shared {
+    path: PathBuf,
+    conn: Mutex<Option<Connection>>,
+}
+```
+
+### struct `Guard`
+
+The connection while a caller holds it. `Shared::lock` says what must not happen then.
+
+```rust
+struct Guard<'a>(MutexGuard<'a, Option<Connection>>);
+```
+
 ### struct `RunRow`
 
 One started workflow run.
@@ -537,6 +559,7 @@ The workflow-run store: `workflows.db` under its own module dir.
 #[derive(Debug, Clone)]
 pub struct WorkflowStore {
     config: Config,
+    db: Arc<Shared>,
 }
 ```
 

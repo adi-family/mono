@@ -52,6 +52,10 @@ checkpoint replays instantly from its journal on a later attempt; nothing above 
 | `ctx.sleep({key, until})` | waits until a wall-clock time | the wake time |
 | `ctx.dir` / `ctx.runId` / `ctx.slot` | the run's own directory / id / due slot (if any) | — (not a checkpoint) |
 
+A step's return value is saved as JSON, and a replay gets back what was saved, so return plain data
+(a `Date` comes back as a string). A step that returns nothing answers `null`, never `undefined`,
+on its first attempt too.
+
 `ctx.task`/`ctx.run`/`ctx.ask` resolve to your validated `output` shape, or `{timed_out: true}`
 if a `timeout` elapses first (never validated against `output` — it isn't that shape). The
 underlying task is closed as a fact right then (`give_up`, reason "timed out after..."), so it

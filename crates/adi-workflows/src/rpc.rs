@@ -2,6 +2,11 @@
 //! JSON, one request per `ctx` checkpoint, read off the child's stdout; one reply per request,
 //! written to its stdin. See `@adi/workflows`' own `createCtx` doc for the TS side of this same
 //! contract, and [`crate::attempt`] for who drives it.
+//!
+//! `JSON.stringify` leaves out a key whose value is `undefined`, a function or a symbol, and a line
+//! that does not parse here fails the run. So everything a workflow may leave out has a default,
+//! and so has the `value` that a step or a whole workflow returned: one that only acts returns
+//! nothing. The fields without a default are those a line means nothing without.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -14,7 +19,11 @@ pub enum Request {
     #[serde(rename = "step")]
     Step { key: String },
     #[serde(rename = "step_save")]
-    StepSave { key: String, value: Value },
+    StepSave {
+        key: String,
+        #[serde(default)]
+        value: Value,
+    },
     #[serde(rename = "task")]
     Task {
         key: String,
@@ -62,7 +71,10 @@ pub enum Request {
     },
     /// Terminal: the workflow body returned.
     #[serde(rename = "result")]
-    Result { value: Value },
+    Result {
+        #[serde(default)]
+        value: Value,
+    },
     /// Terminal: an uncaught error (a bad `input`/`output`, a reused key, a plain exception).
     #[serde(rename = "error")]
     Error { message: String },
@@ -85,5 +97,23 @@ impl Request {
                 | Request::GaveUp { .. }
                 | Request::Suspend {}
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What reaches the host of `{type, key, value: undefined}`.
+    #[test]
+    fn a_line_that_lost_its_value_is_one_with_a_null() {
+        for line in [r#"{"type":"step_save","key":"a"}"#, r#"{"type":"result"}"#] {
+            match serde_json::from_str(line) {
+                Ok(Request::StepSave { value, .. } | Request::Result { value }) => {
+                    assert_eq!(value, Value::Null, "{line}");
+                }
+                other => panic!("{line}: {other:?}"),
+            }
+        }
     }
 }
