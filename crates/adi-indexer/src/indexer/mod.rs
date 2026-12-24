@@ -14,8 +14,8 @@ use crate::parser::Parser;
 use crate::search::{VectorIndex, same_model};
 use crate::storage::{PendingRef, Storage};
 use crate::types::{
-    File, FileId, IndexProgress, Language, Location, ParsedReference, ParsedSymbol, Status, Symbol,
-    SymbolId, SymbolKind,
+    File, FileError, FileErrorKind, FileId, IndexProgress, Language, Location, ParsedReference,
+    ParsedSymbol, Status, Symbol, SymbolId, SymbolKind,
 };
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -179,7 +179,7 @@ fn start_over(
     let holds_vectors = index.count() > 0;
     if holds_vectors && embedder.dimensions() != 0 {
         // An unreachable backend must not cost the project the vectors it has.
-        embed_batch(embedder, &["fn main() {}"])?;
+        embed_batch(embedder, &[PROBE])?;
     }
 
     status.pipeline_version = 0;
@@ -250,14 +250,15 @@ pub async fn index_project(
     };
 
     // Phase 1: Index all symbols
+    let mut backend = Backend::new(&embedder);
     let mut transaction = WriteGuard::begin(storage.as_ref(), false)?;
 
-    for file_path in &walk.files {
+    for (visited, file_path) in (1u64..).zip(&walk.files) {
         match process_file(
             project_path,
             file_path,
             &storage,
-            &embedder,
+            &mut backend,
             &parser,
             &cache,
             rebuild,
@@ -266,23 +267,25 @@ pub async fn index_project(
         .await
         {
             Ok(result) => {
+                progress.files_processed += 1;
                 progress.symbols_indexed += result.symbols_count as u64;
             }
             Err(e) => {
-                warn!("Error processing {}: {}", file_path.display(), e);
-                progress
-                    .errors
-                    .push(format!("{}: {}", file_path.display(), e));
+                let error = file_error(file_path, &e);
+                // One warning says it for all of them, see `Backend::embed`.
+                if error.kind != FileErrorKind::NotTried {
+                    warn!("Error processing {error}");
+                }
+                progress.errors.push(error);
             }
         }
-        progress.files_processed += 1;
 
         // Periodic checkpoint: flush to disk to reduce memory pressure
-        if progress.files_processed.is_multiple_of(200) {
+        if visited.is_multiple_of(200) {
             transaction.commit()?;
             flush_vector_updates(storage.as_ref(), index.as_ref())?;
             transaction = WriteGuard::begin(storage.as_ref(), false)?;
-            info!("Checkpoint at {} files", progress.files_processed);
+            info!("Checkpoint at {visited} files");
         }
     }
 
@@ -418,11 +421,7 @@ pub async fn reindex_paths(
             cache,
         )
         .await?;
-        return if progress.errors.is_empty() {
-            Ok(())
-        } else {
-            Err(Error::Index(progress.errors.join("; ")))
-        };
+        return all_stored(&progress.errors);
     }
 
     // Reuse the full walk's eligibility rules, but only parse or remove requested paths.
@@ -436,6 +435,7 @@ pub async fn reindex_paths(
         .collect();
     let indexed = storage.indexed_files()?;
     let mut errors = Vec::new();
+    let mut backend = Backend::new(&embedder);
     let transaction = WriteGuard::begin(storage.as_ref(), false)?;
     for file_path in &walk.files {
         let relative = file_path.strip_prefix(project_path).unwrap_or(file_path);
@@ -446,7 +446,7 @@ pub async fn reindex_paths(
             project_path,
             file_path,
             &storage,
-            &embedder,
+            &mut backend,
             &parser,
             &cache,
             false,
@@ -455,7 +455,7 @@ pub async fn reindex_paths(
         .await
         {
             Ok(_) => {}
-            Err(error) => errors.push(format!("{}: {error}", file_path.display())),
+            Err(error) => errors.push(file_error(file_path, &error)),
         }
     }
     transaction.commit()?;
@@ -484,11 +484,16 @@ pub async fn reindex_paths(
     status.last_indexed = Some(chrono_now());
     storage.update_status(&status)?;
 
+    all_stored(&errors)
+}
+
+/// [`reindex_paths`] has no progress to report: every file it could not store is its error.
+fn all_stored(errors: &[FileError]) -> Result<()> {
     if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::Index(errors.join("; ")))
+        return Ok(());
     }
+    let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    Err(Error::Index(errors.join("; ")))
 }
 
 /// Drop what the walk did not reach.
@@ -697,16 +702,37 @@ pub(crate) fn configured_ignores(project_path: &Path, config: &Config) -> Result
         .map_err(|error| Error::Config(error.to_string()))
 }
 
+/// Tell a file no run can index as it is from one that fell victim to this run.
+fn file_error(path: &Path, error: &Error) -> FileError {
+    use std::io::ErrorKind::{InvalidData, NotFound, PermissionDenied};
+
+    let kind = match error {
+        // `InvalidData` is what `read_to_string` calls bytes that are not UTF-8.
+        Error::Io(e) if matches!(e.kind(), InvalidData | NotFound | PermissionDenied) => {
+            FileErrorKind::Unindexable
+        }
+        Error::Parser(_) | Error::UnsupportedLanguage(_) => FileErrorKind::Unindexable,
+        Error::BackendDown => FileErrorKind::NotTried,
+        _ => FileErrorKind::Failed,
+    };
+    FileError {
+        path: path.display().to_string(),
+        kind,
+        message: error.to_string(),
+    }
+}
+
 async fn process_file(
     project_path: &Path,
     file_path: &Path,
     storage: &Arc<dyn Storage>,
-    embedder: &Arc<dyn Embedder>,
+    backend: &mut Backend<'_>,
     parser: &Arc<dyn Parser>,
     cache: &Arc<GlobalCache>,
     rebuild: bool,
     batch_size: usize,
 ) -> Result<FileProcessResult> {
+    let embedder = backend.embedder;
     let relative_path = file_path.strip_prefix(project_path).unwrap_or(file_path);
     debug!("Processing: {}", relative_path.display());
 
@@ -870,10 +896,10 @@ async fn process_file(
                 cached_emb.clone()
             } else {
                 debug!("Cached embedding count mismatch, recomputing");
-                compute_embeddings(embedder, &texts_to_embed, batch_size)?
+                compute_embeddings(backend, &texts_to_embed, batch_size)?
             }
         } else {
-            compute_embeddings(embedder, &texts_to_embed, batch_size)?
+            compute_embeddings(backend, &texts_to_embed, batch_size)?
         };
 
         // Replace stale or malformed cached batches with the successful result. A text-only run
@@ -937,12 +963,59 @@ const MAX_BATCH_PADDED_CHARS: usize = 16_000;
 /// A ceiling on batch length for when every text is tiny and the area rule never binds.
 const MAX_BATCH: usize = 64;
 
+/// How many calls in a row may fail before a run asks whether its backend works at all.
+const MAX_FAILED_CALLS: u32 = 3;
+
+/// A text that is no trouble to any model: what fails on it is the backend.
+const PROBE: &str = "fn main() {}";
+
+/// The embedding backend as one run sees it: once it has stopped answering, the run no longer asks
+/// it. A project has thousands of files, and each would wait for its own connection to fail.
+///
+/// Failures in a row do not prove that, though. Generated files can hold declarations longer than
+/// a healthy backend accepts, one file after another, and a run that gave up there would never get
+/// to the files behind them, however often it is repeated. So [`PROBE`] has the last word.
+struct Backend<'a> {
+    embedder: &'a Arc<dyn Embedder>,
+    /// Calls that failed since the last one that did not. It stays at [`MAX_FAILED_CALLS`] once
+    /// the probe has failed as well.
+    failed_calls: u32,
+}
+
+impl<'a> Backend<'a> {
+    fn new(embedder: &'a Arc<dyn Embedder>) -> Self {
+        Self {
+            embedder,
+            failed_calls: 0,
+        }
+    }
+
+    fn embed(&mut self, batch: &[&str]) -> Result<Vec<Vec<f32>>> {
+        if self.failed_calls == MAX_FAILED_CALLS {
+            return Err(Error::BackendDown);
+        }
+        let result = embed_batch(self.embedder, batch);
+        if result.is_ok() {
+            self.failed_calls = 0;
+            return result;
+        }
+        self.failed_calls += 1;
+        if self.failed_calls == MAX_FAILED_CALLS {
+            match embed_batch(self.embedder, &[PROBE]) {
+                Ok(_) => self.failed_calls = 0,
+                Err(e) => warn!("Giving up on the embedding backend for this run: {e}"),
+            }
+        }
+        result
+    }
+}
+
 fn compute_embeddings(
-    embedder: &Arc<dyn Embedder>,
+    backend: &mut Backend<'_>,
     texts_to_embed: &[(SymbolId, String)],
     batch_size: usize,
 ) -> Result<Vec<Vec<f32>>> {
-    if embedder.dimensions() == 0 {
+    if backend.embedder.dimensions() == 0 {
         return Ok(vec![vec![]; texts_to_embed.len()]);
     }
     let mut embeddings = Vec::with_capacity(texts_to_embed.len());
@@ -956,7 +1029,7 @@ fn compute_embeddings(
             && (batch.len() >= batch_size.clamp(1, MAX_BATCH)
                 || padded_area > MAX_BATCH_PADDED_CHARS)
         {
-            embeddings.extend(embed_batch(embedder, &batch)?);
+            embeddings.extend(backend.embed(&batch)?);
             batch.clear();
             widest = 0;
         }
@@ -964,7 +1037,7 @@ fn compute_embeddings(
         batch.push(text.as_str());
     }
     if !batch.is_empty() {
-        embeddings.extend(embed_batch(embedder, &batch)?);
+        embeddings.extend(backend.embed(&batch)?);
     }
 
     Ok(embeddings)
@@ -1103,7 +1176,8 @@ mod tests {
             .collect();
 
         let dynamic: Arc<dyn Embedder> = embedder.clone();
-        let embeddings = compute_embeddings(&dynamic, &texts, MAX_BATCH).unwrap();
+        let mut backend = Backend::new(&dynamic);
+        let embeddings = compute_embeddings(&mut backend, &texts, MAX_BATCH).unwrap();
         assert_eq!(
             embeddings.len(),
             texts.len(),
@@ -1111,6 +1185,58 @@ mod tests {
         );
 
         embedder.batches.lock().unwrap().clone()
+    }
+
+    /// Answers with vectors of the scripted widths, `None` being no answer. A call beyond the end
+    /// of the script panics.
+    #[derive(Debug)]
+    struct ScriptedEmbedder(Mutex<std::vec::IntoIter<Option<usize>>>);
+
+    impl Embedder for ScriptedEmbedder {
+        fn embed(&self, texts: &[&str]) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+            match self.0.lock().unwrap().next().expect("one call too many") {
+                Some(width) => Ok(vec![vec![0.0; width]; texts.len()]),
+                None => Err(EmbedError::Embedding("connection refused".into())),
+            }
+        }
+        fn dimensions(&self) -> u32 {
+            8
+        }
+        fn model_name(&self) -> &'static str {
+            "scripted"
+        }
+    }
+
+    #[test]
+    fn a_backend_is_given_up_on_when_it_fails_the_probe_and_not_before() {
+        let (answers, wrong_width, no_answer) = (Some(8), Some(3), None);
+        let script = vec![
+            no_answer,
+            wrong_width,
+            answers,
+            // Three in a row, but it still answers the probe.
+            no_answer,
+            wrong_width,
+            no_answer,
+            answers,
+            answers,
+            // Three in a row, and the probe fails too.
+            no_answer,
+            no_answer,
+            wrong_width,
+            no_answer,
+        ];
+        let embedder: Arc<dyn Embedder> =
+            Arc::new(ScriptedEmbedder(Mutex::new(script.into_iter())));
+        let mut backend = Backend::new(&embedder);
+        let outcomes: String = (0..12)
+            .map(|_| match backend.embed(&["fn a() {}"]) {
+                Ok(_) => '+',
+                Err(Error::BackendDown) => '.',
+                Err(_) => '-',
+            })
+            .collect();
+        assert_eq!(outcomes, "--+---+---..");
     }
 
     /// The padded area of a batch is what the GPU pays for — length alone bounded, a run of

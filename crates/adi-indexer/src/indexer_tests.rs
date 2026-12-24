@@ -13,7 +13,7 @@ mod tests {
     use crate::search::VectorIndex;
     use crate::storage::Storage;
     use crate::storage::sqlite::SqliteStorage;
-    use crate::types::{IndexProgress, Symbol};
+    use crate::types::{FileErrorKind, IndexProgress, Symbol};
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -237,6 +237,10 @@ mod tests {
         }
     }
 
+    fn kinds(progress: &IndexProgress) -> Vec<FileErrorKind> {
+        progress.errors.iter().map(|error| error.kind).collect()
+    }
+
     #[test]
     fn failed_symbol_insert_rolls_back_the_whole_file_replacement() {
         for watched in [false, true] {
@@ -253,7 +257,7 @@ mod tests {
             if watched {
                 assert!(fixture.reindex(&["original.rs"], &config).is_err());
             } else {
-                assert_eq!(fixture.run(&config).errors.len(), 1);
+                assert_eq!(kinds(&fixture.run(&config)), [FileErrorKind::Failed]);
             }
             assert_eq!(
                 fixture
@@ -993,6 +997,64 @@ mod tests {
         assert_eq!(third.vector("shared"), Some(vec![0.5; 4]));
         let asked = embedder.0.load(Ordering::SeqCst);
         assert_eq!(asked, 0, "the cached vectors were gone");
+    }
+
+    /// A project of thousands of files must not wait for as many connections to fail, and the files
+    /// that do not need the backend must not go down with it.
+    #[test]
+    fn a_backend_that_is_down_costs_a_few_calls_and_only_the_files_that_need_it() {
+        #[derive(Debug, Default)]
+        struct Down(AtomicUsize);
+        impl Embedder for Down {
+            fn embed(&self, _: &[&str]) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(EmbedError::Embedding("connection refused".into()))
+            }
+            fn dimensions(&self) -> u32 {
+                4
+            }
+            fn model_name(&self) -> &'static str {
+                "stub"
+            }
+        }
+
+        let config = Config::default();
+        for indexed_before in [0, 20] {
+            let fixture = Fixture::new();
+            for i in 0..indexed_before {
+                fixture.write(&format!("old_{i}.rs"), &format!("fn old_{i}() {{}}\n"));
+            }
+            fixture.run(&config);
+            for i in 0..20 {
+                fixture.write(&format!("new_{i}.rs"), &format!("fn new_{i}() {{}}\n"));
+            }
+
+            let backend = Arc::new(Down::default());
+            let progress = fixture.run_with_embedder(&config, backend.clone());
+            assert_eq!(progress.files_total, indexed_before + 20);
+            assert_eq!(progress.files_processed, indexed_before);
+            let mut expected = vec![FileErrorKind::Failed; 3];
+            expected.resize(20, FileErrorKind::NotTried);
+            assert_eq!(kinds(&progress), expected);
+            assert_eq!(backend.0.load(Ordering::SeqCst), 4);
+
+            assert!(fixture.run(&config).errors.is_empty());
+            assert_eq!(fixture.index.count() as u64, indexed_before + 20);
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_text_is_left_out_as_one_no_run_can_index() {
+        let fixture = Fixture::new();
+        fixture.write("good.rs", "fn good() {}\n");
+        let bad = fixture.project.path().join("bad.rs");
+        std::fs::write(&bad, [0xff]).unwrap();
+
+        let progress = fixture.run(&Config::default());
+        assert_eq!((progress.files_processed, progress.files_total), (1, 2));
+        assert_eq!(kinds(&progress), [FileErrorKind::Unindexable]);
+        assert_eq!(progress.errors[0].path, bad.display().to_string());
+        assert!(fixture.vector("good").is_some());
     }
 
     /// Reprocessing a file gives its symbols new ids, and every edge pointing into it dies with

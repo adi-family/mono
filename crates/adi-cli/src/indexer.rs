@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use adi_indexer::embed::{Embedder, NoEmbedder};
-use adi_indexer::{Indexer, SearchOptions, Symbol, SymbolNode};
+use adi_indexer::{FileErrorKind, IndexProgress, Indexer, SearchOptions, Symbol, SymbolNode};
 use clap::Subcommand;
 
 use crate::format::print_json;
@@ -229,23 +229,69 @@ fn index(path: Option<&Path>, json: bool) -> Result<(), String> {
 
     if json {
         print_json(&progress);
-        return Ok(());
+    } else {
+        print_progress(&progress);
     }
+    require_complete(&progress)
+}
 
-    println!(
-        "Indexed {} / {} files, {} symbols",
-        progress.files_processed, progress.files_total, progress.symbols_indexed
-    );
-    if !progress.errors.is_empty() {
-        println!("{} error(s):", progress.errors.len());
-        for e in progress.errors.iter().take(10) {
+fn print_progress(progress: &IndexProgress) {
+    println!("{}", headline(progress));
+
+    let (not_tried, mut errors): (Vec<_>, Vec<_>) = progress
+        .errors
+        .iter()
+        .partition(|e| e.kind == FileErrorKind::NotTried);
+    // Ten files that are not text must not push the reason for a failed run off the list.
+    errors.sort_by_key(|e| e.kind == FileErrorKind::Unindexable);
+    if !errors.is_empty() {
+        println!("{} error(s):", errors.len());
+        for e in errors.iter().take(10) {
             println!("  - {e}");
         }
-        if progress.errors.len() > 10 {
-            println!("  ... and {} more", progress.errors.len() - 10);
+        if errors.len() > 10 {
+            println!("  ... and {} more", errors.len() - 10);
         }
     }
-    Ok(())
+    if !not_tried.is_empty() {
+        println!(
+            "{} file(s) not tried: the embedding backend kept failing",
+            not_tried.len()
+        );
+    }
+}
+
+fn headline(progress: &IndexProgress) -> String {
+    let failed = match progress.errors.len() {
+        0 => String::new(),
+        failed => format!("{failed} failed, "),
+    };
+    format!(
+        "Indexed {} / {} files, {failed}{} symbols",
+        progress.files_processed, progress.files_total, progress.symbols_indexed
+    )
+}
+
+/// Fail an `index` run that left out files another run may store: agents and scripts go by the
+/// exit status, and an index with holes answers their queries as readily as a whole one.
+///
+/// A file no run can index is only listed, or a project that has one would fail every time.
+fn require_complete(progress: &IndexProgress) -> Result<(), String> {
+    let count = |kind| progress.errors.iter().filter(|e| e.kind == kind).count();
+    let not_tried = count(FileErrorKind::NotTried);
+    let missing = count(FileErrorKind::Failed) + not_tried;
+    if missing == 0 {
+        return Ok(());
+    }
+    let because = match not_tried {
+        0 => String::new(),
+        n => format!(", {n} of them not tried because the embedding backend kept failing"),
+    };
+    Err(format!(
+        "the index is incomplete: {missing} of {} file(s) could not be indexed{because}; what was \
+         indexed is kept, run `adi-mono indexer index` again for the rest",
+        progress.files_total
+    ))
 }
 
 fn search(
@@ -744,6 +790,48 @@ mod tests {
         assert_eq!(refuse_to_drop_vectors(0, "none", &error), Ok(()));
         // Text only already. An older build kept the vectors of files it failed to read then.
         assert_eq!(refuse_to_drop_vectors(3, "none", &error), Ok(()));
+    }
+
+    #[test]
+    fn an_index_run_fails_when_it_left_out_files_another_run_may_store() {
+        use FileErrorKind::{Failed, NotTried, Unindexable};
+        let run = |errors: &[FileErrorKind]| IndexProgress {
+            files_processed: 20 - errors.len() as u64,
+            files_total: 20,
+            symbols_indexed: 7,
+            errors: errors
+                .iter()
+                .map(|&kind| adi_indexer::FileError {
+                    path: "a.rs".into(),
+                    kind,
+                    message: "why".into(),
+                })
+                .collect(),
+        };
+
+        let whole = run(&[]);
+        assert_eq!(headline(&whole), "Indexed 20 / 20 files, 7 symbols");
+        assert_eq!(require_complete(&whole), Ok(()));
+
+        let not_text = run(&[Unindexable]);
+        assert_eq!(
+            headline(&not_text),
+            "Indexed 19 / 20 files, 1 failed, 7 symbols"
+        );
+        assert_eq!(require_complete(&not_text), Ok(()));
+
+        let busy = require_complete(&run(&[Unindexable, Failed])).expect_err("a hole");
+        assert!(busy.contains("1 of 20 file(s)"), "{busy}");
+        assert!(!busy.contains("not tried"), "{busy}");
+
+        let down = require_complete(&run(&[Failed, NotTried, NotTried])).expect_err("holes");
+        assert!(down.contains("3 of 20 file(s)"), "{down}");
+        assert!(down.contains("2 of them not tried"), "{down}");
+
+        assert_eq!(
+            serde_json::to_value(&run(&[NotTried]).errors[0]).expect("serializes"),
+            serde_json::json!({"path": "a.rs", "kind": "not_tried", "message": "why"})
+        );
     }
 
     #[test]

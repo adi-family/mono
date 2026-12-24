@@ -252,12 +252,45 @@ pub struct Status {
     pub pipeline_version: u32,
 }
 
+/// What an indexing run did.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexProgress {
+    /// Files the index now holds as they are on disk, whether this run stored them or found them
+    /// unchanged. Those in `errors` are not among them.
     pub files_processed: u64,
     pub files_total: u64,
     pub symbols_indexed: u64,
-    pub errors: Vec<String>,
+    /// One entry for each file the run had to leave out.
+    pub errors: Vec<FileError>,
+}
+
+/// A file an indexing run had to leave out. The index may still hold an earlier version of it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileError {
+    /// Text, because a path that is not UTF-8 cannot be serialized.
+    pub path: String,
+    pub kind: FileErrorKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path, self.message)
+    }
+}
+
+/// Whether a file is missing because of what it is, or because of what became of the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileErrorKind {
+    /// It is not text, this user may not read it, the parser cannot take it, or it is gone. Every
+    /// run will leave it out for as long as it is like that.
+    Unindexable,
+    /// The embedding backend, the database or the disk would not take it. Another run may well
+    /// store it.
+    Failed,
+    /// It needed the embedding backend, which had failed too often by then to be asked again.
+    NotTried,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

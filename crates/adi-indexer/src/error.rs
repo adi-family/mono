@@ -47,6 +47,10 @@ pub enum Error {
 
     #[error("Embed error: {0}")]
     Embed(#[from] crate::embed::EmbedError),
+
+    /// The run had given up on its backend before it came to this file.
+    #[error("Not tried: the embedding backend kept failing")]
+    BackendDown,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

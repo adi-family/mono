@@ -4,7 +4,7 @@
 
 > The code indexer: tree-sitter parsing into a per-project SQLite index of files, symbols, and the call graph, searchable by name (FTS5), by path, or by meaning (jina code embeddings over a usearch vector index). Pure library — `adi-mono indexer` is its CLI.
 
-82 structs · 11 enums · 3 type aliases across 42 files.
+84 structs · 12 enums · 3 type aliases across 42 files.
 
 ## Index
 
@@ -22,7 +22,7 @@
 - [`src/embed/mod.rs`](#srcembedmodrs) — `NoEmbedder`
 - [`src/error.rs`](#srcerrorrs) — `Error`, `Result`
 - [`src/graph.rs`](#srcgraphrs) — `SymbolMetrics`
-- [`src/indexer/mod.rs`](#srcindexermodrs) — `FileProcessResult`, `WriteGuard`, `Walk`
+- [`src/indexer/mod.rs`](#srcindexermodrs) — `FileProcessResult`, `WriteGuard`, `Walk`, `Backend`
 - [`src/indexer/recovery_tests.rs`](#srcindexerrecovery_testsrs) — `RecoveryEmbedder`
 - [`src/indexer/resolution.rs`](#srcindexerresolutionrs) — `ScopeKey`, `Lookup`, `Resolver`
 - [`src/lang/cpp.rs`](#srclangcpprs) — `InternalSymbolKind`, `InternalReferenceKind`, `InternalLocation`, `InternalSymbol`, `InternalReference`, `CppAnalyzer`
@@ -48,7 +48,7 @@
 - [`src/storage/mod.rs`](#srcstoragemodrs) — `PendingRef`, `VectorUpdate`, `StructureRow`
 - [`src/storage/sqlite.rs`](#srcstoragesqliters) — `SqliteStorage`
 - [`src/structure.rs`](#srcstructurers) — `Structure`
-- [`src/types.rs`](#srctypesrs) — `SymbolId`, `FileId`, `Visibility`, `SymbolKind`, `Location`, `Symbol`, `File`, `FileInfo`, `SearchResult`, `Tree`, `FileNode`, `SymbolNode`, `Status`, `IndexProgress`, `Language`, `ReferenceKind`, `ParsedReference`, `Reference`, `SymbolUsage`, `ParsedSymbol`, `ParsedFile`
+- [`src/types.rs`](#srctypesrs) — `SymbolId`, `FileId`, `Visibility`, `SymbolKind`, `Location`, `Symbol`, `File`, `FileInfo`, `SearchResult`, `Tree`, `FileNode`, `SymbolNode`, `Status`, `IndexProgress`, `FileError`, `FileErrorKind`, `Language`, `ReferenceKind`, `ParsedReference`, `Reference`, `SymbolUsage`, `ParsedSymbol`, `ParsedFile`
 - [`src/watcher.rs`](#srcwatcherrs) — `Watcher`
 
 ---
@@ -474,6 +474,8 @@ pub enum Error {
     Watcher(notify::Error),
     #[error("Embed error: {0}")]
     Embed(crate::embed::EmbedError),
+    #[error("Not tried: the embedding backend kept failing")]
+    BackendDown,
 }
 ```
 
@@ -539,6 +541,17 @@ struct Walk {
     files: Vec<PathBuf>,
     unreachable: Vec<PathBuf>,
     blind: bool,
+}
+```
+
+### struct `Backend`
+
+The embedding backend as one run sees it: once it has stopped answering, the run no longer asks it. A project has thousands of files, and each would wait for its own connection to fail.
+
+```rust
+struct Backend<'a> {
+    embedder: &'a Arc<dyn Embedder>,
+    failed_calls: u32,
 }
 ```
 
@@ -1231,13 +1244,42 @@ pub struct Status {
 
 ### struct `IndexProgress`
 
+What an indexing run did.
+
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexProgress {
     pub files_processed: u64,
     pub files_total: u64,
     pub symbols_indexed: u64,
-    pub errors: Vec<String>,
+    pub errors: Vec<FileError>,
+}
+```
+
+### struct `FileError`
+
+A file an indexing run had to leave out. The index may still hold an earlier version of it.
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileError {
+    pub path: String,
+    pub kind: FileErrorKind,
+    pub message: String,
+}
+```
+
+### enum `FileErrorKind`
+
+Whether a file is missing because of what it is, or because of what became of the run.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileErrorKind {
+    Unindexable,
+    Failed,
+    NotTried,
 }
 ```
 

@@ -4,7 +4,7 @@
 
 > The adi platform CLI — a thin argv adapter over adi-core's command surface.
 
-9 structs · 37 enums across 27 files.
+11 structs · 37 enums across 27 files.
 
 ## Index
 
@@ -28,7 +28,7 @@
 - [`src/mesh.rs`](#srcmeshrs) — `MeshCommand`, `AclCommand`
 - [`src/projects.rs`](#srcprojectsrs) — `ProjectsCommand`, `WorkspaceCommand`, `HookCommand`, `WorkspaceRow`, `HookRow`
 - [`src/qr.rs`](#srcqrrs) — `Rendered`
-- [`src/secrets.rs`](#srcsecretsrs) — `SecretsCommand`, `OauthCommand`
+- [`src/secrets.rs`](#srcsecretsrs) — `SecretsCommand`, `OauthCommand`, `OauthStart`, `LocalApp`
 - [`src/sessions.rs`](#srcsessionsrs) — `SessionsCommand`, `SelfSessionCommand`, `SessionTitleReport`
 - [`src/tasks.rs`](#srctasksrs) — `TasksCommand`
 - [`src/tools.rs`](#srctoolsrs) — `ToolsCommand`
@@ -2035,19 +2035,7 @@ pub(crate) enum SecretsCommand {
 ```rust
 #[derive(Debug, Subcommand)]
 pub(crate) enum OauthCommand {
-    Start {
-        name: String,
-        #[arg(long)]
-        provider: String,
-        #[arg(long)]
-        project: Option<String>,
-        #[arg(long, value_delimiter = ',')]
-        scope: Option<Vec<String>>,
-        #[arg(long)]
-        description: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
+    Start(OauthStart),
     CallbackUrl {
         name: String,
         #[arg(long)]
@@ -2057,6 +2045,36 @@ pub(crate) enum OauthCommand {
         #[arg(long)]
         json: bool,
     },
+}
+```
+
+### struct `OauthStart`
+
+```rust
+#[derive(Debug, clap::Args)]
+pub(crate) struct OauthStart {
+    name: String,
+    #[arg(long)]
+    provider: String,
+    #[arg(long)]
+    project: Option<String>,
+    #[arg(long, value_delimiter = ',')]
+    scope: Option<Vec<String>>,
+    #[arg(long)]
+    description: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+```
+
+### struct `LocalApp`
+
+This machine's own `adi-app`, addressed on loopback the way `local_leases` explains.
+
+```rust
+struct LocalApp {
+    client: adi_mesh::node_api::GatewayClient,
+    port: u16,
 }
 ```
 
