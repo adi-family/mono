@@ -20,9 +20,27 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.68.0 — 2026-12-24
+
 ### Added
 
+- **Task comments**: first-class comments on tasks across the CLI (`adi-mono tasks`), REST and GraphQL APIs, MCP tools, SDK, ACL rules, and the Control Panel task activity feed.
 - **OAuth via the callback relay**: a secret can now be obtained without any inbound connection to this machine — this node registers its own stable callback URL on `callback.withadi.dev`, sends the browser to the provider (X first, plus Google, GitHub and Slack), and pulls the authorization code back itself, exchanging it with a client id/secret that stays in this node's own `adi-secrets` and never a shared worker. Reachable as a third "Callback relay" value source on the Secrets page's create form (provider picker, **Connect**, and **Show callback URL** for registering with a provider's portal before a client id even exists) and from the CLI (`adi-mono secrets oauth start`/`callback-url`). A due callback-relay secret refreshes itself wherever a value is read — `/api/secrets/reveal`, `adi-mono secrets get --reveal`/`read`, and agent/trigger run injection all go through the same refresh-or-reveal path.
+- **Execution timeline trace waterfall**: inspect agent runs on a full timeline waterfall with span details, accessible from chat headers and Live Graph.
+- **Agent session self-rename (`agent_title`)**: agents and the CLI (`adi-mono sessions`) can set a dedicated `agent_title` separate from user-assigned titles across conversations and APIs.
+- **Expert mode, conversation tools drawer & review controls**: added an Expert Mode toggle, a conversation tools drawer, reviewer autocomplete, and custom focus area selection.
+- **Control Panel UI polish**: added an animated ADI page loader, toast notification popovers, multi-select assignees, and a redesigned Jira-style task modal.
+- **ADI Trust Center (`trust.withadi.dev`)**: added the public trust and security portal on Cloudflare Pages.
+
+### Changed
+
+- **Reply queue defaults to `asap`**: queued follow-up replies now default to `asap` delivery across agents, channels, MCP, custom chats, and the chat composer.
+
+### Fixed
+
+- **Silent runner exits & scoped stop**: runners that exit without emitting a terminal record now synthesize an error outcome (`exited_without_result`) without penalizing task dispatch retries, and `adi-mono agents stop` supports `--run-id` scoping.
+- **PyCode/TsCode background job completion**: removed the `exec` prefix that bypassed the shell `EXIT` trap, isolated background commands with atomic `.exit` writes, and fixed a completion-check race.
+- **Atomic knowledge note & vector storage**: compute embeddings before writing SQLite, persist note + FTS + vectors in one transaction, heal missing embeddings on retry updates, and surface actionable warnings in CLI and MCP responses.
 
 ## 1.67.0 — 2026-12-22
 
