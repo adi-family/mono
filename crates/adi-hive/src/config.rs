@@ -198,7 +198,8 @@ pub struct Script {
 /// the named container (a running one is a no-op — never a restart), create it only if it doesn't
 /// exist, then `docker wait` it so adi-hive supervises the container's lifetime without owning it.
 /// A supervisor restart leaves the container running (stop it with `docker stop <name>`); a
-/// container that exits on its own is relaunched per the restart policy.
+/// container that exits is relaunched per the restart policy, which goes by the container's own
+/// exit code. Under `on-failure` that includes one that `docker stop` ended with a non-zero code.
 ///
 /// Host ports stay adi-hive's job: the service's `rollout.recreate.ports` are the (leased) host
 /// ports, and `ports` here maps each of those **port keys** to the container port it targets —
@@ -734,17 +735,26 @@ fn resolve_working_dir(base_dir: &Path, dir: Option<&str>) -> PathBuf {
 impl Docker {
     /// Compile this container runner into the single shell command adi-hive's supervisor runs.
     ///
-    /// Shape: `docker start <name> … || docker run -d --name <name> [flags] <image> [command]; exec
-    /// docker wait <name>`.
+    /// Shape: `if docker container inspect <name>; then docker start <name>; else docker run -d
+    /// --name <name> [flags] <image> [command]; fi || exit $?; code=$(docker wait <name>) || exit $?;
+    /// exit "${code:-1}"`.
     ///
     /// It **attaches to an existing container** rather than recreating one:
     /// - `docker start <name>` reuses the container as-is (a running one is a no-op — **no restart**);
-    ///   the `|| docker run -d …` create path fires only when the container doesn't exist yet.
-    /// - `exec docker wait <name>` then makes *this* the supervised foreground process for the
-    ///   container's whole life. A supervisor `SIGTERM` kills the `wait`, **not the container**, so the
-    ///   container survives a supervisor restart untouched — to actually stop it, `docker stop <name>`.
-    ///   If the container exits on its own, `wait` returns and the supervisor's restart policy relaunches
-    ///   this, which `docker start`s it again.
+    ///   the `docker run -d …` create path is only for a container that doesn't exist yet. `inspect`
+    ///   tells the two apart because a failed start can't: the container may exist and be unable to
+    ///   start, and then `docker run` adds nothing but a name conflict. The start keeps its stderr,
+    ///   the one place that says what is wrong. (With the daemon down `inspect` fails as well, and
+    ///   `docker run` is what reports it.)
+    /// - `docker wait <name>` then holds *this* in the foreground for the container's whole life. A
+    ///   supervisor `SIGTERM` goes to the process group and kills the shell and the `wait`, **not the
+    ///   container**, so the container survives a supervisor restart untouched — to actually stop it,
+    ///   `docker stop <name>`.
+    /// - `docker wait` prints the container's exit code and itself exits with 0, so the code is read
+    ///   from its output and passed on; no code at all counts as a failure. The restart policy goes by
+    ///   it, and a relaunch `docker start`s the container again. The code doesn't say who ended the
+    ///   container, so under `on-failure` a `docker stop` that leaves a non-zero one is undone, just
+    ///   as killing a script is.
     /// - Every interpolated value is shell-quoted, so image names, env values, and paths with spaces
     ///   or metacharacters can't break out of the command.
     ///
@@ -810,7 +820,10 @@ impl Docker {
 
         let name = shell_quote(&name);
         format!(
-            "docker start {name} >/dev/null 2>&1 || {create}; exec docker wait {name}",
+            "if docker container inspect {name} >/dev/null 2>&1; \
+             then docker start {name} >/dev/null; \
+             else {create}; fi || exit $?; \
+             code=$(docker wait {name}) || exit $?; exit \"${{code:-1}}\"",
             create = create.join(" "),
         )
     }
@@ -3016,10 +3029,17 @@ services:
         // Attach to an existing container (start it, no restart); create it only if absent; then
         // `wait` so this stays the supervised foreground process. Never `--rm` / `rm -f`.
         assert!(
-            run.starts_with("docker start adi-web >/dev/null 2>&1 || docker run -d --name adi-web"),
+            run.starts_with(
+                "if docker container inspect adi-web >/dev/null 2>&1; \
+                 then docker start adi-web >/dev/null; \
+                 else docker run -d --name adi-web"
+            ),
             "got: {run}"
         );
-        assert!(run.ends_with("; exec docker wait adi-web"), "got: {run}");
+        assert!(
+            run.ends_with(r#"; code=$(docker wait adi-web) || exit $?; exit "${code:-1}""#),
+            "got: {run}"
+        );
         assert!(
             !run.contains("--rm"),
             "no --rm (persistent container): {run}"
@@ -3046,8 +3066,34 @@ services:
         assert!(run.contains("--memory=512m"), "got: {run}");
         // Image, then the overriding command (with the space-bearing arg quoted), before the `wait`.
         assert!(
-            run.contains("nginx:1.27 nginx -g 'daemon off;'; exec docker wait adi-web"),
+            run.contains(
+                "nginx:1.27 nginx -g 'daemon off;'; fi || exit $?; code=$(docker wait adi-web)"
+            ),
             "got: {run}"
+        );
+    }
+
+    /// The supervisor sees a container only through this line. So a start that fails has to keep
+    /// its error and never go on to `docker run`, and the line has to end with the container's own
+    /// exit code, which `docker wait` prints and does not exit with.
+    #[test]
+    fn a_docker_runner_reports_a_failed_start_and_the_containers_own_exit_code() {
+        let hive: Hive = serde_yaml_ng::from_str(
+            r"
+services:
+  db:
+    runner:
+      docker: { image: 'postgres:17' }
+",
+        )
+        .unwrap();
+
+        assert_eq!(
+            hive.runners(Path::new("/x"))[0].run,
+            "if docker container inspect adi-db >/dev/null 2>&1; \
+             then docker start adi-db >/dev/null; \
+             else docker run -d --name adi-db postgres:17; fi || exit $?; \
+             code=$(docker wait adi-db) || exit $?; exit \"${code:-1}\""
         );
     }
 
