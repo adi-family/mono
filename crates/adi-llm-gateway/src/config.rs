@@ -5,8 +5,12 @@
 //! route table is a file the operator can read and extend rather than a list compiled in here.
 //! The file is written once and never rewritten: a setting added after it was takes its default
 //! without appearing there. One set by hand goes above the first `[table]` header, because TOML
-//! gives every key below a header to that table, and `[placeholders]` ignores a key it does not
-//! know.
+//! gives every key below a header to that table.
+//!
+//! A key the gateway does not know stops it from starting; it is never skipped. Skipping one is
+//! how a journal gets pruned against its operator's wishes: `journal_max_rows = 0` misspelt, or
+//! written below `[placeholders]`, would leave the default limits in force, and the rows they
+//! delete cannot be brought back.
 
 use std::collections::BTreeMap;
 
@@ -57,7 +61,7 @@ const DEFAULT_JOURNAL_MAX_AGE_DAYS: u64 = 30;
 
 /// The gateway's settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Settings {
     /// `prefix → upstream base`, e.g. `anthropic → https://api.anthropic.com`.
     pub routes: BTreeMap<String, String>,
@@ -85,7 +89,7 @@ pub struct Settings {
 /// Turning it on for every request at once (`default_mode = "full"`) is the configuration most
 /// likely to surprise somebody: prefer the header, one client at a time.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Placeholders {
     /// Master switch. While this is false the header is ignored and every body is forwarded as sent.
     pub enabled: bool,
@@ -121,7 +125,8 @@ impl Settings {
     /// Load the settings, writing the defaults out on first run.
     ///
     /// # Errors
-    /// Fails if the file exists but is unreadable or malformed, or if it cannot be created.
+    /// Fails if the file exists but is unreadable, malformed or holds a key the gateway does not
+    /// know, or if it cannot be created.
     pub fn load() -> Result<Self> {
         Config::open()
             .module(MODULE)
@@ -192,27 +197,83 @@ mod tests {
         assert!(settings().placeholders.default_mode.is_empty());
     }
 
-    #[test]
-    fn a_config_written_before_the_journal_had_limits_gets_the_default_ones() {
-        let root =
-            std::env::temp_dir().join(format!("adi-llm-gateway-config-{}", std::process::id()));
+    /// A settings file as the build before the journal had limits wrote it on its first start,
+    /// which is the file an existing install still has. It ends inside `[placeholders]`.
+    const OLDER_FILE: &str = r#"max_logged_body = 4096
+
+[routes]
+anthropic = "https://api.anthropic.com"
+
+[placeholders]
+enabled = false
+default_mode = ""
+"#;
+
+    /// The two lines that keep the whole journal.
+    const KEEP_EVERYTHING: &str = "journal_max_rows = 0\njournal_max_age_days = 0\n";
+
+    /// What the gateway makes of a settings file with these contents. Each caller names a scratch
+    /// store of its own: the tests share a process, so one keyed on the pid alone would have them
+    /// deleting each other's file.
+    fn load(store: &str, contents: &str) -> Result<Settings> {
+        let root = std::env::temp_dir().join(format!(
+            "adi-llm-gateway-config-{store}-{}",
+            std::process::id()
+        ));
         let file = Config::with_root(&root)
             .module(MODULE)
             .file::<Settings>(FILE);
         std::fs::create_dir_all(root.join(MODULE)).unwrap();
-        std::fs::write(
-            file.path(),
-            "max_logged_body = 4096\n\n[routes]\nanthropic = \"https://api.anthropic.com\"\n",
-        )
-        .unwrap();
-
+        std::fs::write(file.path(), contents).unwrap();
         let loaded = file.load();
         std::fs::remove_dir_all(&root).ok();
-        let settings = loaded.unwrap();
+        loaded
+    }
 
+    #[test]
+    fn a_config_written_before_the_journal_had_limits_gets_the_default_ones() {
+        let settings = load("older-file", OLDER_FILE).unwrap();
         assert_eq!(settings.max_logged_body, 4096);
         assert_eq!(settings.journal_max_rows, 20_000);
         assert_eq!(settings.journal_max_age_days, 30);
+    }
+
+    #[test]
+    fn limits_written_above_the_first_table_are_the_ones_in_force() {
+        let settings = load("limits-off", &format!("{KEEP_EVERYTHING}{OLDER_FILE}")).unwrap();
+        assert_eq!(settings.journal_max_rows, 0);
+        assert_eq!(settings.journal_max_age_days, 0);
+        assert_eq!(settings.max_logged_body, 4096);
+    }
+
+    /// Why the gateway will not start on a settings file with these contents.
+    fn refusal(store: &str, contents: &str) -> String {
+        load(store, contents)
+            .expect_err("loaded, so the default limits are in force")
+            .to_string()
+    }
+
+    #[test]
+    fn a_journal_limit_written_below_a_table_header_is_refused_rather_than_ignored() {
+        // At the end of the file, where a line added in a hurry goes, the two are read as members
+        // of `[placeholders]`.
+        let appended = format!("{OLDER_FILE}{KEEP_EVERYTHING}");
+        let why = refusal("limits-appended", &appended);
+        // Whichever of the two lines the parser reaches first.
+        assert!(why.contains("unknown field `journal_max_"), "{why}");
+
+        // Between the tables they are read as routes, and a route's base is never a number.
+        let (routes, placeholders) = OLDER_FILE.split_once("[placeholders]").unwrap();
+        let among_the_routes = format!("{routes}{KEEP_EVERYTHING}\n[placeholders]{placeholders}");
+        let why = refusal("limits-among-routes", &among_the_routes);
+        assert!(why.contains("journal_max_"), "{why}");
+    }
+
+    #[test]
+    fn a_misspelt_setting_is_refused_rather_than_ignored() {
+        let misspelt = format!("journal_max_row = 0\n{OLDER_FILE}");
+        let why = refusal("limit-misspelt", &misspelt);
+        assert!(why.contains("unknown field `journal_max_row`"), "{why}");
     }
 
     #[test]
