@@ -6,10 +6,10 @@ import Foundation
 /// the freeing of. `call` is the only place a `char *` from Rust is touched, so there is exactly
 /// one `adi_mesh_free` in the app and no way to forget it.
 ///
-/// Most of the surface is synchronous on the Rust side and none of it blocks for long (the
-/// slowest, `open`, binds a socket), so the actor hops off the main thread rather than introducing
-/// a callback protocol for calls that finish in microseconds. The two that *do* cross the mesh —
-/// `dashboards` and `allow` — are the exception and say so at their definitions.
+/// Most of the surface is synchronous on the Rust side and does not block for long (the slowest,
+/// `open`, binds a socket), so the actor hops off the main thread rather than introducing a
+/// callback protocol for calls that finish in microseconds. The ones that *do* cross the mesh —
+/// `join`, `dashboards` and `allow` — are the exception and say so at their definitions.
 actor Mesh {
     static let shared = Mesh()
 
@@ -68,19 +68,6 @@ actor Mesh {
         try Self.call { adi_mesh_invite() }.string("token")
     }
 
-    /// Spend an invite a machine minted with `adi-mono mesh invite`. The mirror of `invite()` —
-    ///
-    /// Answers the same `Pairing` shape `takePairings()` does, and under the same rule: the
-    /// password inside it exists in plaintext only in this one reply, so the caller must hand it
-    /// to the Keychain and nowhere else.
-    ///
-    /// Blocks for as long as the handshake takes (up to the core's timeout), so it belongs off the
-    /// main actor like every other mesh call that touches the network.
-    func join(token: String) throws -> Pairing {
-        let value = try Self.callRaw { adi_mesh_join(token) }
-        return try JSONDecoder().decode(Pairing.self, from: value)
-    }
-
     /// Every paired node.
     func nodes() throws -> [Node] {
         let value = try Self.callRaw { adi_mesh_nodes() }
@@ -128,7 +115,7 @@ actor Mesh {
         _ = try? Self.call { adi_mesh_reconnect() }
     }
 
-    // MARK: - The two calls that cross the mesh
+    // MARK: - The calls that cross the mesh
 
     /// The dashboards `node` publishes, and which of them this phone may open.
     ///
@@ -163,6 +150,21 @@ actor Mesh {
         }
     }
 
+    /// Spend an invite a machine minted with `adi-mono mesh invite`. The mirror of `invite()`.
+    ///
+    /// Answers the same `Pairing` shape `takePairings()` does, and under the same rule: the
+    /// password inside it exists in plaintext only in this one reply, so the caller must hand it
+    /// to the Keychain and nowhere else.
+    ///
+    /// Off the actor for the same reason as `dashboards`, and it can take longest of all: a
+    /// machine that is switched off costs the whole of the core's 45-second handshake.
+    nonisolated func join(token: String) async throws -> Pairing {
+        try await blocking {
+            let value = try Self.callRaw { adi_mesh_join(token) }
+            return try JSONDecoder().decode(Pairing.self, from: value)
+        }
+    }
+
     /// Run a blocking core call somewhere it can block.
     ///
     /// A concurrent queue, so listing three nodes takes one round trip rather than three: they are
@@ -185,8 +187,8 @@ actor Mesh {
     /// Run a C call, decode its reply as a JSON object, and free the string exactly once.
     ///
     /// Static — and so outside the actor — because the Rust side is documented safe from any
-    /// thread and this touches no state of ours. That is what lets the two mesh calls above run
-    /// off the actor without a second copy of the ownership rule.
+    /// thread and this touches no state of ours. That is what lets the calls that cross the mesh
+    /// run off the actor without a second copy of the ownership rule.
     fileprivate static func call(_ body: () -> UnsafeMutablePointer<CChar>?) throws -> [String: Any] {
         let data = try callRaw(body)
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {

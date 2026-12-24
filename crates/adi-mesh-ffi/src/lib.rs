@@ -18,8 +18,15 @@
 //!
 //! [`adi_mesh_start`] must be called once before anything else and stores a process-global
 //! [`Viewer`]. Every other entry point is safe to call from any thread; they take a read lock on
-//! that global and, where they must touch the network, block on the viewer's own runtime. None of
-//! them blocks for longer than a store read except [`adi_mesh_open`], which binds a socket.
+//! that global and, where they must touch the network, block on the viewer's own runtime.
+//!
+//! Three of them cross the network, and hold the calling thread until the node answers or they give
+//! up. [`adi_mesh_dashboards`] and [`adi_mesh_allow`] ask it twice, for up to twelve seconds each
+//! time. [`adi_mesh_join`] may wait the same twelve seconds for an endpoint, if one is being
+//! replaced, and then 45 for the handshake. Call these where nothing else has to wait behind them.
+//! [`adi_mesh_stop`], and a second [`adi_mesh_start`], do have to: they need the lock to themselves.
+//! None of the others blocks for longer than a store read except [`adi_mesh_open`], which binds a
+//! socket.
 
 // The workspace warns on `unsafe_code` and every other crate earns that by allowing it at the one
 // line that needs it. This crate is the exception in kind, not in discipline: it *is* the FFI
