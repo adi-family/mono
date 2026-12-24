@@ -9,8 +9,8 @@
 //! after that.
 //!
 //! A [`StartPolicy::OnDemand`](crate::config::StartPolicy::OnDemand) service is supervised by a
-//! second state machine ([`supervise_on_demand`]) over the same spawn and stop primitives: it
-//! launches nothing until the front door reports a request for it, and stops it again once its
+//! second state machine ([`supervise_on_demand`]) over the same spawn, stop and backoff primitives:
+//! it launches nothing until the front door reports a request for it, and stops it again once its
 //! idle window passes without one. See [`crate::demand`] for the state the two halves share.
 
 use std::collections::BTreeMap;
@@ -302,16 +302,30 @@ fn how_it_ended(status: std::process::ExitStatus) -> String {
 /// policy: a process that exits on its own — cleanly or not — leaves the service idle-stopped, and
 /// the next visitor starts a fresh one (and is shown the holding page while it comes up). Relaunching
 /// a crashed service nobody is looking at would be exactly the cost this policy exists to avoid.
+///
+/// A start that fails holds the next one back, by the same growing backoff a relaunch gets. The
+/// holding page asks again every time it reloads, so one open tab would otherwise keep a service
+/// that cannot run spawning for as long as it stays open. Failed means that nothing could be
+/// spawned, or that what was spawned exited within [`STABLE_RUNTIME`], cleanly or not.
 async fn supervise_on_demand(spec: RunnerSpec, mut rx: watch::Receiver<bool>, mut handle: Handle) {
     // Set by a stop that a request interrupted too late to rescue: the visitor is already waiting,
     // so the next process starts without waiting to be asked again.
     let mut wanted_now = false;
+    // Set by a start that failed: how long the next one is held back, whoever asks for it.
+    let mut hold_off: Option<Duration> = None;
     loop {
         if *rx.borrow_and_update() {
             return;
         }
         if !wanted_now {
             handle.set_phase(Phase::IdleStopped);
+            // A request that arrives meanwhile is not lost: the handle still has it for the wait
+            // below, so nobody has to ask twice.
+            if let Some(delay) = hold_off
+                && sleep_or_shutdown(delay, &mut rx).await
+            {
+                return;
+            }
             tokio::select! {
                 _ = rx.changed() => return,
                 () = handle.wait_for_activity() => {}
@@ -326,14 +340,15 @@ async fn supervise_on_demand(spec: RunnerSpec, mut rx: watch::Receiver<bool>, mu
         // A start counts as activity: a service that takes a minute to boot must not be measured as
         // a minute of silence and stopped before it has answered anything.
         handle.touch();
+        // How long the next start is held back if this one fails.
+        let backoff = hold_off.map_or(INITIAL_BACKOFF, next_backoff);
+        let started = Instant::now();
         let mut child = match spawn(&spec) {
             Ok(child) => child,
             Err(e) => {
                 warn!(service = %spec.name, error = %e, dir = %spec.working_dir.display(),
-                      "failed to spawn on-demand runner");
-                if sleep_or_shutdown(INITIAL_BACKOFF, &mut rx).await {
-                    return;
-                }
+                      delay = ?backoff, "failed to spawn on-demand runner");
+                hold_off = Some(backoff);
                 continue;
             }
         };
@@ -345,14 +360,16 @@ async fn supervise_on_demand(spec: RunnerSpec, mut rx: watch::Receiver<bool>, mu
         let ended = loop {
             match run_until_idle(&spec, &mut child, &mut rx, &mut handle).await {
                 Awake::Shutdown => break Ended::Shutdown,
-                Awake::Exited { cleanly } => {
+                Awake::Exited { cleanly, reason } => {
+                    // Read before the leftovers are stopped, which can take as long as a stable run.
+                    let ran_for = started.elapsed();
                     // What is left of a crash has to be out of the way before the next request
                     // starts another instance. What a command that ended well left running may be
                     // all it was for, so that stays.
                     if !cleanly {
                         stop_leftovers(&spec, &mut child, pid).await;
                     }
-                    break Ended::Stopped;
+                    break Ended::Died { reason, ran_for };
                 }
                 Awake::Idle => match drain(&spec, &mut child, pid, &mut rx, &mut handle).await {
                     // Rescued: round the loop again and go on watching the same process.
@@ -363,15 +380,23 @@ async fn supervise_on_demand(spec: RunnerSpec, mut rx: watch::Receiver<bool>, mu
                 },
             }
         };
-        match ended {
+        hold_off = match ended {
             Ended::Shutdown => {
                 info!(service = %spec.name, "stopping on-demand runner");
                 stop_child(&mut child, pid).await;
                 return;
             }
-            Ended::Restart => wanted_now = true,
-            Ended::Stopped => {}
-        }
+            Ended::Died { reason, ran_for } if ran_for < STABLE_RUNTIME => {
+                warn!(service = %spec.name, reason = %reason, ran_for = ?ran_for, delay = ?backoff,
+                      "on-demand runner exited soon after it started; holding the next start back");
+                Some(backoff)
+            }
+            Ended::Restart => {
+                wanted_now = true;
+                None
+            }
+            Ended::Died { .. } | Ended::Stopped => None,
+        };
     }
 }
 
@@ -379,8 +404,8 @@ async fn supervise_on_demand(spec: RunnerSpec, mut rx: watch::Receiver<bool>, mu
 enum Awake {
     /// The hive is shutting down.
     Shutdown,
-    /// The process exited on its own, and whether that was a success.
-    Exited { cleanly: bool },
+    /// The process exited on its own: whether that was a success, and how it ended in words.
+    Exited { cleanly: bool, reason: String },
     /// Nobody has asked for it for its idle window.
     Idle,
 }
@@ -400,7 +425,13 @@ enum Drained {
 /// Why the on-demand loop gave up its process, once the run/drain cycle is over.
 enum Ended {
     Shutdown,
+    /// It was stopped for being idle.
     Stopped,
+    /// It exited on its own, `ran_for` after it was started.
+    Died {
+        reason: String,
+        ran_for: Duration,
+    },
     Restart,
 }
 
@@ -422,14 +453,17 @@ async fn run_until_idle(
     loop {
         tokio::select! {
             status = child.wait() => {
-                let cleanly = matches!(&status, Ok(status) if status.success());
-                match status {
-                    Ok(status) => info!(service = %spec.name, code = ?status.code(),
-                                        "on-demand runner exited"),
-                    Err(e) => warn!(service = %spec.name, error = %e,
-                                    "waiting on on-demand runner failed"),
-                }
-                return Awake::Exited { cleanly };
+                let (cleanly, reason) = match status {
+                    Ok(status) => {
+                        info!(service = %spec.name, code = ?status.code(), "on-demand runner exited");
+                        (status.success(), how_it_ended(status))
+                    }
+                    Err(e) => {
+                        warn!(service = %spec.name, error = %e, "waiting on on-demand runner failed");
+                        (false, format!("waiting on it failed: {e}"))
+                    }
+                };
+                return Awake::Exited { cleanly, reason };
             }
             _ = rx.changed() => return Awake::Shutdown,
             _ = ticker.tick() => {
@@ -1347,6 +1381,145 @@ sleep 20 & wait
                 sup.shutdown().await;
                 let _ = std::fs::remove_dir_all(&dir);
             }
+        }
+
+        /// An open page asks for its service every few seconds, and its API calls ask in between.
+        /// None of them may start one that dies at startup before its backoff is over.
+        #[tokio::test]
+        async fn requests_do_not_hurry_a_service_that_dies_at_startup() {
+            let dir = scratch("dies");
+            let minute = Duration::from_secs(60);
+            let web = on_demand("web", "printf x >> starts; exit 1", minute, minute);
+            // Timed from before the first request, so that a slow machine can only add to it.
+            let asked = Instant::now();
+            let (sup, demand) = supervisor(vec![version(&dir, "1", web)]);
+            wait_for("the third start", || {
+                demand.touch("web");
+                let starts = std::fs::read_to_string(dir.join("starts")).unwrap_or_default();
+                (starts.len() >= 3).then_some(())
+            })
+            .await;
+            let took = asked.elapsed();
+            assert!(
+                took >= INITIAL_BACKOFF + next_backoff(INITIAL_BACKOFF),
+                "started three times within {took:?}"
+            );
+            sup.shutdown().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Have this test's warnings written to a file in `dir` for as long as the guard is kept.
+        /// They are all logged on its own thread, where `#[tokio::test]` runs every task.
+        fn log_warnings(dir: &Path) -> (PathBuf, impl Sized) {
+            let log = dir.join("warnings");
+            // A second dispatcher, which hears nothing. With only one registered, `tracing` settles
+            // whether a line is wanted by asking the thread that reaches it first, so a test on
+            // another thread, with no subscriber, could switch the line off for this one too.
+            let second = tracing::Dispatch::new(tracing_subscriber::registry());
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(std::fs::File::create(&log).expect("the log"))
+                .finish();
+            (log, (second, tracing::subscriber::set_default(subscriber)))
+        }
+
+        /// The failed starts of `service` in that log: the warnings that say how long the next one
+        /// has to wait. A crash can log others.
+        fn failed_starts(log: &Path, service: &str) -> Vec<String> {
+            let service = format!(" service={service} ");
+            std::fs::read_to_string(log)
+                .expect("the log")
+                .lines()
+                .filter(|line| line.contains(&service) && line.contains(" delay="))
+                .map(String::from)
+                .collect()
+        }
+
+        /// A failed start is a warning, the level the diagnostics store keeps, and names its cause.
+        /// While it holds the next one back the service reads as down, and a request is remembered.
+        /// A command that ends well is no exception: whoever asked for it got no answer.
+        #[tokio::test]
+        async fn a_failed_start_says_why_and_holds_the_next_one_back() {
+            let dir = scratch("held-back");
+            let minute = Duration::from_secs(60);
+            let causes = [
+                ("crashes", "reason=exited with code 3 "),
+                ("finishes", "reason=exited with code 0 "),
+                ("nowhere", "error=No such file or directory "),
+            ];
+            let (log, _logging) = log_warnings(&dir);
+            let (sup, demand) = supervisor(vec![
+                on_demand("crashes", "exit 3", minute, minute),
+                on_demand("finishes", "exit 0", minute, minute),
+                RunnerSpec {
+                    working_dir: dir.join("gone"),
+                    ..on_demand("nowhere", "exit 0", minute, minute)
+                },
+            ]);
+            for (nth, delay) in ["delay=500ms", "delay=1s"].into_iter().enumerate() {
+                // One request each, and the second time round it finds the service held back.
+                for (service, _) in causes {
+                    demand.touch(service);
+                }
+                for (service, cause) in causes {
+                    let said = wait_for("a failed start", || {
+                        failed_starts(&log, service).into_iter().nth(nth)
+                    })
+                    .await;
+                    assert!(said.contains(cause) && said.contains(delay), "{said}");
+                    assert_eq!(demand.phase(service), Some(Phase::IdleStopped), "{said}");
+                }
+            }
+            sup.shutdown().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Being stopped for quiet is the policy at work and not a failed start: it is no warning,
+        /// and the failures from before a run that lasted until then no longer count.
+        #[tokio::test]
+        async fn an_idle_stop_is_not_a_failed_start() {
+            let dir = scratch("recovers");
+            let web = on_demand(
+                "web",
+                "[ -e broken ] && exit 1; : > up; exec sleep 30",
+                Duration::from_millis(150),
+                Duration::from_secs(60),
+            );
+            let broken = dir.join("broken");
+            std::fs::write(&broken, "").expect("a reason to fail");
+            let (log, _logging) = log_warnings(&dir);
+            let (sup, demand) = supervisor(vec![version(&dir, "1", web)]);
+            wait_for("a failed start", || {
+                demand.touch("web");
+                failed_starts(&log, "web").pop()
+            })
+            .await;
+
+            std::fs::remove_file(&broken).expect("the reason to fail");
+            wait_for("a start that works", || {
+                demand.touch("web");
+                dir.join("up").exists().then_some(())
+            })
+            .await;
+            let failed = failed_starts(&log, "web").len();
+            wait_for("the idle stop", || {
+                (demand.phase("web") == Some(Phase::IdleStopped)).then_some(())
+            })
+            .await;
+
+            std::fs::write(&broken, "").expect("a reason to fail");
+            let said = wait_for("the next failed start", || {
+                demand.touch("web");
+                failed_starts(&log, "web").into_iter().nth(failed)
+            })
+            .await;
+            assert!(
+                said.contains("reason=exited with code 1 ") && said.contains("delay=500ms"),
+                "the first one after the stop, and held back like a first one: {said}"
+            );
+            sup.shutdown().await;
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         /// A reaped leader's pid can be handed to a stranger, and then so is the group it names.
