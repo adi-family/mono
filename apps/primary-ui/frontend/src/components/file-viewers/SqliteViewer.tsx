@@ -17,12 +17,19 @@ import {
   type FileViewMode,
 } from "../../lib/files";
 import {
+  cellInput,
+  cellSql,
   coerceSqlInput,
+  findRow,
   formatCell,
+  isCut,
   PAGE_SIZE,
+  pageSql,
   quoteIdent,
+  rowKey,
   type EditingCellState,
   type InsertDraft,
+  type SqlitePage,
   type SqliteTab,
 } from "./sqlite/sqlite-utils";
 import { SqliteDataTable } from "./sqlite/SqliteDataTable";
@@ -96,7 +103,7 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
     setEditingCell(null);
     setShowInsert(false);
     setMutationError(null);
-  }, [activeTableInfo?.name, path]);
+  }, [activeTableInfo?.name, path, source]);
 
   const canUseRowid = activeTableInfo?.kind === "table";
 
@@ -104,34 +111,59 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
     queryKey: ["files", "sqlite-rows", source ?? "", path, activeTableInfo?.name ?? "", page],
     enabled: Boolean(activeTableInfo) && mode !== "raw" && activeTab === "data",
     retry: false,
-    queryFn: async ({ signal }) => {
-      if (!activeTableInfo) return { columns: [], rows: [], hasRowid: false };
-      const tbl = quoteIdent(activeTableInfo.name);
-      const offset = page * PAGE_SIZE;
-      if (canUseRowid) {
-        try {
-          const res = await sqliteQuery(
-            source,
-            path,
-            `SELECT rowid AS __adi_rowid__, * FROM ${tbl} LIMIT ?1 OFFSET ?2`,
-            [PAGE_SIZE, offset],
-            signal,
-          );
-          return { ...res, hasRowid: true };
-        } catch {
-          // WITHOUT ROWID tables reject `rowid`; fall back to plain SELECT *.
-        }
-      }
-      const res = await sqliteQuery(
+    queryFn: async ({ signal }): Promise<SqlitePage> => {
+      if (!activeTableInfo) return { columns: [], rows: [], hasRowid: false, keyColumns: [] };
+      const { name } = activeTableInfo;
+      const keyColumns = activeTableInfo.columns.filter((c) => c.pk).map((c) => c.name);
+      // `activeTableInfo.columns` leaves out the generated ones.
+      const { columns } = await sqliteQuery(
         source,
         path,
-        `SELECT * FROM ${tbl} LIMIT ?1 OFFSET ?2`,
-        [PAGE_SIZE, offset],
+        `SELECT * FROM ${quoteIdent(name)} LIMIT 0`,
+        [],
         signal,
       );
-      return { ...res, hasRowid: false };
+      const readPage = async (hasRowid: boolean) => {
+        const sql = pageSql(name, columns, { hasRowid, keyColumns });
+        const res = await sqliteQuery(source, path, sql, [PAGE_SIZE, page * PAGE_SIZE], signal);
+        return { ...res, hasRowid, keyColumns };
+      };
+      if (canUseRowid) {
+        try {
+          return await readPage(true);
+        } catch {
+          // WITHOUT ROWID tables reject `rowid`; fall back to the columns alone.
+        }
+      }
+      return readPage(false);
     },
   });
+
+  // Reads all of a cut cell that was clicked, and opens its field with that. The effect above gives
+  // the click up when the table, the file or the machine changes.
+  useEffect(() => {
+    if (!activeTableInfo || !editingCell || editingCell.value !== undefined) return;
+    const { key, colName } = editingCell;
+    const focused = document.activeElement;
+    const reading = new AbortController();
+    // A click can be given up in an update that is not rendered yet, and so has not aborted the read.
+    const answer = (next: EditingCellState | null) =>
+      setEditingCell((current) => (current === editingCell ? next : current));
+    const sql = cellSql(activeTableInfo.name, colName, key);
+    sqliteQuery(source, path, sql, key.params, reading.signal)
+      .then(({ rows: [row] }) => {
+        if (!row) throw new Error("This row was not found. Refresh the table and try again.");
+        // Somebody who went on to another field in the meantime keeps typing there.
+        const autoFocus = document.activeElement === focused;
+        answer({ key, colName, ...cellInput(row[0]), autoFocus });
+      })
+      .catch((err) => {
+        if (reading.signal.aborted) return;
+        answer(null);
+        setMutationError(err instanceof Error ? err.message : "Could not read cell.");
+      });
+    return () => reading.abort();
+  }, [editingCell]);
 
   const tableSchemaQuery = useQuery({
     queryKey: fsSqliteSchemaKey(source, path, activeTableInfo?.name),
@@ -200,11 +232,25 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
     }
   }
 
+  function startCellEdit(rowIndex: number, colName: string, cell: unknown) {
+    if (!rowsQuery.data) return;
+    const key = rowKey(rowsQuery.data, rowsQuery.data.rows[rowIndex]);
+    if (!key) {
+      setMutationError("Cannot edit a table without rowid or primary key.");
+      return;
+    }
+    if (!isCut(cell)) {
+      setEditingCell({ key, colName, ...cellInput(cell), autoFocus: true });
+      return;
+    }
+    setMutationError(null);
+    setMutationNotice(null);
+    setEditingCell({ key, colName, value: undefined, isNull: false, autoFocus: false });
+  }
+
   async function commitCellEdit() {
-    if (!activeTableInfo || !editingCell || !rowsQuery.data || mutationBusy) return;
-    const { rowIndex, colName, value, isNull } = editingCell;
-    const row = rowsQuery.data.rows[rowIndex];
-    const hasRowid = rowsQuery.data.hasRowid;
+    if (!activeTableInfo || editingCell?.value === undefined || mutationBusy) return;
+    const { key, colName, value, isNull } = editingCell;
     const colInfo = activeTableInfo.columns.find((c) => c.name === colName);
     const coerced = coerceSqlInput(value, isNull, colInfo?.decl_type ?? "");
 
@@ -212,26 +258,8 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
     setMutationError(null);
     setMutationNotice(null);
     try {
-      let sql: string;
-      let params: unknown[];
-      if (hasRowid) {
-        const rowid = row[0];
-        sql = `UPDATE ${quoteIdent(activeTableInfo.name)} SET ${quoteIdent(colName)} = ?1 WHERE rowid = ?2`;
-        params = [coerced, rowid];
-      } else {
-        const pkCols = activeTableInfo.columns.filter((c) => c.pk);
-        if (pkCols.length === 0) {
-          throw new Error("Cannot edit a table without rowid or primary key.");
-        }
-        const whereParts: string[] = [];
-        params = [coerced];
-        for (const pk of pkCols) {
-          const idx = rowsQuery.data.columns.indexOf(pk.name);
-          params.push(row[idx]);
-          whereParts.push(`${quoteIdent(pk.name)} = ?${params.length}`);
-        }
-        sql = `UPDATE ${quoteIdent(activeTableInfo.name)} SET ${quoteIdent(colName)} = ?1 WHERE ${whereParts.join(" AND ")}`;
-      }
+      const params = [...key.params, coerced];
+      const sql = `UPDATE ${quoteIdent(activeTableInfo.name)} SET ${quoteIdent(colName)} = ?${params.length} WHERE ${key.where}`;
       const res = await sqliteExec(source, path, sql, params);
       setEditingCell(null);
       setMutationNotice(`Updated ${res.changes} row${res.changes === 1 ? "" : "s"}.`);
@@ -245,32 +273,14 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
 
   async function deleteRow(rowIndex: number) {
     if (!activeTableInfo || !rowsQuery.data || mutationBusy) return;
-    const row = rowsQuery.data.rows[rowIndex];
-    const hasRowid = rowsQuery.data.hasRowid;
+    const key = rowKey(rowsQuery.data, rowsQuery.data.rows[rowIndex]);
     setMutationBusy(true);
     setMutationError(null);
     setMutationNotice(null);
     try {
-      let sql: string;
-      let params: unknown[];
-      if (hasRowid) {
-        sql = `DELETE FROM ${quoteIdent(activeTableInfo.name)} WHERE rowid = ?1`;
-        params = [row[0]];
-      } else {
-        const pkCols = activeTableInfo.columns.filter((c) => c.pk);
-        if (pkCols.length === 0) {
-          throw new Error("Cannot delete from a table without rowid or primary key.");
-        }
-        const whereParts: string[] = [];
-        params = [];
-        for (const pk of pkCols) {
-          const idx = rowsQuery.data.columns.indexOf(pk.name);
-          params.push(row[idx]);
-          whereParts.push(`${quoteIdent(pk.name)} = ?${params.length}`);
-        }
-        sql = `DELETE FROM ${quoteIdent(activeTableInfo.name)} WHERE ${whereParts.join(" AND ")}`;
-      }
-      const res = await sqliteExec(source, path, sql, params);
+      if (!key) throw new Error("Cannot delete from a table without rowid or primary key.");
+      const sql = `DELETE FROM ${quoteIdent(activeTableInfo.name)} WHERE ${key.where}`;
+      const res = await sqliteExec(source, path, sql, key.params);
       setMutationNotice(`Deleted ${res.changes} row${res.changes === 1 ? "" : "s"}.`);
       await refreshAll();
     } catch (err) {
@@ -379,6 +389,9 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
   const hasRowid = rowsQuery.data?.hasRowid ?? false;
   const displayColumns = hasRowid ? rawColumns.slice(1) : rawColumns;
   const rawRows = rowsQuery.data?.rows ?? [];
+  // Not kept from the click: rows move when another is deleted or the page is turned.
+  const editingRowIndex =
+    editingCell && rowsQuery.data ? findRow(rowsQuery.data, editingCell.key) : -1;
   const searchLower = search.trim().toLowerCase();
   const visibleRowIndices = rawRows
     .map((_, i) => i)
@@ -465,7 +478,9 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
             hasRowid={hasRowid}
             isInteractive={isInteractive}
             editingCell={editingCell}
+            editingRowIndex={editingRowIndex}
             mutationBusy={mutationBusy}
+            onStartCellEdit={startCellEdit}
             onEditCellChange={setEditingCell}
             onCommitCellEdit={() => void commitCellEdit()}
             onDeleteRow={(ri) => void deleteRow(ri)}

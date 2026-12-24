@@ -1,0 +1,406 @@
+/// <reference types="node" />
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+// @ts-expect-error This program has the types of a browser and of Node, not those of Bun.
+import { Database } from "bun:sqlite";
+import { act, type ComponentProps } from "react";
+import { createRoot } from "react-dom/client";
+
+import { appApiBase } from "../../../lib/app-api";
+import { SqliteViewer } from "../SqliteViewer";
+
+/** As much of a DOM node as React draws the viewer with and a test clicks and types in. */
+class FakeNode {
+  namespaceURI = "http://www.w3.org/1999/xhtml";
+  style = {};
+  value = "";
+  attributes: Record<string, string> = {};
+  parentNode?: FakeNode;
+  childNodes: FakeNode[] = [];
+  constructor(
+    readonly ownerDocument: { activeElement?: FakeNode },
+    readonly tagName: string,
+    readonly nodeType = 1,
+    public nodeValue = "",
+  ) {}
+  addEventListener() {}
+  setAttribute(name: string, value: unknown) {
+    this.attributes[name] = String(value);
+  }
+  removeAttribute(name: string) {
+    delete this.attributes[name];
+  }
+  focus() {
+    this.ownerDocument.activeElement = this;
+  }
+  appendChild(child: FakeNode) {
+    this.insertBefore(child);
+  }
+  insertBefore(child: FakeNode, next?: FakeNode) {
+    child.parentNode?.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.splice(next ? this.childNodes.indexOf(next) : this.childNodes.length, 0, child);
+  }
+  removeChild(child: FakeNode) {
+    this.childNodes.splice(this.childNodes.indexOf(child), 1);
+    child.parentNode = undefined;
+  }
+  get textContent(): string {
+    return this.nodeValue + this.childNodes.map((child) => child.textContent).join("");
+  }
+  set textContent(text: string) {
+    this.childNodes = [];
+    this.nodeValue = text;
+  }
+  findAll(matches: (node: FakeNode) => boolean): FakeNode[] {
+    return this.childNodes.flatMap((child) => [
+      ...(matches(child) ? [child] : []),
+      ...child.findAll(matches),
+    ]);
+  }
+  /** The props React drew the node with. It hears of clicks and typing only from a real DOM. */
+  get props(): Record<string, (event: object) => void> {
+    return Object.entries(this).find(([key]) => key.startsWith("__reactProps$"))![1];
+  }
+}
+
+/** The endpoints that read and write a SQLite file, over a database in memory. */
+class FakeStore {
+  readonly db = new Database(":memory:");
+  readonly asked: { url: string; sql?: string; params?: unknown[]; signal?: AbortSignal }[] = [];
+  /** The length of the longest answer. */
+  longest = 0;
+  /** What reading a single cell is refused with. */
+  refusal?: string;
+  private held?: Promise<void>;
+
+  constructor(...statements: string[]) {
+    for (const statement of statements) this.db.run(statement);
+  }
+
+  /** Keeps the answers for single cells back until the returned function is called. */
+  hold() {
+    let release!: () => void;
+    this.held = new Promise((resolve) => (release = resolve));
+    return () => {
+      this.held = undefined;
+      release();
+    };
+  }
+
+  cellReads() {
+    return this.asked.filter(({ url, sql }) => url.endsWith("/query") && /\bWHERE\b/.test(sql!));
+  }
+
+  private tables() {
+    const names = this.db.query("SELECT name FROM sqlite_master WHERE type = 'table'").values();
+    return names.map(([name]: string[]) => ({
+      name,
+      kind: "table",
+      rows: this.db.query(`SELECT count(*) FROM "${name}"`).values()[0][0],
+      columns: this.db
+        .query(`SELECT name, type, "notnull", pk FROM pragma_table_info(?1)`)
+        .values(name)
+        .map(([column, decl_type, notnull, pk]: unknown[]) => ({
+          name: column,
+          decl_type,
+          notnull: Boolean(notnull),
+          pk: Boolean(pk),
+        })),
+    }));
+  }
+
+  readonly fetch = async (url: string, init: RequestInit) => {
+    const { sql, params = [] } = JSON.parse(String(init.body));
+    this.asked.push({ url, sql, params, signal: init.signal ?? undefined });
+    const readsCell = url.endsWith("/query") && /\bWHERE\b/.test(sql);
+    if (readsCell) await this.held;
+    let answer: object;
+    try {
+      if (readsCell && this.refusal) throw new Error(this.refusal);
+      if (url.endsWith("/tables")) {
+        answer = { path: "notes.db", size: 0, tables: this.tables() };
+      } else if (url.endsWith("/query")) {
+        const statement = this.db.query(sql);
+        const rows = statement.values(...params);
+        answer = { columns: statement.columnNames, rows };
+      } else {
+        const { changes, lastInsertRowid } = this.db.run(sql, params);
+        answer = { changes, last_insert_rowid: lastInsertRowid };
+      }
+    } catch (error) {
+      return Response.json({ ok: false, error: (error as Error).message }, { status: 400 });
+    }
+    const body = JSON.stringify(answer);
+    this.longest = Math.max(this.longest, body.length);
+    return new Response(body);
+  };
+}
+
+/** Opens the viewer on a file of this machine. `show` changes what it is given. */
+async function openViewer(context: TestContext, store: FakeStore) {
+  const document = {
+    nodeType: 9,
+    activeElement: undefined as FakeNode | undefined,
+    addEventListener() {},
+    removeEventListener() {},
+    createElement: (tag: string) => new FakeNode(document, tag),
+    createElementNS: (_namespace: string, tag: string) => new FakeNode(document, tag),
+    createTextNode: (text: string) => new FakeNode(document, "", 3, text),
+  };
+  const globals: Record<string, unknown> = {
+    IS_REACT_ACT_ENVIRONMENT: true,
+    document,
+    window: { HTMLIFrameElement: class {}, setTimeout, clearTimeout },
+    fetch: store.fetch,
+  };
+  const originals = Object.keys(globals).map(
+    (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
+  );
+  Object.assign(globalThis, globals);
+  const cache = new QueryClient();
+  const page = new FakeNode(document, "div");
+  const root = createRoot(page as unknown as Element);
+  context.after(async () => {
+    await act(async () => root.unmount());
+    cache.clear();
+    store.db.close();
+    for (const [name, original] of originals) {
+      if (original) Object.defineProperty(globalThis, name, original);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+  });
+
+  /** Lets go of the event loop until the page has nothing more to ask or to draw. */
+  async function settle() {
+    for (let quiet = 0, asked = store.asked.length; quiet < 4; quiet += 1) {
+      await act(async () => new Promise((resolve) => setTimeout(resolve)));
+      if (asked !== store.asked.length) quiet = 0;
+      asked = store.asked.length;
+    }
+  }
+  async function step(action: () => unknown) {
+    await act(async () => void action());
+    await settle();
+  }
+  const byTag = (tag: string, within = page) => within.findAll((node) => node.tagName === tag);
+  const cell = (row: number, column: string) => {
+    const [head, body] = [byTag("thead")[0], byTag("tbody")[0]];
+    const at = byTag("th", head).findIndex(({ textContent }) => textContent.startsWith(column));
+    return byTag("td", byTag("tr", body)[row])[at];
+  };
+  const viewer = {
+    step,
+    show: (props: Partial<ComponentProps<typeof SqliteViewer>> = {}) =>
+      step(() =>
+        root.render(
+          <QueryClientProvider client={cache}>
+            <SqliteViewer source={undefined} path="notes.db" mode="interactive" {...props} />
+          </QueryClientProvider>,
+        ),
+      ),
+    text: () => page.textContent,
+    cell,
+    click: (row: number, column: string) => step(() => cell(row, column).props.onClick({})),
+    /** Clicks the button of this name, on the page or in one of the rows. */
+    press: (label: string, row?: number) => {
+      const within = row === undefined ? page : byTag("tr", byTag("tbody")[0])[row];
+      const button = byTag("button", within).find(
+        ({ attributes }) => attributes["aria-label"] === label,
+      );
+      assert.ok(button, `there is a button ${label}`);
+      return step(() => button.props.onClick({ stopPropagation() {} }));
+    },
+    /** The row and the text of the open field, if there is one. */
+    field: () => {
+      const rows = byTag("tr", byTag("tbody")[0]);
+      for (const [row, node] of rows.entries())
+        for (const { value } of byTag("input", node)) return { row, value };
+    },
+    /** Changes the text in the open field and saves it. */
+    async save(value: string) {
+      const input = () => byTag("input", byTag("tbody")[0])[0];
+      await step(() => input().props.onChange({ target: { value } }));
+      await step(() => input().props.onKeyDown({ key: "Enter" }));
+    },
+    document,
+  };
+  await viewer.show();
+  return viewer;
+}
+
+/** A text that is too long for the table, and differs from the others only behind what it shows. */
+const long = (name: string) => `${"x".repeat(3000)}${name}`;
+const shown = `${"x".repeat(1000)}…`;
+
+/** A table with a long text in each of its rows, which have the ids 1, 2 and 3. */
+const notes = () =>
+  new FakeStore(
+    `CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, size INTEGER,
+                         double INTEGER GENERATED ALWAYS AS (size * 2))`,
+    `INSERT INTO notes VALUES (1, '${long("one")}', 1), (2, '${long("two")}', 2), (3, '${long("three")}', 3)`,
+  );
+const bodies = (store: FakeStore) => store.db.query("SELECT body FROM notes").values().flat();
+
+test("the table reads and draws only the start of a long cell", async (context) => {
+  const store = notes();
+  const viewer = await openViewer(context, store);
+
+  for (const row of [0, 1, 2]) {
+    const [span] = viewer.cell(row, "body").findAll((node) => node.tagName === "span");
+    assert.equal(span.textContent, shown);
+    assert.equal(span.attributes.title, shown);
+  }
+  assert.equal(viewer.cell(2, "size").textContent, "3");
+  assert.equal(viewer.cell(2, "double").textContent, "6", "generated columns are shown too");
+  assert.ok(store.longest < 5_000, `the longest answer has ${store.longest} characters`);
+});
+
+test("a click on a cut cell reads all of it before its field opens", async (context) => {
+  const store = notes();
+  const viewer = await openViewer(context, store);
+  const answer = store.hold();
+  await viewer.click(1, "body");
+
+  assert.deepEqual(
+    store.cellReads().map(({ params }) => params),
+    [[2]],
+    "the cell is read by its rowid",
+  );
+  assert.equal(viewer.field(), undefined, "there is no field yet");
+  assert.equal(viewer.cell(1, "body").attributes["aria-busy"], "true");
+
+  await viewer.step(answer);
+  assert.deepEqual(viewer.field(), { row: 1, value: long("two") });
+  await viewer.save(`${long("two")}!`);
+  assert.deepEqual(bodies(store), [long("one"), `${long("two")}!`, long("three")]);
+  assert.equal(viewer.field(), undefined);
+});
+
+test("a cell that the table shows whole opens at once", async (context) => {
+  const store = notes();
+  const viewer = await openViewer(context, store);
+  await viewer.click(0, "size");
+
+  assert.deepEqual(viewer.field(), { row: 0, value: "1" });
+  assert.deepEqual(store.cellReads(), []);
+});
+
+test("a cut cell that cannot be read stays closed and says why", async (context) => {
+  const store = notes();
+  const viewer = await openViewer(context, store);
+  store.refusal = "database is locked";
+  await viewer.click(0, "body");
+
+  assert.equal(viewer.field(), undefined);
+  assert.match(viewer.text(), /database is locked/);
+  assert.deepEqual(bodies(store), [long("one"), long("two"), long("three")]);
+
+  store.refusal = undefined;
+  await viewer.click(0, "body");
+  assert.deepEqual(viewer.field(), { row: 0, value: long("one") });
+  assert.doesNotMatch(viewer.text(), /database is locked/);
+
+  store.db.run("DELETE FROM notes WHERE id = 3");
+  await viewer.click(2, "body");
+  assert.equal(viewer.field(), undefined);
+  assert.match(viewer.text(), /row was not found/);
+});
+
+test("without a rowid, a cut cell is read and saved by its whole key", async (context) => {
+  const key = (name: string) => `${"k".repeat(1500)}${name}`;
+  const store = new FakeStore(
+    "CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT) WITHOUT ROWID",
+    `INSERT INTO notes VALUES ('${key("a")}', '${long("one")}'), ('${key("b")}', '${long("two")}')`,
+  );
+  const viewer = await openViewer(context, store);
+  await viewer.click(1, "body");
+  assert.deepEqual(viewer.field(), { row: 1, value: long("two") });
+
+  await viewer.save("short");
+  assert.deepEqual(bodies(store), [long("one"), "short"]);
+  await viewer.press("Delete row", 0);
+  assert.deepEqual(bodies(store), ["short"]);
+});
+
+test("the field opens in the row that was clicked, wherever that is by then", async (context) => {
+  const store = notes();
+  const viewer = await openViewer(context, store);
+  const answer = store.hold();
+  await viewer.click(2, "body");
+  await viewer.press("Delete row", 0);
+  await viewer.step(answer);
+
+  assert.deepEqual(viewer.field(), { row: 1, value: long("three") });
+  await viewer.save("new");
+  assert.deepEqual(bodies(store), [long("two"), "new"]);
+});
+
+test("a cut cell opens no field on another page", async (context) => {
+  const store = new FakeStore(
+    "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 150)
+     INSERT INTO notes SELECT i, '${long("")}' || i FROM n`,
+  );
+  const viewer = await openViewer(context, store);
+  const answer = store.hold();
+  await viewer.click(4, "body");
+  await viewer.press("Next page");
+  await viewer.step(answer);
+  assert.equal(viewer.cell(4, "id").textContent, "105");
+  assert.equal(viewer.field(), undefined);
+
+  await viewer.press("Previous page");
+  assert.deepEqual(viewer.field(), { row: 4, value: long("5") });
+});
+
+test("a click on another cell gives up the read of a cut one", async (context) => {
+  const store = notes();
+  const viewer = await openViewer(context, store);
+  const answer = store.hold();
+  await viewer.click(0, "body");
+  await viewer.click(1, "size");
+  assert.deepEqual(viewer.field(), { row: 1, value: "2" });
+  assert.equal(store.cellReads()[0].signal?.aborted, true);
+
+  await viewer.step(answer);
+  assert.deepEqual(viewer.field(), { row: 1, value: "2" });
+});
+
+test("a late answer opens no field on another machine or in a view that only reads", async (context) => {
+  const store = notes();
+  const viewer = await openViewer(context, store);
+  // The page has the tables and the rows of both machines, and shows those of a machine at once.
+  await viewer.show({ source: "studio" });
+  assert.ok(store.asked.some(({ url }) => url.startsWith(appApiBase("studio"))));
+  await viewer.show();
+
+  let answer = store.hold();
+  await viewer.click(0, "body");
+  await viewer.show({ source: "studio" });
+  await viewer.step(answer);
+  assert.equal(viewer.field(), undefined);
+
+  answer = store.hold();
+  await viewer.click(0, "body");
+  await viewer.show({ source: "studio", mode: "view" });
+  await viewer.step(answer);
+  assert.equal(viewer.field(), undefined);
+});
+
+test("the field of a cut cell takes the focus from no other field", async (context) => {
+  const store = notes();
+  const viewer = await openViewer(context, store);
+  await viewer.click(0, "body");
+  assert.equal(viewer.document.activeElement?.value, long("one"), "it takes it from nothing");
+
+  const filter = new FakeNode(viewer.document, "input");
+  const answer = store.hold();
+  await viewer.click(1, "body");
+  filter.focus();
+  await viewer.step(answer);
+  assert.deepEqual(viewer.field(), { row: 1, value: long("two") });
+  assert.ok(viewer.document.activeElement === filter, "the focus stays where it went");
+});

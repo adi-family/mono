@@ -3,7 +3,7 @@ import { Check, KeyRound, LoaderCircle, Trash2, X } from "lucide-react";
 import { cn } from "@design-system/ui";
 
 import type { DbTableDto } from "../../../lib/files";
-import { formatCell, type EditingCellState } from "./sqlite-utils";
+import { shownCell, type EditingCellState } from "./sqlite-utils";
 
 export interface SqliteDataTableProps {
   activeTableInfo: DbTableDto | undefined;
@@ -15,7 +15,10 @@ export interface SqliteDataTableProps {
   hasRowid: boolean;
   isInteractive: boolean;
   editingCell: EditingCellState | null;
+  /** Where the row of `editingCell` is, or -1. */
+  editingRowIndex: number;
   mutationBusy: boolean;
+  onStartCellEdit: (rowIndex: number, colName: string, cell: unknown) => void;
   onEditCellChange: (next: EditingCellState | null) => void;
   onCommitCellEdit: () => void;
   onDeleteRow: (rowIndex: number) => void;
@@ -31,7 +34,9 @@ export function SqliteDataTable({
   hasRowid,
   isInteractive,
   editingCell,
+  editingRowIndex,
   mutationBusy,
+  onStartCellEdit,
   onEditCellChange,
   onCommitCellEdit,
   onDeleteRow,
@@ -96,11 +101,13 @@ export function SqliteDataTable({
                     {cells.map((cell, ci) => {
                       const colName = displayColumns[ci];
                       const isEditing =
-                        editingCell?.rowIndex === ri && editingCell?.colName === colName;
+                        isInteractive && editingRowIndex === ri && editingCell?.colName === colName;
                       const isNullVal = cell === null || cell === undefined;
+                      const shown = shownCell(cell);
                       return (
                         <td
                           key={colName}
+                          aria-busy={(isEditing && editingCell.value === undefined) || undefined}
                           className={cn(
                             "border-border/60 max-w-xs border-r px-3 py-1.5 font-mono text-xs",
                             isInteractive && activeTableInfo.kind === "table" && "cursor-pointer",
@@ -109,19 +116,14 @@ export function SqliteDataTable({
                             if (!isInteractive || activeTableInfo.kind !== "table" || isEditing) {
                               return;
                             }
-                            onEditCellChange({
-                              rowIndex: ri,
-                              colName,
-                              value: isNullVal ? "" : formatCell(cell),
-                              isNull: isNullVal,
-                            });
+                            onStartCellEdit(ri, colName, cell);
                           }}
                         >
-                          {isEditing ? (
+                          {isEditing && editingCell.value !== undefined ? (
                             <div className="flex items-center gap-1">
                               <input
                                 type="text"
-                                autoFocus
+                                autoFocus={editingCell.autoFocus}
                                 disabled={editingCell.isNull}
                                 value={editingCell.isNull ? "" : editingCell.value}
                                 placeholder={editingCell.isNull ? "NULL" : ""}
@@ -186,9 +188,12 @@ export function SqliteDataTable({
                                 "block truncate",
                                 isNullVal && "text-muted-foreground/70 italic",
                               )}
-                              title={formatCell(cell)}
+                              title={shown}
                             >
-                              {formatCell(cell)}
+                              {isEditing && (
+                                <LoaderCircle className="mr-1 inline-block size-3.5 motion-safe:animate-spin" />
+                              )}
+                              {shown}
                             </span>
                           )}
                         </td>
