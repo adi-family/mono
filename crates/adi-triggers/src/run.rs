@@ -30,6 +30,14 @@ pub struct RunState {
     /// When the current process started, as Unix epoch seconds.
     #[serde(default)]
     pub started_at: u64,
+    /// When the kernel says the supervised process started, in Unix milliseconds
+    /// ([`adi_osext::process_start_millis`]). With `pid` it names one process rather than a
+    /// number the kernel hands out again, which is what lets an orphan be identified before it
+    /// is signalled: a stale state file must never be licence to kill whatever now holds its
+    /// pid. `0` when the platform would not say, and in a file from a build that did not
+    /// record it.
+    #[serde(default)]
+    pub started_millis: u64,
     /// How many times the supervisor has relaunched this trigger after an exit. Non-zero is the
     /// signal worth surfacing: the code block keeps dying.
     #[serde(default)]
@@ -38,9 +46,10 @@ pub struct RunState {
     /// than [`STALE_AFTER`] describes a supervisor that died without cleaning up.
     #[serde(default)]
     pub heartbeat_at: u64,
-    /// The command line that was launched. Recorded so an orphan can be identified before it is
-    /// signalled: pids get recycled, and a stale state file must never be licence to kill
-    /// whatever now holds that number.
+    /// The command line that was launched: the program and its arguments, joined by spaces.
+    /// All there is to identify the process by when `started_millis` is `0`, and a weak
+    /// witness — `ps` reports this text back only for a launch with no newline in an argument
+    /// and no `exec` by the shell.
     #[serde(default)]
     pub command: String,
 }
@@ -75,6 +84,7 @@ mod tests {
         let state = RunState {
             pid: 42,
             started_at: now - 10,
+            started_millis: 0,
             restarts: 0,
             heartbeat_at: now,
             command: "sh -c true".into(),
@@ -90,6 +100,7 @@ mod tests {
         let state = RunState {
             pid: 42,
             started_at: now_unix() - 600,
+            started_millis: 0,
             restarts: 0,
             heartbeat_at: now_unix() - (STALE_AFTER + 5),
             command: "sh -c true".into(),

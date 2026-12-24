@@ -532,6 +532,37 @@ mod tests {
         assert_eq!(store.read_log("../x"), None);
     }
 
+    /// A state file published before start times were recorded has no such key. It has to keep
+    /// loading: the supervisor's startup sweep skips a state it cannot read, and a skipped state
+    /// is an orphan nobody reaps.
+    #[test]
+    fn a_run_state_without_a_start_time_still_loads() {
+        let store = scratch("run-state-no-start");
+        let run_dir = store.dir().join(run::RUN_DIR);
+        std::fs::create_dir_all(&run_dir).expect("run dir");
+        std::fs::write(
+            run_dir.join("bot.toml"),
+            "pid = 4242\nstarted_at = 1700000000\nrestarts = 2\nheartbeat_at = 1700000300\n\
+             command = \"sh -c true\"\n",
+        )
+        .expect("write the state file");
+
+        assert_eq!(
+            store.published_run_states(),
+            vec![(
+                "bot".to_string(),
+                RunState {
+                    pid: 4242,
+                    started_at: 1_700_000_000,
+                    started_millis: 0,
+                    restarts: 2,
+                    heartbeat_at: 1_700_000_300,
+                    command: "sh -c true".into(),
+                }
+            )]
+        );
+    }
+
     #[test]
     fn firing_an_unknown_trigger_is_not_found() {
         let store = scratch("fire-missing");

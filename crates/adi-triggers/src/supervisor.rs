@@ -184,12 +184,11 @@ impl Supervisor {
     /// deliberately not consulted: the host is restarted in seconds, so a hard-killed supervisor
     /// leaves a heartbeat that still looks alive, and skipping those is exactly how a leak
     /// survives a restart. Safety comes from identity instead — a pid is only signalled while it
-    /// is *still running the command the state recorded* — so a recycled pid is never hit.
+    /// is *still the process the state recorded* ([`is_recorded_process`]) — so a recycled pid
+    /// is never hit.
     fn reap_orphans(&self) {
         for (name, state) in self.store.published_run_states() {
-            if state.pid > 0
-                && running_command(state.pid).as_deref() == Some(state.command.as_str())
-            {
+            if is_recorded_process(&state) {
                 info!(trigger = %name, pid = state.pid, "killing orphaned trigger process");
                 signal_group(state.pid, "KILL");
             }
@@ -329,13 +328,7 @@ async fn supervise(store: Triggers, spec: Spec, mut rx: watch::Receiver<bool>) {
 
         let pid = child.id().unwrap_or_default();
         info!(trigger = %spec.name, pid, "background trigger up");
-        let mut state = RunState {
-            pid,
-            started_at: now_unix(),
-            restarts,
-            heartbeat_at: now_unix(),
-            command,
-        };
+        let mut state = launched_state(pid, restarts, command);
         store.publish_run_state(&spec.name, &state);
 
         // Watch the child, refreshing the published heartbeat, until it exits or we're stopped.
@@ -433,8 +426,40 @@ async fn spawn(store: &Triggers, spec: &Spec) -> crate::Result<(Child, String)> 
     Ok((child, command))
 }
 
-/// The command line as `ps` reports it, so a recorded state can be matched against a live
-/// process before that process is signalled.
+/// The run state to publish for a process that has just been launched.
+///
+/// Call it before the child is waited on: until then its pid cannot be handed to anything else,
+/// so the start time read here is certainly the child's own.
+fn launched_state(pid: u32, restarts: u32, command: String) -> RunState {
+    let now = now_unix();
+    RunState {
+        pid,
+        started_at: now,
+        started_millis: adi_osext::process_start_millis(pid).unwrap_or(0),
+        restarts,
+        heartbeat_at: now,
+        command,
+    }
+}
+
+/// Whether the process `state` recorded is still running — that very process, not merely
+/// whatever holds its pid now.
+///
+/// Decided by the start time, which the kernel fixes when the process is created. The command
+/// line cannot stand in for it, because `ps` does not print back the argv that was launched:
+/// macOS writes a newline inside an argument as `\012`, and a shell runs a one-command block
+/// by `exec`ing it over itself, so comparing the two misses every multi-line block and every
+/// one-command block. It is the fallback only for a state that carries no start time, where
+/// there is nothing else to match on.
+fn is_recorded_process(state: &RunState) -> bool {
+    if state.started_millis != 0 {
+        return adi_osext::pid_alive_as(state.pid, state.started_millis);
+    }
+    state.pid > 0 && running_command(state.pid).as_deref() == Some(state.command.as_str())
+}
+
+/// The launched command line: the program and its arguments, joined by spaces. What a state
+/// with no start time is matched on, see [`is_recorded_process`].
 fn command_line(program: &str, args: &[String]) -> String {
     std::iter::once(program.to_string())
         .chain(args.iter().cloned())
@@ -444,8 +469,8 @@ fn command_line(program: &str, args: &[String]) -> String {
 
 /// What `pid` is currently running, or `None` if no such process exists. Shelling out keeps this
 /// crate free of a libc dependency, matching how the rest of the platform signals processes; it
-/// runs once per orphan at startup, never on a hot path. Unix: `ps -o command=`. Windows: the
-/// process's `CommandLine` via CIM (`Win32_Process`).
+/// runs once per state without a start time at startup, never on a hot path. Unix:
+/// `ps -o command=`. Windows: the process's `CommandLine` via CIM (`Win32_Process`).
 #[cfg(unix)]
 fn running_command(pid: u32) -> Option<String> {
     let out = std::process::Command::new("ps")
@@ -536,7 +561,6 @@ fn humanish_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::process::CommandExt as _;
 
     use crate::TriggerManifest;
     use crate::trigger::{KIND_BACKGROUND, KIND_WEBHOOK, RUNTIME_SH};
@@ -690,46 +714,74 @@ mod tests {
         sup.shutdown();
     }
 
+    /// What a hard-killed host leaves behind: `name`'s code block launched, and its run state
+    /// published, by the code [`supervise`] itself runs — and then nobody watching it. A state
+    /// assembled by the test instead can agree with the reaper where a real one does not.
+    ///
+    /// Not through a first supervisor: one "killed" inside this process would go on ticking and
+    /// refreshing the heartbeat, which is exactly what a real SIGKILL stops happening.
+    ///
+    /// The block has to print `settled` once it has forked all it ever will, and this waits for
+    /// the line: a group kill landing in the middle of a fork misses the child being made, which
+    /// would then outlive the test.
+    async fn launch_orphan(store: &Triggers, name: &str) -> (Child, RunState) {
+        let trigger = store.get(name).expect("get").expect("saved");
+        let (child, command) = spawn(store, &Spec::of(&trigger, 0)).await.expect("launch");
+        let state = launched_state(child.id().expect("pid"), 0, command);
+        store.publish_run_state(name, &state);
+        let log = || store.read_log(name).unwrap_or_default();
+        assert!(
+            wait_until(|| log().contains("settled")).await,
+            "the code block should have reached its sleep"
+        );
+        (child, state)
+    }
+
+    /// A block whose shell replaces itself with `sleep`, so the process shows `sleep 300` rather
+    /// than the `sh -c …` that was launched. A shell does the same, unasked, with a block that
+    /// is a single command.
+    const EXECS_SLEEP: &str = "echo settled; exec sleep 300";
+
+    /// Whether the reaper killed `orphan`. Its exit status, not its absence from `ps`: a killed
+    /// child this test parented stays a zombie until waited on. (A real orphan is parented by
+    /// launchd, which reaps it.)
+    async fn reaped(orphan: &mut Child) -> bool {
+        let pid = orphan.id().expect("not waited on yet");
+        let gone = wait_until(|| orphan.try_wait().ok().flatten().is_some()).await;
+        if !gone {
+            // Not reaped, so the pid is certainly still this test's own child. Dropping the
+            // handle kills only that one process; the group is what takes its `sleep` with it.
+            signal_group(pid, "KILL");
+        }
+        gone
+    }
+
     /// The leak this exists to prevent: a supervised process lives in its own process group, so
     /// killing its host leaves it running. A fresh supervisor over the same store must find it
     /// through the run state the dead one published, and kill it.
-    ///
-    /// The orphan is spawned directly rather than through a first supervisor — a supervisor
-    /// "killed" inside this process would go on ticking and refreshing the heartbeat, which is
-    /// exactly what a real SIGKILL stops happening.
     #[tokio::test]
     async fn a_new_supervisor_reaps_processes_the_last_one_orphaned() {
         let store = scratch("orphan");
         // Disabled, so the reaping is what the test observes rather than a fresh launch.
-        save(&store, "leaky", KIND_BACKGROUND, "sleep 300", false);
-
-        let mut orphan = std::process::Command::new("sleep")
-            .arg("300")
-            .process_group(0)
-            .spawn()
-            .expect("spawn orphan");
-        let pid = orphan.id();
+        save(&store, "leaky", KIND_BACKGROUND, EXECS_SLEEP, false);
+        let (mut orphan, state) = launch_orphan(&store, "leaky").await;
         store.publish_run_state(
             "leaky",
             &RunState {
-                pid,
                 started_at: now_unix() - 600,
-                restarts: 0,
                 // Quiet: whoever published this is gone.
                 heartbeat_at: now_unix() - 600,
-                command: running_command(pid).expect("the orphan is running"),
+                ..state
             },
         );
 
         let sup = Supervisor::start(store.clone());
-        // Its exit status, not its absence from `ps`: a killed child this test parented stays a
-        // zombie until waited on. (A real orphan is parented by launchd, which reaps it.)
         assert!(
-            wait_until(|| orphan.try_wait().ok().flatten().is_some()).await,
-            "the orphaned process (pid {pid}) should have been killed"
+            reaped(&mut orphan).await,
+            "the orphaned process should have been killed"
         );
         assert!(
-            store.status("leaky").is_none(),
+            store.published_run_states().is_empty(),
             "its stale state should be cleared"
         );
 
@@ -742,54 +794,145 @@ mod tests {
     #[tokio::test]
     async fn an_orphan_is_reaped_even_when_its_heartbeat_still_looks_alive() {
         let store = scratch("fast-restart");
-        save(&store, "leaky", KIND_BACKGROUND, "sleep 300", false);
-
-        let mut orphan = std::process::Command::new("sleep")
-            .arg("300")
-            .process_group(0)
-            .spawn()
-            .expect("spawn orphan");
-        let pid = orphan.id();
-        store.publish_run_state(
-            "leaky",
-            &RunState {
-                pid,
-                started_at: now_unix(),
-                restarts: 0,
-                // Beating a moment ago — the supervisor that wrote this died right after.
-                heartbeat_at: now_unix(),
-                command: running_command(pid).expect("the orphan is running"),
-            },
-        );
+        save(&store, "leaky", KIND_BACKGROUND, EXECS_SLEEP, false);
+        // Beating a moment ago — the supervisor that wrote this died right after.
+        let (mut orphan, _) = launch_orphan(&store, "leaky").await;
 
         let sup = Supervisor::start(store.clone());
         assert!(
-            wait_until(|| orphan.try_wait().ok().flatten().is_some()).await,
+            reaped(&mut orphan).await,
             "a fresh heartbeat must not shield an orphan from the reaper"
         );
 
         sup.stop(Duration::from_secs(5)).await;
     }
 
+    /// A block of several lines is the usual shape of a trigger, and the one whose process `ps`
+    /// describes least like the launch: macOS prints the newline inside the `sh -c` argument as
+    /// the four characters `\012`. Matching an orphan on that text finds none, and then every
+    /// hard kill of the host leaves one more copy of the trigger running beside the new one.
+    #[tokio::test]
+    async fn an_orphan_running_a_multi_line_code_block_is_reaped() {
+        let store = scratch("orphan-multiline");
+        // The shell stays to wait on its child, so its process still shows the launch itself.
+        let code = "sleep 300 &\necho settled\nwait";
+        save(&store, "leaky", KIND_BACKGROUND, code, false);
+        let (mut orphan, _) = launch_orphan(&store, "leaky").await;
+
+        let sup = Supervisor::start(store.clone());
+        assert!(
+            reaped(&mut orphan).await,
+            "an orphan must be found however `ps` spells its command line"
+        );
+        assert!(
+            store.published_run_states().is_empty(),
+            "its stale state should be cleared"
+        );
+
+        sup.stop(Duration::from_secs(5)).await;
+    }
+
+    /// A state with no start time — from a build that recorded none, or a platform that reports
+    /// none — leaves the command line as all an orphan can be matched on. That still finds the
+    /// launches `ps` prints back the way they were made.
+    #[tokio::test]
+    async fn an_orphan_published_without_a_start_time_is_matched_on_its_command() {
+        let store = scratch("orphan-no-start");
+        // One line, and a shell that stays: no newline for `ps` to respell, no `exec` either.
+        let code = "sleep 300 & echo settled; wait";
+        save(&store, "leaky", KIND_BACKGROUND, code, false);
+        let (mut orphan, state) = launch_orphan(&store, "leaky").await;
+        store.publish_run_state(
+            "leaky",
+            &RunState {
+                started_millis: 0,
+                ..state
+            },
+        );
+
+        let sup = Supervisor::start(store.clone());
+        assert!(
+            reaped(&mut orphan).await,
+            "a matching command line should identify an orphan that has no start time"
+        );
+
+        sup.stop(Duration::from_secs(5)).await;
+    }
+
+    /// A process the reaper has no business with: whatever the kernel handed a dead trigger's
+    /// pid to. It leads its own group, the case where a wrong kill takes the most with it.
+    fn bystander() -> Child {
+        Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn bystander")
+    }
+
+    /// Whether a reaper that has already run left `bystander` alone. Ends it with this test's
+    /// own SIGTERM and reports what it died of: a SIGKILL posted before that would have won, so
+    /// nothing has to be waited out to learn whether one was sent.
+    async fn spared(bystander: &mut Child) -> bool {
+        use std::os::unix::process::ExitStatusExt as _;
+        const SIGTERM: i32 = 15;
+
+        signal_group(bystander.id().expect("not waited on yet"), "TERM");
+        bystander.wait().await.expect("wait").signal() == Some(SIGTERM)
+    }
+
     /// The safety rail on reaping: a pid the OS has since handed to something else must never be
-    /// signalled, so identity is confirmed against the recorded command line first.
+    /// signalled. Its start time is what gives it away — the command line matches here on
+    /// purpose, as that of a second copy of the same program would.
     #[tokio::test]
     async fn a_recycled_pid_is_never_killed() {
         let store = scratch("recycled");
         save(&store, "ghost", KIND_BACKGROUND, "sleep 300", false);
 
-        // A bystander process, and a stale state claiming its pid ran something else entirely.
-        let mut bystander = tokio::process::Command::new("sleep")
-            .arg("30")
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn bystander");
+        let mut bystander = bystander();
         let pid = bystander.id().expect("pid");
+        let started = adi_osext::process_start_millis(pid).expect("this platform can say");
         store.publish_run_state(
             "ghost",
             &RunState {
                 pid,
+                started_at: now_unix() - 3600,
+                // The trigger that held this pid started an hour before the bystander did.
+                started_millis: started - 3_600_000,
+                restarts: 0,
+                heartbeat_at: now_unix() - 600,
+                command: running_command(pid).expect("the bystander is running"),
+            },
+        );
+
+        let sup = Supervisor::start(store.clone());
+        // Cleared, so the reaper has been and gone: whatever it meant for the bystander is done.
+        assert!(
+            store.published_run_states().is_empty(),
+            "the stale state is still cleared"
+        );
+        assert!(
+            spared(&mut bystander).await,
+            "a recycled pid must survive the reaper"
+        );
+
+        sup.stop(Duration::from_secs(5)).await;
+    }
+
+    /// The same rail for a state with no start time: the command line is all there is to go on,
+    /// and a pid now running something else must be left alone on that evidence too.
+    #[tokio::test]
+    async fn a_state_without_a_start_time_never_kills_a_recycled_pid() {
+        let store = scratch("recycled-no-start");
+        save(&store, "ghost", KIND_BACKGROUND, "sleep 300", false);
+
+        let mut bystander = bystander();
+        store.publish_run_state(
+            "ghost",
+            &RunState {
+                pid: bystander.id().expect("pid"),
                 started_at: now_unix() - 600,
+                started_millis: 0,
                 restarts: 0,
                 heartbeat_at: now_unix() - 600,
                 command: "bun run /some/other/thing.ts".into(),
@@ -797,18 +940,16 @@ mod tests {
         );
 
         let sup = Supervisor::start(store.clone());
-        tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(
-            running_command(pid).is_some(),
-            "a recycled pid must survive the reaper"
+            store.published_run_states().is_empty(),
+            "the stale state is still cleared"
         );
         assert!(
-            store.status("ghost").is_none(),
-            "the stale state is still cleared"
+            spared(&mut bystander).await,
+            "a recycled pid must survive the reaper"
         );
 
         sup.stop(Duration::from_secs(5)).await;
-        let _ = bystander.kill().await;
     }
 
     #[test]
