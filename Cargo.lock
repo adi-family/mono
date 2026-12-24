@@ -758,6 +758,7 @@ name = "adi-tools"
 version = "0.1.0"
 dependencies = [
  "adi-config",
+ "adi-osext",
  "serde",
 ]
 

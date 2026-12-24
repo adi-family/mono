@@ -574,6 +574,11 @@ impl Tools {
     /// Run a tool once and capture its combined output — the ▶ Run path. `working_dir` sets the
     /// process's cwd; `None` runs in the store root. `args` are forwarded to the script.
     ///
+    /// Blocks until the tool exits, but for ten minutes at most, or as many seconds as
+    /// `ADI_TOOL_RUN_TIMEOUT_SECONDS` says in the calling process's environment. A tool still
+    /// running then is killed, with the processes under it, and comes back without an exit code.
+    /// Only the first 1 MiB of each stream is kept. The output ends with a note if either happened.
+    ///
     /// # Errors
     /// [`Error::NotFound`] when unregistered, [`Error::LinkedMissing`] when the script is gone, or
     /// [`Error::Launch`] when the interpreter can't be spawned.
@@ -587,7 +592,7 @@ impl Tools {
         let script = self.script_path_of(&tool);
         let root = self.config.root().to_path_buf();
         let cwd = working_dir.unwrap_or(&root);
-        run::run_capture(&tool, &script, args, cwd, &self.config)
+        run::run_capture(&tool, &script, args, cwd, &self.config, run::limit())
     }
 
     /// Build the ready-to-spawn [`std::process::Command`] for a tool — the CLI's `tools run` path,

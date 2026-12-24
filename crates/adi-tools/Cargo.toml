@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 adi-config = { workspace = true }
+adi-osext = { workspace = true }
 
 serde = { workspace = true }
 
