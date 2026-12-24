@@ -16,6 +16,12 @@
 //! lifetime an engine's own client gives it: a stdio server is a child of the process serving the
 //! turn, and ends with it.
 //!
+//! It is ended the way the protocol has it. Its stdin closes, it has [`EXIT_WAIT`] to go, and what
+//! is still there after that is killed, with everything under it: the process started here is
+//! often a wrapper (`npx`, `uvx`, `sh -c`) and the server a child of that. No call waits for any
+//! of it. A thread sees each server out, and only two things wait for those threads: starting the
+//! same server again, and a process that is about to end.
+//!
 //! # The two transports
 //!
 //! Written against MCP revision [`PROTOCOL`]
@@ -35,8 +41,9 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -55,6 +62,17 @@ const STDERR_TAIL: usize = 2_000;
 /// not paginating, it is looping.
 const MAX_PAGES: usize = 50;
 
+/// How long a stdio server has to exit once its stdin has closed, before it is killed.
+///
+/// Under two seconds because the process waiting may be an MCP server itself. An engine ends
+/// `adi-mono mcp-serve` by closing *its* stdin, and the reference clients send a signal two
+/// seconds after that. A server that will not go has to have been killed by then, or it is left
+/// with nobody to do it.
+const EXIT_WAIT: Duration = Duration::from_millis(1_500);
+
+/// How often a server on its way out is looked at.
+const EXIT_POLL: Duration = Duration::from_millis(10);
+
 /// The MCP servers one conversation's scripts may call. Cheap to clone — every clone is the same
 /// set of connections.
 #[derive(Clone, Default)]
@@ -70,6 +88,24 @@ struct Inner {
     /// One client per server that has been used, each behind its own lock so a slow call to one
     /// server does not hold up a call to another.
     live: Mutex<BTreeMap<String, Arc<Mutex<Client>>>>,
+}
+
+impl Drop for Inner {
+    /// Let go of every server, all at once, and wait for them where the process is about to end.
+    ///
+    /// The threads that see them out end with the process, and a server whose thread had not got
+    /// to its kill by then would be left running. A process ends when its main thread returns, and
+    /// that is the thread a turn's hub is dropped on, last thing (`adi-mono mcp-serve` and
+    /// `harness-turn`). Dropped on any other thread, the process goes on and the threads with it.
+    /// Nothing is waited for there, because others can be waiting for whoever drops a hub: the
+    /// panel does it holding the lock that each of its MCP calls takes.
+    fn drop(&mut self) {
+        lock(&self.live).clear();
+        if std::thread::current().name() == Some("main") {
+            // Long after the last kill. A server not even that has ended is not waited for.
+            see_all_out(Instant::now() + 3 * EXIT_WAIT);
+        }
+    }
 }
 
 /// What a `tools/call` came to.
@@ -344,7 +380,7 @@ impl Client {
     fn connect(&self, deadline: Instant) -> Result<Link, String> {
         let mut link = match &self.server.transport {
             ResolvedTransport::Stdio { command, args, env } => {
-                Link::Stdio(StdioLink::start(command, args, env, &self.cwd)?)
+                Link::Stdio(StdioLink::start(command, args, env, &self.cwd, deadline)?)
             }
             ResolvedTransport::Http { url, headers } => Link::Http(HttpLink::new(
                 url,
@@ -375,7 +411,7 @@ impl Client {
         {
             http.protocol = Some(version.to_string());
         }
-        link.notify("notifications/initialized");
+        link.notify("notifications/initialized", deadline);
         Ok(link)
     }
 }
@@ -411,14 +447,18 @@ impl Link {
 
     /// A notification: sent, and nothing waited for. One that cannot be sent is found out by the
     /// request that follows it.
-    fn notify(&mut self, method: &str) {
+    ///
+    /// Over HTTP there is still a `202` to come back. A server that never sends it gets ten
+    /// seconds, and less if that is all the call has left.
+    fn notify(&mut self, method: &str, deadline: Instant) {
         let message = json!({ "jsonrpc": "2.0", "method": method });
         match self {
             Self::Stdio(link) => {
-                let _ = link.send(&message);
+                let _ = link.send(&message, deadline);
             }
             Self::Http(link) => {
-                let _ = link.post(&message, Instant::now() + Duration::from_secs(10));
+                let patience = Instant::now() + Duration::from_secs(10);
+                let _ = link.post(&message, deadline.min(patience));
             }
         }
     }
@@ -447,10 +487,22 @@ fn left(deadline: Instant) -> Result<Duration, Failed> {
     Ok(left)
 }
 
+/// What a stdio server was started as: command, arguments, directory. Two processes that agree
+/// on these are the same server twice. The environment is left out, because the same server with
+/// a new token in it is still the same server.
+type Launch = (String, Vec<String>, PathBuf);
+
+/// A line for a server's stdin, and where to say how writing it went.
+type Line = (String, mpsc::Sender<std::io::Result<()>>);
+
 /// A server that is a child process.
 struct StdioLink {
-    child: Child,
-    stdin: ChildStdin,
+    launch: Launch,
+    /// There until the link is dropped.
+    child: Option<Child>,
+    /// To the thread that writes to the server's stdin (see [`Self::send`]). The stdin closes when
+    /// this is dropped.
+    outgoing: mpsc::Sender<Line>,
     /// Every message the server wrote, parsed, in order.
     incoming: mpsc::Receiver<Value>,
     /// The end of what it wrote to stderr.
@@ -459,12 +511,26 @@ struct StdioLink {
 }
 
 impl StdioLink {
+    /// Start the server, once one of the same that was let go of is gone.
+    ///
+    /// Two at once would want the same port, profile directory or container name, and the one that
+    /// nobody needs any more would be the one that has it. The wait is under the client's lock,
+    /// but whoever else wants the client could do nothing without a server either.
     fn start(
         command: &str,
         args: &[String],
         env: &BTreeMap<String, String>,
         cwd: &Path,
+        deadline: Instant,
     ) -> Result<Self, String> {
+        let launch = (command.to_string(), args.to_vec(), cwd.to_path_buf());
+        while leaving().iter().any(|server| server.launch == launch) {
+            if left(deadline).is_err() {
+                return Err("the one before it has not exited yet".to_string());
+            }
+            std::thread::sleep(EXIT_POLL);
+        }
+
         let mut cmd = Command::new(command);
         cmd.args(args)
             .envs(env)
@@ -477,13 +543,19 @@ impl StdioLink {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("couldn't start `{command}`: {e}"))?;
-        let (Some(stdin), Some(stdout), Some(errors)) =
+        let (Some(mut stdin), Some(stdout), Some(errors)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
             let _ = child.kill();
             return Err(format!("couldn't open `{command}`'s pipes"));
         };
 
+        let (outgoing, lines) = mpsc::channel::<Line>();
+        std::thread::spawn(move || {
+            for (line, written) in lines {
+                let _ = written.send(stdin.write_all(line.as_bytes()));
+            }
+        });
         let (tx, incoming) = mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
@@ -515,17 +587,32 @@ impl StdioLink {
             }
         });
         Ok(Self {
-            child,
-            stdin,
+            launch,
+            child: Some(child),
+            outgoing,
             incoming,
             stderr,
             next: 0,
         })
     }
 
-    fn send(&mut self, message: &Value) -> std::io::Result<()> {
-        writeln!(self.stdin, "{message}")?;
-        self.stdin.flush()
+    /// Write one message to the server, giving up at `deadline`.
+    ///
+    /// A thread does the writing because nothing else bounds it. A pipe holds 64 KiB, a write that
+    /// does not fit waits for the server to read, and one that has stopped reading would keep the
+    /// call, and everybody behind it, for good. Giving up leaves the thread in that write. It gets
+    /// out when the server is killed, which is what comes of the link being broken.
+    fn send(&self, message: &Value, deadline: Instant) -> Result<(), Failed> {
+        let time = left(deadline)?;
+        let (done, written) = mpsc::channel();
+        let _ = self.outgoing.send((format!("{message}\n"), done));
+        match written.recv_timeout(time) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(Failed::Broken(format!("{e}{}", self.said()))),
+            Err(_) => Err(Failed::Broken(
+                "the call's deadline passed before the server had read it".to_string(),
+            )),
+        }
     }
 
     fn exchange(
@@ -537,9 +624,7 @@ impl StdioLink {
         self.next += 1;
         let id = self.next;
         let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        if let Err(e) = self.send(&request) {
-            return Err(Failed::Broken(format!("{e}{}", self.said())));
-        }
+        self.send(&request, deadline)?;
         loop {
             let message = match self.incoming.recv_timeout(left(deadline)?) {
                 Ok(message) => message,
@@ -566,7 +651,7 @@ impl StdioLink {
                             "error": { "code": -32601, "message": "this client offers no such method" },
                         })
                     };
-                    let _ = self.send(&reply);
+                    let _ = self.send(&reply, deadline);
                 }
                 continue;
             }
@@ -590,11 +675,74 @@ impl StdioLink {
 }
 
 impl Drop for StdioLink {
+    /// Let go of the server: its stdin closes along with the rest of the link, and a thread sees
+    /// it out.
+    ///
+    /// It is not waited for here. The call that found the link broken has an error to return, and
+    /// holds the client's lock until it has.
     fn drop(&mut self) {
-        // Its stdin closing is the protocol's own way of ending a stdio server; the kill is for
-        // one that does not take the hint.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(child) = self.child.take() {
+            let launch = std::mem::take(&mut self.launch);
+            // Held until the server is gone, because its stdout is closed when nobody listens any
+            // more, and a server with something left to say would die of that in the middle of
+            // putting its things away.
+            let incoming = std::mem::replace(&mut self.incoming, mpsc::channel().1);
+            leaving().push(Leaving {
+                launch,
+                escort: std::thread::spawn(move || {
+                    see_out(child);
+                    drop(incoming);
+                }),
+            });
+        }
+    }
+}
+
+/// A server that was let go of, and the thread seeing it out.
+struct Leaving {
+    launch: Launch,
+    escort: JoinHandle<()>,
+}
+
+/// Every server this process has let go of that is not gone yet.
+///
+/// The process's and not a hub's, because a hub can be replaced while its server is on the way
+/// out. The panel does that when a server is asked for after a while: the hub that held it is
+/// dropped as too long unused, and a new one starts the same server.
+static LEAVING: Mutex<Vec<Leaving>> = Mutex::new(Vec::new());
+
+/// [`LEAVING`], cleared of those that have gone.
+fn leaving() -> MutexGuard<'static, Vec<Leaving>> {
+    let mut leaving = lock(&LEAVING);
+    leaving.retain(|server| !server.escort.is_finished());
+    leaving
+}
+
+/// Wait for a server whose stdin has closed to exit, and kill what is left of it after
+/// [`EXIT_WAIT`].
+///
+/// The wait comes first for more than manners. A kill reaches what runs under the child, and a
+/// container does not: `docker run -i` is a client of the daemon that runs it. The end of its stdin
+/// is all such a server gets to hear.
+fn see_out(mut child: Child) {
+    let limit = Instant::now() + EXIT_WAIT;
+    while Instant::now() < limit {
+        // An error is no such child: it has exited, and been reaped by the system because this
+        // process was started with `SIGCHLD` ignored. Its pid may be somebody else's by now.
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(EXIT_POLL);
+    }
+    adi_osext::kill_tree(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Wait until every server this process has let go of is gone, or until `limit`.
+fn see_all_out(limit: Instant) {
+    while !leaving().is_empty() && Instant::now() < limit {
+        std::thread::sleep(EXIT_POLL);
     }
 }
 
@@ -753,13 +901,23 @@ pub(crate) mod fake {
     /// runs them. `count` is there to show the process — and so its state — outlives a call;
     /// `ask-first` sends the client a request of its own before answering, as a server asking
     /// for sampling would.
+    ///
+    /// The rest is for how a server is given up on. `pids` names the processes it runs as, its own
+    /// and its parent's; `hang` is never answered; after `deaf` nothing more is read. When its
+    /// stdin closes it says a last few things and ends. Started with `slow` it takes a moment over
+    /// that, longer than a kill would; with `stay` it takes no notice; and with `alone` it will
+    /// not run beside another.
     const SERVER: &str = r#"
-import json, sys
+import json, os, sys, time
 calls = 0
 def send(message):
     sys.stdout.write(json.dumps(message) + "\n")
     sys.stdout.flush()
 print("starting up", file=sys.stderr, flush=True)
+if "alone" in sys.argv:
+    import fcntl
+    lock = open(sys.argv[0] + ".lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 for line in sys.stdin:
     message = json.loads(line)
     if "id" not in message or "method" not in message:
@@ -788,22 +946,60 @@ for line in sys.stdin:
         elif name == "die":
             print("going down", file=sys.stderr, flush=True)
             sys.exit(3)
+        elif name == "pids":
+            send({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": f"{os.getpid()} {os.getppid()}"}]}})
+        elif name == "hang":
+            pass
+        elif name == "deaf":
+            send({"jsonrpc": "2.0", "id": id, "result": {"content": []}})
+            time.sleep(60)
         else:
             send({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "unknown tool " + name}})
     else:
         send({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "no method " + method}})
+if "stay" in sys.argv:
+    time.sleep(60)
+if "slow" in sys.argv:
+    time.sleep(0.3)
+for _ in range(200):
+    send({"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": "closing"}})
 "#;
 
     /// A hub with that server attached as `fake`, its script written into `dir`.
     pub(crate) fn stdio_hub(dir: &Path) -> Hub {
+        hub_of(dir, "python3", vec![script(dir)])
+    }
+
+    /// The same, with a flag for the server.
+    #[cfg(unix)]
+    pub(crate) fn stdio_hub_with(dir: &Path, flag: &str) -> Hub {
+        hub_of(dir, "python3", vec![script(dir), flag.to_string()])
+    }
+
+    /// The same server the way `npx`, `uvx` and `docker run` start one: the hub's child is a
+    /// wrapper, here a shell, that has the server as a child of its own, waits for it to end and
+    /// then has something left to do, here to write its exit status to `ended` in `dir`. `flags`
+    /// are the server's.
+    #[cfg(unix)]
+    pub(crate) fn wrapped_hub(dir: &Path, flags: &str) -> Hub {
+        let run = format!(r#"python3 "$0" {flags}; echo $? > "$1""#);
+        let ended = dir.join("ended").display().to_string();
+        hub_of(dir, "sh", vec!["-c".to_string(), run, script(dir), ended])
+    }
+
+    fn script(dir: &Path) -> String {
         let script = dir.join("mcp-fake-server.py");
         std::fs::write(&script, SERVER).expect("server script");
+        script.display().to_string()
+    }
+
+    fn hub_of(dir: &Path, command: &str, args: Vec<String>) -> Hub {
         Hub::new(
             vec![ResolvedMcpServer {
                 id: "fake".to_string(),
                 transport: ResolvedTransport::Stdio {
-                    command: "python3".to_string(),
-                    args: vec![script.display().to_string()],
+                    command: command.to_string(),
+                    args,
                     env: BTreeMap::new(),
                 },
             }],
@@ -815,6 +1011,8 @@ for line in sys.stdin:
 #[cfg(test)]
 mod tests {
     use super::fake::stdio_hub;
+    #[cfg(unix)]
+    use super::fake::{stdio_hub_with, wrapped_hub};
     use super::*;
     use crate::mcp_servers::ResolvedHeader;
 
@@ -986,6 +1184,154 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Wait until `is_so`, for as long as a busy machine may need.
+    #[cfg(unix)]
+    fn eventually(what: &str, is_so: impl Fn() -> bool) {
+        let limit = soon();
+        while !is_so() {
+            assert!(Instant::now() < limit, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The processes `hub`'s server runs as: the server, and the wrapper that started it.
+    #[cfg(unix)]
+    fn pids(hub: &Hub) -> Vec<u32> {
+        let pids = hub
+            .call("fake", "pids", &json!({}), soon())
+            .expect("pids")
+            .text;
+        pids.split(' ')
+            .map(|pid| pid.parse().expect("a pid"))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn alive(pids: &[u32]) -> bool {
+        pids.iter().any(|pid| adi_osext::pid_alive(*pid))
+    }
+
+    /// Make a call that runs into its deadline at the server, and return its error. One that was
+    /// held up so long on the way that it was never sent is made again.
+    fn timed_out(hub: &Hub, tool: &str, arguments: &Value, time: Duration) -> String {
+        loop {
+            let error = hub
+                .call("fake", tool, arguments, Instant::now() + time)
+                .expect_err("nobody answers it");
+            if !error.contains("was not sent") {
+                return error;
+            }
+        }
+    }
+
+    /// The end of its stdin is how a server is told to go, and it is then left to do that by
+    /// itself: to say its last words, and to have the wrapper it was started through see it exit.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_is_left_to_end_by_itself_when_its_stdin_closes() {
+        let dir = scratch("stdio-ends");
+        let end_of_one = || {
+            let hub = wrapped_hub(&dir, "slow");
+            let pids = pids(&hub);
+            drop(hub);
+            eventually("something of it is still running", || !alive(&pids));
+            std::fs::read_to_string(dir.join("ended")).unwrap_or_default()
+        };
+        // More than one try, because a machine can be too busy for it to end within `EXIT_WAIT`.
+        assert!(
+            (0..5).any(|_| end_of_one() == "0\n"),
+            "it was killed or cut off, five times over"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One that takes no notice is killed, and not only the wrapper it was started through.
+    /// Whoever let go of it has long gone on by then.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_outstays_its_stdin_is_killed_along_with_its_wrapper() {
+        let dir = scratch("stdio-stays");
+        let hub = wrapped_hub(&dir, "stay");
+        let pids = pids(&hub);
+        let dropped = Instant::now();
+        drop(hub);
+        let took = dropped.elapsed();
+
+        eventually("something of it is still running", || !alive(&pids));
+        assert!(took < EXIT_WAIT, "the drop waited for it: {took:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A process that is about to end does wait, for the kill too, because nothing is left to do
+    /// it afterwards. Such a process drops its hub on the thread that has this name.
+    #[cfg(unix)]
+    #[test]
+    fn a_hub_dropped_on_the_main_thread_leaves_no_server_behind() {
+        let dir = scratch("stdio-main");
+        let hub = stdio_hub_with(&dir, "stay");
+        let server = pids(&hub)[0];
+        std::thread::Builder::new()
+            .name("main".to_string())
+            .spawn(move || drop(hub))
+            .expect("a thread")
+            .join()
+            .expect("the hub is dropped");
+        assert!(!adi_osext::pid_alive(server));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A server that replaces another is started when the old one is gone, its wrapper and all:
+    /// both at once would want the same port, profile directory or, here, lock. That goes for the
+    /// call after a broken one, and for a hub that takes over from another.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_is_not_started_beside_the_one_it_replaces() {
+        let dir = scratch("stdio-alone");
+        let count = |hub: &Hub| hub.call("fake", "count", &json!({}), soon());
+
+        let hub = wrapped_hub(&dir, "stay alone");
+        assert_eq!(count(&hub).expect("count").text, "1");
+        timed_out(&hub, "hang", &json!({}), Duration::from_millis(200));
+        assert_eq!(count(&hub).expect("a new server").text, "1");
+        drop(hub);
+        let hub = wrapped_hub(&dir, "stay alone");
+        assert_eq!(count(&hub).expect("a new hub").text, "1");
+
+        let pids = pids(&hub);
+        drop(hub);
+        eventually("something of it is still running", || !alive(&pids));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A request too big for the pipe, to a server that has stopped reading, is given up on at its
+    /// deadline like any other, and the call after it gets a new server.
+    #[test]
+    fn a_request_the_server_does_not_read_fails_at_its_deadline() {
+        let dir = scratch("stdio-deaf");
+        let hub = stdio_hub(&dir);
+        hub.call("fake", "deaf", &json!({}), soon())
+            .expect("the last thing it reads");
+
+        // On a thread, so that a write nothing bounds fails this test instead of hanging it.
+        let (tx, rx) = mpsc::channel();
+        let caller = hub.clone();
+        std::thread::spawn(move || {
+            let large = json!({ "text": "x".repeat(1 << 20) });
+            let _ = tx.send(timed_out(&caller, "echo", &large, Duration::from_secs(1)));
+        });
+        let unread = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("it is still being written, long after its deadline");
+        assert!(unread.contains("deadline passed"), "{unread}");
+        assert_eq!(
+            hub.call("fake", "count", &json!({}), soon())
+                .expect("a new server")
+                .text,
+            "1"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// One request as the fake HTTP server below saw it.
     #[derive(Debug, Clone)]
     struct Seen {
@@ -998,13 +1344,16 @@ mod tests {
     /// An HTTP MCP server on a local port: it answers `initialize` with a JSON body and a
     /// session id, a notification with `202`, and everything else as an event stream that leads
     /// with a progress notification — the two shapes a real server may choose between.
-    fn http_server() -> (String, Arc<Mutex<Vec<Seen>>>) {
+    ///
+    /// Without `accepts_notifications` it takes a notification and never answers it.
+    fn http_server(accepts_notifications: bool) -> (String, Arc<Mutex<Vec<Seen>>>) {
         use std::io::Read as _;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let url = format!("http://{}/mcp", listener.local_addr().expect("addr"));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
         std::thread::spawn(move || {
+            let mut unanswered = Vec::new();
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
                 let mut reader = BufReader::new(stream.try_clone().expect("clone"));
@@ -1038,6 +1387,10 @@ mod tests {
                     session: headers.get("mcp-session-id").cloned(),
                     protocol: headers.get("mcp-protocol-version").cloned(),
                 });
+                if !accepts_notifications && message.get("id").is_none() {
+                    unanswered.push(stream);
+                    continue;
+                }
                 let id = message.get("id").cloned().unwrap_or(Value::Null);
                 let reply = match method.as_str() {
                     "initialize" => {
@@ -1081,7 +1434,7 @@ mod tests {
     /// the handshake agreed — the session, the revision — on every request after it.
     #[test]
     fn an_http_server_is_reached_with_its_headers_its_session_and_either_answer_shape() {
-        let (url, seen) = http_server();
+        let (url, seen) = http_server(true);
         let hub = Hub::new(
             vec![ResolvedMcpServer {
                 id: "remote".to_string(),
@@ -1142,5 +1495,28 @@ mod tests {
                 .all(|s| s.protocol.as_deref() == Some("2025-03-26")),
             "the revision the server chose: {seen:?}"
         );
+    }
+
+    /// The notification that ends the handshake has the time its call has. A server that never
+    /// answers it does not hold up a call, or whoever waits behind that call, for any longer.
+    #[test]
+    fn an_http_server_that_never_answers_a_notification_fails_the_call_at_its_deadline() {
+        let (url, _) = http_server(false);
+        let hub = Hub::new(
+            vec![ResolvedMcpServer {
+                id: "remote".to_string(),
+                transport: ResolvedTransport::Http {
+                    url,
+                    headers: BTreeMap::new(),
+                },
+            }],
+            Path::new("."),
+        );
+
+        let asked = Instant::now();
+        hub.list("remote", asked + Duration::from_secs(1))
+            .expect_err("the handshake took all the time there was");
+        let took = asked.elapsed();
+        assert!(took < Duration::from_secs(8), "{took:?}");
     }
 }
