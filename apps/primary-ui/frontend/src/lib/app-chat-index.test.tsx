@@ -15,10 +15,16 @@ import { ResourceBlock } from "../components/ResourceBlock";
 import { AppContext } from "../pages/AppContext";
 import { EmbedMessanger } from "../pages/EmbedMessanger";
 import { IS_PRIMARY_APP } from "./app-api";
-import { getConversationIndex } from "./app-chat";
+import { getConversationIndex, getUserConfig } from "./app-chat";
 import { useChatList } from "./app-chat-list";
 import { useChatSelection } from "./app-chat-selection";
 import { conversationSections, type ConversationSection } from "./app-chat-sidebar";
+import {
+  filterPreferenceKey,
+  groupPreferenceKey,
+  type ChatFilter,
+  type ChatGroup,
+} from "./app-chat-sources";
 import { AppChatProvider } from "./app-chat-state";
 import { liveWatchKey, type LiveWatch } from "./live-ws";
 
@@ -43,7 +49,7 @@ function nameOf(method: string, path: string, body?: string): string {
 const readsList = (name: string) => /^Conversations |\/agents\/runs\/all\?/.test(name);
 
 /** Answers a read as a machine with `chats` does: GraphQL cuts each agent's, REST all of them. */
-function answerOf(name: string): object {
+function answerOf(name: string, starred: string[]): object {
   const [, operation, json] = /^(\w+) (\{.*)/.exec(name) ?? [];
   const variables = JSON.parse(json ?? "{}");
   const conversations = (agent: string) => {
@@ -68,7 +74,7 @@ function answerOf(name: string): object {
     name: agent,
     runs: newest.filter((chat) => chat.agent === agent),
   }));
-  return { agents, total: chats.length, nodes: [], featured_agents: [] };
+  return { agents, total: chats.length, nodes: [], featured_agents: starred };
 }
 
 /** Puts `globals` in place for one test. */
@@ -86,13 +92,13 @@ function replaceGlobals(context: TestContext, globals: Record<string, unknown>) 
 }
 
 /** Records the lists that are read, and answers everything. */
-function serve(context: TestContext) {
+function serve(context: TestContext, starred: string[] = []) {
   const asked: string[] = [];
   replaceGlobals(context, {
     fetch: async (url: string, init?: RequestInit) => {
       const name = nameOf(init?.method ?? "GET", url, String(init?.body));
       if (readsList(name)) asked.push(name);
-      return Response.json(answerOf(name));
+      return Response.json(answerOf(name, starred));
     },
   });
   return asked;
@@ -200,15 +206,41 @@ function elementsIn(node: ReactNode): ReactElement<Record<string, unknown>>[] {
   return [node, ...elementsIn(node.props.children as ReactNode)];
 }
 
-/** Opens the chat page of a machine without starred agents, with its list grouped by machine. */
-async function openChats(context: TestContext) {
+/** The browser of someone who looks at the list with this filter and grouping. */
+function browserWith(filter: ChatFilter, group: ChatGroup): Storage {
+  const items = new Map([
+    [filterPreferenceKey, JSON.stringify(filter)],
+    [groupPreferenceKey, JSON.stringify(group)],
+  ]);
+  return {
+    get length() {
+      return items.size;
+    },
+    clear: () => items.clear(),
+    key: (index) => [...items.keys()][index] ?? null,
+    getItem: (key) => items.get(key) ?? null,
+    setItem: (key, value) => void items.set(key, value),
+    removeItem: (key) => void items.delete(key),
+  };
+}
+
+/** Opens a chat page in a browser that knows which agents are starred. */
+async function openChats(
+  context: TestContext,
+  localStorage = browserWith("all", "machine"),
+  starred: string[] = [],
+  address = "/chats",
+) {
   const page = {} as {
     selection: ReturnType<typeof useChatSelection>;
     list: ReturnType<typeof useChatList>;
-    /** What the sidebar has for this machine. */
+    /** What the sidebar has for the last group. */
     section: ReturnType<typeof elementsIn>;
   };
-  const asked = serve(context);
+  /** The agent of the open chat and the number of chats in the list, render by render. */
+  const agents: string[] = [];
+  const lengths: number[] = [];
+  const asked = serve(context, starred);
   replaceGlobals(context, {
     IS_REACT_ACT_ENVIRONMENT: true,
     window: {
@@ -217,6 +249,7 @@ async function openChats(context: TestContext) {
       matchMedia: () => ({ matches: true }),
       HTMLIFrameElement: class {},
       location: { protocol: "http:", host: "app.adi" },
+      localStorage,
     },
     WebSocket: FakeWebSocket,
     // No poll comes due while a test runs.
@@ -233,7 +266,7 @@ async function openChats(context: TestContext) {
       ConversationSectionItem.type({
         section,
         sectionKey: section.key,
-        group: "machine",
+        group: page.selection.group,
         hasQuery: false,
         isSelectedAgent: false,
         activeHref: null,
@@ -251,9 +284,11 @@ async function openChats(context: TestContext) {
     page.selection = useChatSelection();
     page.list = useChatList();
     const { conversations, sourceStates } = page.list;
-    return conversationSections(conversations, sourceStates, "machine", "").map((section) => (
-      <Section key={section.key} section={section} />
-    ));
+    agents.push(page.selection.agent);
+    lengths.push(conversations.length);
+    return conversationSections(conversations, sourceStates, page.selection.group, "").map(
+      (section) => <Section key={section.key} section={section} />,
+    );
   }
   const root = createRoot({
     nodeType: 1,
@@ -276,10 +311,11 @@ async function openChats(context: TestContext) {
       await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
     } while (waiting);
   }
+  await getUserConfig();
   await settled(() =>
     root.render(
       <QueryClientProvider client={cache}>
-        <MemoryRouter initialEntries={["/chats"]}>
+        <MemoryRouter initialEntries={[address]}>
           <AppChatProvider>
             <Page />
           </AppChatProvider>
@@ -287,9 +323,7 @@ async function openChats(context: TestContext) {
       </QueryClientProvider>,
     ),
   );
-  await settled(() => page.selection.setFilter("all"));
-  await settled(() => page.selection.setGroup("machine"));
-  return { page, asked, settled };
+  return { page, asked, agents, lengths, settled };
 }
 
 class FakeWebSocket {
@@ -355,4 +389,39 @@ primaryTest("no older chats are offered if none of their agents is starred", asy
   await settled(() => page.selection.setFilter("starred"));
   assert.deepEqual(page.list.conversations, []);
   assert.equal(older(), 0);
+});
+
+const newestByProject = `${newestOf(100)}&group=project&group_limit=3`;
+
+primaryTest("only the starred filter leaves out the other agents", async (context) => {
+  const browser = browserWith("all", "project");
+  const { page, asked, lengths, settled } = await openChats(context, browser, ["writer"]);
+  const listed = () => new Set(page.list.conversations.map((chat) => chat.agent));
+  assert.deepEqual(asked, [newestByProject]);
+  assert.deepEqual(listed(), new Set(agentNames));
+
+  lengths.length = 0;
+  await settled(() => page.selection.setFilter("starred"));
+  assert.equal(asked.at(-1), ofAgents(["writer"], 3));
+  assert.deepEqual(listed(), new Set(["writer"]));
+  await settled(() => page.selection.setFilter("all"));
+  assert.deepEqual(listed(), new Set(agentNames));
+  assert.ok(Math.min(...lengths) > 0, "the list never empties on the way");
+
+  await settled(() => page.selection.setFilter("mine"));
+  assert.equal(asked.at(-1), `${newestOf(100)}&filter=mine&group=project&group_limit=3`);
+});
+
+primaryTest("the list by agent is about the starred ones under any filter", async (context) => {
+  const browser = browserWith("all", "agent");
+  const { page, asked, settled } = await openChats(context, browser, ["writer"]);
+  await settled(() => page.selection.setFilter("starred"));
+  assert.deepEqual(asked, [ofAgents(["writer"], 3)]);
+});
+
+primaryTest("a link to a chat opens with the agent that the saved list has", async (context) => {
+  const browser = browserWith("starred", "project");
+  await openChats(context, browser, ["writer"]);
+  const { agents } = await openChats(context, browser, ["writer"], "/chats/run-1");
+  assert.equal(agents[0], "writer");
 });

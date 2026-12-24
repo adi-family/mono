@@ -129,6 +129,9 @@ function useSelectionState() {
     "agent",
     groupStorageCodec,
   );
+  // Whether the list asks for the chats of starred agents alone. Grouped by agent it always does,
+  // because the sidebar then shows agents and not their chats.
+  const starredOnly = filter === "starred" || group === "agent";
   const sourceList = useMemo(() => selectedSources(sources), [sources]);
   const activeSource = resolveActiveSource(params, sources, lastLaunchedAgent, Boolean(routeRun));
 
@@ -255,6 +258,7 @@ function useSelectionState() {
     const saved =
       savedConversationIndex(activeSource, {
         filter: filter === "starred" ? "all" : filter,
+        starredOnly,
         hidden: includeHidden ? "include" : undefined,
         group: group === "project" || group === "agent" ? group : undefined,
       })?.data ?? savedConversationIndex(activeSource, {})?.data;
@@ -446,6 +450,7 @@ function useSelectionState() {
     setIncludeHidden,
     group,
     setGroup,
+    starredOnly,
     fleetNodes: fleetQuery.data ?? [],
     fleetLoading: fleetQuery.isPending,
     fleetError,

@@ -70,9 +70,19 @@ const threadKey = (ref: ConversationRef) =>
 const indexViewKey = (
   source: string | undefined,
   filter: ChatFilter,
+  starredOnly: boolean,
   includeHidden: boolean,
   group: ChatGroup,
-) => [...chatRoot, "conversations", sourceKey(source), filter, includeHidden, group] as const;
+) =>
+  [
+    ...chatRoot,
+    "conversations",
+    sourceKey(source),
+    filter,
+    starredOnly,
+    includeHidden,
+    group,
+  ] as const;
 
 export const chatQueryKeys = {
   all: chatRoot,
@@ -112,11 +122,17 @@ export const chatQueryKeys = {
   index: (
     source: string | undefined,
     filter: ChatFilter,
+    starredOnly: boolean,
     includeHidden: boolean,
     group: ChatGroup,
     limit: number,
     projectMore: Record<string, number>,
-  ) => [...indexViewKey(source, filter, includeHidden, group), limit, projectMore] as const,
+  ) =>
+    [
+      ...indexViewKey(source, filter, starredOnly, includeHidden, group),
+      limit,
+      projectMore,
+    ] as const,
   allThreads: [...chatRoot, "conversation"] as const,
   thread: threadKey,
   snapshot: (ref: ConversationRef, limit: number) => [...threadKey(ref), limit] as const,

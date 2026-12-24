@@ -80,6 +80,8 @@ export interface Conversation extends ConversationRef {
 export interface ConversationIndexOptions {
   /** Explicit list of agent names/ids to load (e.g. from `featured_agents`). */
   agents?: string[];
+  /** Whether the view is about starred agents. Its saved copy must not pass for that of all agents. */
+  starredOnly?: boolean;
   /** `true` asks for the put-away conversations alone; `"include"` for those beside the listed ones. */
   hidden?: boolean | "include";
   filter?: "all" | "starred" | "mine" | "me";

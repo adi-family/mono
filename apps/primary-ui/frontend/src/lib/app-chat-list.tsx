@@ -105,6 +105,7 @@ function useListState() {
     filter,
     includeHidden,
     group,
+    starredOnly,
     active,
     featuredAgents,
     agentsBySource,
@@ -137,7 +138,7 @@ function useListState() {
     const limit = indexLimits[key] ?? indexPageSize;
     const groupMoreForSource =
       group === "project" ? projectMore[key] : group === "agent" ? agentMore[key] : undefined;
-    const agentsForSource = featuredAgentsForSource(featuredAgents, source);
+    const agentsForSource = starredOnly ? featuredAgentsForSource(featuredAgents, source) : [];
     const extraPerGroup = Object.values(groupMoreForSource ?? {}).reduce(
       (max, n) => (Number.isSafeInteger(n) && n > max ? n : max),
       0,
@@ -148,10 +149,14 @@ function useListState() {
         : group === "agent"
           ? agentPageSize + extraPerGroup
           : limit;
-    const indexView = chatQueryKeys.indexView(source, serverFilter, includeHidden, group);
+    // "All sessions" and "Only starred" can stand in for each other, as the page filters rows too.
+    const indexViews = [starredOnly, !starredOnly].map((only) =>
+      chatQueryKeys.indexView(source, serverFilter, only, includeHidden, group),
+    );
     const indexKey = chatQueryKeys.index(
       source,
       serverFilter,
+      starredOnly,
       includeHidden,
       group,
       limit,
@@ -165,6 +170,7 @@ function useListState() {
     };
     const indexOptions: ConversationIndexOptions = {
       ...(agentsForSource.length > 0 ? { agents: agentsForSource } : {}),
+      starredOnly,
       filter: serverFilter,
       limit,
       ...(includeHidden ? { hidden: "include" as const } : {}),
@@ -187,7 +193,7 @@ function useListState() {
     const activeThreadsView = activeThreadsViewId(source, activeSavedOptions);
     return {
       source,
-      indexView,
+      indexViews,
       indexKey,
       indexVars,
       indexOptions,
@@ -269,9 +275,8 @@ function useListState() {
       // "Load more" reads a longer page under a key of its own. Until it answers, the rows of the
       // page before it stay, or their section would be taken down and come back folded up.
       placeholderData: () =>
-        client
-          .getQueriesData<ConversationIndex>({ queryKey: spec.indexView })
-          .reverse()
+        spec.indexViews
+          .flatMap((queryKey) => client.getQueriesData<ConversationIndex>({ queryKey }).reverse())
           .find(([, index]) => index)?.[1],
     })),
     combine: indexOutcomes,

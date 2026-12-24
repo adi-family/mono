@@ -206,6 +206,7 @@ const savedIndexId = (source: string | undefined, options: ConversationIndexOpti
     source ?? "",
     options.filter ?? "all",
     options.group ?? "flat",
+    ...(options.starredOnly ? ["starred"] : []),
     ...(includesHidden(options) ? ["hidden"] : []),
   ]);
 /** A view a page can open with: a first page of the list, with no group expanded further. */
