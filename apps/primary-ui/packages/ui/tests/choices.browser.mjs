@@ -55,6 +55,7 @@ try {
       clearTimeout(waiting.timer);
       message.error ? waiting.reject(new Error(JSON.stringify(message.error))) : waiting.resolve(message.result);
     }
+    if (message.method === "Fetch.requestPaused") void refuse(message.params.requestId);
     if (message.method === "Runtime.exceptionThrown") errors.push(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);
     if (message.method === "Runtime.consoleAPICalled" && message.params.type === "error") errors.push(message.params.args.map((item) => item.value ?? item.description).join(" "));
     if (message.method === "Log.entryAdded" && message.params.entry.level === "error") errors.push(message.params.entry.text);
@@ -67,6 +68,12 @@ try {
       socket.send(JSON.stringify({ id, method, params }));
     });
   }
+  // The gallery sits in the app's shell, which reads the machine behind the page and files events on
+  // it. Nothing here is about that, so no API request leaves the browser.
+  const refuse = (requestId) => send("Fetch.fulfillRequest", {
+    requestId, responseCode: 200, responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+    body: btoa(JSON.stringify({ ok: false, error: "The gallery checks answer no API request." })),
+  }).catch(() => { /* A navigation cancels the requests of the page it leaves. */ });
   async function evaluate(expression) {
     const result = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
@@ -96,6 +103,13 @@ try {
     }
     if (contents) await send("Input.insertText", { text: contents });
   }
+  /** A CSS color as the page computes it, so a painted color can be compared with a theme token. */
+  const themeColor = (color) => evaluate(`(() => { const probe=document.createElement('i'); probe.style.color=${JSON.stringify(color)}; document.body.append(probe); const value=getComputedStyle(probe).color; probe.remove(); return value; })()`);
+  /** Waits, because colors fade when the theme or a state changes. */
+  async function painted(selector, color, property = "backgroundColor") {
+    const expected = await themeColor(color);
+    await until(async () => await evaluate(`getComputedStyle(${query(selector)})[${JSON.stringify(property)}]`) === expected, `${selector} settles on ${color}, ${expected}`);
+  }
   async function closed(selector) {
     await until(async () => await attr(selector, "aria-expanded") === "false", `closed ${selector}`);
   }
@@ -108,7 +122,9 @@ try {
     console.log(`PASS ${name}`);
   }
 
-  await Promise.all([send("Runtime.enable"), send("Page.enable"), send("Log.enable")]);
+  await Promise.all([send("Runtime.enable"), send("Page.enable"), send("Log.enable"), send("Fetch.enable", { patterns: [{ urlPattern: "*/api/*" }] })]);
+  // `Fetch` does not see WebSockets. One that never opens keeps the app's live socket off the machine too.
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: `window.WebSocket = new Proxy(window.WebSocket, { construct: (target, args) => new URL(args[0], location.href).pathname === "/api/ws" ? { readyState: 0, send() {}, close() {} } : Reflect.construct(target, args) });` });
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
   await send("Page.navigate", { url });
   await until(() => evaluate(`!!document.querySelector('[data-slot="button"]') && !!document.querySelector('[data-slot="card"]') && !!document.getElementById('autocomplete-local')`), "live gallery renders", 15000);
@@ -118,11 +134,8 @@ try {
     for (const id of ids) assert.equal(await evaluate(`!!document.getElementById(${JSON.stringify(id)})`), true, id);
     for (const dark of [false, true]) {
       await evaluate(`document.documentElement.classList.toggle('dark', ${dark})`);
-      await until(async () => /^oklch\(/.test(await evaluate(`getComputedStyle(document.querySelector('[data-slot="button"][class*="bg-primary"]')).backgroundColor`)), "theme transition settles");
-      const background = await evaluate(`getComputedStyle(document.querySelector('[data-slot="button"][class*="bg-primary"]')).backgroundColor`);
-      const selectBackground = await evaluate(`getComputedStyle(document.getElementById('select-framework')).backgroundColor`);
-      assert.match(background, /^oklch\(/);
-      assert.match(selectBackground, /^oklch\(/);
+      await painted('[data-slot="button"][class*="bg-primary"]', "var(--primary)");
+      await painted("#select-framework", "var(--background)");
     }
     await evaluate("document.documentElement.classList.remove('dark')");
     assert.equal(await evaluate("document.querySelectorAll('pre').length >= 7"), true, "usage snippets are visible");
@@ -144,10 +157,15 @@ try {
     assert.equal(await evaluate(`document.querySelectorAll('${sidebar} a[aria-current="location"]').length`), 1, "exactly one current section");
   }
   async function clickSidebarLink(id) {
-    // Do not scroll the navigation into view: that can move the document and
-    // conceal regressions in explicit destinations near the page bottom.
-    const rect = await evaluate(`(() => { const r=${query(sidebarLink(id))}.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2}; })()`);
-    assert.equal(await evaluate(`${rect.y} >= 0 && ${rect.y} <= window.innerHeight`), true, `sidebar link ${id} is visible`);
+    // The list is taller than the window and scrolls by itself. Scroll nothing else: moving the
+    // document can conceal regressions in explicit destinations near the page bottom.
+    const { visible, ...rect } = await evaluate(`(() => {
+      const link=${query(sidebarLink(id))}, list=link.closest('nav');
+      list.scrollTop+=link.getBoundingClientRect().top-list.getBoundingClientRect().top-list.clientHeight/2;
+      const r=link.getBoundingClientRect(), x=r.x+r.width/2, y=r.y+r.height/2;
+      return {x,y,visible:link.contains(document.elementFromPoint(x,y))};
+    })()`);
+    assert.equal(visible, true, `sidebar link ${id} is visible`);
     await send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...rect });
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...rect });
     await until(() => evaluate(`location.hash === ${JSON.stringify(`#${id}`)}`), `section ${id} updates the URL`);
@@ -178,8 +196,7 @@ try {
     await naturalScrollTo("button-example");
     await naturalScrollTo("app-layout-example");
     assert.equal(await evaluate("window.location.hash"), "", "reading sections does not rewrite the URL");
-    await until(async () => /^oklch\(/.test(await evaluate(`getComputedStyle(${query(`${sidebar} a[aria-current="location"]`)}).backgroundColor`)), "active sidebar color transition settles");
-    assert.match(await evaluate(`getComputedStyle(${query(`${sidebar} a[aria-current="location"]`)}).backgroundColor`), /^oklch\(/, "active section uses theme tokens");
+    await painted(`${sidebar} a[aria-current="location"]`, "var(--accent)");
     await sidebarScreenshot("desktop");
   });
 

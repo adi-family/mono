@@ -49,6 +49,7 @@ try {
       clearTimeout(waiting.timer);
       message.error ? waiting.reject(new Error(JSON.stringify(message.error))) : waiting.resolve(message.result);
     }
+    if (message.method === "Fetch.requestPaused") void refuse(message.params.requestId);
     if (message.method === "Runtime.exceptionThrown") errors.push(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);
     if (message.method === "Runtime.consoleAPICalled" && message.params.type === "error") errors.push(message.params.args.map((item) => item.value ?? item.description).join(" "));
     if (message.method === "Log.entryAdded" && message.params.entry.level === "error") errors.push(message.params.entry.text);
@@ -61,6 +62,12 @@ try {
       socket.send(JSON.stringify({ id, method, params }));
     });
   }
+  // Both pages read the machine behind them and file events on it. Nothing here is about that, so no
+  // API request leaves the browser.
+  const refuse = (requestId) => send("Fetch.fulfillRequest", {
+    requestId, responseCode: 200, responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+    body: btoa(JSON.stringify({ ok: false, error: "The sidebar checks answer no API request." })),
+  }).catch(() => { /* A navigation cancels the requests of the page it leaves. */ });
   async function evaluate(expression) {
     const result = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
@@ -69,10 +76,15 @@ try {
   await send("Runtime.enable");
   await send("Log.enable");
   await send("Page.enable");
+  await send("Fetch.enable", { patterns: [{ urlPattern: "*/api/*" }] });
+  // `Fetch` does not see WebSockets. One that never opens keeps the app's live socket off the machine too.
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: `window.WebSocket = new Proxy(window.WebSocket, { construct: (target, args) => new URL(args[0], location.href).pathname === "/api/ws" ? { readyState: 0, send() {}, close() {} } : Reflect.construct(target, args) });` });
   await send("Emulation.setDeviceMetricsOverride", {width:1280,height:900,deviceScaleFactor:1,mobile:false});
   const handle = '[data-slot="app-sidebar-resize-handle"]';
   const sidebar = '[data-slot="app-secondary-navigation"]';
-  const width = () => evaluate(`document.querySelector('${sidebar}').getBoundingClientRect().width`);
+  const content = '[data-slot="app-content"]';
+  const bounds = (selector) => evaluate(`(() => {const r=document.querySelector('${selector}').getBoundingClientRect(); return [r.x,r.y,r.width,r.height]})()`);
+  const width = async () => (await bounds(sidebar))[2];
   for (const route of ["/library", "/chats"]) {
     await send("Page.navigate", {url: new URL(route,url).href});
     await until(() => evaluate(`!!document.querySelector('${handle}')`), "sidebar rendered");
@@ -105,29 +117,32 @@ try {
     await send("Page.reload");
     await until(() => evaluate(`!!document.querySelector('${handle}')`), "reset reload");
     await until(async () => await width() === initial, "reset persists");
-    const color = await evaluate(`getComputedStyle(document.querySelector('[data-slot="app-content"]')).backgroundColor`);
     if(route === "/library") {
-      assert.match(color,/oklch/);
-      assert.ok(await evaluate(`!!document.querySelector('[data-slot="button"]') && !!document.querySelector('[data-slot="card"]')`));
+      const [color,token] = await evaluate(`(() => {const probe=document.createElement('i');probe.style.color='var(--background)';document.body.append(probe);const token=getComputedStyle(probe).color;probe.remove();return [getComputedStyle(document.querySelector('[data-slot="app-content"]')).backgroundColor,token]})()`);
+      assert.equal(color, token, "content is painted with the theme's background");
+      await until(() => evaluate(`!!document.querySelector('[data-slot="button"]') && !!document.querySelector('[data-slot="card"]')`), "gallery content rendered");
     }
     await send("Emulation.setDeviceMetricsOverride", {width:390,height:844,deviceScaleFactor:1,mobile:false});
     assert.equal(await evaluate(`getComputedStyle(document.querySelector('${handle}')).display`),"none");
+    if(route === "/library") {
+      const menu = await bounds(sidebar);
+      assert.equal((await bounds(content))[1], menu[1] + menu[3], "a narrow gallery starts below its section menu");
+    }
     await send("Emulation.setDeviceMetricsOverride", {width:1280,height:900,deviceScaleFactor:1,mobile:false});
     assert.equal(await evaluate(`getComputedStyle(document.querySelector('[data-slot="app-workspace-controls"]')).position`), 'absolute');
     assert.equal(await evaluate(`document.querySelector('[data-slot="workspace-expand"]').closest('${sidebar}')`), null);
     await evaluate(`document.querySelector('[aria-label="Expand workspace"]').click()`);
     await until(() => evaluate(`getComputedStyle(document.querySelector('[data-slot="app-topbar"]')).display==='none'`), "topbar hidden");
-    const contentBounds = () => evaluate(`(() => {const r=document.querySelector('[data-slot="app-content"]').getBoundingClientRect(); return [r.x,r.y,r.width,r.height]})()`);
-    assert.deepEqual(await contentBounds(), [initial,0,1280-initial,900]);
+    assert.deepEqual(await bounds(content), [initial,0,1280-initial,900]);
     assert.equal(await width(), initial);
     assert.equal(await evaluate(`document.querySelector('${sidebar}').hidden`), false);
     assert.ok(await evaluate(`(() => {const b=document.querySelector('[data-slot="workspace-expand"]').getBoundingClientRect();const s=document.querySelector('${sidebar}').getBoundingClientRect();return b.x >= s.x && b.x < s.x+32 && b.y >= s.y && b.y < s.y+32})()`));
     await send("Emulation.setDeviceMetricsOverride", {width:390,height:844,deviceScaleFactor:1,mobile:false});
-    const mobileBounds = await contentBounds();
-    assert.equal(mobileBounds[0], 0);
-    assert.equal(mobileBounds[2], 390);
-    assert.ok(mobileBounds[1] > 0 && mobileBounds[1] < 844);
-    assert.equal(mobileBounds[1] + mobileBounds[3], 844);
+    // A narrow window shows one screen above the tab bar: the gallery itself, or the list of chats.
+    const tabs = await bounds('[data-slot="app-sidebar"]');
+    assert.equal(tabs[1] + tabs[3], 844);
+    const [left,top,screenWidth,height] = await bounds(route === "/library" ? content : sidebar);
+    assert.deepEqual([left,screenWidth,top + height], [0,390,tabs[1]]);
     await send("Emulation.setDeviceMetricsOverride", {width:1280,height:900,deviceScaleFactor:1,mobile:false});
     const expandedScreenshot = await send("Page.captureScreenshot", {format:"png"});
     await writeFile(`/tmp/design-system-expanded-${route.slice(1)}.png`,Buffer.from(expandedScreenshot.data,"base64"));

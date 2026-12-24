@@ -56,6 +56,7 @@ try {
       clearTimeout(waiting.timer);
       message.error ? waiting.reject(new Error(JSON.stringify(message.error))) : waiting.resolve(message.result);
     }
+    if (message.method === "Fetch.requestPaused") void refuse(message.params.requestId);
     if (message.method === "Runtime.exceptionThrown") errors.push(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);
     if (message.method === "Runtime.consoleAPICalled" && message.params.type === "error") errors.push(message.params.args.map((item) => item.value ?? item.description).join(" "));
     if (message.method === "Log.entryAdded" && message.params.entry.level === "error") errors.push(message.params.entry.text);
@@ -68,6 +69,12 @@ try {
       socket.send(JSON.stringify({ id, method, params }));
     });
   }
+  // The gallery sits in the app's shell, which reads the machine behind the page and files events on
+  // it. Nothing here is about that, so no API request leaves the browser.
+  const refuse = (requestId) => send("Fetch.fulfillRequest", {
+    requestId, responseCode: 200, responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+    body: btoa(JSON.stringify({ ok: false, error: "The gallery checks answer no API request." })),
+  }).catch(() => { /* A navigation cancels the requests of the page it leaves. */ });
   async function evaluate(expression) {
     const result = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
@@ -95,6 +102,13 @@ try {
   const attr = (selector, name) => evaluate(`${query(selector)}?.getAttribute(${JSON.stringify(name)})`);
   const value = (selector) => evaluate(`${query(selector)}?.value`);
   const focus = (selector) => evaluate(`${query(selector)}.focus()`);
+  /** A CSS color as the page computes it, so a painted color can be compared with a theme token. */
+  const themeColor = (color) => evaluate(`(() => { const probe=document.createElement('i'); probe.style.color=${JSON.stringify(color)}; document.body.append(probe); const value=getComputedStyle(probe).color; probe.remove(); return value; })()`);
+  /** Waits, because colors fade when the theme changes. */
+  async function painted(selector, color, property = "backgroundColor") {
+    const expected = await themeColor(color);
+    await until(async () => await evaluate(`getComputedStyle(${query(selector)})[${JSON.stringify(property)}]`) === expected, `${selector} settles on ${color}, ${expected}`);
+  }
   async function click(selector) {
     await evaluate(`${query(selector)}.scrollIntoView({block:'center'})`);
     const rect = await evaluate(`(() => { const r=${query(selector)}.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2}; })()`);
@@ -155,7 +169,9 @@ try {
     await until(() => evaluate(`!!document.querySelector('#'+CSS.escape(${JSON.stringify(id)})+' [data-slot=chat-thread-jump]')`), "history jump control appears");
   }
 
-  await Promise.all([send("Runtime.enable"), send("Page.enable"), send("Log.enable")]);
+  await Promise.all([send("Runtime.enable"), send("Page.enable"), send("Log.enable"), send("Fetch.enable", { patterns: [{ urlPattern: "*/api/*" }] })]);
+  // `Fetch` does not see WebSockets. One that never opens keeps the app's live socket off the machine too.
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: `window.WebSocket = new Proxy(window.WebSocket, { construct: (target, args) => new URL(args[0], location.href).pathname === "/api/ws" ? { readyState: 0, send() {}, close() {} } : Reflect.construct(target, args) });` });
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
   await send("Page.navigate", { url });
   await until(() => evaluate("!!document.querySelector('[data-slot=button]') && !!document.querySelector('[data-slot=card]') && !!document.querySelector('[data-slot=chat-composer]') && !!document.querySelector('[data-slot=chat-thread]')"), "live gallery renders chat", 15000);
@@ -173,9 +189,8 @@ try {
     assert.equal(await evaluate("document.getElementById('chat-thread-example').textContent.includes('A space to think together')"), false, "conversation omits the internal header");
     for (const dark of [false, true]) {
       await evaluate(`document.documentElement.classList.toggle('dark', ${dark})`);
-      await until(() => evaluate("/^oklch\\(/.test(getComputedStyle(document.querySelector('#chat-composer-example [data-slot=chat-composer]')).backgroundColor)"), "composer theme color settles");
-      await until(() => evaluate("/^oklch\\(/.test(getComputedStyle(document.querySelector('[data-slot=button][class*=bg-primary]')).backgroundColor)"), "button theme transition settles");
-      assert.match(await evaluate("getComputedStyle(document.querySelector('[data-slot=button][class*=bg-primary]')).backgroundColor"), /^oklch\(/);
+      await painted("#chat-composer-example [data-slot=chat-composer]", "var(--card)");
+      await painted("[data-slot=button][class*=bg-primary]", "var(--primary)");
     }
     await evaluate("document.documentElement.classList.remove('dark')");
   });
@@ -790,13 +805,13 @@ try {
     for (const mode of ["light", "dark", "mobile"]) {
       await evaluate(`document.documentElement.classList.toggle('dark', ${mode === "dark"})`);
       await send("Emulation.setDeviceMetricsOverride", { width: mode === "mobile" ? 390 : 1280, height: 1000, deviceScaleFactor: 1, mobile: mode === "mobile" });
-      await until(() => evaluate("/^oklch\\(/.test(getComputedStyle(document.getElementById('test-composer')).backgroundColor)"), "fixture theme color settles");
+      await painted("#test-composer", "var(--card)");
+      await painted("#test-tool-disclosure [data-slot=chat-tool-call-trigger]", "var(--muted-foreground)", "color");
+      await painted("#test-tool-output", "color-mix(in oklab, var(--muted) 40%, transparent)");
       assert.equal(await evaluate("document.documentElement.scrollWidth <= window.innerWidth"), true, `${mode} has no page overflow`);
       const colors = await evaluate("(() => { const style=getComputedStyle(document.getElementById('test-composer')); return {background:style.backgroundColor,text:style.color}; })()");
       assert.notEqual(colors.background, colors.text, `${mode} text contrasts with background`);
-      const toolColors = await evaluate("(() => { const summary=getComputedStyle(document.querySelector('#test-tool-disclosure [data-slot=chat-tool-call-trigger]')), output=getComputedStyle(document.getElementById('test-tool-output')); return {summaryText:summary.color,outputBackground:output.backgroundColor,outputText:output.color}; })()");
-      assert.match(toolColors.summaryText, /^oklch\(/, `${mode} tool summary uses a theme foreground`);
-      assert.match(toolColors.outputBackground, /^(oklch|oklab)\(/, `${mode} tool output uses a theme background`);
+      const toolColors = await evaluate("(() => { const output=getComputedStyle(document.getElementById('test-tool-output')); return {outputBackground:output.backgroundColor,outputText:output.color}; })()");
       assert.notEqual(toolColors.outputBackground, toolColors.outputText, `${mode} tool output text contrasts with its background`);
       for (const selector of ["#test-tool-output", '#test-tool-diff [data-slot="chat-tool-diff-viewport"]']) {
         const overflow = await evaluate(`(() => { const el=${query(selector)}, bounds=el.getBoundingClientRect(); return {scrollable:el.scrollWidth>el.clientWidth,overflow:getComputedStyle(el).overflowX,left:bounds.left,right:bounds.right}; })()`);
