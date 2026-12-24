@@ -72,10 +72,13 @@ interface DeviceRequest {
   deviceId: string | undefined;
   /** Whether no other device will do. */
   exact: boolean;
-  /** `surface` is the tab or window that somebody picks to share. */
-  grant: (surface?: string) => Promise<void>;
-  /** `reason` is the name of the browser's error. By default, another program uses the device. */
-  refuse: (reason?: string) => Promise<void>;
+  /** `source` is what somebody picks to share, or what the browser takes for the default camera. */
+  grant: (source?: string) => Promise<void>;
+  /**
+   * `reason` is the name of the browser's error, and `message` its text. By default, another program
+   * uses the device.
+   */
+  refuse: (reason?: string, message?: string) => Promise<void>;
 }
 
 /** Lets everything run that an answer has set in motion. The client itself waits only for answers. */
@@ -145,19 +148,19 @@ function openPage(context: TestContext) {
     async close() {}
   }
   type Constraints = { deviceId?: { exact?: string; ideal?: string } };
-  const ask = (wanted: Constraints["deviceId"], granted: (surface?: string) => FakeTrack[]) =>
+  const ask = (wanted: Constraints["deviceId"], granted: (source?: string) => FakeTrack[]) =>
     new Promise<FakeStream>((resolve, reject) => {
       requests.push({
         deviceId: wanted?.exact ?? wanted?.ideal,
         exact: wanted?.exact !== undefined,
-        grant: (surface) => {
-          const stream = new FakeStream(granted(surface));
+        grant: (source) => {
+          const stream = new FakeStream(granted(source));
           tracks.push(...stream.tracks);
           resolve(stream);
           return settled();
         },
-        refuse: (reason = "NotReadableError") => {
-          reject(new DOMException("Refused", reason));
+        refuse: (reason = "NotReadableError", message = "Refused") => {
+          reject(new DOMException(message, reason));
           return settled();
         },
       });
@@ -166,10 +169,10 @@ function openPage(context: TestContext) {
     getUserMedia({ audio, video }: { audio?: Constraints; video?: Constraints }) {
       const wanted = (audio ?? video)?.deviceId;
       const deviceId = wanted?.exact ?? wanted?.ideal;
-      return ask(wanted, () => [
+      return ask(wanted, (source = "camera") => [
         audio
           ? new FakeTrack("audio", deviceId ?? "built-in")
-          : new FakeTrack("video", deviceId ?? "camera"),
+          : new FakeTrack("video", deviceId ?? source),
       ]);
     },
     getDisplayMedia: () =>
@@ -633,6 +636,7 @@ test("only a click on Reconnect opens anything again after a call was given up",
   call.client.setMuted(true);
   call.client.setMuted(false);
   void call.client.setAudioInputDevice("headset");
+  void call.client.setVideoInputDevice("webcam");
   void call.client.setVideo(true);
   void call.client.setScreen(true);
   await settled();
@@ -640,6 +644,7 @@ test("only a click on Reconnect opens anything again after a call was given up",
   assert.equal(call.wakeLocks.length, 1);
   assert.equal(call.sockets.length, 1);
   assert.equal(call.snapshot.status, "error");
+  assert.ok(call.snapshot.error);
   assert.equal(call.snapshot.micNotice, null);
 
   // A double click.
@@ -877,19 +882,37 @@ test("a picker stays open when the share before it ends, but not after Stop shar
   assert.deepEqual([call.snapshot.screen, call.told().screen], [false, false]);
 });
 
-test("what is picked in the first of two pickers is shared, also after the second is closed", async (context) => {
-  const call = await joinCall(context);
-  // A double click on Share screen.
-  void call.client.setScreen(true);
-  void call.client.setScreen(true);
-  await call.requests[1]!.grant("tab");
-  assert.deepEqual(call.open(), ["built-in", "tab", "tab's sound"]);
-  assert.deepEqual([call.snapshot.screen, call.told().screen], [true, true]);
+/** What browsers say when somebody closes a picker. */
+const closedPicker = {
+  Chrome: "Permission denied by user",
+  Firefox: "The request is not allowed by the user agent or the platform in the current context.",
+  Safari:
+    "The request is not allowed by the user agent or the platform in the current context, possibly because the user denied permission.",
+};
 
-  await call.requests[2]!.refuse("NotAllowedError");
-  assert.deepEqual(call.open(), ["built-in", "tab", "tab's sound"]);
-  assert.deepEqual([call.snapshot.screen, call.told().screen], [true, true]);
-  assert.equal(call.snapshot.error, null);
+for (const [browser, message] of Object.entries(closedPicker)) {
+  test(`what is picked in the first of two pickers is shared, also after the second is closed (${browser})`, async (context) => {
+    const call = await joinCall(context);
+    // A double click on Share screen.
+    void call.client.setScreen(true);
+    void call.client.setScreen(true);
+    await call.requests[1]!.grant("tab");
+    assert.deepEqual(call.open(), ["built-in", "tab", "tab's sound"]);
+    assert.deepEqual([call.snapshot.screen, call.told().screen], [true, true]);
+
+    await call.requests[2]!.refuse("NotAllowedError", message);
+    assert.deepEqual(call.open(), ["built-in", "tab", "tab's sound"]);
+    assert.deepEqual([call.snapshot.screen, call.told().screen], [true, true]);
+    assert.equal(call.snapshot.error, null);
+  });
+}
+
+test("a screen that macOS keeps from the browser is not taken for a closed picker", async (context) => {
+  const call = await joinCall(context);
+  void call.client.setScreen(true);
+  // The text of Chrome. The other browsers do not tell the two apart.
+  await call.requests[1]!.refuse("NotAllowedError", "Permission denied by system");
+  assert.match(call.snapshot.error ?? "", /^Screen recording permission was denied by the OS/);
 });
 
 test("what is picked in the first of two pickers is shared although the second request has failed", async (context) => {
@@ -972,6 +995,11 @@ test("a camera that cannot be opened leaves the one in use on, and the menu show
   await call.requests[4]!.refuse();
   assert.equal(call.snapshot.videoInputDeviceId, "webcam");
   assert.deepEqual([call.snapshot.video, call.told().video], [false, false]);
+
+  // The page has only called it busy, so the default camera must not take its place yet.
+  void call.client.setVideo(true);
+  await call.requests[5]!.refuse("OverconstrainedError");
+  assert.equal(call.requests.length, 6);
 });
 
 for (const answer of ["grant", "refuse"] as const) {
@@ -1093,6 +1121,7 @@ test("the camera chosen last comes on when the one before it is unplugged, but n
   call.unplug("camera");
   assert.deepEqual([call.snapshot.video, call.told().video], [false, false]);
   assert.equal(call.snapshot.videoInputDeviceId, "webcam");
+  assert.equal(call.snapshot.error, null);
   await call.requests[2]!.grant();
   assert.deepEqual(call.open(), ["built-in", "webcam"]);
   assert.deepEqual([call.snapshot.video, call.told().video], [true, true]);
@@ -1104,44 +1133,199 @@ test("the camera chosen last comes on when the one before it is unplugged, but n
   assert.deepEqual([call.snapshot.video, call.told().video], [false, false]);
 });
 
-test("Camera asks for the default one after the camera in use was unplugged", async (context) => {
+/** Joins a call and switches from the default camera, "camera", to a chosen one, "webcam". */
+async function joinWithWebcam(context: TestContext) {
   const call = await joinCall(context, { withVideo: true });
   await call.requests[1]!.grant();
   void call.client.setVideoInputDevice("webcam");
   await call.requests[2]!.grant();
-  call.unplug("webcam");
-  // The menu has no option for a camera that is gone. It would show the default one instead, which
-  // nobody can choose while it looks selected.
-  assert.equal(call.snapshot.videoInputDeviceId, "");
+  assert.deepEqual(call.open(), ["built-in", "webcam"]);
+  return call;
+}
 
+/** What the page says before it lets the default camera stand in for the chosen one. */
+const offersTheDefault = /^The chosen camera is not connected\..* click Camera to use the default/;
+
+/** Unplugs the webcam while it is off, when it has no track that could end, and clicks Camera. */
+async function missTheWebcam(call: Call, reason: string) {
+  void call.client.setVideo(false);
   void call.client.setVideo(true);
-  assert.equal(call.requests[3]!.deviceId, undefined);
-  await call.requests[3]!.grant();
-  assert.deepEqual(call.open(), ["built-in", "camera"]);
-  assert.equal(call.snapshot.videoInputDeviceId, "camera");
-  assert.deepEqual([call.snapshot.video, call.told().video], [true, true]);
+  await call.requests[3]!.refuse(reason);
+  // Nobody has asked for another camera yet.
+  assert.equal(call.requests.length, 4);
+}
+
+/** The ways in which a call loses its webcam, which the page says in each of them. */
+const waysToLoseTheWebcam: Record<string, (call: Call) => Promise<void> | void> = {
+  "it was unplugged in use": (call) => {
+    call.unplug("webcam");
+    assert.match(call.snapshot.error ?? "", offersTheDefault);
+  },
+  "a click did not find it": async (call) => {
+    await missTheWebcam(call, "OverconstrainedError");
+    assert.match(call.snapshot.error ?? "", offersTheDefault);
+  },
+  "a click found no camera at all": async (call) => {
+    await missTheWebcam(call, "NotFoundError");
+    assert.equal(call.snapshot.error, "No camera device was found.");
+  },
+  "it left with a dock that had the network as well": (call) => {
+    call.unplug("webcam");
+    assert.match(call.snapshot.error ?? "", offersTheDefault);
+    call.sockets[0]!.drop(1006);
+    call.endDelay();
+    call.sockets[1]!.admit();
+    // Nobody may have seen the message before the call came back and took it off the page.
+    assert.equal(call.snapshot.error, null);
+  },
+};
+
+for (const [way, lose] of Object.entries(waysToLoseTheWebcam)) {
+  test(`Camera brings back a chosen camera that is connected again after ${way}`, async (context) => {
+    const call = await joinWithWebcam(context);
+    await lose(call);
+    const before = call.requests.length;
+    void call.client.setVideo(true);
+    // Browsers may prefer another camera to one that is not asked for exactly.
+    assert.deepEqual(
+      [call.requests[before]!.deviceId, call.requests[before]!.exact],
+      ["webcam", true],
+    );
+    await call.requests[before]!.grant();
+    assert.deepEqual(call.open(), ["built-in", "webcam"]);
+    assert.equal(call.snapshot.videoInputDeviceId, "webcam");
+    assert.equal(call.snapshot.error, null);
+    assert.deepEqual([call.snapshot.video, call.told().video], [true, true]);
+  });
+
+  test(`Camera uses the default one, and the page says so, while a chosen one is gone after ${way}`, async (context) => {
+    const call = await joinWithWebcam(context);
+    await lose(call);
+    assert.deepEqual(call.open(), ["built-in"]);
+    assert.deepEqual([call.snapshot.video, call.told().video], [false, false]);
+    const before = call.requests.length;
+    void call.client.setVideo(true);
+    await call.requests[before]!.refuse("OverconstrainedError");
+    assert.equal(call.requests[before + 1]!.deviceId, undefined);
+    await call.requests[before + 1]!.grant();
+    assert.deepEqual(call.open(), ["built-in", "camera"]);
+    assert.equal(call.snapshot.videoInputDeviceId, "camera");
+    assert.match(call.snapshot.error ?? "", /was not connected, so another one was used/);
+    assert.deepEqual([call.snapshot.video, call.told().video], [true, true]);
+
+    // The camera that stood in is the chosen one from now on, and has to be missed in its own right.
+    void call.client.setVideo(false);
+    void call.client.setVideo(true);
+    assert.equal(call.requests[before + 2]!.deviceId, "camera");
+    await call.requests[before + 2]!.refuse("OverconstrainedError");
+    assert.equal(call.requests.length, before + 3);
+    assert.match(call.snapshot.error ?? "", offersTheDefault);
+  });
+}
+
+/** What makes the answer to the last click on Camera count no more. */
+const waysToDropAClick: Record<string, (call: Call) => void> = {
+  "the caller has left": (call) => call.client.disconnect(),
+  "the camera was switched off": (call) => void call.client.setVideo(false),
+  "another one was chosen": (call) => void call.client.setVideoInputDevice("capture card"),
+};
+
+for (const [way, drop] of Object.entries(waysToDropAClick)) {
+  test(`a lost camera is not replaced after ${way}`, async (context) => {
+    const call = await joinWithWebcam(context);
+    call.unplug("webcam");
+    void call.client.setVideo(true);
+    drop(call);
+    const before = call.requests.length;
+    await call.requests[3]!.refuse("OverconstrainedError");
+    assert.equal(call.requests.length, before);
+  });
+}
+
+test("a lost camera that is back but in use elsewhere is not replaced", async (context) => {
+  const call = await joinWithWebcam(context);
+  call.unplug("webcam");
+  void call.client.setVideo(true);
+  await call.requests[3]!.refuse("NotReadableError");
+  assert.equal(call.requests.length, 4);
+  assert.match(call.snapshot.error ?? "", /^Camera is currently in use by another application/);
+});
+
+test("nothing is said of another camera when the default one is the chosen one, which is back", async (context) => {
+  const call = await joinWithWebcam(context);
+  call.unplug("webcam");
+  void call.client.setVideo(true);
+  await call.requests[3]!.refuse("NotFoundError");
+  await call.requests[4]!.grant("webcam");
+  assert.equal(call.snapshot.videoInputDeviceId, "webcam");
+  assert.equal(call.snapshot.error, null);
+});
+
+test("a click from before the camera was lost does not open the default one", async (context) => {
+  const call = await joinCall(context);
+  call.holdPicture();
+  void call.client.setVideo(true);
+  await call.requests[1]!.grant();
+  // Without a picture the page still shows the camera as off.
+  void call.client.setVideo(true);
+  call.unplug("camera");
+  await call.requests[2]!.refuse("OverconstrainedError");
+  assert.equal(call.requests.length, 3);
+  assert.match(call.snapshot.error ?? "", offersTheDefault);
+});
+
+test("the default camera does not stand in for one that was chosen after the loss", async (context) => {
+  const call = await joinWithWebcam(context);
+  call.unplug("webcam");
+  void call.client.setVideoInputDevice("capture card");
+  assert.equal(call.snapshot.error, null);
+  void call.client.setVideo(true);
+  assert.equal(call.requests[3]!.deviceId, "capture card");
+  await call.requests[3]!.refuse("OverconstrainedError");
+  assert.equal(call.requests.length, 4);
+  assert.equal(call.snapshot.videoInputDeviceId, "capture card");
+  assert.match(call.snapshot.error ?? "", offersTheDefault);
+});
+
+test("a new choice is not taken for the camera that was replaced", async (context) => {
+  const call = await joinWithWebcam(context);
+  call.unplug("webcam");
+  void call.client.setVideo(true);
+  await call.requests[3]!.refuse("OverconstrainedError");
+  await call.requests[4]!.grant();
+  void call.client.setVideo(false);
+  assert.match(call.snapshot.error ?? "", /another one was used/);
+  void call.client.setVideoInputDevice("capture card");
+  assert.equal(call.snapshot.error, null);
 });
 
 for (const reason of ["OverconstrainedError", "NotFoundError"]) {
-  test(`a camera that is not there is not asked for twice (${reason})`, async (context) => {
-    const call = await joinCall(context, { withVideo: true });
-    await call.requests[1]!.grant();
-    void call.client.setVideoInputDevice("webcam");
-    await call.requests[2]!.refuse(reason);
-    assert.equal(call.snapshot.videoInputDeviceId, "camera");
+  test(`choosing a camera that is not there leaves the one in use on, and the page says so (${reason})`, async (context) => {
+    const call = await joinWithWebcam(context);
+    void call.client.setVideoInputDevice("capture card");
+    await call.requests[3]!.refuse(reason);
+    assert.deepEqual(call.open(), ["built-in", "webcam"]);
+    assert.equal(call.snapshot.videoInputDeviceId, "webcam");
+    assert.match(call.snapshot.error ?? "", /was not connected, so another one was used/);
 
-    // Somebody unplugs the camera while it is off, so no track ends.
+    // The webcam is not lost, only the other one.
     void call.client.setVideo(false);
     void call.client.setVideo(true);
-    assert.equal(call.requests[3]!.deviceId, "camera");
-    await call.requests[3]!.refuse(reason);
-    assert.ok(call.snapshot.error);
-    assert.equal(call.snapshot.videoInputDeviceId, "");
-
-    void call.client.setVideo(true);
-    assert.equal(call.requests[4]!.deviceId, undefined);
-    await call.requests[4]!.grant();
-    assert.deepEqual(call.open(), ["built-in", "camera"]);
-    assert.equal(call.snapshot.error, null);
+    await call.requests[4]!.refuse("OverconstrainedError");
+    assert.equal(call.requests.length, 5);
   });
 }
+
+test("a caller who has chosen no camera hears of no other one", async (context) => {
+  const call = await joinCall(context, { withVideo: true });
+  await call.requests[1]!.refuse("NotFoundError");
+  assert.equal(call.snapshot.error, "No camera device was found.");
+  void call.client.setVideo(true);
+  await call.requests[2]!.refuse("NotFoundError");
+  assert.equal(call.requests.length, 3);
+
+  void call.client.setVideo(true);
+  await call.requests[3]!.grant();
+  assert.deepEqual(call.open(), ["built-in", "camera"]);
+  assert.equal(call.snapshot.error, null);
+});

@@ -137,6 +137,22 @@ function supportsWebpEncode(): boolean {
   return cachedWebpSupport;
 }
 
+/** What the page says when the chosen camera is not there, and when another one stands in for it. */
+const CAMERA_GONE =
+  "The chosen camera is not connected. Connect it again, or click Camera to use the default one.";
+const CAMERA_REPLACED = "The chosen camera was not connected, so another one was used.";
+
+/** Asks for exactly this camera, or for the default one when there is no id. */
+function openCamera(deviceId: string): Promise<MediaStream> {
+  const video: MediaTrackConstraints = {
+    width: { ideal: 640 },
+    height: { ideal: 360 },
+    frameRate: { ideal: 15 },
+    ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+  };
+  return navigator.mediaDevices.getUserMedia({ video });
+}
+
 function describeCameraError(err: unknown): string {
   if (err instanceof DOMException) {
     if (err.name === "NotAllowedError" || err.name === "SecurityError") {
@@ -149,7 +165,7 @@ function describeCameraError(err: unknown): string {
       return "Camera is currently in use by another application.";
     }
   }
-  return "Could not access camera.";
+  return isCameraMissing(err) ? CAMERA_GONE : "Could not access camera.";
 }
 
 /**
@@ -167,8 +183,9 @@ function describeScreenError(err: unknown): string | null {
       return null;
     }
     if (err.name === "NotAllowedError") {
-      // macOS TCC denial typically includes "system" / "platform"; picker cancellation is generic.
-      if (/system|platform|screen recording|os/i.test(err.message)) {
+      // Chrome's text for a denial by macOS. Firefox and Safari blame "the user agent or the
+      // platform" when somebody only closes the picker.
+      if (/denied by system/i.test(err.message)) {
         return "Screen recording permission was denied by the OS. Grant permission in System Settings → Privacy & Security → Screen Recording, then retry.";
       }
       return null;
@@ -256,6 +273,8 @@ export class CallClient {
   private videoStream: MediaStream | null = null;
   /** The device behind `videoStream`. The snapshot has the one that was asked for last. */
   private videoDeviceId = "";
+  /** The page has said that the camera in the snapshot is gone, so the default one will do. */
+  private videoDeviceLost = false;
   private videoTimerId: number | null = null;
   private videoBusy = false;
   private videoEl: HTMLVideoElement | null = null;
@@ -1017,7 +1036,11 @@ export class CallClient {
 
   async setVideoInputDevice(deviceId: string) {
     if (this.closed) return;
-    this.emit({ videoInputDeviceId: deviceId });
+    this.videoDeviceLost = false;
+    const { error } = this.snapshot;
+    // Both are about the choice before this one, and would read as if they were about this one.
+    const outdated = error === CAMERA_GONE || error === CAMERA_REPLACED;
+    this.emit({ videoInputDeviceId: deviceId, error: outdated ? null : error });
     // `snapshot.video` is not set yet for a camera that is still starting. An open request has to be
     // replaced even when no camera is on, or its answer would undo this choice.
     if (this.videoStream || this.videoOpening) {
@@ -1659,7 +1682,9 @@ export class CallClient {
 
   /**
    * Follows the rules of `setScreen`, but people choose a camera before the request, so only the
-   * answer to the latest one counts. The camera in use is the one in `videoStream`.
+   * answer to the latest one counts. The camera in use is the one in `videoStream`. Another camera
+   * may show what nobody meant to show, so the default one stands in for the chosen one only when
+   * that is not there and the page had said so before the click.
    */
   async setVideo(enabled: boolean) {
     const gen = ++this.videoToggleGen;
@@ -1674,29 +1699,40 @@ export class CallClient {
       return;
     }
     this.videoOpening = true;
+    const chosen = this.snapshot.videoInputDeviceId;
+    const orDefault = this.videoDeviceLost;
     try {
-      const videoConstraints: MediaTrackConstraints = {
-        width: { ideal: 640 },
-        height: { ideal: 360 },
-        frameRate: { ideal: 15 },
-        ...(this.snapshot.videoInputDeviceId
-          ? { deviceId: { exact: this.snapshot.videoInputDeviceId } }
-          : {}),
-      };
-      const stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints });
+      let asked = chosen;
+      let stream: MediaStream;
+      try {
+        stream = await openCamera(asked);
+      } catch (err) {
+        if (this.closed || this.videoToggleGen !== gen) return;
+        if (!orDefault || !isCameraMissing(err)) throw err;
+        // One request with `ideal` would not do: browsers weigh the device against the size of the
+        // picture, so a camera with only large ones can lose to the default although it is back.
+        asked = "";
+        stream = await openCamera(asked);
+      }
       if (this.closed || this.videoToggleGen !== gen) {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
       this.videoOpening = false;
+      this.videoDeviceLost = false;
       this.stopVideo();
       this.videoStream = stream;
       this.videoController.reset();
       const track = stream.getVideoTracks()[0];
-      this.videoDeviceId = track?.getSettings?.().deviceId ?? this.snapshot.videoInputDeviceId;
+      this.videoDeviceId = track?.getSettings?.().deviceId ?? asked;
+      // The default camera is the chosen one if that has come back just now.
+      const standsIn = asked !== chosen && this.videoDeviceId !== chosen;
       // Set now and not when the camera is live: by then the menu may show a later choice, or the
       // page the reason why that one failed.
-      this.emit({ videoInputDeviceId: this.videoDeviceId, error: null });
+      this.emit({
+        videoInputDeviceId: this.videoDeviceId,
+        error: standsIn ? CAMERA_REPLACED : null,
+      });
       if (track) {
         if ("contentHint" in track) {
           track.contentHint = "motion";
@@ -1704,10 +1740,10 @@ export class CallClient {
         track.addEventListener("ended", () => {
           if (this.videoStream !== stream) return;
           this.endVideo();
-          // The next request asks for exactly the camera in the menu, and this one is gone. A later
-          // choice stays.
+          // Otherwise a later choice is being opened already.
           if (this.snapshot.videoInputDeviceId === this.videoDeviceId) {
-            this.emit({ videoInputDeviceId: "" });
+            this.videoDeviceLost = true;
+            this.emit({ error: CAMERA_GONE });
           }
         });
       }
@@ -1733,15 +1769,18 @@ export class CallClient {
     } catch (err) {
       if (this.closed || this.videoToggleGen !== gen) return;
       this.videoOpening = false;
-      let { videoInputDeviceId } = this.snapshot;
+      const missing = chosen !== "" && isCameraMissing(err);
       if (this.videoStream) {
         // Another camera is still on, and the menu has to name that one.
-        videoInputDeviceId = this.videoDeviceId;
-      } else if (isCameraMissing(err)) {
-        // It was unplugged while it was off, when it had no track that could end.
-        videoInputDeviceId = "";
+        this.emit({
+          error: missing ? CAMERA_REPLACED : describeCameraError(err),
+          videoInputDeviceId: this.videoDeviceId,
+        });
+        return;
       }
-      this.emit({ error: describeCameraError(err), videoInputDeviceId });
+      // It was unplugged while it was off, when it had no track that could end.
+      if (missing) this.videoDeviceLost = true;
+      this.emit({ error: describeCameraError(err) });
     }
   }
 
