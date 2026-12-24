@@ -1,5 +1,6 @@
-//! Following this machine across networks: re-publishing its ticket, and getting the pool off the
-//! relay, when the network under a long-lived daemon changes.
+//! Following this machine across networks: re-publishing its ticket, getting the pool off the
+//! relay, and noticing a UDP socket that did not survive, when the network under a long-lived
+//! daemon changes.
 //!
 //! The daemon binds one endpoint for the whole life of the process (the control panel's, which is
 //! days), and the gateway keeps one pooled connection per peer for as long as it stays open. Both
@@ -13,16 +14,16 @@
 //!
 //! iroh 1.0.3 watches the network itself: its socket actor runs `netwatch`'s interface monitor
 //! (a route socket on macOS, netlink on Linux, `NotifyUnicastIpAddressChange` and
-//! `NotifyRouteChange` on Windows), and on a major change it rebinds its UDP sockets, re-checks
-//! the relay, re-runs its address discovery and tells every peer's state actor to re-hole-punch
-//! *inside* the existing connection. It re-tries
-//! that every minute while a connection has no fast direct path. So this module rebinds nothing and
-//! watches no OS API of its own — that would be a second monitor, per platform, racing the first.
+//! `NotifyRouteChange` on Windows), and on a major change it closes its UDP sockets and tries once
+//! to bind each again, re-checks the relay, re-runs its address discovery and tells every peer's
+//! state actor to re-hole-punch *inside* the existing connection. It re-tries the hole-punch every
+//! minute while a connection has no fast direct path. So this module rebinds nothing and watches
+//! no OS API of its own — that would be a second monitor, per platform, racing the first.
 //!
 //! What iroh does not do is anything outside the endpoint: the published ticket is ours, written
 //! once, and in the field the in-place re-hole-punch on a days-old connection did not bring the
-//! direct path back where a new connection did. So this module adds the two things that were
-//! missing, and nothing else:
+//! direct path back where a new connection did. Nor does it try again when a bind fails. So this
+//! module adds the three things that were missing, and nothing else:
 //!
 //! 1. **The ticket follows the address.** [`Endpoint::watch_addr`] is iroh's own answer to "what
 //!    are my addresses now", fed by that monitor *and* by its periodic re-discovery — so it moves
@@ -32,6 +33,12 @@
 //!    change is dropped from the pool ([`Gateway::retire_relayed`]), and the next request dials
 //!    fresh. The grace is iroh's chance to fix it in place first; a connection that went direct in
 //!    the meantime is left alone.
+//! 3. **A UDP socket that stayed closed is reported.** Observed 2026-12-20: binding the IPv4 socket
+//!    again hit `AddrInUse`, and the mesh ran over the relay alone for 5.5 hours, under a ticket
+//!    whose direct addresses nothing answered, until the next major change happened to bind it.
+//!    iroh has no call that reopens a socket, so this module can only notice ([`watch_udp`]): it
+//!    warns once and tells the daemon's owner, whose cure is a new daemon
+//!    ([`crate::Daemon::udp_dead`]).
 //!
 //! ## Why a signal plus a slow sweep, rather than either alone
 //!
@@ -44,15 +51,42 @@
 //!
 //! [`Endpoint::network_change`] is also called on a move. iroh documents it as harmless when it
 //! already noticed; when the change reached us through re-discovery instead of the monitor, it is
-//! what gets the monitor to look again.
+//! what gets the monitor to look again. Looking is all it does: if the interfaces are as they were,
+//! nothing follows, so it does not get a closed socket bound again.
 //!
 //! The browser client (`adi-mesh-client`) needs none of this: it is relay-only by construction and
 //! its websocket reconnects itself. The iOS viewer (`adi-mesh-ffi`) already throws its whole pool
 //! away on every foregrounding.
+//!
+//! ## How a dead socket is told from a quiet one
+//!
+//! iroh does not say that a socket is closed, but it counts what it sends: every byte given to an
+//! open socket, whether or not the OS then found a route for it. So a count that stands still is a
+//! closed socket, or one that was given nothing. A socket is dead when its count stood still over
+//! [`DEAD_AFTER`] samples, [`LIVENESS_INTERVAL`] apart, in which the relay's moved. The relay is
+//! the witness that this machine was online; when that is silent too, nothing has been learnt.
+//!
+//! What keeps a healthy socket from being given nothing is iroh's address discovery: it asks the
+//! relays for this machine's public address over UDP, and never lets half a minute pass without a
+//! datagram, peers or no peers. Only a relay whose name stops resolving, while the connection to
+//! it lives on, silences that.
+//!
+//! Discovery runs over IPv4 wherever there is an IPv4 address, but over IPv6 only if a relay has
+//! one too. So IPv4 is the socket that is judged, and IPv6 only on a machine without IPv4. The two
+//! are never added up: they are bound, and lost, one by one — on 2026-12-20 only IPv4 was — and
+//! the IPv6 count would hide that, for every attempt at a peer's IPv6 address moves it, even on a
+//! network without IPv6. The price is that an IPv6 socket lost beside a working IPv4 one goes
+//! unreported.
+//!
+//! A count that never left zero is not judged. iroh has had no use for that socket on this
+//! machine — no relay has an address of its kind — and the next daemon's would be as quiet.
 
+use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use iroh::metrics::SocketMetrics;
 use iroh::{Endpoint, EndpointAddr, Watcher as _};
 use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -75,19 +109,29 @@ const RECYCLE_GRACE: Duration = Duration::from_secs(15);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// How often to check for a wall-clock vs monotonic-clock jump indicating the machine just woke
-/// from sleep (so iroh refreshes its sockets and the pool drops stale pre-sleep connections even
-/// when the LAN IP did not change across sleep).
+/// from sleep (so iroh looks at the interfaces again, and the pool drops stale pre-sleep
+/// connections even when the LAN IP did not change across sleep).
 const WAKE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How often the endpoint's traffic is sampled to tell whether its UDP socket still works. Twice
+/// the longest a healthy one is silent, so no sample of one comes up empty.
+const LIVENESS_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How many samples of a silent UDP socket beside a busy relay make that socket dead. More than
+/// one, because the owner's cure cuts every stream in flight.
+const DEAD_AFTER: u32 = 3;
 
 /// Publish this machine's ticket, and keep it — and the pool — current as the network changes,
 /// until `shutdown` flips or the endpoint closes.
 ///
 /// `first` is the address the ticket starts from: the daemon waits for a home relay before it
-/// calls this, so the first ticket is reachable off the LAN.
+/// calls this, so the first ticket is reachable off the LAN. `udp_dead` is kept at whether the
+/// endpoint has lost its UDP socket.
 pub async fn follow(
     endpoint: Endpoint,
     first: EndpointAddr,
     gateway: Arc<Gateway>,
+    udp_dead: watch::Sender<bool>,
     shutdown: watch::Receiver<bool>,
 ) {
     // [`crate::Daemon::stop`] clears the ticket before it waits for this task, so a ticket written
@@ -104,6 +148,7 @@ pub async fn follow(
     wake_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // Consume the immediate first tick so the loop starts waiting one interval from now.
     wake_tick.tick().await;
+    let mut watching_udp = pin!(watch_udp(&endpoint, &udp_dead, LIVENESS_INTERVAL));
     // A second receiver for the `select!` to wait on, so the arms below can still read the first.
     let mut stopping = shutdown.clone();
     loop {
@@ -111,6 +156,7 @@ pub async fn follow(
             biased;
             // `.map`: the guard `wait_for` returns is not `Send`, and the arms below await.
             _ = async { stopping.wait_for(|stop| *stop).await.map(|_| ()) } => return,
+            () = &mut watching_udp => return,
             _ = wake_tick.tick() => {
                 if let Some(jump) = wake.check() {
                     let retired = gateway.retire_all();
@@ -187,6 +233,90 @@ impl Recycle {
     }
 }
 
+/// Sample `endpoint` every `interval`, and keep `udp_dead` at whether its UDP socket has died.
+/// Never returns.
+async fn watch_udp(endpoint: &Endpoint, udp_dead: &watch::Sender<bool>, interval: Duration) {
+    let mut liveness = Liveness::new(Sent::by(endpoint));
+    loop {
+        tokio::time::sleep(interval).await;
+        report(udp_dead, liveness.observe(Sent::by(endpoint)));
+    }
+}
+
+/// Set `udp_dead` to `dead`, and log it if that is news.
+fn report(udp_dead: &watch::Sender<bool>, dead: bool) {
+    if !udp_dead.send_if_modified(|was| std::mem::replace(was, dead) != dead) {
+        return;
+    }
+    if dead {
+        warn!(
+            "roam: the mesh's UDP socket is dead: it sends nothing while the relay carries \
+             traffic. Peers it reached directly are on the relay until the mesh is restarted or \
+             the network changes"
+        );
+    } else {
+        info!("roam: the mesh's UDP socket sends again");
+    }
+}
+
+/// How many bytes an endpoint has sent since it was bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sent {
+    /// Over the UDP socket that is judged — one of the two, never their sum.
+    udp: u64,
+    relay: u64,
+}
+
+impl Sent {
+    fn by(endpoint: &Endpoint) -> Self {
+        let has_ipv4 = endpoint.addr().ip_addrs().any(SocketAddr::is_ipv4);
+        Self::read(&endpoint.metrics().socket, has_ipv4)
+    }
+
+    /// iroh counts what it gave to an open socket, even if the OS then refused it.
+    fn read(socket: &SocketMetrics, has_ipv4: bool) -> Self {
+        let udp = if has_ipv4 {
+            &socket.send_ipv4
+        } else {
+            &socket.send_ipv6
+        };
+        Self {
+            udp: udp.get(),
+            relay: socket.send_relay.get(),
+        }
+    }
+}
+
+/// Tells a dead UDP socket from a quiet one, a [`Sent`] at a time.
+#[derive(Debug)]
+struct Liveness {
+    last: Sent,
+    /// Samples since UDP last sent anything in which the relay did.
+    silent: u32,
+}
+
+impl Liveness {
+    fn new(first: Sent) -> Self {
+        Self {
+            last: first,
+            silent: 0,
+        }
+    }
+
+    /// Take the next sample, and say whether the socket is dead.
+    fn observe(&mut self, now: Sent) -> bool {
+        // `!=` and not `>`: a move can change which socket is judged, and the count starts over
+        // for the other one.
+        if now.udp != self.last.udp {
+            self.silent = 0;
+        } else if now.udp > 0 && now.relay > self.last.relay {
+            self.silent += 1;
+        }
+        self.last = now;
+        self.silent >= DEAD_AFTER
+    }
+}
+
 /// Encode and publish `addr` as this machine's ticket.
 fn publish(addr: &EndpointAddr) {
     match ticket::encode(addr) {
@@ -228,6 +358,140 @@ mod tests {
         let after = before.clone().with_relay_url(relay);
         assert_ne!(before, after, "it is still re-published");
         assert!(!moved(&before, &after));
+    }
+
+    /// What [`Liveness`] says to each of `samples`, given as (UDP, relay) totals, after `first`.
+    fn verdicts<const N: usize>(first: (u64, u64), samples: [(u64, u64); N]) -> [bool; N] {
+        let sent = |(udp, relay)| Sent { udp, relay };
+        let mut liveness = Liveness::new(sent(first));
+        samples.map(|sample| liveness.observe(sent(sample)))
+    }
+
+    /// The observed failure: the rebind fails, UDP never sends another byte, the relay carries on.
+    #[test]
+    fn udp_silent_beside_a_busy_relay_is_dead_on_the_third_sample() {
+        assert_eq!(
+            verdicts((9, 1), [(9, 2), (9, 3), (9, 4), (9, 5)]),
+            [false, false, true, true]
+        );
+    }
+
+    /// Offline, or with nothing to say: the socket has not been put to the test.
+    #[test]
+    fn silence_on_both_is_not_death() {
+        assert_eq!(verdicts((9, 1), [(9, 1); 5]), [false; 5]);
+        assert_eq!(
+            verdicts((9, 1), [(9, 2), (9, 2), (9, 3), (9, 3), (9, 4)]),
+            [false, false, false, false, true],
+            "nor does it make up for the samples that did test it"
+        );
+    }
+
+    #[test]
+    fn any_udp_progress_starts_the_count_over() {
+        assert_eq!(
+            verdicts((8, 1), [(8, 2), (8, 3), (9, 4), (9, 5), (9, 6), (9, 7)]),
+            [false, false, false, false, false, true]
+        );
+        assert_eq!(
+            verdicts((8, 1), [(8, 2), (8, 3), (8, 4), (9, 5)]),
+            [false, false, true, false],
+            "a socket that a later network change rebound is alive again"
+        );
+    }
+
+    /// iroh has no use for the socket: no relay with an IPv4 address, say. Calling it dead would
+    /// have the owner restart the daemon again and again, each time to the same silence.
+    #[test]
+    fn udp_that_never_sent_anything_is_not_dead() {
+        assert_eq!(
+            verdicts((0, 1), [(0, 2), (0, 3), (0, 4), (0, 5)]),
+            [false; 4]
+        );
+    }
+
+    /// The observed failure again: only the IPv4 socket was lost, and the IPv6 one goes on being
+    /// given what is meant for peers that have an IPv6 address.
+    #[test]
+    fn a_working_ipv6_socket_does_not_hide_a_dead_ipv4_one() {
+        let socket = SocketMetrics::default();
+        socket.send_ipv4.inc_by(900);
+        let mut liveness = Liveness::new(Sent::read(&socket, true));
+        let verdicts: [bool; 3] = std::array::from_fn(|_| {
+            socket.send_ipv6.inc_by(100);
+            socket.send_relay.inc_by(10);
+            liveness.observe(Sent::read(&socket, true))
+        });
+        assert_eq!(verdicts, [false, false, true]);
+    }
+
+    /// Moving from IPv4 to an IPv6-only network leaves the IPv4 socket silent for good reason.
+    #[test]
+    fn without_an_ipv4_address_it_is_ipv6_that_is_judged() {
+        let socket = SocketMetrics::default();
+        socket.send_ipv4.inc_by(900);
+        let mut liveness = Liveness::new(Sent::read(&socket, true));
+        let mut sample = |ipv6: u64| {
+            socket.send_ipv6.inc_by(ipv6);
+            socket.send_relay.inc_by(10);
+            liveness.observe(Sent::read(&socket, false))
+        };
+        assert_eq!([100; 4].map(&mut sample), [false; 4]);
+        assert_eq!([0; 3].map(&mut sample), [false, false, true]);
+    }
+
+    /// One warning per death, not one a minute.
+    #[test]
+    fn a_verdict_is_reported_only_when_it_changes() {
+        let (udp_dead, mut owner) = watch::channel(false);
+        let mut news = |dead| {
+            report(&udp_dead, dead);
+            let changed = owner.has_changed().expect("the sender is alive");
+            (changed, *owner.borrow_and_update())
+        };
+        assert_eq!(news(false), (false, false));
+        assert_eq!(news(true), (true, true));
+        assert_eq!(news(true), (false, true));
+        assert_eq!(news(false), (true, false));
+    }
+
+    /// What the counters mean is up to iroh, so here they are a real endpoint's. A dial that nobody
+    /// answers sends in bursts, a second and more apart: the silence after one raises the owner's
+    /// flag, and the next one lowers it.
+    #[tokio::test]
+    async fn the_owner_is_told_when_an_endpoint_falls_silent_and_when_it_sends_again() {
+        let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .expect("a loopback address")
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .bind()
+            .await
+            .expect("bind a loopback endpoint");
+        let nobody = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind the peer");
+        let peer = EndpointAddr::new(iroh::SecretKey::generate().public())
+            .with_ip_addr(nobody.local_addr().expect("the peer's address"));
+        // There is no relay here, so what one would carry is counted by hand.
+        let relaying = async {
+            loop {
+                endpoint.metrics().socket.send_relay.inc();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let (udp_dead, mut owner) = watch::channel(false);
+        let told = async {
+            for dead in [true, false] {
+                let news = owner.wait_for(|now| *now == dead).await;
+                news.expect("the sender is alive");
+            }
+        };
+        tokio::select! {
+            () = told => {}
+            () = watch_udp(&endpoint, &udp_dead, Duration::from_millis(5)) => unreachable!(),
+            () = relaying => unreachable!(),
+            dialled = endpoint.connect(peer, b"adi/test") => panic!("nobody answers: {dialled:?}"),
+            () = tokio::time::sleep(Duration::from_secs(30)) => panic!("the owner was not told"),
+        }
     }
 
     #[test]

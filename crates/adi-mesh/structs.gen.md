@@ -4,7 +4,7 @@
 
 > adi-family peer mesh over iroh: expose a machine's allow-listed local ports to authorized peers, and forward a local port to a peer's allowed port — peer-to-peer (QUIC + relay-assisted NAT traversal), no public IP required.
 
-34 structs · 12 enums · 1 type alias across 13 files.
+36 structs · 12 enums · 1 type alias across 13 files.
 
 ## Index
 
@@ -20,7 +20,7 @@
 - [`src/main.rs`](#srcmainrs) — `Cli`, `Command`
 - [`src/node.rs`](#srcnoders) — `NodeConfig`
 - [`src/node_api.rs`](#srcnode_apirs) — `GatewayClient`
-- [`src/roam.rs`](#srcroamrs) — `Recycle`
+- [`src/roam.rs`](#srcroamrs) — `Recycle`, `Sent`, `Liveness`
 
 ---
 
@@ -160,6 +160,7 @@ pub struct Daemon {
     shutdown: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
     id: EndpointId,
+    udp_dead: watch::Receiver<bool>,
 }
 ```
 
@@ -741,6 +742,30 @@ The next retirement: when it runs, and the dial time a connection must predate t
 struct Recycle {
     at: Instant,
     dialled_before: Instant,
+}
+```
+
+### struct `Sent`
+
+How many bytes an endpoint has sent since it was bound.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sent {
+    udp: u64,
+    relay: u64,
+}
+```
+
+### struct `Liveness`
+
+Tells a dead UDP socket from a quiet one, a `Sent` at a time.
+
+```rust
+#[derive(Debug)]
+struct Liveness {
+    last: Sent,
+    silent: u32,
 }
 ```
 

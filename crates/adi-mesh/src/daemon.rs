@@ -39,6 +39,7 @@ pub struct Daemon {
     shutdown: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
     id: EndpointId,
+    udp_dead: watch::Receiver<bool>,
 }
 
 impl Daemon {
@@ -87,6 +88,7 @@ impl Daemon {
         info!(%id, "adi-mesh endpoint bound");
 
         let (shutdown, rx) = watch::channel(false);
+        let (udp_dead_tx, udp_dead) = watch::channel(false);
         let mut tasks = Vec::new();
 
         // Both roles served over the endpoint share this: the forward loop dispatches the
@@ -103,6 +105,7 @@ impl Daemon {
         tasks.push(tokio::spawn(follow_network(
             endpoint.clone(),
             Arc::clone(&gateway),
+            udp_dead_tx,
             rx.clone(),
         )));
 
@@ -158,6 +161,7 @@ impl Daemon {
             shutdown,
             tasks,
             id,
+            udp_dead,
         })
     }
 
@@ -165,6 +169,23 @@ impl Daemon {
     #[must_use]
     pub fn endpoint_id(&self) -> EndpointId {
         self.id
+    }
+
+    /// Whether this daemon has lost its UDP socket: `true` once the relay has carried traffic for
+    /// a few minutes in which that socket sent nothing, and `false` again if a later network
+    /// change brings the socket back.
+    ///
+    /// iroh closes and rebinds its sockets on a network change, and does not try again when that
+    /// fails. Peers it reached directly are then on the relay, and its ticket names addresses that
+    /// no longer answer, until the next change — which can be hours away. The daemon cannot cut
+    /// that short, but its owner can, by [stopping](Self::stop) it and starting another, which
+    /// binds a port of its own. That cuts every stream in flight, so space such restarts out, and
+    /// check the flag again before one that was put off.
+    ///
+    /// `wait_for(|dead| *dead)` waits for the loss, and fails if the daemon stops first.
+    #[must_use]
+    pub fn udp_dead(&self) -> watch::Receiver<bool> {
+        self.udp_dead.clone()
     }
 
     /// Spend an invite over **this** daemon's endpoint: the dialling half of the pairing in
@@ -245,9 +266,14 @@ pub async fn current_ticket() -> anyhow::Result<String> {
 
 /// Wait for a home relay, then hand the address to [`roam::follow`]. The wait is the reason this
 /// is not `roam::follow` itself: the first ticket should be reachable off the LAN.
-async fn follow_network(endpoint: Endpoint, gateway: Arc<Gateway>, rx: watch::Receiver<bool>) {
+async fn follow_network(
+    endpoint: Endpoint,
+    gateway: Arc<Gateway>,
+    udp_dead: watch::Sender<bool>,
+    rx: watch::Receiver<bool>,
+) {
     let first = wait_for_relay_addr(&endpoint).await;
-    roam::follow(endpoint, first, gateway, rx).await;
+    roam::follow(endpoint, first, gateway, udp_dead, rx).await;
 }
 
 /// Poll the endpoint's address until it has a home relay, bounded by [`TICKET_RELAY_WAIT`],
