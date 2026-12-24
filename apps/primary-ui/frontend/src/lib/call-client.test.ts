@@ -691,17 +691,52 @@ test("a call lets the screen sleep even when two requests to keep it on overlapp
   assert.deepEqual(call.open(), []);
 });
 
-test("leaving while Reconnect waits for the microphone opens nothing", async (context) => {
+test("Reconnect joins although the browser does not answer for the microphone", async (context) => {
   const call = await joinCall(context);
   call.sockets[0]!.drop(1008);
   call.client.reconnect();
-  call.client.disconnect();
-  await call.requests[1]!.grant();
-  await call.wakeLocks[0]!.grant();
-  assert.deepEqual(call.open(), []);
-  assert.equal(call.ticking.size, 0);
-  assert.equal(call.sockets.length, 1);
+  assert.equal(call.sockets.length, 2);
+  call.sockets[1]!.admit();
+  assert.equal(call.snapshot.status, "connected");
+  assert.match(call.snapshot.micNotice ?? "", /^Waiting for the microphone — nobody can hear you/);
+
+  call.client.setMuted(true);
+  call.client.setMuted(false);
+  await call.requests[2]!.grant();
+  assert.deepEqual(call.heard(), ["built-in"]);
+  assert.equal(call.snapshot.micNotice, null);
 });
+
+test("a microphone refused after Reconnect leaves the caller in the call, muted", async (context) => {
+  const call = await joinCall(context);
+  call.sockets[0]!.drop(1008);
+  call.client.reconnect();
+  call.sockets[1]!.admit();
+  assert.equal(call.told().muted, false);
+  await call.requests[1]!.refuse();
+  assert.equal(call.snapshot.status, "connected");
+  assert.equal(call.told().muted, true);
+  assert.match(call.snapshot.micNotice ?? "", /you are muted/);
+});
+
+const waysToEndAReconnect: Record<string, (call: Call) => void> = {
+  "the caller has left": (call) => call.client.disconnect(),
+  "the call was given up again": (call) => call.sockets[1]!.drop(1008),
+};
+
+for (const [way, end] of Object.entries(waysToEndAReconnect)) {
+  test(`what Reconnect asked for is switched off again when ${way}`, async (context) => {
+    const call = await joinCall(context);
+    call.sockets[0]!.drop(1008);
+    call.client.reconnect();
+    end(call);
+    await call.requests[1]!.grant();
+    for (const { grant } of call.wakeLocks) await grant();
+    assert.deepEqual(call.open(), []);
+    assert.equal(call.ticking.size, 0);
+    assert.ok(call.sockets.every((socket) => socket.readyState === 3));
+  });
+}
 
 test("leaving before the microphone was asked for does not ask for it", async (context) => {
   const page = openPage(context);

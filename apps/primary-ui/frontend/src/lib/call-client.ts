@@ -381,18 +381,20 @@ export class CallClient {
     }
     this.reconnectAttempt = 0;
     this.emit({ status: "connecting", error: null });
-    if (this.captureSuspended) void this.rejoin();
+    if (this.captureSuspended) this.rejoin();
     else this.openSocket();
   }
 
-  /** Returns to a call that was given up, in the order of `connect`: the microphone comes first. */
-  private async rejoin() {
+  /**
+   * Returns to a call that was given up. It does not wait for the microphone: an ignored question
+   * would leave the call at "connecting", where the page offers no other way on than to leave.
+   */
+  private rejoin() {
     this.captureSuspended = false;
     if (!this.snapshot.muted) {
       // Nobody followed what was plugged in while the call was down.
-      await this.startMicrophone(this.snapshot.audioInputDeviceId, true);
+      void this.startMicrophone(this.snapshot.audioInputDeviceId, true);
     }
-    if (this.closed) return;
     this.startPlayoutLoop();
     void this.acquireWakeLock();
     this.openSocket();
@@ -1183,7 +1185,8 @@ export class CallClient {
           ? (msg.participants as CallPeerInfo[])
           : [];
         this.emit({ status: "connected", self, participants, error: null });
-        // A later choice may have replaced the request that `connect` waited for.
+        // Reconnect does not wait for the microphone, and a later choice may have replaced the
+        // request that `connect` waited for.
         this.noteMissingMicrophone();
         this.pushState();
         break;
