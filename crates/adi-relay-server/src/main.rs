@@ -4,13 +4,56 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use adi_relay_server::{AppState, Response, config::Config, err, http, routes, sweep};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 
+/// How long the accept loop waits after a failed `accept`. The usual cause is a process out of
+/// descriptors, and what a loop that went straight back would do then depends on the system. Linux
+/// leaves the connection queued, so it would fail on the same one at full speed until some other
+/// connection closed. macOS throws the connection away, so it would lose every client in the queue
+/// within a moment.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Pass each connection `accept` yields to `hand_off`, until `shutdown` resolves.
+///
+/// `shutdown` is one future for the life of the loop rather than something to call on each pass.
+/// Tokio drops a signal that arrives while nothing is subscribed to it, so a subscription renewed
+/// every pass loses a SIGTERM that lands between two of them, or in the pause, and the relay runs
+/// on until it is killed.
+///
+/// `accept` is a parameter because a test has no other way to make it fail.
+async fn accept_until<T>(
+    shutdown: impl Future<Output = ()>,
+    accept: impl AsyncFn() -> std::io::Result<T>,
+    hand_off: impl Fn(T),
+) {
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            // The shutdown first: while every `accept` fails at once, a random pick could leave it
+            // unread for several pauses in a row.
+            biased;
+            () = &mut shutdown => return,
+            accepted = accept() => match accepted {
+                Ok(connection) => hand_off(connection),
+                Err(e) => {
+                    warn!(error = %e, "accept failed");
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                }
+            },
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Every node waiting on a long-poll holds a connection, and a Linux service usually starts
+    // with 1024 descriptors.
+    let fd_limit = adi_osext::raise_fd_limit();
+
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt()
@@ -27,7 +70,13 @@ async fn main() -> anyhow::Result<()> {
         .nth(1)
         .unwrap_or_else(|| "relay.toml".to_string());
     let config = Config::load(std::path::Path::new(&config_path))?;
-    info!(mode = %config.mode, bind = %config.bind, hostname = %config.hostname, "starting adi-relay-server");
+    info!(
+        mode = %config.mode,
+        bind = %config.bind,
+        hostname = %config.hostname,
+        fd_limit,
+        "starting adi-relay-server"
+    );
 
     let bind = config.bind;
     let state = Arc::new(AppState::open(config)?);
@@ -36,25 +85,20 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(sweep::run_purge_loop(Arc::clone(&state)));
     tokio::spawn(sweep::run_licence_recheck_loop(Arc::clone(&state)));
 
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok((stream, peer)) => {
-                    let state = Arc::clone(&state);
-                    tokio::spawn(async move {
-                        if let Err(e) = handle(stream, peer, &state).await {
-                            debug!(%peer, error = %e, "connection error");
-                        }
-                    });
+    accept_until(
+        adi_osext::shutdown_signal(),
+        || listener.accept(),
+        |(stream, peer)| {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                if let Err(e) = handle(stream, peer, &state).await {
+                    debug!(%peer, error = %e, "connection error");
                 }
-                Err(e) => warn!(error = %e, "accept failed"),
-            },
-            () = adi_osext::shutdown_signal() => {
-                info!("shutdown signal received; stopping");
-                break;
-            }
-        }
-    }
+            });
+        },
+    )
+    .await;
+    info!("shutdown signal received; stopping");
     Ok(())
 }
 
@@ -198,11 +242,15 @@ async fn dispatch(state: &AppState, req: &http::Request, remote_ip: String) -> R
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::time::Instant;
+
     use super::*;
     use adi_relay_server::config::Config;
     use base64::Engine as _;
     use ed25519_dalek::SigningKey;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::sync::Notify;
 
     /// Start a real relay (public mode, in-memory-equivalent scratch db) on an ephemeral port
     /// and hand back the address every test in this module speaks raw HTTP to.
@@ -864,5 +912,72 @@ Host: relay"
         assert_eq!(status, 200, "{body}");
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["records"].as_array().unwrap().len(), 1, "{body}");
+    }
+
+    fn out_of_descriptors() -> std::io::Error {
+        std::io::Error::other("too many open files")
+    }
+
+    #[tokio::test]
+    async fn a_failed_accept_costs_a_pause_and_the_next_connection_is_served() {
+        let (calls, served) = (Cell::new(0), Cell::new(0));
+        let stop = Notify::new();
+        let began = Instant::now();
+
+        let serving = accept_until(
+            stop.notified(),
+            async || {
+                calls.set(calls.get() + 1);
+                match calls.get() {
+                    1 | 2 => Err(out_of_descriptors()),
+                    3 => Ok(()),
+                    _ => std::future::pending().await,
+                }
+            },
+            |()| {
+                served.set(served.get() + 1);
+                stop.notify_one();
+            },
+        );
+        tokio::time::timeout(PROMPTLY, serving)
+            .await
+            .expect("the loop never stopped");
+
+        assert_eq!(
+            served.get(),
+            1,
+            "two failures must not cost the next client"
+        );
+        assert!(
+            began.elapsed() >= 2 * ACCEPT_ERROR_BACKOFF,
+            "each failure is followed by a pause"
+        );
+    }
+
+    /// `notify_waiters` plays the signal: like tokio's, it reaches whoever is subscribed at that
+    /// moment and nobody who subscribes afterwards.
+    #[tokio::test]
+    async fn a_sigterm_that_lands_in_the_pause_still_stops_the_loop() {
+        let calls = Cell::new(0);
+        let sigterm = Notify::new();
+
+        let serving = accept_until(
+            sigterm.notified(),
+            async || {
+                calls.set(calls.get() + 1);
+                Err::<(), _>(out_of_descriptors())
+            },
+            |()| {},
+        );
+        // Polled second, so it runs once the loop has first come to a wait.
+        let signal = async {
+            assert_eq!(calls.get(), 1, "the loop is in the pause after a failure");
+            sigterm.notify_waiters();
+        };
+        tokio::time::timeout(PROMPTLY, async { tokio::join!(biased; serving, signal) })
+            .await
+            .expect("the SIGTERM was lost");
+
+        assert_eq!(calls.get(), 1, "the loop stops when that pause is over");
     }
 }

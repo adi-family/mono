@@ -228,6 +228,11 @@ goes away, as Caddy's `reverse_proxy` does by default. A half-close counts as a 
 route (and on `GET /v1/callback-pull`): the relay cannot tell the two apart. So does sending more
 than 4 KiB behind the request, which no node does.
 
+Every held poll is an open connection, so the limit on open files is also a limit on waiting nodes.
+The relay raises its own to 10,240 when it starts, or to the hard limit if that is lower, and its
+first log line gives the limit in force as `fd_limit`. Past it, a new connection waits in the
+kernel's queue until another one closes.
+
 ```json
 { "records": [
   { "id": 4821, "endpoint_id": "wh_7f3kq9m2m2x8qr4n", "received_at": 1793000012,
