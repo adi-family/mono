@@ -4,6 +4,7 @@ import { ChatComposerProvider } from "./app-chat-composer";
 import { ChatListProvider } from "./app-chat-list";
 import { ChatSelectionProvider } from "./app-chat-selection";
 import { ChatThreadProvider } from "./app-chat-thread";
+import { CustomChatComposerProvider } from "./custom-chat-composer";
 
 /**
  * Each layer reads the ones above it. Ordering them from slowest to fastest changing means
@@ -15,7 +16,9 @@ export function AppChatProvider({ children }: { children: ReactNode }) {
     <ChatSelectionProvider>
       <ChatThreadProvider>
         <ChatListProvider>
-          <ChatComposerProvider>{children}</ChatComposerProvider>
+          <ChatComposerProvider>
+            <CustomChatComposerProvider>{children}</CustomChatComposerProvider>
+          </ChatComposerProvider>
         </ChatListProvider>
       </ChatThreadProvider>
     </ChatSelectionProvider>

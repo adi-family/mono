@@ -50,6 +50,7 @@ import { sourceName } from "../lib/app-chat-sources";
 import { conversationHref } from "../lib/app-chat-transcript";
 import { callRoomKeyForCustomChat } from "../lib/call-protocol";
 import { copyText } from "../lib/copy-text";
+import { useCustomChatComposer } from "../lib/custom-chat-composer";
 import {
   agentRunningKey,
   customChatHref,
@@ -62,12 +63,10 @@ import {
   removeSavedCustomChat,
   roomReplyRuleHint,
   savedCustomChat,
-  sendCustomChatMessage,
   updateCustomChat,
   type CustomChatMessage,
   type CustomChatParticipant,
 } from "../lib/custom-chats";
-import type { McpAppModelContext } from "../lib/mcp-apps";
 import {
   formatDayDivider,
   formatFullTimestamp,
@@ -129,13 +128,23 @@ export function CustomChat() {
   const { newChatAgents } = useChatSelection();
   const { conversations } = useChatList();
 
-  const [draft, setDraft] = useState("");
+  const {
+    draft,
+    setDraft,
+    replyingTo,
+    setReplyingTo,
+    appContext,
+    setAppContext,
+    error: sendError,
+    setError: setSendError,
+    sending,
+    send,
+    discard: discardComposer,
+  } = useCustomChatComposer(roomId, source);
   const [caretOffset, setCaretOffset] = useState(0);
   const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
-  const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [voiceBusy, setVoiceBusy] = useState(false);
-  const [sendError, setSendError] = useState<string | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
@@ -145,9 +154,7 @@ export function CustomChat() {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [appContext, setAppContext] = useState<McpAppModelContext | null>(null);
   const [knownViewerId, setKnownViewerId] = useState<string | null>(null);
-  const [replyingTo, setReplyingTo] = useState<CustomChatMessage | null>(null);
   const [flashedMessageId, setFlashedMessageId] = useState<string | null>(null);
 
   const composerRef = useRef<HTMLDivElement>(null);
@@ -163,10 +170,8 @@ export function CustomChat() {
 
   // Reset all transient local state whenever switching rooms or hubs.
   useEffect(() => {
-    setDraft("");
     setCaretOffset(0);
     setDismissedMentionKey(null);
-    setSendError(null);
     setMentionIndex(0);
     setEditingTitle(false);
     setTitleDraft("");
@@ -174,10 +179,8 @@ export function CustomChat() {
     setParticipantSearch("");
     setConfirmDelete(false);
     setActionsMenuOpen(false);
-    setAppContext(null);
     setStopping(false);
     setKnownViewerId(null);
-    setReplyingTo(null);
     setFlashedMessageId(null);
   }, [roomId, source]);
 
@@ -539,78 +542,14 @@ export function CustomChat() {
     });
   }
 
-  const sendRoomMessage = useCallback(
-    async (message: string, { fromComposer }: { fromComposer: boolean }) => {
-      if (!room) {
-        throw new Error("Custom chat is not loaded.");
-      }
-      if (sending) {
-        throw new Error("A message is already being sent.");
-      }
-      const trimmed = message.trim();
-      if (!trimmed) {
-        if (!fromComposer) throw new Error("Message text is empty.");
-        return;
-      }
-
-      const previousContext = appContext;
-      const previousReply = fromComposer ? replyingTo : null;
-      const textToSend =
-        fromComposer && previousContext
-          ? `[Context from MCP App ${previousContext.toolName} (${previousContext.serverId})]\n${previousContext.text}\n\n${trimmed}`
-          : trimmed;
-
-      setSending(true);
-      setSendError(null);
-      const previousDraft = draft;
-      if (fromComposer) {
-        setDraft("");
-        setCaretOffset(0);
-        setAppContext(null);
-        setReplyingTo(null);
-      }
-
-      try {
-        const updated = await sendCustomChatMessage(
-          {
-            id: room.id,
-            text: textToSend,
-            ...(previousReply ? { reply_to_id: previousReply.id } : {}),
-          },
-          source,
-        );
-        if (updated.viewer_id) setKnownViewerId(updated.viewer_id);
-        queryClient.setQueryData(chatQueryKeys.customChat(room.id, source), updated);
-        void queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
-        if (updated.dispatch_errors?.length) {
-          setSendError(
-            `Message saved, but some agents failed: ${updated.dispatch_errors.join("; ")}`,
-          );
-        }
-      } catch (error) {
-        if (fromComposer) {
-          setDraft(previousDraft);
-          setCaretOffset(previousDraft.length);
-          setAppContext(previousContext);
-          if (previousReply) setReplyingTo(previousReply);
-        }
-        setSendError(errorText(error));
-        throw error;
-      } finally {
-        setSending(false);
-      }
-    },
-    [room, sending, appContext, replyingTo, draft, source, queryClient],
-  );
-
   const handleComposerSend = useCallback(
-    (message: string) => sendRoomMessage(message, { fromComposer: true }),
-    [sendRoomMessage],
+    (message: string) => send(message, { fromComposer: true }),
+    [send],
   );
 
   const handleSnippetSend = useCallback(
-    (message: string) => sendRoomMessage(message, { fromComposer: false }),
-    [sendRoomMessage],
+    (message: string) => send(message, { fromComposer: false }),
+    [send],
   );
 
   async function handleStopRunningAgents() {
@@ -711,6 +650,7 @@ export function CustomChat() {
     try {
       await deleteCustomChat(room.id, source);
       removeSavedCustomChat(room.id, source);
+      discardComposer();
       queryClient.removeQueries({ queryKey: chatQueryKeys.customChat(room.id, source) });
       await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
       navigate("/chats", { replace: true });

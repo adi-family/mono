@@ -1,0 +1,157 @@
+import {
+  createContext,
+  useContext,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type SetStateAction,
+} from "react";
+import { useQueryClient } from "@tanstack/react-query";
+
+import { errorText } from "./app-chat-errors";
+import { chatQueryKeys } from "./app-chat-queries";
+import { sendCustomChatMessage, type CustomChatMessage } from "./custom-chats";
+import type { McpAppModelContext } from "./mcp-apps";
+
+/** What has been prepared in one room, and how the last thing done there went. */
+interface RoomComposer {
+  draft: string;
+  replyingTo: CustomChatMessage | null;
+  appContext: McpAppModelContext | null;
+  error: string | null;
+  sending: boolean;
+}
+
+const emptyComposer: RoomComposer = {
+  draft: "",
+  replyingTo: null,
+  appContext: null,
+  error: null,
+  sending: false,
+};
+
+function useRoomComposers() {
+  const [rooms, setRooms] = useState<Record<string, RoomComposer>>({});
+  // Requests settle outside React's update cycle and need the newest state synchronously.
+  const latest = useRef(rooms);
+  const store = useMemo(() => {
+    const read = (key: string) => latest.current[key] ?? emptyComposer;
+    const replace = (next: Record<string, RoomComposer>) => {
+      latest.current = next;
+      setRooms(next);
+    };
+    return {
+      read,
+      change: (key: string, fields: Partial<RoomComposer>) =>
+        replace({ ...latest.current, [key]: { ...read(key), ...fields } }),
+      remove: (key: string) => {
+        const { [key]: _removed, ...remaining } = latest.current;
+        replace(remaining);
+      },
+    };
+  }, []);
+  return { rooms, store };
+}
+
+const CustomChatComposerContext = createContext<ReturnType<typeof useRoomComposers> | null>(null);
+
+/**
+ * Holds the composers of all custom chats. It has to be above the routes: the page goes away when a
+ * normal chat is opened, and what was written on it must outlast that.
+ */
+export function CustomChatComposerProvider({ children }: { children: ReactNode }) {
+  return (
+    <CustomChatComposerContext.Provider value={useRoomComposers()}>
+      {children}
+    </CustomChatComposerContext.Provider>
+  );
+}
+
+/**
+ * The composer of one custom chat. Its functions belong to that room for good: whatever settles
+ * after a switch to another room still writes to the one it was started in.
+ */
+export function useCustomChatComposer(roomId: string, source?: string) {
+  const composers = useContext(CustomChatComposerContext);
+  if (!composers) throw new Error("useCustomChatComposer must be inside AppChatProvider.");
+  const { rooms, store } = composers;
+  const queryClient = useQueryClient();
+  const key = `${source ?? ""}:${roomId}`;
+
+  const actions = useMemo(() => {
+    const change = (fields: Partial<RoomComposer>) => store.change(key, fields);
+    /** Ends a send, unless the room was deleted meanwhile. */
+    const settle = (fields: Partial<RoomComposer>) => {
+      if (store.read(key).sending) change({ ...fields, sending: false });
+    };
+
+    /**
+     * Sends a message to the room. One from the composer takes the reply target and the context of
+     * an MCP app along, and brings all of it back if it is not delivered: the text above whatever
+     * has been written since, the other two unless there are new ones. The failure is passed on as
+     * well, because the composer and MCP apps answer to it themselves.
+     */
+    async function send(message: string, { fromComposer }: { fromComposer: boolean }) {
+      const { sending, replyingTo, appContext } = store.read(key);
+      if (sending) throw new Error("A message is already being sent.");
+      const text = message.trim();
+      if (!text) {
+        if (!fromComposer) throw new Error("Message text is empty.");
+        return;
+      }
+      const taken = fromComposer ? { replyingTo, appContext } : null;
+      change({
+        error: null,
+        sending: true,
+        ...(taken ? { draft: "", replyingTo: null, appContext: null } : {}),
+      });
+      try {
+        const updated = await sendCustomChatMessage(
+          {
+            id: roomId,
+            text: taken?.appContext
+              ? `[Context from MCP App ${taken.appContext.toolName} (${taken.appContext.serverId})]\n${taken.appContext.text}\n\n${text}`
+              : text,
+            ...(taken?.replyingTo ? { reply_to_id: taken.replyingTo.id } : {}),
+          },
+          source,
+        );
+        queryClient.setQueryData(chatQueryKeys.customChat(roomId, source), updated);
+        void queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
+        const failures = updated.dispatch_errors ?? [];
+        settle(
+          failures.length
+            ? { error: `Message saved, but some agents failed: ${failures.join("; ")}` }
+            : {},
+        );
+      } catch (error) {
+        const since = store.read(key);
+        settle({
+          error: errorText(error),
+          ...(taken
+            ? {
+                draft: [text, since.draft].filter((part) => part.trim()).join("\n\n"),
+                replyingTo: since.replyingTo ?? taken.replyingTo,
+                appContext: since.appContext ?? taken.appContext,
+              }
+            : {}),
+        });
+        throw error;
+      }
+    }
+
+    return {
+      setDraft: (next: SetStateAction<string>) =>
+        change({ draft: typeof next === "function" ? next(store.read(key).draft) : next }),
+      setReplyingTo: (replyingTo: CustomChatMessage | null) => change({ replyingTo }),
+      setAppContext: (appContext: McpAppModelContext | null) => change({ appContext }),
+      setError: (error: string | null) => change({ error }),
+      send,
+      /** Drops everything prepared in the room, for when it has been deleted. */
+      discard: () => store.remove(key),
+    };
+  }, [store, queryClient, key, roomId, source]);
+
+  return { ...(rooms[key] ?? emptyComposer), ...actions };
+}
