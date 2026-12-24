@@ -115,6 +115,10 @@ impl Wanted {
 #[derive(Debug, Default)]
 pub struct Demand {
     services: Mutex<BTreeMap<String, Service>>,
+    /// Held from reading the phases until the state file says them. Every on-demand task publishes
+    /// its own transitions, and a snapshot overtaken on its way to the disk would leave an older
+    /// state there until the next change. Taken before `services`, never while holding it.
+    publishing: Mutex<()>,
     /// Where the phases are published for other processes, if anywhere.
     state_path: Option<PathBuf>,
     /// Whether this registry has ever written that file. Only a hive that has published removes it
@@ -169,6 +173,7 @@ impl Demand {
     pub fn new(state_path: Option<PathBuf>, wake_path: Option<PathBuf>) -> Self {
         Self {
             services: Mutex::new(BTreeMap::new()),
+            publishing: Mutex::new(()),
             state_path,
             published: AtomicBool::new(false),
             bridge: wake_path.map(|path| Bridge {
@@ -420,6 +425,7 @@ impl Demand {
         let Some(path) = self.state_path.as_ref() else {
             return;
         };
+        let _publishing = self.publishing();
         let phases = self.phases();
         if phases.is_empty() {
             if self.published.swap(false, Ordering::Relaxed) {
@@ -451,12 +457,20 @@ impl Demand {
     /// no longer running. A hive that never published leaves it alone: on a split install that file
     /// belongs to the other hive, which is still running.
     pub fn unpublish(&self) {
+        let _publishing = self.publishing();
         if let (Some(path), true) = (
             self.state_path.as_ref(),
             self.published.swap(false, Ordering::Relaxed),
         ) {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    /// The turn to replace or remove the state file.
+    fn publishing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.publishing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The registry, recovering rather than propagating a poisoned lock: a panic elsewhere must not
@@ -678,6 +692,44 @@ mod tests {
 
         demand.unpublish();
         assert!(!path.exists(), "shutdown takes the report with it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The services of one dashboard change phase in the same instant, each from a task of its own,
+    /// and nothing writes the file again until the next change. So as soon as they are all done it
+    /// has to say what every one of them said last.
+    #[test]
+    fn services_that_change_phase_together_are_all_in_the_state_file() {
+        let dir = scratch("together");
+        let path = dir.join("demand.json");
+        let demand = Arc::new(Demand::new(Some(path.clone()), None));
+        let handles = ["proj/web", "proj/api", "proj/worker", "proj/docs"]
+            .map(|name| demand.register(name, None));
+
+        let phases = [Phase::Starting, Phase::Running, Phase::IdleStopped];
+        for (round, phase) in phases.into_iter().cycle().take(100).enumerate() {
+            let together = std::sync::Barrier::new(handles.len());
+            std::thread::scope(|scope| {
+                for handle in &handles {
+                    scope.spawn(|| {
+                        together.wait();
+                        handle.set_phase(phase);
+                    });
+                }
+            });
+            let last = handles
+                .iter()
+                .map(|handle| (handle.name().to_string(), phase.as_str().to_string()))
+                .collect();
+            assert_eq!(shared::read_phases(&path), last, "round {round}");
+        }
+        assert!(
+            std::fs::read_dir(&dir)
+                .expect("dir")
+                .flatten()
+                .all(|e| e.file_name() == "demand.json"),
+            "no temp file may be left behind"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

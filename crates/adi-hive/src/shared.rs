@@ -37,6 +37,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -227,11 +228,7 @@ pub fn read_phases(path: &Path) -> BTreeMap<String, String> {
 pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    let name = path.file_name().map_or_else(
-        || "shared".to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    let tmp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
+    let tmp = temp_path(path);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -247,6 +244,26 @@ pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     write_tmp
+}
+
+/// Where one [`write()`] of `path` puts its bytes before the rename.
+///
+/// Different on every call, because the pid alone does not tell apart two writers in one process:
+/// the panel makes a new [`Wake`] for each start request, so nothing puts one of them after the
+/// other. In one temp file they would write over each other, and whoever renames second would find
+/// it gone.
+fn temp_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let name = path.file_name().map_or_else(
+        || "shared".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    path.with_file_name(format!(
+        "{name}.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 /// The reading half of the wake file, held by a hive that supervises.
@@ -505,6 +522,25 @@ mod tests {
             let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
             assert_eq!(mode & 0o777, 0o644, "0o{:o}", mode & 0o777);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two writers in one process, which is what two start requests to the panel are: one of them
+    /// has written its temp file and not renamed it yet when the other does all of its work.
+    #[test]
+    fn a_write_leaves_the_temp_file_of_another_writer_alone() {
+        let dir = scratch("overlap");
+        let path = dir.join("wake.json");
+
+        let unfinished = temp_path(&path);
+        std::fs::write(&unfinished, b"{\"slow.adi\":{\"activity\":1}}").expect("the slower writer");
+        write(&path, b"{}").expect("the faster writer");
+        std::fs::rename(&unfinished, &path).expect("the slower writer can still finish");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "{\"slow.adi\":{\"activity\":1}}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
