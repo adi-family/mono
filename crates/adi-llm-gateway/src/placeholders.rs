@@ -36,6 +36,10 @@
 //! are left alone in every mode, because a placeholder there is a 404 rather than a saving. A body
 //! this does not understand is forwarded unchanged, which is always the safe answer.
 //!
+//! So is a request with a `§` of its own anywhere in it. A prompt that cites `§7` of a document
+//! could otherwise have that `§7` declared to the model as a path, and the model's echo of it
+//! handed back to the client as one.
+//!
 //! # Why this stays off — the risks, not just the arithmetic
 //!
 //! The measurements above are the reason it is not worth switching on. These are the reasons it can
@@ -49,6 +53,9 @@
 //!   fields of the shapes in [`Shape`]; anything else — a field a provider adds, a body form not
 //!   modelled here — passes through with `§1` still in it. Downstream that is a path that does not
 //!   exist, in a tool call that may well be run.
+//! - **An answer's own `§1` is expanded like any other.** The request is checked for the mark and
+//!   the answer cannot be: a model that cites `§1` of a statute unprompted, in an exchange that
+//!   carries a dictionary, has it turned into a path on its way to the client.
 //! - **It costs more than it saves wherever a prompt cache is in play**, which is nearly everywhere
 //!   that matters. `Mode::Full` is a cache miss by construction.
 //! - **Compliance is the model's choice, not this gateway's.** GLM writes the placeholders when
@@ -183,9 +190,18 @@ impl Dict {
     /// A whole path counts, and so does every directory above it — a listing of twenty files under
     /// one long directory repeats no path at all, and yet that directory is the most expensive text
     /// in the request.
+    ///
+    /// Nothing is named in a request that already has the mark in it. A name declared beside an
+    /// author's own `§7` would give that `§7` a new meaning for the model, and
+    /// [`expand`](Self::expand) cannot tell the model's echo of it from a name: the client would
+    /// be handed a path where its own text had a section number. The mark alone is enough, with
+    /// no digit behind it, because a model that has read `§ 7` may well answer `§7`. Such a
+    /// request gets an empty dictionary, and so goes upstream as it came.
     #[must_use]
     pub fn build(body: &[u8]) -> Self {
-        let corpus = corpus(body);
+        let Some(corpus) = corpus(body) else {
+            return Self::default();
+        };
 
         // The maximal runs first, then what they have in common: each run lends its own count to
         // every directory that contains it, which is how a prefix nobody wrote twice is found.
@@ -292,7 +308,7 @@ impl Dict {
     /// Put every literal back. This is what the client sees, so it has to be exact.
     #[must_use]
     pub fn expand(&self, text: &str) -> String {
-        if self.entries.is_empty() || (!text.contains(MARK) && !text.contains(MARK_ESCAPED)) {
+        if self.entries.is_empty() || !carries_mark(text) {
             return text.to_string();
         }
         // Both spellings of every name, longest first — without the ordering, `§1` would eat the
@@ -361,20 +377,44 @@ fn signed(n: usize) -> isize {
     isize::try_from(n).unwrap_or(isize::MAX)
 }
 
-/// Every string the rewrite would be allowed to touch, run together into one text to count over.
+/// Every string the rewrite would be allowed to touch, run together into one text to count over,
+/// or `None` for a request that has the mark in it already (see [`Dict::build`]).
 ///
 /// A body that is not JSON at all is scanned as it stands: worth less, and never worse.
-fn corpus(body: &[u8]) -> String {
+fn corpus(body: &[u8]) -> Option<String> {
     let mut out = String::new();
     match serde_json::from_slice::<Value>(body) {
+        Ok(json) if mark_in_use(&json) => return None,
         Ok(json) => collect(&json, &mut out),
-        Err(_) => {
-            if let Ok(text) = std::str::from_utf8(body) {
-                out.push_str(text);
-            }
-        }
+        Err(_) => match std::str::from_utf8(body) {
+            Ok(text) if carries_mark(text) => return None,
+            Ok(text) => out.push_str(text),
+            Err(_) => {}
+        },
     }
-    out
+    Some(out)
+}
+
+/// Whether the mark is anywhere in a request: in any string, and in any key.
+///
+/// That is wider than what [`collect`] gathers, on purpose. The model reads the keys and the
+/// fields in [`NEVER_REWRITTEN`] as well, and can write any of them back in its answer.
+fn mark_in_use(value: &Value) -> bool {
+    match value {
+        Value::String(s) => carries_mark(s),
+        Value::Array(items) => items.iter().any(mark_in_use),
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, item)| carries_mark(key) || mark_in_use(item)),
+        _ => false,
+    }
+}
+
+/// Whether a text has the mark in it, in either spelling. [`Dict::expand`] and the check on a
+/// request share this one test, so that a request is cleared of exactly what an answer is searched
+/// for.
+fn carries_mark(text: &str) -> bool {
+    text.contains(MARK) || text.contains(MARK_ESCAPED)
 }
 
 /// Append every rewritable string in the tree, one per line so no path runs into the next.
@@ -919,6 +959,61 @@ mod tests {
             let text = format!("see {url}, then");
             assert_eq!(candidates(&text), [url]);
         }
+    }
+
+    /// [`body`] with a sentence of the author's own in front of the listing.
+    fn body_opening_with(sentence: &str) -> Value {
+        let mut json: Value = serde_json::from_slice(&body(8)).unwrap();
+        let prompt = &mut json["messages"][0]["content"];
+        *prompt = Value::String(format!("{sentence}\n{}", prompt.as_str().unwrap()));
+        json
+    }
+
+    fn built(json: &Value) -> Dict {
+        Dict::build(&serde_json::to_vec(json).unwrap())
+    }
+
+    #[test]
+    fn nothing_is_named_in_a_request_that_already_uses_the_mark() {
+        // The listing earns its directory a name behind any other opening sentence.
+        let plain = body_opening_with("section 1 of the guide says how");
+        assert_eq!(built(&plain).len(), 1);
+
+        let raw = serde_json::to_vec(&body_opening_with("§1 of the guide says how")).unwrap();
+        let dict = Dict::build(&raw);
+        assert!(dict.is_empty());
+        // Forwarded as it came in either mode, so the model's `§1` is still the author's, and it
+        // comes back to the client as one.
+        assert!(dict.apply(&raw, Mode::Full, Shape::Anthropic).is_none());
+        assert!(dict.apply(&raw, Mode::Tail, Shape::OpenAi).is_none());
+        assert_eq!(dict.expand("§1 says how"), "§1 says how");
+
+        // The same request from a client that escapes everything outside ASCII.
+        let escaped = String::from_utf8(raw).unwrap().replace(MARK, MARK_ESCAPED);
+        assert!(Dict::build(escaped.as_bytes()).is_empty());
+
+        // The escape quoted as text, which an answer is searched for as well.
+        let quoted = body_opening_with(r"the JSON spells it \u00a71");
+        assert!(built(&quoted).is_empty());
+
+        // The mark with no digit behind it: a model that has read `§ 1` may well write `§1`.
+        let spaced = body_opening_with("§ 1 of the guide says how");
+        assert!(built(&spaced).is_empty());
+    }
+
+    #[test]
+    fn the_mark_is_looked_for_in_everything_the_model_reads() {
+        // A field that is never rewritten, and a key. Neither is in the text the literals are
+        // counted over, and the model can write either back.
+        let mut named: Value = serde_json::from_slice(&body(8)).unwrap();
+        named["messages"][0]["name"] = Value::from("§1");
+        assert!(built(&named).is_empty());
+
+        let mut keyed: Value = serde_json::from_slice(&body(8)).unwrap();
+        keyed["tools"] = serde_json::json!([
+            {"name": "open", "input_schema": {"properties": {"§1": {"type": "string"}}}},
+        ]);
+        assert!(built(&keyed).is_empty());
     }
 
     #[test]
