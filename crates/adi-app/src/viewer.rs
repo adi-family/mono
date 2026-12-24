@@ -509,20 +509,43 @@ pub(crate) async fn grant_self(
     Ok(me)
 }
 
-async fn node_dashboards(petname: String, credential: Option<Credential>) -> NodeDashboards {
-    let locked = NodeDashboards {
-        node: petname.clone(),
+async fn node_dashboards(
+    gateway: std::net::SocketAddr,
+    petname: String,
+    credential: Option<Credential>,
+    local_key: fn() -> Option<String>,
+) -> NodeDashboards {
+    let Some(credential) = credential else {
+        return locked(&petname);
+    };
+    let auth = credential.auth();
+    // Neither request needs the other's answer, and the whole listing waits for its slowest node:
+    // in turn they cost every poll two round trips, and a slow node up to twice `LIST_TIMEOUT`.
+    let (listing, fleet) = tokio::join!(
+        node::get_at(gateway, &petname, "/api/dashboards", &auth, LIST_TIMEOUT),
+        node::get_at(gateway, &petname, "/api/fleet", &auth, LIST_TIMEOUT),
+    );
+    answered(&petname, listing, fleet, local_key)
+}
+
+fn locked(petname: &str) -> NodeDashboards {
+    NodeDashboards {
+        node: petname.to_string(),
         locked: true,
         error: None,
         me: None,
         dashboards: Vec::new(),
-    };
-    let Some(credential) = credential else {
-        return locked;
-    };
-    let auth = credential.auth();
+    }
+}
 
-    let listing = match node::get(&petname, "/api/dashboards", &auth, LIST_TIMEOUT).await {
+/// What a node's dashboard listing and its fleet page come to: its rows, or why it has none.
+fn answered(
+    petname: &str,
+    listing: Result<String, node::CallError>,
+    fleet: Result<String, node::CallError>,
+    local_key: fn() -> Option<String>,
+) -> NodeDashboards {
+    let listing = match listing {
         Ok(body) => body,
         Err(e) => {
             debug!(node = %petname, error = %e.message, "viewer: could not list the node");
@@ -530,7 +553,7 @@ async fn node_dashboards(petname: String, credential: Option<Credential>) -> Nod
             return NodeDashboards {
                 locked: e.status == 401,
                 error: Some(e.message),
-                ..locked
+                ..locked(petname)
             };
         }
     };
@@ -542,14 +565,14 @@ async fn node_dashboards(petname: String, credential: Option<Credential>) -> Nod
                 error: Some(format!(
                     "{petname} answered something that is not a dashboard listing: {e}"
                 )),
-                ..locked
+                ..locked(petname)
             };
         }
     };
 
     // Grant lookup failure must not discard the dashboard listing already fetched.
-    let mine = match node::get(&petname, "/api/fleet", &auth, LIST_TIMEOUT).await {
-        Ok(body) => node::local_key().and_then(|us| find_me(&body, &us)),
+    let mine = match fleet {
+        Ok(body) => local_key().and_then(|us| find_me(&body, &us)),
         Err(e) => {
             debug!(node = %petname, error = %e.message, "viewer: could not read the node's fleet");
             None
@@ -561,11 +584,11 @@ async fn node_dashboards(petname: String, credential: Option<Credential>) -> Nod
     };
 
     NodeDashboards {
-        node: petname.clone(),
+        node: petname.to_string(),
         locked: false,
         error: None,
         me,
-        dashboards: assemble(&petname, listing.dashboards, &grants),
+        dashboards: assemble(petname, listing.dashboards, &grants),
     }
 }
 
@@ -620,11 +643,17 @@ fn find_me(fleet: &str, us: &str) -> Option<(String, Vec<Grant>)> {
 async fn listing(secrets: &Secrets) -> Result<FleetDashboards, String> {
     let registry = FleetRegistry::load().map_err(|e| format!("reading the fleet registry: {e}"))?;
     let held = credentials(secrets);
+    let gateway = adi_mesh::gateway::configured_addr();
 
     let mut asking = tokio::task::JoinSet::new();
     for petname in registry.nodes.into_keys() {
         let credential = held.get(&petname).cloned();
-        asking.spawn(node_dashboards(petname, credential));
+        asking.spawn(node_dashboards(
+            gateway,
+            petname,
+            credential,
+            node::local_key,
+        ));
     }
 
     let mut nodes: Vec<NodeDashboards> = Vec::new();
@@ -719,6 +748,8 @@ pub(crate) fn pair_unlocked(secrets: &Secrets, node: &str) {
 
 #[cfg(test)]
 mod tests {
+    use adi_webapp_api::http;
+
     use super::*;
 
     fn store() -> Secrets {
@@ -855,6 +886,104 @@ mod tests {
             "the rule we do not know is skipped, not fatal"
         );
         assert!(grants[0].allows(Target::Http("app")));
+    }
+
+    /// A node's fleet page, on which the machine keyed `bbbb` is `studio` and may open `nosh`.
+    const FLEET_PAGE: &str = r#"{"nodes":[{"petname":"studio","key":"bbbb",
+        "grants":["http:nosh"],"nickname":"studio","paired_at":1,"has_password":true}]}"#;
+
+    fn dashboards_page() -> String {
+        serde_json::to_string(&DashboardsState {
+            dashboards: vec![dashboard("nosh", Some("nosh.adi"))],
+        })
+        .expect("json")
+    }
+
+    /// Stands in for [`node::local_key`], which would read or mint this machine's real identity.
+    const OUR_KEY: fn() -> Option<String> = || Some("bbbb".to_string());
+
+    #[tokio::test]
+    async fn a_node_is_asked_for_its_dashboards_and_its_grants_at_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let gateway = listener.local_addr().expect("addr");
+        // Neither request is answered until both are in, so asking in turn times out on the first.
+        tokio::spawn(async move {
+            let mut asked = Vec::new();
+            while asked.len() < 2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let req = http::read_request(&mut stream)
+                    .await
+                    .expect("read")
+                    .expect("a request");
+                asked.push((stream, req.path));
+            }
+            for (mut stream, path) in asked {
+                let page = match path.as_str() {
+                    "/api/dashboards" => dashboards_page(),
+                    "/api/fleet" => FLEET_PAGE.to_string(),
+                    other => panic!("the node was asked for {other}"),
+                };
+                http::write_json(&mut stream, 200, &page)
+                    .await
+                    .expect("write");
+            }
+        });
+        let credential = Credential {
+            user: None,
+            password: "hunter2".to_string(),
+        };
+
+        let node =
+            node_dashboards(gateway, "laptop-b".to_string(), Some(credential), OUR_KEY).await;
+
+        assert_eq!(node.error, None);
+        assert_eq!(node.me.as_deref(), Some("studio"));
+        assert_eq!(node.dashboards.len(), 1);
+        assert!(node.dashboards[0].allowed, "http:nosh covers it");
+    }
+
+    fn refused(status: u16) -> node::CallError {
+        node::CallError {
+            status,
+            message: format!("refused with {status}"),
+            node_status: None,
+        }
+    }
+
+    #[test]
+    fn a_node_that_is_not_listed_says_why_and_only_a_refused_password_locks_it() {
+        for (listing, locked, error) in [
+            (Err(refused(401)), true, "refused with 401"),
+            (Err(refused(502)), false, "refused with 502"),
+            (
+                Ok("<html>".to_string()),
+                false,
+                "laptop-b answered something that is not a dashboard listing: ",
+            ),
+        ] {
+            let node = answered("laptop-b", listing, Ok(FLEET_PAGE.to_string()), OUR_KEY);
+            let said = node.error.as_deref().unwrap_or_default();
+            assert!(said.starts_with(error), "{node:?}");
+            assert_eq!((node.locked, &node.me), (locked, &None), "{node:?}");
+            assert!(node.dashboards.is_empty(), "{node:?}");
+        }
+    }
+
+    #[test]
+    fn a_node_whose_fleet_page_cannot_be_read_still_lists_its_dashboards() {
+        let node = answered(
+            "laptop-b",
+            Ok(dashboards_page()),
+            Err(refused(504)),
+            OUR_KEY,
+        );
+
+        assert_eq!((node.locked, node.error), (false, None));
+        assert_eq!(node.me, None);
+        assert_eq!(node.dashboards.len(), 1);
+        assert!(!node.dashboards[0].allowed, "no grant is known to cover it");
     }
 
     #[test]
