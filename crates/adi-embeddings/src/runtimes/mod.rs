@@ -41,6 +41,20 @@ pub(crate) fn on_own_thread<T: Send>(
     })
 }
 
+/// The error behind an answer that is not a success.
+///
+/// `400`, `413` and `422` are the endpoint's verdict on the request itself. Anything else can pass,
+/// or is no fault of the texts: a rate limit, a model that is not there, a wrong key.
+pub(crate) fn unsuccessful(url: &str, response: reqwest::blocking::Response) -> EmbedError {
+    let status = response.status();
+    let text = response.text().unwrap_or_default();
+    let message = format!("{url}: {status}: {}", text.trim());
+    match status.as_u16() {
+        400 | 413 | 422 => EmbedError::Refused(message),
+        _ => EmbedError::Embedding(message),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use adi_indexer::embed::Embedder;

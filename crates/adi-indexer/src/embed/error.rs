@@ -9,6 +9,11 @@ pub enum EmbedError {
     #[error("Embedding error: {0}")]
     Embedding(String),
 
+    /// The backend is up and will not have this request, so asking again gets the same answer. The
+    /// cause may be one of the texts, their number, or how the backend is set up.
+    #[error("Embedding error: {0}")]
+    Refused(String),
+
     #[error("Config error: {0}")]
     Config(String),
 

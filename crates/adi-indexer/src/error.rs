@@ -54,6 +54,10 @@ pub enum Error {
     #[error("Embed error: {0}")]
     Embed(#[from] crate::embed::EmbedError),
 
+    /// The backend takes other texts, so the refusal is about one in this file.
+    #[error("Refused by the embedding backend: {0}")]
+    TextRefused(String),
+
     /// The run had given up on its backend before it came to this file.
     #[error("Not tried: the embedding backend kept failing")]
     BackendDown,

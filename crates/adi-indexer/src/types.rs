@@ -283,8 +283,8 @@ impl std::fmt::Display for FileError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileErrorKind {
-    /// It is not text, this user may not read it, the parser cannot take it, or it is gone. Every
-    /// run will leave it out for as long as it is like that.
+    /// It is not text, this user may not read it, the parser or the embedding backend cannot take
+    /// it, or it is gone. Every run will leave it out for as long as it is like that.
     Unindexable,
     /// The embedding backend, the database or the disk would not take it. Another run may well
     /// store it.

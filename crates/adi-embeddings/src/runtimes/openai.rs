@@ -1,4 +1,5 @@
-//! `openai` — any OpenAI-compatible `/v1/embeddings` endpoint, one batched request per call.
+//! `openai` — any OpenAI-compatible `/v1/embeddings` endpoint, one batched request per call, and
+//! shorter ones after it if the endpoint refuses that.
 //!
 //! No prior calibration to preserve here, unlike `ollama`: this runtime does not exist anywhere
 //! in the tree today. It takes the more efficient shape — every text in one `input` array — and
@@ -14,6 +15,14 @@ use serde_json::json;
 /// Long enough for a large batch against a cold-started endpoint; short enough that a genuinely
 /// unreachable host fails a call rather than hanging it.
 const TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How many bytes of a text are sent, step by step, once the endpoint has refused it whole.
+///
+/// `candle` and `ollama` shorten what is too long for their model. This API refuses it instead, and
+/// only the tokenizer of the model behind the endpoint could tell beforehand what that is. A token
+/// is at least one byte, so the first step always fits a model that takes 8,192 of them, as the
+/// `text-embedding-3` ones do. The others are for the smaller models that other endpoints serve.
+const SHORTER: [usize; 5] = [8_000, 4_000, 2_000, 1_000, 500];
 
 /// An embedder backed by an OpenAI-compatible `/v1/embeddings` endpoint.
 #[derive(Debug, Clone)]
@@ -94,23 +103,34 @@ impl Embedder for OpenAiEmbedder {
                 .timeout(TIMEOUT)
                 .build()
                 .map_err(|e| EmbedError::Embedding(format!("building the http client: {e}")))?;
-            let response = client
-                .post(&url)
-                .bearer_auth(key)
-                .json(&json!({"model": self.model, "input": texts}))
-                .send()
-                .map_err(|e| EmbedError::Embedding(format!("{url}: {e}")))?;
-            if !response.status().is_success() {
-                let status = response.status();
-                let text = response.text().unwrap_or_default();
-                return Err(EmbedError::Embedding(format!(
-                    "{url}: {status}: {}",
-                    text.trim()
-                )));
+            let request = |texts: &[&str]| {
+                let response = client
+                    .post(&url)
+                    .bearer_auth(&key)
+                    .json(&json!({"model": self.model, "input": texts}))
+                    .send()
+                    .map_err(|e| EmbedError::Embedding(format!("{url}: {e}")))?;
+                if !response.status().is_success() {
+                    return Err(super::unsuccessful(&url, response));
+                }
+                response
+                    .json()
+                    .map_err(|e| EmbedError::Embedding(format!("{url}: reading the answer: {e}")))
+            };
+            let mut answer = request(texts);
+            for limit in SHORTER {
+                if !matches!(answer, Err(EmbedError::Refused(_))) {
+                    break;
+                }
+                if texts.iter().any(|text| text.len() > limit) {
+                    let shorter: Vec<&str> = texts
+                        .iter()
+                        .map(|text| &text[..text.floor_char_boundary(limit)])
+                        .collect();
+                    answer = request(&shorter);
+                }
             }
-            response
-                .json()
-                .map_err(|e| EmbedError::Embedding(format!("{url}: reading the answer: {e}")))
+            answer
         })?;
         let data = answer["data"].as_array().ok_or_else(|| {
             EmbedError::Embedding(format!("{url}: no `data` array in the answer"))
@@ -155,6 +175,43 @@ impl Embedder for OpenAiEmbedder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtimes::ollama::tests::spawn_mock_ollama;
+
+    /// Embed `texts` at an endpoint that gives these answers: how many vectors came of it, and what
+    /// the endpoint was asked.
+    fn embed_at(
+        answers: Vec<(&'static str, String)>,
+        texts: &[&str],
+    ) -> (Result<usize, EmbedError>, Vec<Vec<String>>) {
+        let root = tempfile::tempdir().expect("tempdir");
+        let secrets = Secrets::with_config(adi_config::Config::with_root(root.path()));
+        secrets
+            .set(None, "ADI_EMBEDDINGS_TEST_MOCK_KEY", "sk-test", None)
+            .expect("set");
+        let (host, requests, _) = spawn_mock_ollama(answers);
+        let key = Some("ADI_EMBEDDINGS_TEST_MOCK_KEY".into());
+        let result = OpenAiEmbedder::new(host, "model", 1, key)
+            .with_secrets(secrets)
+            .embed(texts);
+        let requests = requests.lock().expect("lock");
+        let asked = requests.iter().map(|request| {
+            let (_, body) = request.split_once("\r\n\r\n").expect("body");
+            let body: serde_json::Value = serde_json::from_str(body).expect("json");
+            serde_json::from_value(body["input"].clone()).expect("texts")
+        });
+        (result.map(|vectors| vectors.len()), asked.collect())
+    }
+
+    fn vectors(count: usize) -> (&'static str, String) {
+        let data: Vec<_> = (0..count)
+            .map(|index| json!({"index": index, "embedding": [1.0]}))
+            .collect();
+        ("200 OK", json!({"data": data}).to_string())
+    }
+
+    fn refusal() -> (&'static str, String) {
+        ("400 Bad Request", "maximum context length".into())
+    }
 
     #[test]
     fn a_backend_with_no_api_key_env_refuses_before_it_ever_sends_a_request() {
@@ -196,5 +253,49 @@ mod tests {
         .with_secrets(secrets);
         let err = embedder.embed(&["hello"]).expect_err("no such host");
         assert!(err.to_string().contains("/v1/embeddings"), "{err}");
+    }
+
+    /// One symbol with a very long doc comment would otherwise keep its file out of an index on
+    /// every run.
+    #[test]
+    fn a_text_the_endpoint_refuses_is_sent_again_shorter() {
+        let long = "€".repeat(3_000);
+        let (result, asked) = embed_at(vec![refusal(), vectors(2)], &["short", &long]);
+        assert_eq!(result.expect("embed"), 2);
+        assert_eq!(asked, [["short", &long], ["short", &long[..7_998]]]);
+
+        let answers = vec![refusal(), refusal(), refusal(), vectors(1)];
+        let (result, asked) = embed_at(answers, &[&"x".repeat(3_000)]);
+        assert_eq!(result.expect("embed"), 1);
+        let lengths: Vec<usize> = asked.iter().map(|texts| texts[0].len()).collect();
+        assert_eq!(lengths, [3_000, 2_000, 1_000, 500]);
+    }
+
+    #[test]
+    fn a_text_refused_at_any_length_is_reported_as_refused() {
+        for (text, requests) in [("x".repeat(500), 1), ("x".repeat(9_000), 6)] {
+            let (result, asked) = embed_at(vec![refusal(); requests], &[&text]);
+            let err = result.expect_err("refused");
+            assert!(matches!(err, EmbedError::Refused(_)), "{err:?}");
+            assert!(err.to_string().contains("maximum context length"), "{err}");
+            assert_eq!(asked.len(), requests);
+        }
+    }
+
+    /// The text would be embedded in part only, over an error that says nothing about it.
+    #[test]
+    fn a_text_is_not_shortened_over_a_failure_that_may_pass() {
+        for status in [
+            "401 Unauthorized",
+            "429 Too Many Requests",
+            "503 Service Unavailable",
+        ] {
+            let answers = vec![(status, String::new()), vectors(1)];
+            let (result, asked) = embed_at(answers, &[&"x".repeat(9_000)]);
+            let err = result.expect_err("failed");
+            assert!(matches!(err, EmbedError::Embedding(_)), "{err:?}");
+            assert!(err.to_string().contains(status), "{err}");
+            assert_eq!(asked.len(), 1);
+        }
     }
 }

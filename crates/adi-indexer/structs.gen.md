@@ -405,6 +405,8 @@ struct ConfigWrapper {
 pub enum EmbedError {
     #[error("Embedding error: {0}")]
     Embedding(String),
+    #[error("Embedding error: {0}")]
+    Refused(String),
     #[error("Config error: {0}")]
     Config(String),
     #[error("{0}")]
@@ -476,6 +478,8 @@ pub enum Error {
     Watcher(notify::Error),
     #[error("Embed error: {0}")]
     Embed(crate::embed::EmbedError),
+    #[error("Refused by the embedding backend: {0}")]
+    TextRefused(String),
     #[error("Not tried: the embedding backend kept failing")]
     BackendDown,
 }

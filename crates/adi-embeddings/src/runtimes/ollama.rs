@@ -69,12 +69,7 @@ impl OllamaEmbedder {
             .send()
             .map_err(|e| EmbedError::Embedding(format!("{url}: {e}")))?;
         if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().unwrap_or_default();
-            return Err(EmbedError::Embedding(format!(
-                "{url}: {status}: {}",
-                text.trim()
-            )));
+            return Err(super::unsuccessful(url, response));
         }
         let answer: serde_json::Value = response
             .json()
@@ -297,5 +292,22 @@ pub(super) mod tests {
         let err = embedder.embed(&["a", "b"]).expect_err("mismatch");
         handle.join().expect("server thread");
         assert!(err.to_string().contains("expected 2 embeddings"), "{err}");
+    }
+
+    #[test]
+    fn a_refusal_is_told_from_a_failure_that_may_pass() {
+        for (status, refused) in [
+            ("400 Bad Request", true),
+            ("404 Not Found", false),
+            ("500 Internal Server Error", false),
+        ] {
+            let (host, _requests, handle) = spawn_mock_ollama(vec![(status, "why".into())]);
+            let err = OllamaEmbedder::new(&host, "embeddinggemma", 2)
+                .embed(&["a"])
+                .expect_err("no vectors");
+            handle.join().expect("server thread");
+            assert_eq!(matches!(err, EmbedError::Refused(_)), refused, "{err:?}");
+            assert!(err.to_string().contains(&format!("{status}: why")), "{err}");
+        }
     }
 }

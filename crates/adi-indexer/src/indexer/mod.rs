@@ -8,7 +8,7 @@ mod resolution;
 
 use crate::cache::{CachedFileData, GlobalCache};
 use crate::config::Config;
-use crate::embed::Embedder;
+use crate::embed::{EmbedError, Embedder};
 use crate::error::{Error, Result};
 use crate::parser::Parser;
 use crate::search::{VectorIndex, same_model};
@@ -744,7 +744,9 @@ fn file_error(path: &Path, error: &Error) -> FileError {
         Error::Io(e) if matches!(e.kind(), InvalidData | NotFound | PermissionDenied) => {
             FileErrorKind::Unindexable
         }
-        Error::Parser(_) | Error::UnsupportedLanguage(_) => FileErrorKind::Unindexable,
+        Error::Parser(_) | Error::UnsupportedLanguage(_) | Error::TextRefused(_) => {
+            FileErrorKind::Unindexable
+        }
         Error::BackendDown => FileErrorKind::NotTried,
         _ => FileErrorKind::Failed,
     };
@@ -1005,9 +1007,12 @@ const PROBE: &str = "fn main() {}";
 /// The embedding backend as one run sees it: once it has stopped answering, the run no longer asks
 /// it. A project has thousands of files, and each would wait for its own connection to fail.
 ///
-/// Failures in a row do not prove that, though. Generated files can hold declarations longer than
-/// a healthy backend accepts, one file after another, and a run that gave up there would never get
-/// to the files behind them, however often it is repeated. So [`PROBE`] has the last word.
+/// Failures in a row do not prove that, though. Several files one after another can hold what a
+/// healthy backend does not take, and a run that gave up there would never get to the files behind
+/// them, however often it is repeated. So [`PROBE`] has the last word.
+///
+/// It also decides what a refusal is about. Where the probe is answered it is the text, and no run
+/// would do better with the file. Where it is refused as well, the backend may be set up wrong.
 struct Backend<'a> {
     embedder: &'a Arc<dyn Embedder>,
     /// Calls that failed since the last one that did not. It stays at [`MAX_FAILED_CALLS`] once
@@ -1027,20 +1032,41 @@ impl<'a> Backend<'a> {
         if self.failed_calls == MAX_FAILED_CALLS {
             return Err(Error::BackendDown);
         }
-        let result = embed_batch(self.embedder, batch);
+        let mut result = embed_batch(self.embedder, batch);
+        if batch.len() > 1 && is_refusal(&result) {
+            // One text is enough to have all of them refused, and an endpoint that takes fewer at
+            // a time has nothing against any of them.
+            result = batch
+                .iter()
+                .map(|text| embed_batch(self.embedder, &[text]))
+                .collect::<Result<Vec<_>>>()
+                .map(|vectors| vectors.concat());
+        }
         if result.is_ok() {
             self.failed_calls = 0;
             return result;
         }
         self.failed_calls += 1;
-        if self.failed_calls == MAX_FAILED_CALLS {
+        if is_refusal(&result) || self.failed_calls == MAX_FAILED_CALLS {
             match embed_batch(self.embedder, &[PROBE]) {
-                Ok(_) => self.failed_calls = 0,
-                Err(e) => warn!("Giving up on the embedding backend for this run: {e}"),
+                Ok(_) => {
+                    self.failed_calls = 0;
+                    if let Err(Error::Embed(EmbedError::Refused(reason))) = result {
+                        return Err(Error::TextRefused(reason));
+                    }
+                }
+                Err(e) if self.failed_calls == MAX_FAILED_CALLS => {
+                    warn!("Giving up on the embedding backend for this run: {e}");
+                }
+                Err(_) => {}
             }
         }
         result
     }
+}
+
+fn is_refusal<T>(result: &Result<T>) -> bool {
+    matches!(result, Err(Error::Embed(EmbedError::Refused(_))))
 }
 
 fn compute_embeddings(
@@ -1175,7 +1201,6 @@ fn chrono_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::embed::EmbedError;
     use std::sync::Mutex;
 
     /// Records the shape of every batch it is handed.

@@ -1057,6 +1057,50 @@ mod tests {
         assert!(fixture.vector("good").is_some());
     }
 
+    /// `index` exits 1 over a file that another run may store. One that holds what the backend never
+    /// takes is not such a file, but all of them are when the backend takes nothing at all.
+    #[test]
+    fn a_refusal_makes_a_file_unindexable_only_if_the_backend_takes_other_texts() {
+        /// Refuses a call with more than `limit` texts, or with one that holds `banned`.
+        #[derive(Debug)]
+        struct Choosy {
+            banned: &'static str,
+            limit: usize,
+        }
+        impl Embedder for Choosy {
+            fn embed(&self, texts: &[&str]) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+                if texts.len() > self.limit || texts.iter().any(|text| text.contains(self.banned)) {
+                    return Err(EmbedError::Refused("400 Bad Request".into()));
+                }
+                StubEmbedder.embed(texts)
+            }
+            fn dimensions(&self) -> u32 {
+                StubEmbedder.dimensions()
+            }
+            fn model_name(&self) -> &'static str {
+                "stub"
+            }
+        }
+
+        let run = |banned, limit| {
+            let fixture = Fixture::new();
+            for i in 0..5 {
+                fixture.write(&format!("a_{i}.rs"), "fn first() {}\nfn second() {}\n");
+                fixture.write(&format!("b_{i}.rs"), "fn third() {}\nfn banned() {}\n");
+            }
+            let embedder = Arc::new(Choosy { banned, limit });
+            let progress = fixture.run_with_embedder(&Config::default(), embedder);
+            (kinds(&progress), fixture.index.count())
+        };
+
+        assert_eq!(run("banned", 64), (vec![FileErrorKind::Unindexable; 5], 10));
+        assert_eq!(run("in no text", 1), (vec![], 20));
+        // Every text holds the empty one, the probe included.
+        let mut everything = vec![FileErrorKind::Failed; 3];
+        everything.resize(10, FileErrorKind::NotTried);
+        assert_eq!(run("", 64), (everything, 0));
+    }
+
     /// Reprocessing a file gives its symbols new ids, and every edge pointing into it dies with
     /// the old ones — including edges from files this run had no reason to reparse.
     #[test]
