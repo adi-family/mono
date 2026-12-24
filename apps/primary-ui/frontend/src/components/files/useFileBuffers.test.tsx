@@ -60,13 +60,22 @@ const kinds = {
 const officeKinds = ["xlsx", "docx", "pptx"] as const;
 const everyKind = ["txt", ...officeKinds] as const;
 const diskFull = "No space left on device";
+const noAnswer = "studio did not answer in time";
+const changedOnDisk = (path: string) =>
+  `${path} changed on disk since it was opened, so it was not saved`;
+const deletedOnDisk = (path: string) =>
+  `${path} was moved or deleted since it was opened, so it was not saved`;
 
 /**
  * Opens the file `a` on a store that holds `a` and `b`, with the hook wired to its queries as
  * pages/Files.tsx wires it. `window` and the container hold the few fields that React reads to run
  * a component that draws nothing, and the storage of the browser.
  */
-async function openEditor(context: TestContext, extension: keyof typeof kinds) {
+async function openEditor(
+  context: TestContext,
+  extension: keyof typeof kinds,
+  { versions = true } = {},
+) {
   const kind = kinds[extension];
   const cache = new QueryClient();
   const page = {} as {
@@ -88,6 +97,12 @@ async function openEditor(context: TestContext, extension: keyof typeof kinds) {
       server.write(`${name}.${extension}`, await kind.store(line)),
     /** The files it was asked to write, in order. */
     writes: [] as string[],
+    /** Whether it tells versions of a file apart. An older one neither answers nor compares them. */
+    versions,
+    /** The versions that these writes named as the ones they may replace. */
+    bases: [] as (string | undefined)[],
+    /** The files of which the answer to a write gets lost on the way. */
+    silent: undefined as RegExp | undefined,
     /** How many reads it was asked for. */
     reads: 0,
     /** The files of which no read succeeds. */
@@ -130,8 +145,8 @@ async function openEditor(context: TestContext, extension: keyof typeof kinds) {
       const { path, ...sent } = JSON.parse(String(init.body)) as Record<string, string>;
       const refuse = (status: number, error: string) =>
         Response.json({ ok: false, error }, { status });
-      const answer = () => {
-        const stored = server.disk.get(path);
+      const versionOf = (stored?: string) => (server.versions ? `version of ${stored}` : undefined);
+      const answer = (stored = server.disk.get(path)) => {
         if (stored === undefined) return refuse(404, `no such file or directory: ${path}`);
         const modified = server.times.get(path);
         return Response.json({
@@ -140,15 +155,25 @@ async function openEditor(context: TestContext, extension: keyof typeof kinds) {
           base64: stored,
           size: stored.length,
           modified,
+          version: versionOf(stored),
         });
       };
       if (url.includes("/fs/write")) {
         server.writes.push(path);
+        server.bases.push(sent.base_version);
         await gates.write;
+        const [found, saving] = [server.disk.get(path), sent.content ?? sent.base64];
+        if (server.versions && sent.base_version) {
+          if (found === undefined) return refuse(409, deletedOnDisk(path));
+          if (versionOf(found) !== sent.base_version && found !== saving)
+            return refuse(409, changedOnDisk(path));
+        }
         if (server.room <= 0) return refuse(507, diskFull);
         server.room -= 1;
-        server.write(path, server.overwriteWith ?? sent.content ?? sent.base64);
-        return answer();
+        server.write(path, server.overwriteWith ?? saving);
+        if (server.silent?.test(path)) return refuse(504, noAnswer);
+        // An older one reads the file again, and answers what it finds.
+        return answer(server.versions ? saving : undefined);
       }
       server.reads += 1;
       // What the file held when it was asked for, however late the answer comes.
@@ -185,7 +210,7 @@ async function openEditor(context: TestContext, extension: keyof typeof kinds) {
       ...fsReadOptions,
     });
     // Read while drawing, because a query only draws the page again for the fields it saw used.
-    const { dataUpdatedAt, status, fetchStatus } = isBinaryKind ? binary : text;
+    const { dataUpdatedAt, status, fetchStatus, error } = isBinaryKind ? binary : text;
     page.read = { dataUpdatedAt, status, fetchStatus };
     page.buffers = useFileBuffers({
       source: undefined,
@@ -201,6 +226,7 @@ async function openEditor(context: TestContext, extension: keyof typeof kinds) {
       fileQueryDataUpdatedAt: text.dataUpdatedAt,
       binaryQueryData: binary.data,
       binaryQueryDataUpdatedAt: binary.dataUpdatedAt,
+      readError: error,
       refetchText: () => reloadHears(text.refetch()),
       refetchBinary: () => reloadHears(binary.refetch()),
       refetchGit: async () => {},
@@ -264,6 +290,7 @@ async function openEditor(context: TestContext, extension: keyof typeof kinds) {
     undo: () => step(() => page.buffers.handleUndo()),
     redo: () => step(() => page.buffers.handleRedo()),
     save: () => step(() => page.buffers.handleSave()),
+    saveAnyway: () => step(() => page.buffers.handleSave({ anyway: true })),
     reload: () => step(() => page.buffers.handleReload()),
     retry: () => step(() => page.buffers.handleRetry()),
     discard: () => step(() => page.buffers.handleDiscard()),
@@ -281,6 +308,8 @@ async function openEditor(context: TestContext, extension: keyof typeof kinds) {
       assert.ok(server.reads > reads, "nothing was read");
     },
     shows: () => [kind.shown(page.buffers), page.buffers.dirty ? "unsaved" : "saved"],
+    /** The same, and what has become of the file on disk since the edits were begun. */
+    stands: () => [...editor.shows(), page.buffers.conflict],
   };
   await server.put("a", "a");
   await server.put("b", "b");
@@ -587,7 +616,7 @@ for (const extension of everyKind) {
     await server.put("a", "a, by an agent again");
     await editor.reconnect();
     const answer = server.hold("write");
-    await editor.save();
+    await editor.saveAnyway();
     await editor.undo();
     await answer();
     assert.deepEqual(editor.shows(), ["a, by an agent", "unsaved"]);
@@ -628,6 +657,191 @@ for (const extension of everyKind) {
     assert.deepEqual([...editor.shows(), error()], ["b", "saved", lost]);
     await editor.reload();
     assert.equal(error(), null);
+  });
+
+  const file = `a.${extension}`;
+
+  test(`${extension}: a save replaces nothing that was written since, unless somebody says so`, async (context) => {
+    const { editor, server, page } = await openEditor(context, extension);
+    await editor.edit("a, edited");
+    await server.put("a", "a, by an agent");
+    const byAgent = server.disk.get(file);
+    await editor.save();
+    assert.equal(server.disk.get(file), byAgent);
+    assert.deepEqual(editor.stands(), ["a, edited", "unsaved", "changed"]);
+    assert.deepEqual([page.buffers.saveError, page.buffers.canUndo], [null, true]);
+    // The page finds out by itself before it keeps a copy of an office file, and makes none.
+    assert.deepEqual(server.writes, extension === "txt" ? [file] : []);
+    server.writes = [];
+    await editor.save();
+    assert.deepEqual(server.writes, []);
+
+    await server.put("a", "a, by an agent again");
+    const byAgentAgain = server.disk.get(file);
+    await editor.saveAnyway();
+    assert.equal(server.disk.get(file), byAgentAgain, "nobody has been told of this one");
+    assert.deepEqual(editor.stands(), ["a, edited", "unsaved", "changed"]);
+    await editor.saveAnyway();
+    assert.deepEqual(editor.stands(), ["a, edited", "saved", null]);
+    if (extension !== "txt") assert.equal(server.disk.get(page.buffers.keptAs!), byAgentAgain);
+
+    await editor.edit("a, edited again");
+    await editor.save();
+    assert.deepEqual(editor.stands(), ["a, edited again", "saved", null]);
+    await editor.visitAgain();
+    assert.deepEqual(editor.stands(), ["a, edited again", "saved", null]);
+
+    await editor.edit("a, edited in vain");
+    await server.put("a", "a, by an agent at last");
+    await editor.save();
+    await editor.undo();
+    assert.deepEqual(editor.stands(), ["a, by an agent at last", "saved", null]);
+    assert.equal(page.buffers.saveError, null);
+  });
+
+  test(`${extension}: a change on disk shows once it is read, before anybody saves`, async (context) => {
+    const { editor, server } = await openEditor(context, extension);
+    await editor.edit("a, edited");
+    await editor.reconnect();
+    assert.deepEqual(editor.stands(), ["a, edited", "unsaved", null]);
+    await server.put("a", "a, by an agent");
+    await editor.reconnect();
+    assert.deepEqual(editor.stands(), ["a, edited", "unsaved", "changed"]);
+    assert.deepEqual(server.writes, []);
+
+    await editor.discard();
+    assert.deepEqual(editor.stands(), ["a, by an agent", "saved", null]);
+    await editor.edit("a, by both");
+    await editor.save();
+    assert.deepEqual(editor.stands(), ["a, by both", "saved", null]);
+  });
+
+  test(`${extension}: a deleted file only comes back if somebody says so`, async (context) => {
+    const { editor, server } = await openEditor(context, extension);
+    const opened = server.disk.get(file);
+    await editor.edit("a, edited");
+    server.disk.delete(file);
+    await editor.save();
+    assert.equal(server.disk.has(file), false);
+    assert.deepEqual(editor.stands(), ["a, edited", "unsaved", "gone"]);
+
+    // No version stands for a file that is not there, for a machine to compare.
+    await server.put("a", "a, by an agent");
+    const byAgent = server.disk.get(file);
+    await editor.saveAnyway();
+    assert.equal(server.disk.get(file), byAgent);
+    assert.deepEqual(editor.stands(), ["a, edited", "unsaved", "changed"]);
+
+    server.disk.delete(file);
+    await editor.reconnect();
+    assert.deepEqual(editor.stands(), ["a, edited", "unsaved", "gone"]);
+    server.writes = [];
+    await editor.saveAnyway();
+    assert.deepEqual(editor.stands(), ["a, edited", "saved", null]);
+    const copy = `a.original.${extension}`;
+    assert.deepEqual(server.writes, extension === "txt" ? [file] : [copy, file]);
+    if (extension !== "txt") assert.equal(server.disk.get(copy), opened);
+  });
+
+  test(`${extension}: a file that changes while its save is on the way is not replaced either`, async (context) => {
+    const { editor, server, page } = await openEditor(context, extension);
+    const error = () => page.buffers.saveError;
+    await editor.edit("first");
+    const answer = server.hold("write");
+    await editor.save();
+    await editor.edit("second");
+    await server.put("a", "a, by an agent");
+    const byAgent = server.disk.get(file);
+    server.unreachable = /./;
+    await answer();
+    assert.equal(server.disk.get(file), byAgent);
+    // What would be replaced is not known, so nothing offers to do that.
+    assert.deepEqual(editor.stands(), ["second", "unsaved", null]);
+    assert.equal(error(), changedOnDisk(file));
+
+    server.unreachable = undefined;
+    await editor.retry();
+    assert.deepEqual(editor.stands(), ["second", "unsaved", "changed"]);
+    assert.equal(error(), null);
+    server.room = 0;
+    await editor.saveAnyway();
+    assert.deepEqual(editor.stands(), ["second", "unsaved", "changed"]);
+    assert.ok(error()?.endsWith(diskFull), "why it was not saved this time");
+    server.room = Infinity;
+    await editor.saveAnyway();
+    assert.deepEqual(editor.stands(), ["second", "saved", null]);
+  });
+
+  test(`${extension}: a save whose answer got lost does not count as somebody else's`, async (context) => {
+    const { editor, server, page } = await openEditor(context, extension);
+    await editor.edit("first");
+    await editor.save();
+    for (const reconnects of [false, true]) {
+      server.silent = new RegExp(`^${file}$`);
+      await editor.edit(`second, reconnects: ${reconnects}`);
+      await editor.save();
+      assert.equal(page.buffers.saveError, noAnswer);
+      server.silent = undefined;
+      if (reconnects) await editor.reconnect();
+      await editor.edit(`third, reconnects: ${reconnects}`);
+      assert.deepEqual(editor.stands(), [`third, reconnects: ${reconnects}`, "unsaved", null]);
+      server.writes = [];
+      await editor.save();
+      assert.deepEqual(editor.stands(), [`third, reconnects: ${reconnects}`, "saved", null]);
+      assert.deepEqual(server.writes, [file], "it is no version that has to be kept");
+    }
+
+    server.silent = new RegExp(`^${file}$`);
+    await editor.edit("fourth");
+    await editor.save();
+    await server.put("a", "a, by an agent");
+    const byAgent = server.disk.get(file);
+    await editor.save();
+    assert.equal(server.disk.get(file), byAgent);
+    assert.deepEqual(editor.stands(), ["fourth", "unsaved", "changed"]);
+  });
+
+  test(`${extension}: a save that is refused once another file is open names its own`, async (context) => {
+    const { editor, server, page } = await openEditor(context, extension);
+    await editor.edit("a, edited");
+    const answer = server.hold("write");
+    await editor.save();
+    await editor.open("b");
+    await server.put("a", "a, by an agent");
+    await answer();
+    assert.deepEqual(editor.stands(), ["b", "saved", null]);
+    assert.equal(page.buffers.saveError, `Could not save ${file}: ${changedOnDisk(file)}`);
+    await editor.open("a");
+    assert.deepEqual(editor.stands(), ["a, by an agent", "saved", null]);
+  });
+
+  test(`${extension}: a machine that knows no versions replaces what is there, as it always did`, async (context) => {
+    const { editor, server, page } = await openEditor(context, extension, { versions: false });
+    await editor.edit("a, edited");
+    await server.put("a", "a, by an agent");
+    const byAgent = server.disk.get(file);
+    await editor.reconnect();
+    assert.deepEqual(editor.stands(), ["a, edited", "unsaved", null]);
+    await editor.save();
+    assert.deepEqual(editor.stands(), ["a, edited", "saved", null]);
+    if (extension !== "txt") assert.equal(server.disk.get(page.buffers.keptAs!), byAgent);
+
+    await editor.edit("a, edited again");
+    server.disk.delete(file);
+    await editor.reconnect();
+    assert.deepEqual(editor.stands(), ["a, edited again", "unsaved", null]);
+    await editor.save();
+    assert.deepEqual(editor.stands(), ["a, edited again", "saved", null]);
+
+    await editor.edit("a, edited in vain");
+    server.room = 0;
+    await editor.save();
+    server.room = Infinity;
+    const { reads } = server;
+    await editor.save();
+    assert.deepEqual(editor.stands(), ["a, edited in vain", "saved", null]);
+    if (extension === "txt") assert.equal(server.reads, reads, "there is nothing to compare");
+    assert.deepEqual(new Set(server.bases), new Set([undefined]));
   });
 }
 
@@ -675,29 +889,52 @@ for (const extension of officeKinds) {
     assert.equal(outdated(""), false);
   });
 
-  test(`${extension}: what another program wrote since is kept as well`, async (context) => {
-    const { editor, server, page } = await openEditor(context, extension);
-    const original = server.disk.get(file);
-    await editor.edit("first");
-    await editor.save();
+  for (const versions of [true, false]) {
+    const machine = versions ? "" : ", on a machine that knows no versions";
 
-    // The page only reads a file again when somebody asks for it, or after a reconnect.
-    await server.put("a", "a, by an agent");
-    const byAgent = server.disk.get(file);
-    await editor.edit("second");
-    await editor.save();
-    assert.equal(page.buffers.keptAs, secondCopy);
+    test(`${extension}: what another program wrote since is kept as well${machine}`, async (context) => {
+      const { editor, server, page } = await openEditor(context, extension, { versions });
+      const original = server.disk.get(file);
+      await editor.edit("first");
+      await editor.save();
 
-    await server.put("a", "a, by an agent again");
-    const byAgentAgain = server.disk.get(file);
-    await editor.reload();
-    await editor.edit("third");
-    await editor.save();
-    const thirdCopy = `a.original-3.${extension}`;
-    assert.deepEqual(server.writes, [copy, file, secondCopy, file, thirdCopy, file]);
-    const copies = [copy, secondCopy, thirdCopy].map((name) => server.disk.get(name));
-    assert.deepEqual(copies, [original, byAgent, byAgentAgain]);
-  });
+      // The page only reads a file again when somebody asks for it, or after a reconnect.
+      await server.put("a", "a, by an agent");
+      const byAgent = server.disk.get(file);
+      await editor.edit("second");
+      await editor.save();
+      if (versions) await editor.saveAnyway();
+      assert.equal(page.buffers.keptAs, secondCopy);
+
+      await server.put("a", "a, by an agent again");
+      const byAgentAgain = server.disk.get(file);
+      await editor.reload();
+      await editor.edit("third");
+      await editor.save();
+      const thirdCopy = `a.original-3.${extension}`;
+      assert.deepEqual(server.writes, [copy, file, secondCopy, file, thirdCopy, file]);
+      const copies = [copy, secondCopy, thirdCopy].map((name) => server.disk.get(name));
+      assert.deepEqual(copies, [original, byAgent, byAgentAgain]);
+    });
+
+    test(`${extension}: a file that is gone or empty by the time of its save is kept as it was opened${machine}`, async (context) => {
+      const { editor, server } = await openEditor(context, extension, { versions });
+      const opened = new Map(server.disk);
+      await editor.edit("a, edited");
+      server.disk.delete(file);
+      await editor.save();
+      if (versions) await editor.saveAnyway();
+      const [b, bCopy] = [`b.${extension}`, `b.original.${extension}`];
+      await editor.open("b");
+      await editor.edit("b, edited");
+      server.write(b, "");
+      await editor.save();
+      if (versions) await editor.saveAnyway();
+      assert.deepEqual(server.writes, [copy, file, bCopy, b]);
+      assert.equal(server.disk.get(copy), opened.get(file));
+      assert.equal(server.disk.get(bCopy), opened.get(b));
+    });
+  }
 
   test(`${extension}: a version that has a copy already gets no second one`, async (context) => {
     const { editor, server, page } = await openEditor(context, extension);
@@ -715,9 +952,9 @@ for (const extension of officeKinds) {
   test(`${extension}: a save that cannot keep the previous version writes nothing`, async (context) => {
     const { editor, server, page } = await openEditor(context, extension);
     const original = server.disk.get(file);
-    const refused = async (writes: string[], reason: string) => {
+    const refused = async (writes: string[], reason: string, press = editor.save) => {
       server.writes = [];
-      await editor.save();
+      await press();
       assert.deepEqual(server.writes, writes);
       assert.ok(page.buffers.saveError?.endsWith(reason), page.buffers.saveError ?? "no error");
       assert.equal(page.buffers.keptAs, null);
@@ -745,26 +982,11 @@ for (const extension of officeKinds) {
     await server.put("a", "a, by an agent");
     const byAgent = server.disk.get(file);
     await editor.edit("second");
+    await editor.save();
     server.unreachable = /original/;
-    await refused([], ": no answer");
+    await refused([], ": no answer", editor.saveAnyway);
     assert.equal(server.disk.get(file), byAgent);
     assert.equal(server.disk.get(copy), original);
-  });
-
-  test(`${extension}: a file that is gone or empty by the time of its save is kept as it was opened`, async (context) => {
-    const { editor, server } = await openEditor(context, extension);
-    const opened = new Map(server.disk);
-    await editor.edit("a, edited");
-    server.disk.delete(file);
-    await editor.save();
-    const [b, bCopy] = [`b.${extension}`, `b.original.${extension}`];
-    await editor.open("b");
-    await editor.edit("b, edited");
-    server.write(b, "");
-    await editor.save();
-    assert.deepEqual(server.writes, [copy, file, bCopy, b]);
-    assert.equal(server.disk.get(copy), opened.get(file));
-    assert.equal(server.disk.get(bCopy), opened.get(b));
   });
 
   test(`${extension}: an empty file has nothing to keep`, async (context) => {
@@ -888,12 +1110,19 @@ test("xlsx: a workbook that cannot be read shows nothing of the previous one", a
   assert.deepEqual(editor.shows(), ["b", "saved"]);
 });
 
-test("txt: a save that another program has written over by then shows what is on disk", async (context) => {
-  const { editor, server } = await openEditor(context, "txt");
-  server.overwriteWith = "theirs";
-  await editor.edit("mine");
-  await editor.save();
-  assert.deepEqual(editor.shows(), ["theirs", "saved"]);
+test("txt: what another program writes right after a save is shown at once, or stops the next one", async (context) => {
+  for (const versions of [false, true]) {
+    const { editor, server } = await openEditor(context, "txt", { versions });
+    server.overwriteWith = "theirs";
+    await editor.edit("mine");
+    await editor.save();
+    assert.deepEqual(editor.stands(), [versions ? "mine" : "theirs", "saved", null]);
+    if (!versions) continue;
+    await editor.edit("mine, edited again");
+    await editor.save();
+    assert.equal(server.disk.get("a.txt"), "theirs");
+    assert.deepEqual(editor.stands(), ["mine, edited again", "unsaved", "changed"]);
+  }
 });
 
 test("the header says what a save drops of each kind, and where the previous version is", () => {
@@ -918,6 +1147,7 @@ test("the header says what a save drops of each kind, and where the previous ver
       canRedo: false,
       isFetching: false,
       saving: false,
+      conflict: null,
       readError: null,
       saveError: null,
       keptAs,
@@ -927,6 +1157,8 @@ test("the header says what a save drops of each kind, and where the previous ver
       onReload: nothing,
       onRetry: nothing,
       onSave: nothing,
+      onSaveAnyway: nothing,
+      onLoadFromDisk: nothing,
       onDismissKept: nothing,
     };
     const html = renderToStaticMarkup(

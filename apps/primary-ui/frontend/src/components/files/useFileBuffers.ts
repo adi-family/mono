@@ -11,7 +11,9 @@ import {
   fsListKey,
   FsRequestError,
   fsSqliteTablesKey,
+  isMissingFileError,
   parentFilePath,
+  readStoreFile,
   readStoreFileBinary,
   writeStoreFile,
   writeStoreFileBinary,
@@ -56,15 +58,27 @@ function isOfficeSave(file: string, { size, modified }: FsBinaryContent): boolea
   return typeof modified === "number" && last?.modified === modified && last.size === size;
 }
 
-/** A file as it is on disk, or null if there is none. */
-async function readStored(source: string | undefined, path: string) {
+/** What a read finds on disk, or null if there is no such file. */
+async function orMissing<T>(read: Promise<T>): Promise<T | null> {
   try {
-    return await readStoreFileBinary(source, path);
+    return await read;
   } catch (cause) {
-    if (cause instanceof FsRequestError && cause.status === 404) return null;
+    if (isMissingFileError(cause)) return null;
     throw cause;
   }
 }
+
+/** What has become of a file on disk since the version that the unsaved edits started from. */
+export type FileConflict = "changed" | "gone";
+
+/**
+ * What a save may replace: a version of the file, or null if there must be no file. An older
+ * machine names no version, and a save there replaces whatever it finds.
+ */
+type Replaceable = { version?: string | null } | null;
+
+/** Whether a save was refused because the file on disk is not what it may replace. */
+const isRefusal = (cause: unknown) => cause instanceof FsRequestError && cause.status === 409;
 
 /**
  * Stores a version of the office file at `path` beside it, as `budget.original.xlsx`, or as
@@ -75,7 +89,7 @@ async function keepCopy(source: string | undefined, path: string, base64: string
   for (let number = 1; ; number += 1) {
     const mark = number === 1 ? ".original" : `.original-${number}`;
     const copy = path.slice(0, dot) + mark + path.slice(dot);
-    const stored = await readStored(source, copy);
+    const stored = await orMissing(readStoreFileBinary(source, copy));
     if (!stored) await writeStoreFileBinary(source, copy, base64);
     if (!stored || stored.base64 === base64) return copy;
   }
@@ -95,6 +109,8 @@ export function useFileBuffers(params: {
   fileQueryDataUpdatedAt: number;
   binaryQueryData: FsBinaryContent | undefined;
   binaryQueryDataUpdatedAt: number;
+  /** Why the last read of the open file failed, if it did. */
+  readError: Error | null;
   refetchText: () => Promise<{ data?: FsContent; isError: boolean }>;
   refetchBinary: () => Promise<{ isError: boolean }>;
   refetchGit: () => Promise<void>;
@@ -113,6 +129,7 @@ export function useFileBuffers(params: {
     fileQueryDataUpdatedAt,
     binaryQueryData,
     binaryQueryDataUpdatedAt,
+    readError,
     refetchText,
     refetchBinary,
     refetchGit,
@@ -123,7 +140,11 @@ export function useFileBuffers(params: {
   const textHistory = useUndoState<string>("");
   const buffer = textHistory.value;
   const setBuffer = textHistory.set;
-  const [baseline, setBaseline] = useState<{ key: string; content: string } | null>(null);
+  const [baseline, setBaseline] = useState<{
+    key: string;
+    content: string;
+    version?: string | null;
+  } | null>(null);
 
   const xlsxHistory = useUndoState<WorkbookData | null>(null);
   const xlsxWorkbook = xlsxHistory.value;
@@ -149,6 +170,7 @@ export function useFileBuffers(params: {
     key: string;
     base64: string;
     content: string;
+    version?: string | null;
   } | null>(null);
 
   // The open file's baseline, null until the file has loaded.
@@ -165,7 +187,11 @@ export function useFileBuffers(params: {
   const [saving, setSaving] = useState(false);
   // `key` is the file that shows the error. A save that fails when another file is open has none:
   // its message names the file it is about, and stays on whatever is open until Save or Reload.
-  const [saveError, setSaveError] = useState<{ key: string | null; message: string } | null>(null);
+  const [saveError, setSaveError] = useState<{
+    key: string | null;
+    message: string;
+    refused?: boolean;
+  } | null>(null);
   // Where the version is that the last save replaced, if it had to be kept.
   const [kept, setKept] = useState<{ key: string; path: string } | null>(null);
   // What the last save of an office file wrote, as a browser may refuse to store anything.
@@ -191,6 +217,26 @@ export function useFileBuffers(params: {
   // that over the newer one.
   const pinned = held !== null && (dirty || saving);
 
+  // What the last save sent, until it is confirmed, and what it started from. The answer can get
+  // lost after the save has landed. What is on disk then is not somebody else's.
+  const [unconfirmed, setUnconfirmed] = useState<{ from: typeof held; stored: string } | null>(
+    null,
+  );
+  const isOwnSave = (found: FsContent | FsBinaryContent) =>
+    unconfirmed !== null &&
+    unconfirmed.from === held &&
+    unconfirmed.stored === ("base64" in found ? found.base64 : found.content);
+
+  // A version that has to wait is one that a save would undo, so the reader decides.
+  const lastRead = isTextKind ? fileQueryData : isBinaryKind ? binaryQueryData : undefined;
+  let conflict: FileConflict | null = null;
+  if (held?.version && dirty && !saving) {
+    if (isMissingFileError(readError)) conflict = "gone";
+    else if (lastRead?.version && lastRead.version !== held.version && !isOwnSave(lastRead)) {
+      conflict = "changed";
+    }
+  }
+
   // What a save or a Reload finds when it answers.
   const latest = { fileIdentity, held, content: activeHistory?.value };
   const latestRef = useRef(latest);
@@ -198,9 +244,9 @@ export function useFileBuffers(params: {
   // The Reload whose answer is still wanted. A Save calls it off, even one that fails.
   const reloadRef = useRef<object | null>(null);
 
-  function loadText(content: string) {
+  function loadText({ content, version }: FsContent) {
     textHistory.reset(content);
-    setBaseline({ key: fileIdentity, content });
+    setBaseline({ key: fileIdentity, content, version });
     setDocResetCounter((c) => c + 1);
   }
 
@@ -213,7 +259,7 @@ export function useFileBuffers(params: {
     if (!isTextKind || !fileQueryData) return;
     if (pinned || heldText?.content === fileQueryData.content) return;
     clearOwnError();
-    loadText(fileQueryData.content);
+    loadText(fileQueryData);
   }, [isTextKind, fileIdentity, fileQueryData, fileQueryDataUpdatedAt, heldText, pinned]);
 
   // Sync loaded binary content (XLSX, DOCX, or PPTX).
@@ -223,7 +269,7 @@ export function useFileBuffers(params: {
       return;
     }
     if (!binaryQueryData) return;
-    const base64 = binaryQueryData.base64;
+    const { base64, version } = binaryQueryData;
     // A save and a reconnect bring back the bytes the editor already has. Decoding those again
     // would throw the undo history away.
     if (pinned || heldOffice?.base64 === base64) return;
@@ -233,7 +279,7 @@ export function useFileBuffers(params: {
       try {
         const parsed = parseXlsxBase64(base64);
         xlsxHistory.reset(parsed);
-        setOfficeBaseline({ key: fileIdentity, base64, content: JSON.stringify(parsed) });
+        setOfficeBaseline({ key: fileIdentity, base64, content: JSON.stringify(parsed), version });
       } catch (err) {
         xlsxHistory.reset(null);
         setOfficeBaseline(null);
@@ -251,7 +297,7 @@ export function useFileBuffers(params: {
         .then((html) => {
           if (cancelled) return;
           docxHistory.reset(html);
-          setOfficeBaseline({ key: fileIdentity, base64, content: html });
+          setOfficeBaseline({ key: fileIdentity, base64, content: html, version });
           setDocResetCounter((c) => c + 1);
         })
         .catch((err) => {
@@ -277,7 +323,7 @@ export function useFileBuffers(params: {
         .then((deck) => {
           if (cancelled) return;
           pptxHistory.reset(deck);
-          setOfficeBaseline({ key: fileIdentity, base64, content: JSON.stringify(deck) });
+          setOfficeBaseline({ key: fileIdentity, base64, content: JSON.stringify(deck), version });
         })
         .catch((err) => {
           if (cancelled) return;
@@ -359,45 +405,80 @@ export function useFileBuffers(params: {
 
   // By the time a save answers, another file may be open, or this one may have been loaded again.
   // Only a baseline that is still the one it started from may take its answer.
-  async function saveText() {
-    const saved = await writeStoreFile(source, activePath, buffer);
+  async function saveText(base: Replaceable) {
+    // The machine compares the version. But none stands for a file that is not there, and which
+    // one an unconfirmed save has left is not known. So in those cases this looks first.
+    const looksFirst = !base || (base.version && unconfirmed?.from === held);
+    const version = looksFirst
+      ? checkReplaced(await orMissing(readStoreFile(source, activePath)), base)
+      : base.version;
+    setUnconfirmed({ from: held, stored: buffer });
+    const saved = await writeStoreFile(source, activePath, buffer, version);
+    setUnconfirmed(null);
     setBaseline((current) =>
-      current === baseline ? { key: fileIdentity, content: buffer } : current,
+      current === baseline
+        ? { key: fileIdentity, content: buffer, version: saved.version }
+        : current,
     );
     await cacheSaved(fsFileKey(source, activePath), saved);
   }
 
-  async function saveOffice(base64: string, content: string) {
-    const copy = await keepReplaced();
-    const saved = await writeStoreFileBinary(source, activePath, base64);
+  async function saveOffice(base64: string, content: string, base: Replaceable) {
+    const { copy, version } = await keepReplaced(base);
+    setUnconfirmed({ from: held, stored: base64 });
+    const saved = await writeStoreFileBinary(source, activePath, base64, version);
+    setUnconfirmed(null);
     lastOfficeSaveRef.current = saved.base64;
     rememberOfficeSave(fileIdentity, saved);
     if (copy) setKept({ key: fileIdentity, path: copy });
     setOfficeBaseline((current) =>
-      current === officeBaseline ? { key: fileIdentity, base64: saved.base64, content } : current,
+      current === officeBaseline
+        ? { key: fileIdentity, base64: saved.base64, content, version: saved.version }
+        : current,
     );
     await cacheSaved(fsBinaryKey(source, activePath), saved);
   }
 
   /**
+   * The version that a save replaces, after a look at the disk. If what was found there is not
+   * what the save may replace, this refuses it in the words of the machine.
+   */
+  function checkReplaced(found: FsContent | FsBinaryContent | null, base: Replaceable) {
+    const refused = base
+      ? base.version && (!found || (found.version && found.version !== base.version))
+      : found;
+    if (refused && !(found && isOwnSave(found))) {
+      const what = found ? "changed on disk" : "was moved or deleted";
+      const message = `${activePath} ${what} since it was opened, so it was not saved`;
+      throw new FsRequestError(message, 409);
+    }
+    return found?.version;
+  }
+
+  /**
    * Keeps a copy of what a save is about to replace, because the office editors cannot read all of
    * a file, and write only what they could. Answers where the copy is, or null if there is nothing
-   * to lose. The file is read again for it: the page does not hear of it when another program
-   * writes to a file that is open here.
+   * to lose, and which version it is of. The file is read again for it: the page does not hear of
+   * it when another program writes to a file that is open here.
    */
-  async function keepReplaced(): Promise<string | null> {
+  async function keepReplaced(base: Replaceable) {
     try {
-      const onDisk = await readStored(source, activePath);
+      const onDisk = await orMissing(readStoreFileBinary(source, activePath));
+      // Before the copy, as a refused save has no use for one.
+      const version = checkReplaced(onDisk, base);
       // A file that was deleted or emptied since is kept as it was opened.
       const replaced = onDisk?.base64 || officeBaseline?.base64;
       // One that was empty when it was opened has nothing to keep.
-      if (!replaced || replaced === lastOfficeSaveRef.current) return null;
-      if (onDisk && isOfficeSave(fileIdentity, onDisk)) return null;
+      if (!replaced || replaced === lastOfficeSaveRef.current) return { copy: null, version };
+      if (onDisk && (isOwnSave(onDisk) || isOfficeSave(fileIdentity, onDisk))) {
+        return { copy: null, version };
+      }
       const copy = await keepCopy(source, activePath, replaced);
       const folder = parentFilePath(activePath) ?? "";
       void queryClient.invalidateQueries({ queryKey: fsListKey(source, folder) });
-      return copy;
+      return { copy, version };
     } catch (cause) {
+      if (isRefusal(cause)) throw cause;
       const reason = cause instanceof Error ? cause.message : "Try again.";
       throw new Error(`Could not keep the previous version, so nothing was saved: ${reason}`);
     }
@@ -409,27 +490,35 @@ export function useFileBuffers(params: {
     queryClient.setQueryData(queryKey, saved);
   }
 
-  async function handleSave() {
-    if (!activePath || !dirty || saving || isSqliteKind) return;
+  /** With `anyway` it also replaces what `conflict` tells of, but nothing that came after that. */
+  async function handleSave({ anyway = false } = {}) {
+    if (!activePath || !dirty || saving || isSqliteKind || (conflict && !anyway)) return;
+    const base = conflict === "gone" ? null : ((conflict ? lastRead : held) ?? null);
     reloadRef.current = null;
     setSaving(true);
     setSaveError(null);
     setKept(null);
     try {
       if (isTextKind) {
-        await saveText();
+        await saveText(base);
       } else if (fileKind === "xlsx" && xlsxWorkbook) {
-        await saveOffice(serializeXlsxBase64(xlsxWorkbook), JSON.stringify(xlsxWorkbook));
+        const base64 = serializeXlsxBase64(xlsxWorkbook);
+        await saveOffice(base64, JSON.stringify(xlsxWorkbook), base);
       } else if (fileKind === "docx") {
-        await saveOffice(await encodeHtmlToDocxBase64(docxHtml), docxHtml);
+        await saveOffice(await encodeHtmlToDocxBase64(docxHtml), docxHtml, base);
       } else if (fileKind === "pptx" && pptxDeck) {
-        await saveOffice(await encodePresentationToPptxBase64(pptxDeck), JSON.stringify(pptxDeck));
+        const base64 = await encodePresentationToPptxBase64(pptxDeck);
+        await saveOffice(base64, JSON.stringify(pptxDeck), base);
       }
     } catch (cause) {
+      const isOpen = () => latestRef.current.fileIdentity === fileIdentity;
+      const refused = isRefusal(cause);
+      // What is there now is what `conflict` tells of, and what a save may replace after that.
+      if (refused && isOpen()) await (isBinaryKind ? refetchBinary() : refetchText());
       const message = cause instanceof Error ? cause.message : "Could not save file. Try again.";
       setSaveError(
-        latestRef.current.fileIdentity === fileIdentity
-          ? { key: fileIdentity, message }
+        isOpen()
+          ? { key: fileIdentity, message, refused }
           : { key: null, message: `Could not save ${activePath}: ${message}` },
       );
     } finally {
@@ -466,7 +555,7 @@ export function useFileBuffers(params: {
       return;
     }
     const { data, isError } = await refetchText();
-    if (data && !isError && mayReplace()) loadText(data.content);
+    if (data && !isError && mayReplace()) loadText(data);
     await refetchGit();
   }
 
@@ -481,6 +570,8 @@ export function useFileBuffers(params: {
     setBaseline(null);
     setOfficeBaseline(null);
   }
+
+  const shownError = saveError?.key === null || saveError?.key === fileIdentity ? saveError : null;
 
   return {
     buffer,
@@ -508,8 +599,9 @@ export function useFileBuffers(params: {
     dirty,
     loadedSize,
     saving,
-    saveError:
-      saveError?.key === null || saveError?.key === fileIdentity ? saveError.message : null,
+    conflict,
+    // `conflict` says it all, unless what is on disk could not be read after the refusal.
+    saveError: shownError?.refused && conflict ? null : (shownError?.message ?? null),
     keptAs: kept?.key === fileIdentity ? kept.path : null,
     dismissKept: () => setKept(null),
     canUndo,

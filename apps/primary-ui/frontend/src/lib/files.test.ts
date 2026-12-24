@@ -1,6 +1,6 @@
 /// <reference types="node" />
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { describe, test, type TestContext } from "node:test";
 
 import {
   ancestorDirs,
@@ -12,6 +12,7 @@ import {
   filesHref,
   formatFileSize,
   FsRequestError,
+  isMissingFileError,
   isNotAFileError,
   joinFilePath,
   languageForPath,
@@ -21,6 +22,8 @@ import {
   pathBreadcrumbs,
   sortFsEntries,
   supportedModesForKind,
+  writeStoreFile,
+  writeStoreFileBinary,
   type FsEntry,
 } from "./files";
 
@@ -234,5 +237,63 @@ describe("agent file link parsing and auto-detection", () => {
       false,
     );
     assert.equal(isNotAFileError(new Error("not a file: projects/foo")), false);
+  });
+
+  test("tells a file that is not there from a machine that is not", () => {
+    const missing = "no such file or directory: notes/a.txt";
+    for (const [message, status, expected] of [
+      [missing, 404, true],
+      [`studio answered 404: ${missing}`, 404, true],
+      [`studio answered 404: ${missing}`, 502, true],
+      ['no node named "studio" is paired with this machine', 404, false],
+      ["studio has no /api/fs/read endpoint", 404, false],
+      [`could not list: ${missing}`, 500, false],
+    ] as const) {
+      assert.equal(isMissingFileError(new FsRequestError(message, status)), expected, message);
+    }
+    assert.equal(isMissingFileError(new Error(missing)), false);
+  });
+});
+
+describe("saving a file", () => {
+  /** Answers every request with this, and collects what was asked for. */
+  function answerAll(context: TestContext, status: number, answer: object) {
+    const asked: { url: string; body: unknown }[] = [];
+    const originalFetch = globalThis.fetch;
+    context.after(() => {
+      globalThis.fetch = originalFetch;
+    });
+    globalThis.fetch = (async (url: string, init: RequestInit) => {
+      asked.push({ url, body: JSON.parse(String(init.body)) });
+      return Response.json(answer, { status });
+    }) as typeof fetch;
+    return asked;
+  }
+
+  test("names the version it may replace, and none when it has none", async (context) => {
+    const asked = answerAll(context, 200, { version: "v2" });
+    assert.equal((await writeStoreFile(undefined, "a.txt", "text", "v1")).version, "v2");
+    assert.equal((await writeStoreFileBinary("studio", "a.xlsx", "Ynl0ZXM=", "v1")).version, "v2");
+    await writeStoreFile(undefined, "a.txt", "text");
+    await writeStoreFileBinary(undefined, "a.xlsx", "Ynl0ZXM=");
+    assert.deepEqual(
+      asked.map(({ body }) => body),
+      [
+        { path: "a.txt", content: "text", base_version: "v1" },
+        { path: "a.xlsx", base64: "Ynl0ZXM=", base_version: "v1" },
+        { path: "a.txt", content: "text" },
+        { path: "a.xlsx", base64: "Ynl0ZXM=" },
+      ],
+    );
+    assert.match(asked[0].url, /\/fs\/write$/);
+    assert.match(asked[1].url, /\/node\/studio\/api\/fs\/write-binary$/);
+  });
+
+  test("fails with a 409 when the file has another version by then", async (context) => {
+    answerAll(context, 409, { ok: false, error: "a.txt changed on disk since it was opened" });
+    await assert.rejects(
+      writeStoreFile(undefined, "a.txt", "text", "v1"),
+      (cause) => cause instanceof FsRequestError && cause.status === 409,
+    );
   });
 });

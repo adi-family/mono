@@ -227,15 +227,23 @@ async function openApp(context: TestContext, ...addresses: string[]) {
       // The fleet never answers. The picker then offers this machine and the one the page is on.
       const [, machine = "here", request] = /(?:\/node\/([^/]+)\/api)?\/fs\/(.+)$/.exec(url) ?? [];
       if (!request) return new Promise(() => {});
-      const { path, content, git_ref } = JSON.parse(String(init?.body)) as Record<string, string>;
+      const body = JSON.parse(String(init?.body)) as Record<string, string>;
+      const { path, content, git_ref, base_version } = body;
       const file = `${machine}:${path}`;
       const original = machine === "here" ? path : `${path} on ${machine}`;
       const text = () => files.get(file) ?? original;
+      const version = () => `version of ${text()}`;
+      const relayed = machine === "here" ? "" : `${machine} answered 409: `;
       const workbook = () => ({ sheets: [{ name: "Sheet1", rows: [[text()]] }] });
       const answer = {
         list: () => ({ entries: ["a.txt", "b.txt"].map((name) => ({ name, is_dir: false })) }),
-        read: () => ({ path, content: text(), size: 1 }),
-        "read-binary": () => ({ path, base64: serializeXlsxBase64(workbook()), size: 1 }),
+        read: () => ({ path, content: text(), size: 1, version: version() }),
+        "read-binary": () => ({
+          path,
+          base64: serializeXlsxBase64(workbook()),
+          size: 1,
+          version: version(),
+        }),
         // Only what is asked for by its revision is in git.
         "git-base": () => ({ path, in_git: Boolean(git_ref), content: `${path} at ${git_ref}` }),
         "git-log": () => ({
@@ -243,12 +251,20 @@ async function openApp(context: TestContext, ...addresses: string[]) {
           in_git: true,
           commits: [{ sha: "v2", short_sha: "v2", subject: "an older version" }],
         }),
-        write: () => ({ path, content: files.set(file, content).get(file), size: 1 }),
+        write() {
+          if (base_version && base_version !== version())
+            return { status: 409, error: `${relayed}${path} changed on disk since it was opened` };
+          files.set(file, content);
+          return { path, content, size: 1, version: version() };
+        },
       }[request]!;
       requests.push(`${request} ${file}`);
       const refusal = request.startsWith("read") && refusals.get(file);
       if (refusal) return Promise.resolve(Response.json(refusal, { status: refusal.status }));
-      return (gates[request as "write"] ?? Promise.resolve()).then(() => Response.json(answer()));
+      return (gates[request as "write"] ?? Promise.resolve()).then(() => {
+        const answered = answer();
+        return Response.json(answered, { status: "status" in answered ? answered.status : 200 });
+      });
     },
   };
   const originals = Object.keys(globals).map(
@@ -334,6 +350,9 @@ async function openApp(context: TestContext, ...addresses: string[]) {
     editor: () => body.find(isEditor)?.value,
     /** What the page says went wrong. */
     alert: () => body.find((node) => node.attributes.role === "alert")?.textContent,
+    /** What the page says and offers when the file is not what the edits started from any more. */
+    conflict: () => body.find(slot("files-conflict"))?.textContent,
+    readError: () => body.find(slot("files-read-error"))?.textContent,
     /** The changed lines, if the page shows a diff. */
     diff: () => body.find(slot("file-diff-viewport"))?.textContent,
     /** Picks one of the versions that the diff offers for this side of it. */
@@ -346,6 +365,7 @@ async function openApp(context: TestContext, ...addresses: string[]) {
         select.fire("change");
       }),
     canUndo: () => at("an Undo", slot("files-undo")).attributes.disabled === undefined,
+    canSave: () => at("a Save", slot("files-save")).attributes.disabled === undefined,
     /** The machine that the picker names. */
     machine: () => at("a picker", slot("node-selector")).textContent,
     question: () => body.find(slot("confirm-dialog"))?.textContent,
@@ -686,6 +706,12 @@ test("the browser asks before it closes the tab only while there are unsaved edi
 });
 
 const noAnswer = { status: 502, error: "studio did not answer in time" };
+const changed =
+  "This file changed on disk since it was opened, so your changes were not saved." +
+  "Save anywayLoad the version on disk";
+const gone =
+  "This file was moved or deleted since it was opened, so your changes were not saved." +
+  "Save anyway";
 
 for (const name of ["a.txt", "a.xlsx"]) {
   const file = `here:${name}`;
@@ -702,7 +728,8 @@ for (const name of ["a.txt", "a.xlsx"]) {
     app.files.set(file, "by an agent");
     app.refusals.clear();
     await app.click("Retry");
-    assert.equal(app.alert(), undefined);
+    assert.equal(app.readError(), undefined);
+    assert.equal(app.conflict(), changed);
     assert.equal(app.editor(), "edited");
 
     app.refusals.set(file, noAnswer);
@@ -740,6 +767,57 @@ for (const name of ["a.txt", "a.xlsx"]) {
     assert.equal(app.editor(), name);
   });
 
+  test(`${name}: a newer version only takes the place of the edits once somebody says so`, async (context) => {
+    const app = await openApp(context, address);
+    await app.edit("edited");
+    app.files.set(file, "by an agent");
+    await app.reconnect();
+    assert.equal(app.conflict(), changed);
+    assert.equal(app.canSave(), false);
+    app.requests.length = 0;
+    await app.press("s");
+    assert.deepEqual(app.requests, []);
+
+    await app.click("Load the version on disk");
+    assert.match(app.question() ?? "", new RegExp(`^Reload “${name}” .*will be lost`));
+    await app.press("z");
+    await app.click("Cancel");
+    assert.deepEqual(
+      [app.question(), app.editor(), app.conflict()],
+      [undefined, "edited", changed],
+    );
+
+    app.files.set(file, "by an agent again");
+    await app.click("Load the version on disk");
+    await app.click("Discard changes");
+    assert.deepEqual(
+      [app.question(), app.editor(), app.conflict()],
+      [undefined, "by an agent again", undefined],
+    );
+  });
+
+  test(`${name}: the question about a newer version goes away with that version`, async (context) => {
+    const app = await openApp(context, address);
+    await app.edit("edited");
+    app.files.set(file, "by an agent");
+    await app.reconnect();
+    await app.click("Load the version on disk");
+    app.refusals.set(file, { status: 404, error: `no such file or directory: ${name}` });
+    await app.reconnect();
+    assert.deepEqual([app.question(), app.conflict()], [undefined, gone]);
+    assert.equal(app.readError(), undefined, "it says nothing that the line above does not");
+
+    app.refusals.clear();
+    await app.reconnect();
+    assert.deepEqual([app.question(), app.conflict()], [undefined, changed]);
+
+    await app.click("Load the version on disk");
+    await app.go(-1);
+    assert.match(app.question() ?? "", /^Leave /);
+    await app.click("Cancel");
+    assert.deepEqual([app.question(), app.editor()], [undefined, "edited"]);
+  });
+
   test(`${name}: opens while the browser is offline, and is read again when it is not`, async (context) => {
     const app = await openApp(context, "/files");
     await app.network("offline");
@@ -750,6 +828,36 @@ for (const name of ["a.txt", "a.xlsx"]) {
     assert.equal(app.editor(), "by an agent");
   });
 }
+
+test("a save that a paired machine refuses is explained in the page's own words", async (context) => {
+  const app = await openApp(context, "/files?path=a.txt&node=studio");
+  await app.edit("edited");
+  app.files.set("studio:a.txt", "by an agent");
+  await app.click("Save");
+  assert.equal(app.files.get("studio:a.txt"), "by an agent");
+  assert.equal(app.conflict(), changed);
+  assert.ok(changed.startsWith(app.alert()!), "it is the only thing that the page says");
+
+  await app.click("Save anyway");
+  assert.equal(app.files.get("studio:a.txt"), "edited");
+  assert.deepEqual([app.editor(), app.conflict(), app.alert()], ["edited", undefined, undefined]);
+  assert.equal(app.tab.guarded(), false);
+});
+
+test("the page does not go on after a save that was refused", async (context) => {
+  const app = await openApp(context, "/files?path=a.txt");
+  await app.edit("edited");
+  app.files.set("here:a.txt", "by an agent");
+  await app.click("b.txt");
+  await app.press("s");
+  assert.match(app.question() ?? "", /^Leave “a\.txt”/);
+  await app.click("Cancel");
+  assert.deepEqual([app.editor(), app.conflict()], ["edited", changed]);
+  await app.click("b.txt");
+  await app.click("Discard changes");
+  assert.deepEqual([app.editor(), app.conflict()], ["b.txt", undefined]);
+  assert.equal(app.files.get("here:a.txt"), "by an agent");
+});
 
 test("Retry reads the git state of the file again, too", async (context) => {
   const app = await openApp(context, "/files?path=a.txt");

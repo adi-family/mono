@@ -152,6 +152,9 @@ export function Files() {
     ...fsReadOptions,
   });
 
+  // A SQLite file has none, as its viewer does the reading.
+  const read = isTextKind ? fileQuery : isBinaryKind ? binaryQuery : null;
+
   const buffers = useFileBuffers({
     source,
     activePath,
@@ -166,6 +169,7 @@ export function Files() {
     fileQueryDataUpdatedAt: fileQuery.dataUpdatedAt,
     binaryQueryData: binaryQuery.data,
     binaryQueryDataUpdatedAt: binaryQuery.dataUpdatedAt,
+    readError: read?.error ?? null,
     refetchText: () => fileQuery.refetch(),
     refetchBinary: () => binaryQuery.refetch(),
     refetchGit: async () => {
@@ -179,6 +183,23 @@ export function Files() {
   const guard = useUnsavedGuard({ dirty: buffers.dirty, path: activePath, source, chosenSource });
   // Unsaved edits stay on the page even when a folder has taken the place of their file.
   const showsFolder = isDirectory && !buffers.dirty;
+
+  // Whether somebody wants the version on disk in place of the unsaved edits. That is forgotten
+  // when there is no such version any more, and when they leave the file instead.
+  const [reloadAsked, setReloadAsked] = useState(false);
+  if (reloadAsked && (buffers.conflict !== "changed" || guard.asking)) setReloadAsked(false);
+  const question = guard.asking
+    ? { verb: "Leave", onConfirm: buffers.handleDiscard, onClose: guard.stay }
+    : reloadAsked
+      ? {
+          verb: "Reload",
+          onConfirm() {
+            setReloadAsked(false);
+            void buffers.handleReload();
+          },
+          onClose: () => setReloadAsked(false),
+        }
+      : null;
 
   function handleModeChange(next: FileViewMode) {
     if (!support[next]) return;
@@ -284,7 +305,7 @@ export function Files() {
   useFileShortcuts({
     enabled: Boolean(activePath) && !isSqliteKind,
     // Undo in the question would take back the edits that it is about.
-    isEditableMode: isEditableMode && !guard.asking,
+    isEditableMode: isEditableMode && !question,
     dirty: buffers.dirty,
     saving: buffers.saving,
     canUndo: buffers.canUndo,
@@ -293,9 +314,6 @@ export function Files() {
     onUndo: buffers.handleUndo,
     onRedo: buffers.handleRedo,
   });
-
-  // A SQLite file has none, as its viewer does the reading.
-  const read = isTextKind ? fileQuery : isBinaryKind ? binaryQuery : null;
 
   if (invalid) return <InvalidFilePathView />;
   if (!activePath) {
@@ -327,7 +345,12 @@ export function Files() {
         canRedo={buffers.canRedo}
         isFetching={read?.isFetching ?? false}
         saving={buffers.saving}
-        readError={read?.isRefetchError && !showsFolder ? read.error.message : null}
+        conflict={buffers.conflict}
+        readError={
+          read?.isRefetchError && !showsFolder && buffers.conflict !== "gone"
+            ? read.error.message
+            : null
+        }
         saveError={buffers.saveError}
         keptAs={buffers.keptAs}
         onModeChange={handleModeChange}
@@ -336,6 +359,8 @@ export function Files() {
         onReload={() => void buffers.handleReload()}
         onRetry={() => void buffers.handleRetry()}
         onSave={() => void buffers.handleSave()}
+        onSaveAnyway={() => void buffers.handleSave({ anyway: true })}
+        onLoadFromDisk={() => setReloadAsked(true)}
         onDismissKept={buffers.dismissKept}
       />
 
@@ -433,13 +458,13 @@ export function Files() {
         />
       )}
 
-      {guard.asking && (
+      {question && (
         <ConfirmDialog
-          title={`Leave “${fileNameOf(activePath)}” without saving?`}
+          title={`${question.verb} “${fileNameOf(activePath)}” without saving?`}
           confirmLabel="Discard changes"
           busy={false}
-          onConfirm={buffers.handleDiscard}
-          onClose={guard.stay}
+          onConfirm={question.onConfirm}
+          onClose={question.onClose}
         >
           Your changes to this file will be lost.
         </ConfirmDialog>

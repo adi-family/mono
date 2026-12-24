@@ -26,6 +26,7 @@ import {
   type FileViewMode,
 } from "../../lib/files";
 import { ModeSwitcher } from "./ModeSwitcher";
+import type { FileConflict } from "./useFileBuffers";
 
 /** What the office editors do not read of a file, for the most part: a save leaves it out. */
 const DROPPED_BY_SAVE: Partial<Record<FileKind, string>> = {
@@ -53,6 +54,7 @@ export function FilesHeader({
   canRedo,
   isFetching,
   saving,
+  conflict,
   readError,
   saveError,
   keptAs,
@@ -62,6 +64,8 @@ export function FilesHeader({
   onReload,
   onRetry,
   onSave,
+  onSaveAnyway,
+  onLoadFromDisk,
   onDismissKept,
 }: {
   source?: string;
@@ -82,6 +86,8 @@ export function FilesHeader({
   canRedo: boolean;
   isFetching: boolean;
   saving: boolean;
+  /** Set while Save would undo a change on disk. The reader then has to choose what to keep. */
+  conflict: FileConflict | null;
   /** Why the file could not be read again, while the page shows what was read before. */
   readError: string | null;
   saveError: string | null;
@@ -93,6 +99,8 @@ export function FilesHeader({
   onReload: () => void;
   onRetry: () => void;
   onSave: () => void;
+  onSaveAnyway: () => void;
+  onLoadFromDisk: () => void;
   onDismissKept: () => void;
 }) {
   const [copiedPath, setCopiedPath] = useState(false);
@@ -270,8 +278,14 @@ export function FilesHeader({
                 size="sm"
                 className="h-7 px-2.5 text-xs"
                 data-slot="files-save"
-                disabled={!dirty || saving}
-                disabledReason={saving ? "Saving file…" : "No unsaved changes."}
+                disabled={!dirty || saving || conflict !== null}
+                disabledReason={
+                  saving
+                    ? "Saving file…"
+                    : conflict
+                      ? "Choose below what to do about the change on disk."
+                      : "No unsaved changes."
+                }
                 onClick={onSave}
               >
                 {saving ? (
@@ -336,6 +350,40 @@ export function FilesHeader({
           >
             <X aria-hidden="true" className="size-3.5" />
           </Button>
+        </div>
+      )}
+
+      {conflict && (
+        <div
+          data-slot="files-conflict"
+          className="flex shrink-0 flex-wrap items-center gap-2 border-b px-3 py-1 text-[13px] sm:px-4"
+        >
+          <p role="alert" className="text-muted-foreground min-w-0 grow basis-80">
+            <span className="text-foreground/85 font-semibold">
+              This file {conflict === "gone" ? "was moved or deleted" : "changed on disk"}
+            </span>{" "}
+            since it was opened, so your changes were not saved.
+          </p>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="text-xs"
+            onClick={onSaveAnyway}
+          >
+            Save anyway
+          </Button>
+          {conflict === "changed" && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="text-xs"
+              onClick={onLoadFromDisk}
+            >
+              Load the version on disk
+            </Button>
+          )}
         </div>
       )}
 

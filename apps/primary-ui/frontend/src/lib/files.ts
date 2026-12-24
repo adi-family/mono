@@ -21,6 +21,8 @@ export interface FsContent {
   content: string;
   size: number;
   modified: number;
+  /** Which content this is, for a save to say what it started from. An older machine has none. */
+  version?: string | null;
 }
 
 export interface FsGitBaseContent {
@@ -51,6 +53,8 @@ export interface FsBinaryContent {
   base64: string;
   size: number;
   modified?: number | null;
+  /** See `FsContent`. */
+  version?: string | null;
 }
 
 export interface DbColumnDto {
@@ -124,6 +128,20 @@ export function isNotAFileError(error: unknown): boolean {
     error instanceof FsRequestError &&
     (error.status === 400 || error.status === 502) &&
     NOT_A_FILE_MESSAGE.test(error.message)
+  );
+}
+
+const MISSING_FILE_MESSAGE = /^(?:[^\s:]+ answered 404:\s*)?no such file or directory:/i;
+
+/**
+ * Detect that `/fs/read` or `/fs/read-binary` found no such file, relayed as in `isNotAFileError`.
+ * The status does not say so by itself: a node that is no longer paired is a `404` as well.
+ */
+export function isMissingFileError(error: unknown): boolean {
+  return (
+    error instanceof FsRequestError &&
+    (error.status === 404 || error.status === 502) &&
+    MISSING_FILE_MESSAGE.test(error.message)
   );
 }
 
@@ -724,13 +742,18 @@ export async function readStoreFileGitLog(
   return fsRequest<FsGitLog>(source, "/fs/git-log", { path, limit }, signal);
 }
 
-/** Atomically save one text file inside the ADI store. */
+/**
+ * Atomically save one text file inside the ADI store. With the version that the content was made
+ * from, the file is only replaced while it still has that version. Otherwise this fails with an
+ * `FsRequestError` whose status is 409.
+ */
 export async function writeStoreFile(
   source: string | undefined,
   path: string,
   content: string,
+  base_version?: string | null,
 ): Promise<FsContent> {
-  return fsRequest<FsContent>(source, "/fs/write", { path, content });
+  return fsRequest<FsContent>(source, "/fs/write", { path, content, base_version });
 }
 
 /** Read one binary file from the ADI store as base64. */
@@ -742,13 +765,14 @@ export async function readStoreFileBinary(
   return fsRequest<FsBinaryContent>(source, "/fs/read-binary", { path }, signal);
 }
 
-/** Atomically save one binary file (base64-encoded) inside the ADI store. */
+/** Atomically save one binary file (base64-encoded) inside the ADI store. See `writeStoreFile`. */
 export async function writeStoreFileBinary(
   source: string | undefined,
   path: string,
   base64: string,
+  base_version?: string | null,
 ): Promise<FsBinaryContent> {
-  return fsRequest<FsBinaryContent>(source, "/fs/write-binary", { path, base64 });
+  return fsRequest<FsBinaryContent>(source, "/fs/write-binary", { path, base64, base_version });
 }
 
 /** List tables and views of a jailed SQLite file in the ADI store. */
