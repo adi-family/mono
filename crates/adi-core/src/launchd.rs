@@ -325,9 +325,12 @@ mod unit {
     /// `KeepAlive` job, and a node whose services stay dead after one bad config edit is worse
     /// than one that keeps retrying.
     ///
-    /// The control panel alone also gets [`SPARE_DETACHED_CHILDREN`]. Any other daemon has to take
-    /// everything it started down with it, which is systemd's default: a hive supervises its
-    /// services, and each one that outlived it would be started a second time by the next hive.
+    /// The control panel alone also gets [`SPARE_DETACHED_CHILDREN`]. A hive supervises its
+    /// services, and each one that outlived it would be started a second time by the next hive, so
+    /// it keeps systemd's default and takes down everything it started. That includes agent runs
+    /// that should outlive it: `adi-channelsd` and `adi-mcpd` are services of the dashboards hive
+    /// and launch runs of their own. No `KillMode` can tell such a run from a service. To be
+    /// spared, it would have to leave the hive's cgroup when it is spawned.
     #[must_use]
     pub fn service_unit(
         label: &str,
@@ -359,22 +362,27 @@ mod unit {
     /// the former: a run is detached into a group of its own, and the next panel picks it up from
     /// its pid and log. That does not take it out of the cgroup, so systemd's default
     /// (`KillMode=control-group`) would end every run whenever the panel restarts, is updated or
-    /// crashes. These lines give the panel launchd's rule instead:
+    /// crashes. These lines end the panel's own group, and nothing else:
     ///
-    /// - `KillMode=process` signals the panel only, as sshd's unit does to keep sessions open
-    ///   across its own restart.
-    /// - `ExecStopPost=` then ends what is left in the panel's own group, after a crash as well as
-    ///   a stop. Nothing else would: a workflow attempt, for one, would go on running its step
-    ///   beside the attempt the next panel makes.
+    /// - `KillMode=process` has systemd signal the panel only, as sshd's unit does to keep sessions
+    ///   open across its own restart.
+    /// - `ExecStop=` signals the group along with it. The panel does not exit before its request
+    ///   handlers return (tokio waits for its blocking threads, without a limit), and one may be
+    ///   waiting for a child in that group, such as a tool or an installer. Were the child left to
+    ///   `ExecStopPost=`, which runs after that exit, the panel would sit there with its port
+    ///   closed until systemd kills it, 90 s later by default.
+    /// - `ExecStopPost=` does the same for a panel that died by itself, when `ExecStop=` has no
+    ///   `$MAINPID` to go by. Nothing else would: a workflow attempt, for one, would go on running
+    ///   its step beside the attempt the next panel makes.
     ///
-    /// The script asks the manager for the pid because systemd has dropped `$MAINPID` by the time
-    /// it runs. Without the `-gt 1`, a wrong answer could become `kill -- -1`, which is every
-    /// process the user has. `kill -s TERM --` is the spelling that dash accepts as well as bash.
-    /// `%n` is systemd's name for the unit, `$$` its escape for `$`.
-    const SPARE_DETACHED_CHILDREN: &str = "KillMode=process\n\
-        ExecStopPost=-/bin/sh -c \"\
-        pid=$$(systemctl --user show --property=ExecMainPID --value %n) \
-        && [ $$pid -gt 1 ] && kill -s TERM -- -$$pid 2>/dev/null\"\n";
+    /// The second script asks the manager for `ExecMainPID`, because by the time it runs `MainPID`
+    /// is 0. Without the `-gt 1`, a wrong answer could become `kill -- -1`, which is every process
+    /// the user has. `kill -s TERM --` is the spelling that dash accepts as well as bash. `%n` is
+    /// systemd's name for the unit, `$$` its escape for `$`.
+    const SPARE_DETACHED_CHILDREN: &str = r#"KillMode=process
+ExecStop=-/bin/sh -c "[ -n \"$$MAINPID\" ] && kill -s TERM -- -$$MAINPID"
+ExecStopPost=-/bin/sh -c "pid=$$(systemctl --user show --property=ExecMainPID --value %n) && [ $$pid -gt 1 ] && kill -s TERM -- -$$pid 2>/dev/null"
+"#;
 
     /// The service half of a periodic job: a one-shot that exits, with no restart supervision
     /// (matching launchd's `StartInterval` plist, which drops `KeepAlive`) and **no `[Install]`** —
@@ -1520,18 +1528,19 @@ mod tests {
         let oneshot =
             unit::service_unit_periodic("family.adi.app.updater", &program, "/tmp/log", &[]);
         for u in daemons.iter().chain([&oneshot]) {
-            assert!(service_values(u, "KillMode").is_empty(), "got: {u}");
-            assert!(service_values(u, "ExecStopPost").is_empty(), "got: {u}");
+            for key in ["KillMode", "ExecStop", "ExecStopPost"] {
+                assert!(service_values(u, key).is_empty(), "{key} in: {u}");
+            }
         }
     }
 
-    /// The script the panel's `ExecStopPost=` hands `/bin/sh`, after systemd has turned `%n` into
-    /// the unit's name and `$$` into `$`.
+    /// The script that `key=` hands `/bin/sh` in the panel's unit, as the shell gets it: systemd
+    /// has turned `\"` into `"`, `%n` into the unit's name and `$$` into `$`.
     #[cfg(unix)]
-    fn panel_stop_post() -> String {
+    fn panel_script(key: &str) -> String {
         let u = panel_unit();
-        let [line] = service_values(&u, "ExecStopPost")[..] else {
-            panic!("expected one ExecStopPost: {u}");
+        let [line] = service_values(&u, key)[..] else {
+            panic!("expected one {key}: {u}");
         };
         let Some(script) = line
             .strip_prefix("-/bin/sh -c \"")
@@ -1539,14 +1548,17 @@ mod tests {
         else {
             panic!("not one quoted shell script: {line}");
         };
-        let script = script
-            .replace("%n", &unit::service_name(&crate::app::label()))
-            .replace("$$", "$");
+        let rest = ["\\\"", "%n", "$$"]
+            .iter()
+            .fold(script.to_string(), |rest, escape| rest.replace(escape, ""));
         assert!(
-            !script.contains(['%', '"', '\\']),
-            "systemd would rewrite this further: {script}"
+            !rest.contains(['"', '\\', '%', '$']),
+            "systemd would rewrite more than this undoes: {line}"
         );
         script
+            .replace("\\\"", "\"")
+            .replace("%n", &unit::service_name(&crate::app::label()))
+            .replace("$$", "$")
     }
 
     /// The shells a node may have as `/bin/sh`, as far as this host has them. dash is the one on
@@ -1559,14 +1571,113 @@ mod tests {
             .filter(|shell| std::path::Path::new(shell).exists())
     }
 
-    /// What `script` prints when `systemctl` is a shell function with `answer` for a body.
+    /// What `shell` prints for `script` with `$MAINPID` set to `main_pid`, or not set at all.
+    /// systemd sets it for as long as the main process lives.
     #[cfg(unix)]
-    fn stop_post_output(shell: &str, answer: &str, script: &str) -> String {
-        let out = std::process::Command::new(shell)
-            .args(["-c", &format!("systemctl() {{ {answer}; }}; {script}")])
-            .output()
-            .expect("run the script");
+    fn printed(shell: &str, main_pid: Option<&str>, script: &str) -> String {
+        let mut command = std::process::Command::new(shell);
+        command.args(["-c", script]).env_remove("MAINPID");
+        if let Some(pid) = main_pid {
+            command.env("MAINPID", pid);
+        }
+        let out = command.output().expect("run the script");
         String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// `script` where `systemctl` is a shell function with `answer` for a body, and fails unless it
+    /// is asked for the pid of a main process that is gone. The real one takes the near misses
+    /// without complaint: `MainPID` is 0 by then, and without `--user` it asks the system manager,
+    /// which does not have the unit.
+    #[cfg(unix)]
+    fn with_systemctl(answer: &str, script: &str) -> String {
+        let unit = unit::service_name(&crate::app::label());
+        let question = format!("--user show --property=ExecMainPID --value {unit}");
+        format!("systemctl() {{ [ \"$*\" = \"{question}\" ] && {answer}; }}; {script}")
+    }
+
+    /// Stands in for the panel: a shell that runs `script` and leads a process group, with a pipe
+    /// for stdout that stays open until the last process of that group is gone.
+    #[cfg(unix)]
+    fn spawn_panel(script: &str) -> (std::process::Child, std::process::ChildStdout) {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Stdio;
+
+        let mut panel = std::process::Command::new("/bin/sh")
+            .args(["-c", script])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the panel");
+        let stdout = panel.stdout.take().expect("piped");
+        (panel, stdout)
+    }
+
+    /// Whether everything that holds the other end of `pipe` ends, given ample time.
+    #[cfg(unix)]
+    fn ends(mut pipe: impl std::io::Read + Send + 'static) -> bool {
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = pipe.read_to_end(&mut Vec::new());
+            let _ = ended.send(());
+        });
+        end.recv_timeout(std::time::Duration::from_secs(30)).is_ok()
+    }
+
+    /// Stands in for an agent run: it leads a group of its own, answers a line for as long as it
+    /// lives, and ends by itself when its stdin closes.
+    #[cfg(unix)]
+    fn spawn_run() -> std::process::Child {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Stdio;
+
+        std::process::Command::new("cat")
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn the run")
+    }
+
+    #[cfg(unix)]
+    fn assert_still_answers(mut run: std::process::Child, shell: &str) {
+        use std::io::{BufRead as _, BufReader, Write as _};
+
+        let mut stdin = run.stdin.take().expect("piped");
+        stdin.write_all(b"alive\n").expect("the run still reads");
+        let mut line = String::new();
+        BufReader::new(run.stdout.take().expect("piped"))
+            .read_line(&mut line)
+            .expect("the run still answers");
+        assert_eq!(line, "alive\n", "{shell}: the run was ended as well");
+        drop(stdin);
+        run.wait().expect("the run ends with its input");
+    }
+
+    /// The panel exits only when its request handlers have returned, and one that waits for a tool
+    /// returns when the tool ends. Signalled alone, such a panel is offline until systemd kills it.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_ends_the_child_the_panel_is_waiting_for() {
+        use std::io::{BufRead as _, BufReader};
+
+        let script = panel_script("ExecStop");
+        for shell in shells() {
+            let run = spawn_run();
+            // A shell acts on a trapped signal only once the command it waits for has ended.
+            let (mut panel, stdout) =
+                spawn_panel("trap : TERM; /bin/sh -c 'echo up; exec sleep 60'; exit 0");
+            let mut stdout = BufReader::new(stdout);
+            let mut up = String::new();
+            stdout.read_line(&mut up).expect("the child starts");
+            assert_eq!(up, "up\n");
+
+            printed(shell, Some(&panel.id().to_string()), &script);
+
+            assert!(ends(stdout), "{shell}: the panel still waits for its child");
+            panel.wait().expect("the panel exits");
+            assert_still_answers(run, shell);
+        }
     }
 
     /// launchd's rule for a job that died: what it left in its own process group goes with it, and
@@ -1574,50 +1685,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_stopped_panel_ends_its_own_group_and_no_other() {
-        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-        use std::os::unix::process::CommandExt as _;
-        use std::process::{Command, Stdio};
-
-        let script = panel_stop_post();
+        let script = panel_script("ExecStopPost");
         for shell in shells() {
-            // Answers a line for as long as it lives, and ends by itself when its stdin closes.
-            let mut run = Command::new("cat")
-                .process_group(0)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .expect("spawn the run");
-            // Exits at once and leaves a child in its group, which holds the pipe until it ends.
-            let mut panel = Command::new("/bin/sh")
-                .args(["-c", "sleep 60 &"])
-                .process_group(0)
-                .stdout(Stdio::piped())
-                .spawn()
-                .expect("spawn the panel");
-            let mut left_behind = panel.stdout.take().expect("piped");
+            let run = spawn_run();
+            let (mut panel, left_behind) = spawn_panel("sleep 60 &");
             panel.wait().expect("the panel exits");
 
-            stop_post_output(shell, &format!("echo {}", panel.id()), &script);
+            let answer = format!("echo {}", panel.id());
+            printed(shell, None, &with_systemctl(&answer, &script));
 
-            let (ended, end) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = left_behind.read_to_end(&mut Vec::new());
-                let _ = ended.send(());
-            });
             assert!(
-                end.recv_timeout(std::time::Duration::from_secs(30)).is_ok(),
+                ends(left_behind),
                 "{shell}: what the panel left in its own group outlived it"
             );
-
-            let mut stdin = run.stdin.take().expect("piped");
-            stdin.write_all(b"alive\n").expect("the run still reads");
-            let mut line = String::new();
-            BufReader::new(run.stdout.take().expect("piped"))
-                .read_line(&mut line)
-                .expect("the run still answers");
-            assert_eq!(line, "alive\n", "{shell}: the run was ended as well");
-            drop(stdin);
-            run.wait().expect("the run ends with its input");
+            assert_still_answers(run, shell);
         }
     }
 
@@ -1627,14 +1708,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_stopped_panel_signals_nobody_without_a_main_pid() {
-        let script = panel_stop_post().replace("kill -s TERM", "echo");
-        assert!(!script.contains("kill"), "could still signal: {script}");
+        let [stop, stop_post] = ["ExecStop", "ExecStopPost"].map(|key| {
+            let script = panel_script(key).replace("kill -s TERM", "echo");
+            assert!(!script.contains("kill"), "could still signal: {script}");
+            script
+        });
         for shell in shells() {
+            assert_eq!(printed(shell, None, &stop), "", "{shell}");
+            assert_eq!(printed(shell, Some("4242"), &stop), "-- -4242\n", "{shell}");
+
             for answer in ["echo 0", "echo 1", "echo", "echo n/a", "false"] {
-                let signalled = stop_post_output(shell, answer, &script);
+                let signalled = printed(shell, None, &with_systemctl(answer, &stop_post));
                 assert_eq!(signalled, "", "{shell}, systemctl: {answer}");
             }
-            let signalled = stop_post_output(shell, "echo 4242", &script);
+            let signalled = printed(shell, None, &with_systemctl("echo 4242", &stop_post));
             assert_eq!(signalled, "-- -4242\n", "{shell}");
         }
     }
