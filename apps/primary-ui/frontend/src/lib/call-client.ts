@@ -1036,7 +1036,7 @@ export class CallClient {
     if (audioTracks.length === 0) return;
     const bus = await this.ensureCaptureGraph();
     const ctx = this.audioCtx;
-    if (!ctx || !bus || this.closed) return;
+    if (!ctx || !bus || this.closed || this.screenStream !== stream) return;
     try {
       const audioOnlyStream = new MediaStream(audioTracks);
       const source = ctx.createMediaStreamSource(audioOnlyStream);
@@ -1732,12 +1732,15 @@ export class CallClient {
     this.videoController.reset();
   }
 
+  /**
+   * The number of a request counts until the browser answers it. From then on the share in use is the
+   * one in `screenStream`, even while a later picker is open. Whatever replaces or ends a share has
+   * already stopped it, so one that finds itself out of use must stop nothing: the next may be live.
+   */
   async setScreen(enabled: boolean) {
     const gen = ++this.screenToggleGen;
     if (!enabled) {
-      this.stopScreen();
-      this.emit({ screen: false, localScreenStream: null });
-      this.pushState();
+      this.endScreen();
       return;
     }
     if (this.captureSuspended) return;
@@ -1785,6 +1788,9 @@ export class CallClient {
       this.stopScreen();
       this.screenStream = stream;
       this.screenDetector.reset();
+      // Cleared now and not when the share is live: a later request may have failed by then, and its
+      // reason has to stay.
+      this.emit({ error: null });
       const track = stream.getVideoTracks()[0];
       if (track) {
         if ("contentHint" in track) {
@@ -1792,17 +1798,14 @@ export class CallClient {
         }
         track.addEventListener("ended", () => {
           if (this.screenStream === stream) {
-            void this.setScreen(false);
+            this.endScreen();
           }
         });
       }
 
       if (stream.getAudioTracks().length > 0) {
         await this.attachScreenAudio(stream);
-        if (this.closed || this.screenToggleGen !== gen) {
-          this.stopScreen();
-          return;
-        }
+        if (this.screenStream !== stream) return;
       }
 
       const video = document.createElement("video");
@@ -1810,9 +1813,8 @@ export class CallClient {
       video.playsInline = true;
       video.srcObject = stream;
       await video.play().catch(() => {});
-      if (this.closed || this.screenToggleGen !== gen) {
+      if (this.screenStream !== stream) {
         video.srcObject = null;
-        this.stopScreen();
         return;
       }
       this.screenEl = video;
@@ -1821,7 +1823,7 @@ export class CallClient {
       this.screenDiffCanvas.width = SCREEN_DIFF_WIDTH;
       this.screenDiffCanvas.height = SCREEN_DIFF_HEIGHT;
 
-      this.emit({ screen: true, localScreenStream: stream, error: null });
+      this.emit({ screen: true, localScreenStream: stream });
       this.pushState();
 
       // Driven by WorkerTicker so screen capture keeps running smoothly when user switches windows.
@@ -1835,6 +1837,13 @@ export class CallClient {
         this.emit({ error: message });
       }
     }
+  }
+
+  /** The share is over. Unlike `setScreen(false)`, this does not cancel a picker that is open. */
+  private endScreen() {
+    this.stopScreen();
+    this.emit({ screen: false, localScreenStream: null });
+    this.pushState();
   }
 
   private stopScreen() {

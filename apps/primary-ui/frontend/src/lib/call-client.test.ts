@@ -72,7 +72,8 @@ interface DeviceRequest {
   deviceId: string | undefined;
   /** Whether no other device will do. */
   exact: boolean;
-  grant: () => Promise<void>;
+  /** `surface` is the tab or window that somebody picks to share. */
+  grant: (surface?: string) => Promise<void>;
   refuse: () => Promise<void>;
 }
 
@@ -95,6 +96,7 @@ function openPage(context: TestContext) {
   const sources: { stream: FakeStream; node: FakeAudioNode }[] = [];
   let captureNode = new FakeAudioNode();
   let graphBuilt = Promise.resolve();
+  let pictureStarted = Promise.resolve();
 
   class FakeSocket extends EventTarget {
     static readonly OPEN = 1;
@@ -142,13 +144,13 @@ function openPage(context: TestContext) {
     async close() {}
   }
   type Constraints = { deviceId?: { exact?: string; ideal?: string } };
-  const ask = (wanted: Constraints["deviceId"], granted: () => FakeTrack[]) =>
+  const ask = (wanted: Constraints["deviceId"], granted: (surface?: string) => FakeTrack[]) =>
     new Promise<FakeStream>((resolve, reject) => {
       requests.push({
         deviceId: wanted?.exact ?? wanted?.ideal,
         exact: wanted?.exact !== undefined,
-        grant: () => {
-          const stream = new FakeStream(granted());
+        grant: (surface) => {
+          const stream = new FakeStream(granted(surface));
           tracks.push(...stream.tracks);
           resolve(stream);
           return settled();
@@ -170,7 +172,10 @@ function openPage(context: TestContext) {
       ]);
     },
     getDisplayMedia: () =>
-      ask(undefined, () => [new FakeTrack("video", "tab"), new FakeTrack("audio", "tab's sound")]),
+      ask(undefined, (surface = "tab") => [
+        new FakeTrack("video", surface),
+        new FakeTrack("audio", `${surface}'s sound`),
+      ]),
   });
   const wakeLock = {
     request: () =>
@@ -204,7 +209,13 @@ function openPage(context: TestContext) {
   });
   const document = Object.assign(new EventTarget(), {
     visibilityState: "visible",
-    createElement: () => ({ play: async () => {} }),
+    createElement: () => ({
+      play() {
+        const started = pictureStarted;
+        pictureStarted = Promise.resolve();
+        return started;
+      },
+    }),
   });
   const globals: Record<string, unknown> = {
     window,
@@ -273,7 +284,10 @@ function openPage(context: TestContext) {
     /** What the room was told last about the caller. */
     told: () => {
       const states = sockets.at(-1)!.sent.filter((sent) => String(sent).includes('"state"'));
-      return JSON.parse(String(states.at(-1))) as { muted: boolean; speaking: boolean };
+      return JSON.parse(String(states.at(-1))) as Record<
+        "muted" | "speaking" | "video" | "screen",
+        boolean
+      >;
     },
     speak: () => captureNode.port.onmessage?.({ data: new Float32Array(128).fill(0.5) }),
     /** Takes a device away, which the page hears from the track or only from a change of devices. */
@@ -295,6 +309,15 @@ function openPage(context: TestContext) {
       graphBuilt = new Promise<void>((resolve) => (built = resolve));
       return () => {
         built();
+        return settled();
+      };
+    },
+    /** Holds up the first picture of the next camera or share, until the returned call. */
+    holdPicture() {
+      let started = () => {};
+      pictureStarted = new Promise<void>((resolve) => (started = resolve));
+      return () => {
+        started();
         return settled();
       };
     },
@@ -753,4 +776,101 @@ test("a call that is still trying to reconnect does so at once when the network 
   assert.equal(call.sockets.length, 2);
   assert.equal(call.requests.length, 1);
   assert.deepEqual(call.heard(), ["built-in"]);
+});
+
+/** Joins a call without a microphone. The first share with sound then has to build the audio graph. */
+async function joinWithoutMicrophone(context: TestContext) {
+  const page = openPage(context);
+  const joined = page.client.connect("custom:room");
+  await settled();
+  await page.requests[0]!.refuse();
+  await joined;
+  page.sockets[0]!.admit();
+  return page;
+}
+
+/** What a share waits for after somebody has picked it and before the room sees it. */
+const waitsOfAShare: Record<string, (call: Call) => () => Promise<void>> = {
+  "its sound is connected": (call) => call.holdGraph(),
+  "its first picture": (call) => call.holdPicture(),
+};
+
+for (const [wait, hold] of Object.entries(waitsOfAShare)) {
+  test(`a share that is replaced before ${wait} does not end the next one`, async (context) => {
+    const call = await joinWithoutMicrophone(context);
+    const finishFirst = hold(call);
+    void call.client.setScreen(true);
+    await call.requests[1]!.grant("tab");
+    void call.client.setScreen(true);
+    await call.requests[2]!.grant("window");
+    await finishFirst();
+    assert.deepEqual(call.open(), ["window", "window's sound"]);
+    assert.deepEqual(call.heard(), ["window's sound"]);
+    const shown = call.snapshot.localScreenStream?.getVideoTracks()[0];
+    assert.equal(shown?.getSettings().deviceId, "window");
+    assert.deepEqual([call.snapshot.screen, call.told().screen], [true, true]);
+    // The timers of the playout and of one share.
+    assert.equal(call.ticking.size, 2);
+
+    void call.client.setScreen(false);
+    assert.deepEqual(call.open(), []);
+    assert.deepEqual([call.snapshot.screen, call.told().screen], [false, false]);
+    assert.equal(call.ticking.size, 1);
+  });
+
+  test(`a share that ends before ${wait} does not start after all`, async (context) => {
+    const call = await joinWithoutMicrophone(context);
+    const finish = hold(call);
+    void call.client.setScreen(true);
+    await call.requests[1]!.grant("tab");
+    call.unplug("tab");
+    await finish();
+    assert.deepEqual(call.open(), []);
+    assert.deepEqual([call.snapshot.screen, call.told().screen], [false, false]);
+    assert.equal(call.ticking.size, 1);
+    // Only the sound of a share is sent for a caller who is muted.
+    for (let block = 0; block < 20; block += 1) call.speak();
+    assert.ok(call.sockets[0]!.sent.every((sent) => typeof sent === "string"));
+  });
+}
+
+test("a share goes on when the next one cannot be had, and the page says why", async (context) => {
+  const call = await joinCall(context);
+  const startPicture = call.holdPicture();
+  void call.client.setScreen(true);
+  await call.requests[1]!.grant("tab");
+  void call.client.setScreen(true);
+  await call.requests[2]!.refuse();
+  await startPicture();
+  assert.deepEqual(call.open(), ["built-in", "tab", "tab's sound"]);
+  assert.deepEqual([call.snapshot.screen, call.told().screen], [true, true]);
+  assert.match(call.snapshot.error ?? "", /^Could not capture the selected screen/);
+
+  void call.client.setScreen(true);
+  await call.requests[3]!.grant("window");
+  assert.deepEqual(call.open(), ["built-in", "window", "window's sound"]);
+  assert.equal(call.snapshot.error, null);
+});
+
+test("a picker stays open when the share before it ends, but not after Stop share", async (context) => {
+  const call = await joinCall(context);
+  const startPicture = call.holdPicture();
+  void call.client.setScreen(true);
+  await call.requests[1]!.grant("tab");
+  void call.client.setScreen(true);
+  await startPicture();
+  assert.equal(call.told().screen, true);
+  // Somebody closes the tab that is shared.
+  call.unplug("tab");
+  assert.deepEqual(call.open(), ["built-in"]);
+  assert.deepEqual([call.snapshot.screen, call.told().screen], [false, false]);
+  await call.requests[2]!.grant("window");
+  assert.deepEqual(call.open(), ["built-in", "window", "window's sound"]);
+  assert.deepEqual([call.snapshot.screen, call.told().screen], [true, true]);
+
+  void call.client.setScreen(true);
+  void call.client.setScreen(false);
+  await call.requests[3]!.grant("tab");
+  assert.deepEqual(call.open(), ["built-in"]);
+  assert.deepEqual([call.snapshot.screen, call.told().screen], [false, false]);
 });
