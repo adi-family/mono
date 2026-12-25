@@ -41,6 +41,7 @@ import type {
   ConversationIndex,
   ConversationIndexOptions,
   ConversationRef,
+  ProjectName,
   ReplyOptions,
   StartConversationOptions,
 } from "./types";
@@ -258,6 +259,7 @@ export async function getConversationIndex(
   const path = conversationIndexPath(options);
   let data: JsonObject;
   let agentsInfo: Agent[] | undefined;
+  let projects: ProjectName[] | undefined;
   if (IS_PRIMARY_APP && isReadPerAgent(options)) {
     const extraPerGroup = Object.values(options.groupMore ?? {}).reduce(
       (max, n) => (Number.isSafeInteger(n) && n > max ? n : max),
@@ -280,9 +282,11 @@ export async function getConversationIndex(
         },
         signal,
         options.group ?? "agent",
+        options.projects,
       );
       data = gql.wire;
       agentsInfo = agentsOf({ agents: gql.agentsInfo }, source);
+      projects = gql.projects;
     } catch (cause) {
       if (isRemoteGraphqlUnavailable(source, cause)) {
         data = await request(path, signal, undefined, source);
@@ -296,6 +300,7 @@ export async function getConversationIndex(
   const index: ConversationIndex = {
     ...conversationIndexFromWire(data, source, includesHidden(options)),
     ...(agentsInfo && agentsInfo.length > 0 ? { agentsInfo } : {}),
+    ...(projects ? { projects } : {}),
   };
   if (isFirstPage(options))
     writeSavedIn(savedIndexes, savedIndexId(source, options), keptIndex(data));
@@ -603,11 +608,13 @@ export function conversationIndexFromGraphql(
   source?: string,
   includeHidden = false,
   group: "agent" | "project" | "flat" | "machine" = "agent",
+  projects?: ProjectName[],
 ): ConversationIndex {
   const agentsInfo = agentsFromConversationsGraphql(data, source);
   return {
-    ...conversationIndexOf(conversationsIndexToWire(data.agents, group), source),
+    ...conversationIndexOf(conversationsIndexToWire(data.agents, group, projects), source),
     ...(agentsInfo.length > 0 ? { agentsInfo } : {}),
+    ...(projects ? { projects } : {}),
     ...(includeHidden ? { includesHidden: true } : {}),
   };
 }

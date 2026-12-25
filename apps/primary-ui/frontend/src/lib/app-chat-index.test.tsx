@@ -26,6 +26,7 @@ import {
   type ChatGroup,
 } from "./app-chat-sources";
 import { AppChatProvider } from "./app-chat-state";
+import { conversationsIndexToWire } from "./graphql-chat";
 import { liveWatchKey, type LiveWatch } from "./live-ws";
 
 /** The showcase has REST only, so there is nothing to choose: run with VITE_APP_API_BASE=/api. */
@@ -39,6 +40,10 @@ const chats = Array.from({ length: 180 }, (_, n) => ({
   last_activity: 10_000 - n,
 }));
 const agentNames = ["planner", "writer"];
+const projects = [
+  { id: "site", name: "Website", agents: ["planner"] },
+  { id: "api", name: "Backend", agents: ["writer"] },
+];
 
 const tasks = async (count: number) => {
   for (let task = 0; task < count; task++) await new Promise((resolve) => setTimeout(resolve, 0));
@@ -52,7 +57,10 @@ function nameOf(method: string, path: string, body?: string): string {
 }
 const readsList = (name: string) => /^Conversations |\/agents\/runs\/all\?/.test(name);
 
-/** Answers a read as a machine with `chats` does: GraphQL cuts each agent's, REST all of them. */
+/**
+ * Answers a read as a machine with `chats` does: GraphQL cuts each agent's, REST all of them or each
+ * project's. A list over GraphQL has the ids of the projects, over REST their names, in that order.
+ */
 function answerOf(name: string, starred: string[]): object {
   const [, operation, json] = /^(\w+) (\{.*)/.exec(name) ?? [];
   const variables = JSON.parse(json ?? "{}");
@@ -69,16 +77,38 @@ function answerOf(name: string, starred: string[]): object {
     const known = (variables.agents ?? agentNames).filter((name: string) =>
       agentNames.includes(name),
     );
-    const agents = known.map((name: string) => ({ name, conversations: conversations(name) }));
-    return { data: { agents, activeThreads: [] } };
+    const agents = known.map((name: string) => ({
+      name,
+      project: projects.find((project) => project.agents.includes(name))!.id,
+      conversations: conversations(name),
+    }));
+    return { data: { agents, activeThreads: [], projects } };
   }
-  const limit = Number(new URLSearchParams(name.split("?")[1]).get("limit"));
-  const newest = chats.slice(0, limit);
-  const agents = agentNames.map((agent) => ({
-    name: agent,
-    runs: newest.filter((chat) => chat.agent === agent),
+  const params = new URLSearchParams(name.split("?")[1]);
+  const byProject = params.get("group") === "project";
+  const newest = chats.slice(0, Number(params.get("limit")));
+  const agents = agentNames.map((agent) => {
+    // Each project here has one agent.
+    const runs = newest.filter((chat) => chat.agent === agent);
+    return {
+      name: agent,
+      runs: byProject ? runs.slice(0, Number(params.get("group_limit"))) : runs,
+    };
+  });
+  const groups = projects.map(({ id, name, agents }) => ({
+    project: id,
+    label: name,
+    agents,
+    total: chats.filter((chat) => agents.includes(chat.agent)).length,
   }));
-  return { agents, total: chats.length, nodes: [], featured_agents: starred };
+  groups.sort((a, b) => (a.label < b.label ? -1 : 1));
+  return {
+    agents,
+    total: chats.length,
+    ...(byProject ? { groups } : {}),
+    nodes: [],
+    featured_agents: starred,
+  };
 }
 
 /** Puts `globals` in place for one test. */
@@ -95,8 +125,8 @@ function replaceGlobals(context: TestContext, globals: Record<string, unknown>) 
   });
 }
 
-/** Records the lists that are read, and answers everything. */
-function serve(context: TestContext, starred: string[] = []) {
+/** Records the lists that are read, and answers everything but the operation `refused`. */
+function serve(context: TestContext, starred: string[] = [], refused = "") {
   const asked: string[] = [];
   replaceGlobals(context, {
     fetch: async (url: string, init?: RequestInit) => {
@@ -104,6 +134,8 @@ function serve(context: TestContext, starred: string[] = []) {
       if (readsList(name)) asked.push(name);
       // Longer than a page needs to show that a read is out, as it is with a real server.
       await tasks(3);
+      if (refused && name.startsWith(`${refused} `))
+        return Response.json({ data: null, errors: [{ message: "forbidden" }] });
       return Response.json(answerOf(name, starred));
     },
   });
@@ -288,6 +320,7 @@ async function openChats(
   localStorage = browserWith("all", "machine"),
   starred: string[] = [],
   address = "/chats",
+  refused = "",
 ) {
   const page = {} as {
     selection: ReturnType<typeof useChatSelection>;
@@ -295,10 +328,11 @@ async function openChats(
     /** What the sidebar has for the last group. */
     section: ReturnType<typeof elementsIn>;
   };
-  /** The agent of the open chat and the number of chats in the list, render by render. */
+  /** Render by render: the agent of the open chat, how many chats are listed, and their headings. */
   const agents: string[] = [];
   const lengths: number[] = [];
-  const asked = serve(context, starred);
+  const headings: string[] = [];
+  const asked = serve(context, starred, refused);
   const { settled, show } = openBrowser(context, localStorage);
 
   // Nothing here can be drawn, so the section is called for what it would draw.
@@ -327,9 +361,9 @@ async function openChats(
     const { conversations, sourceStates } = page.list;
     agents.push(page.selection.agent);
     lengths.push(conversations.length);
-    return conversationSections(conversations, sourceStates, page.selection.group, "").map(
-      (section) => <Section key={section.key} section={section} />,
-    );
+    const sections = conversationSections(conversations, sourceStates, page.selection.group, "");
+    headings.push(sections.map((section) => section.label).join(" | "));
+    return sections.map((section) => <Section key={section.key} section={section} />);
   }
   await getUserConfig();
   await show(
@@ -338,7 +372,7 @@ async function openChats(
     </AppChatProvider>,
     address,
   );
-  return { page, asked, agents, lengths, settled };
+  return { page, asked, agents, lengths, headings, settled };
 }
 
 class FakeWebSocket {
@@ -361,6 +395,10 @@ class FakeWebSocket {
     this.readyState = 1;
     this.onopen?.();
   }
+  /** Tells the page what `watch` reads now. */
+  push(watch: LiveWatch, data: object) {
+    this.onmessage?.({ data: JSON.stringify({ key: liveWatchKey(watch), status: 200, data }) });
+  }
 }
 
 primaryTest("the list follows the address that it reads", async (context) => {
@@ -373,8 +411,7 @@ primaryTest("the list follows the address that it reads", async (context) => {
 
   const runs = [{ run_id: "run-new", title: "Just started", last_activity: 20_000 }];
   const data = { agents: [{ name: "writer", runs }], total: 181 };
-  const frame = { key: liveWatchKey(watches[0]!), status: 200, data };
-  await settled(() => socket.onmessage?.({ data: JSON.stringify(frame) }));
+  await settled(() => socket.push(watches[0]!, data));
   assert.deepEqual(
     page.list.conversations.map((chat) => chat.title),
     ["Just started"],
@@ -425,6 +462,74 @@ primaryTest("only the starred filter leaves out the other agents", async (contex
 
   await settled(() => page.selection.setFilter("mine"));
   assert.equal(asked.at(-1), `${newestOf(100)}&filter=mine&group=project&group_limit=3`);
+});
+
+test("the projects of a GraphQL answer have the headings that the REST route gives them", () => {
+  const agents = [
+    ["helper", null],
+    ["drafter", " "],
+    ["planner", "site"],
+    ["mover", "old-site"],
+    ["writer", "api"],
+  ].map(([name, project]) => ({ name, project, conversations: { total: 1, items: [] } }));
+  const { groups } = conversationsIndexToWire(agents as never, "project", projects);
+  assert.deepEqual(
+    (groups as { label: string; agents: string[] }[]).map(({ label, agents }) => [label, agents]),
+    [
+      ["Backend", ["writer"]],
+      ["old-site", ["mover"]],
+      ["Website", ["planner"]],
+      ["No project", ["helper", "drafter"]],
+    ],
+  );
+});
+
+/** The two projects by their names, and in the order that the machine gives them. */
+const byName = "Backend | Website";
+
+for (const [what, refused] of [
+  ["", ""],
+  [" if the machine refuses to list them", "Projects"],
+] as const)
+  primaryTest(`projects keep their headings under another filter${what}`, async (context) => {
+    const browser = browserWith("all", "project");
+    const open = () => openChats(context, browser, agentNames, "/chats", refused);
+    const { page, headings, settled } = await open();
+    for (const filter of ["starred", "all", "starred"] as const)
+      await settled(() => page.selection.setFilter(filter));
+    assert.deepEqual([...new Set(headings)], ["", byName]);
+    // This one starts from the list that the browser has saved.
+    assert.deepEqual([...new Set((await open()).headings)], [byName]);
+  });
+
+primaryTest(
+  "a page that opens with the starred chats has the names of projects",
+  async (context) => {
+    const { headings } = await openChats(context, browserWith("starred", "project"), agentNames);
+    assert.deepEqual([...new Set(headings)], ["", byName]);
+  },
+);
+
+primaryTest("a live list has the names of projects, also of those new to it", async (context) => {
+  const starred = ["planner"];
+  const browser = browserWith("starred", "machine");
+  const { page, headings, settled } = await openChats(context, browser, starred);
+  const socket = FakeWebSocket.last;
+  // Answers at once, which is sooner than any read over HTTP.
+  socket.send = (data) => {
+    for (const watch of JSON.parse(data).sub as LiveWatch[]) {
+      const name = nameOf(watch.method, watch.path, watch.body);
+      if (readsList(name)) socket.push(watch, answerOf(name, starred));
+    }
+  };
+  await settled(() => socket.open());
+  headings.length = 0;
+  await settled(() => page.selection.setGroup("project"));
+  assert.deepEqual([...new Set(headings)], ["", "Website"]);
+
+  starred.push("writer");
+  await settled(() => page.selection.toggleFeaturedAgent({ name: "writer" }));
+  assert.equal(headings.at(-1), byName);
 });
 
 primaryTest("the list by agent is about the starred ones under any filter", async (context) => {

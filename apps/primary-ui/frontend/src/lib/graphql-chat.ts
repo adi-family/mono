@@ -8,6 +8,7 @@ import {
   HideConversationDocument,
   IgnoreAwaitDocument,
   MessageStepsDocument,
+  ProjectsDocument,
   RenameConversationDocument,
   RewindConversationDocument,
   SendMessageDocument,
@@ -18,6 +19,7 @@ import {
   type ConversationFieldsFragment,
   type ConversationsQuery,
 } from "../graphql/generated/graphql";
+import type { ProjectName } from "./app-chat/types";
 import { graphqlRequest, isRemoteGraphqlUnavailable } from "./graphql-client";
 
 export { isRemoteGraphqlUnavailable };
@@ -57,10 +59,15 @@ export function conversationToWire(conv: ConversationFieldsFragment): JsonObject
   };
 }
 
-/** Map GraphQL `agents { ... conversations { total items } }` into the wire shape `conversationIndexOf()` expects. */
+/**
+ * Map GraphQL `agents { ... conversations { total items } }` into the wire shape that
+ * `conversationIndexOf()` expects. The answer has only the ids of the projects, so `projects` has to
+ * give their names. A project that is not in it goes by its id, as on the REST route.
+ */
 export function conversationsIndexToWire(
   agentList: ConversationsQuery["agents"],
   group: "agent" | "project" | "flat" | "machine" = "agent",
+  projects: readonly ProjectName[] = [],
 ): JsonObject {
   let total = 0;
   const agents = agentList.map((entry) => {
@@ -95,24 +102,32 @@ export function conversationsIndexToWire(
     group === "project"
       ? (() => {
           const byProject = new Map<
-            string,
+            string | null,
             { project: string | null; label: string; total: number; agents: string[] }
           >();
           for (const entry of agentList) {
             if (entry.conversations.total <= 0) continue;
-            const project = entry.project ?? null;
-            const key = project ?? "~";
-            const bucket = byProject.get(key) ?? {
+            const project = entry.project?.trim() ? entry.project : null;
+            const bucket = byProject.get(project) ?? {
               project,
-              label: project ?? "No project",
+              label:
+                project === null
+                  ? "No project"
+                  : (projects.find(({ id }) => id === project)?.name ?? project),
               total: 0,
               agents: [],
             };
             bucket.total += entry.conversations.total;
             bucket.agents.push(entry.name);
-            byProject.set(key, bucket);
+            byProject.set(project, bucket);
           }
-          return [...byProject.values()];
+          // The order of the REST route (`project_groups` in adi-webapp-api). The sidebar changes
+          // between the two with its filter, and the headings must not change places.
+          const place = ({ project, label }: { project: string | null; label: string }) =>
+            `${project === null ? 1 : 0}${label.toLowerCase()}`;
+          return [...byProject.values()].sort((a, b) =>
+            place(a) < place(b) ? -1 : place(a) > place(b) ? 1 : 0,
+          );
         })()
       : agentList
           .filter((entry) => entry.conversations.total > 0)
@@ -165,8 +180,18 @@ export async function graphqlConversationsWire(
   },
   signal?: AbortSignal,
   group: "agent" | "project" | "flat" | "machine" = "agent",
-): Promise<{ wire: JsonObject; agentsInfo: JsonObject[] }> {
-  const { agents } = await graphqlRequest(source, ConversationsDocument, vars, signal);
+  knownProjects?: ProjectName[],
+): Promise<{ wire: JsonObject; agentsInfo: JsonObject[]; projects?: ProjectName[] }> {
+  const [{ agents }, projects] = await Promise.all([
+    graphqlRequest(source, ConversationsDocument, vars, signal),
+    group === "project"
+      ? graphqlRequest(source, ProjectsDocument, undefined, signal).then(
+          (answer) => answer.projects.map(({ id, name }) => ({ id, name })),
+          // It takes a right of its own to list the projects, and the chats are of use without it.
+          () => knownProjects,
+        )
+      : undefined,
+  ]);
   const agentsInfo = agents.map((a) => ({
     name: a.name,
     project: a.project,
@@ -182,8 +207,9 @@ export async function graphqlConversationsWire(
     tags: a.tags,
   }));
   return {
-    wire: conversationsIndexToWire(agents, group),
+    wire: conversationsIndexToWire(agents, group, projects),
     agentsInfo,
+    ...(projects ? { projects } : {}),
   };
 }
 

@@ -203,14 +203,29 @@ function useListState() {
     };
   });
 
+  /**
+   * The projects that the page can name in a list by project, once it has the list. Over HTTP it
+   * asks for all their names too, but a live answer has only the ids of those in the list.
+   */
+  const projectsOf = ({ indexKey, listId }: (typeof sourceSpecs)[number]) => {
+    if (group !== "project") return undefined;
+    const index =
+      client.getQueryData<ConversationIndex>(indexKey) ?? lastIndexes.current.get(listId);
+    return (
+      index?.projects ??
+      index?.groups.flatMap(({ project, label }) => (project ? [{ id: project, name: label }] : []))
+    );
+  };
   const liveAgentIndexes = useLiveGraphqlMany(
     ConversationsDocument,
     sourceSpecs.map((spec) => ({
-      enabled: enabled && spec.perAgent,
+      // A live answer that came first would show ids for headings until the read is through.
+      enabled: enabled && spec.perAgent && (group !== "project" || projectsOf(spec) !== undefined),
       source: spec.source,
       variables: spec.indexVars,
       queryKey: spec.indexKey,
-      transform: (data) => conversationIndexFromGraphql(data, spec.source, includeHidden, group),
+      transform: (data) =>
+        conversationIndexFromGraphql(data, spec.source, includeHidden, group, projectsOf(spec)),
     })),
   );
   const liveWholeIndexes = useLiveEndpoints(
@@ -263,7 +278,10 @@ function useListState() {
     queries: sourceSpecs.map((spec, position) => ({
       queryKey: spec.indexKey,
       queryFn: ({ signal }: { signal: AbortSignal }) =>
-        getConversationIndex(signal, spec.source, spec.indexOptions),
+        getConversationIndex(signal, spec.source, {
+          ...spec.indexOptions,
+          projects: projectsOf(spec),
+        }),
       enabled,
       refetchInterval: liveIndexes[position] ? false : indexPollMs,
       retry: false,

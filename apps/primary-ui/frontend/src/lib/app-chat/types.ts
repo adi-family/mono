@@ -89,6 +89,14 @@ export interface ConversationIndexOptions {
   group?: "project" | "agent";
   groupLimit?: number;
   groupMore?: Record<string, number>;
+  /** The projects that the page can name, for a machine that refuses to list its own. */
+  projects?: ProjectName[];
+}
+
+/** A project, and what its machine calls it. */
+export interface ProjectName {
+  id: string;
+  name: string;
 }
 
 export interface AgentConversationsPageOptions {
@@ -123,6 +131,8 @@ export interface ConversationIndex {
   groups: ConversationGroup[];
   /** Embedded agent metadata returned by GraphQL `conversations`, avoiding a separate `agents` fetch. */
   agentsInfo?: Agent[];
+  /** All projects of the machine that could be named, if the list itself had only their ids. */
+  projects?: ProjectName[];
   /** Restored from this browser's saved copy, not read from the machine on this visit. */
   saved?: true;
   /** Read with hidden conversations included, so hiding one of its rows marks the row instead of removing it. */
