@@ -12,6 +12,10 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use adi_config::Config;
+use adi_embeddings::{
+    CONSUMER_KNOWLEDGE, EMBEDDINGS_MODULE, EmbeddingBackendManifest, EmbeddingBackends,
+    EmbeddingSettings, Runtime,
+};
 
 use crate::backend::memory::MemoryProvider;
 use crate::backend::{Backend, BaseContext, ChunkHit, MEMORY, Provider, Providers, Query, SQLITE};
@@ -1009,6 +1013,93 @@ fn changing_the_model_makes_the_whole_base_stale() {
 
     assert_eq!(swapped.reembed(&id, false).expect("reembed").embedded, 1);
     assert_eq!(swapped.base_status(&id).expect("status").stale, 0);
+}
+
+// -------------------------------------------------------- the embedding settings
+
+/// Assign the backend `id` to `knowledge` in the settings on disk. That is all another process
+/// does for `adi-mono embeddings settings --assign`; a store that is open hears nothing of it.
+fn assign(config: &Config, id: &str) {
+    let mut settings = EmbeddingSettings::open(config).expect("settings");
+    settings
+        .assignments
+        .insert(CONSUMER_KNOWLEDGE.into(), id.into());
+    settings
+        .save(&config.module(EMBEDDINGS_MODULE))
+        .expect("assign");
+}
+
+/// The panel keeps one store for days. If it went on with the model it had, it would rank nothing
+/// that was embedded with the new one, and answer every search with an empty list.
+#[test]
+fn an_open_store_follows_the_embedding_settings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = Config::with_root(dir.path());
+    let backends = EmbeddingBackends::with_config(config.clone());
+    let save = |id: &str, model: &str| {
+        // An ollama backend is built without a request; only embedding with it makes one.
+        let manifest = EmbeddingBackendManifest {
+            runtime: Runtime::Ollama,
+            model: model.into(),
+            dimensions: 8,
+            ..EmbeddingBackendManifest::default()
+        };
+        backends.save(id, manifest).expect("save");
+    };
+    save("one", "model-one");
+    save("two", "model-two");
+    assign(&config, "one");
+
+    let store = KnowledgeStore::with_config(config.clone());
+    let in_use = || {
+        let embedder = store.embedder.get().expect("embedder");
+        embedder.model_name().to_string()
+    };
+    assert_eq!(in_use(), "model-one");
+    assert_eq!(store.model_name_if_loaded().as_deref(), Some("model-one"));
+
+    assign(&config, "two");
+    assert_eq!(store.model_name_if_loaded(), None, "labelled with the old");
+    assert_eq!(in_use(), "model-two");
+    assert_eq!(store.model_name_if_loaded().as_deref(), Some("model-two"));
+
+    save("two", "model-three");
+    assert_eq!(in_use(), "model-three", "the backend itself was edited");
+}
+
+/// The same for a store that had no embedder to begin with, up to the search that needs one.
+#[test]
+fn an_open_store_that_could_not_embed_does_once_the_settings_are_mended() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = Config::with_root(dir.path());
+    assign(&config, "hash");
+    let panel = KnowledgeStore::with_config(config.clone());
+    let id = base("global/notes");
+    panel.ensure_base(&id).expect("ensure");
+    let saved = panel
+        .add(&id, NewKnowledge::new("Deploy the panel", ""))
+        .expect("add");
+    assert!(!saved.embedded, "there is no backend named hash yet");
+
+    let manifest = EmbeddingBackendManifest {
+        runtime: Runtime::Hash,
+        model: HashEmbedder.model_name().into(),
+        dimensions: HashEmbedder.dimensions(),
+        ..EmbeddingBackendManifest::default()
+    };
+    EmbeddingBackends::with_config(config.clone())
+        .save("hash", manifest)
+        .expect("save");
+    // `adi-mono knowledge reembed`, which has a store of its own.
+    let report = KnowledgeStore::with_config(config)
+        .reembed(&id, false)
+        .expect("reembed");
+    assert_eq!(report.embedded, 1);
+
+    let hits = panel
+        .search(&[id], "deploy the panel", 5)
+        .expect("the panel searches with the backend there is now");
+    assert_eq!(hits.len(), 1);
 }
 
 // ------------------------------------------------------------------ search

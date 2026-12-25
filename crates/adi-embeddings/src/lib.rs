@@ -100,6 +100,40 @@ pub fn ensure_seeded(config: &Config) -> Result<EmbeddingSettings> {
     seed::seed_if_needed(&EmbeddingBackends::with_config(config.clone()))
 }
 
+/// The files [`resolve`] answers from, as bytes to compare: `embeddings/settings.toml` and every
+/// `backends/*.toml`. As long as the stamp is the same, so is every assignment and every backend.
+///
+/// This is for a process that keeps an embedder it has resolved. Other processes change these
+/// files too, and none of them tells it.
+///
+/// It holds the contents rather than the modification times, which are too coarse on some
+/// filesystems to tell two saves in a row apart. There are only a few files, and small ones. One
+/// that cannot be read is left out, as if it were not there; what is wrong with it is for
+/// [`resolve`] to say.
+#[must_use]
+pub fn config_stamp(config: &Config) -> Vec<u8> {
+    let settings = config
+        .module(EMBEDDINGS_MODULE)
+        .raw_path(settings::SETTINGS_FILE);
+    let mut backends = config
+        .module(&format!("{EMBEDDINGS_MODULE}/{BACKENDS_DIR}"))
+        .raw_paths_with_ext(adi_config::MANIFEST_EXT)
+        .unwrap_or_default();
+    backends.sort();
+
+    let mut stamp = Vec::new();
+    for path in std::iter::once(settings).chain(backends) {
+        if let (Some(name), Ok(contents)) = (path.file_name(), std::fs::read(&path)) {
+            // Name and length, so that no text can move between two files unnoticed.
+            stamp.extend(name.as_encoded_bytes());
+            stamp.push(0);
+            stamp.extend(contents.len().to_le_bytes());
+            stamp.extend(contents);
+        }
+    }
+    stamp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,5 +198,55 @@ mod tests {
                 .expect("list")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn the_stamp_changes_with_what_resolve_reads_and_with_nothing_else() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = Config::with_root(root.path());
+        let backends = EmbeddingBackends::with_config(config.clone());
+        assert!(config_stamp(&config).is_empty(), "nothing is there yet");
+
+        let mut settings = ensure_seeded(&config).expect("seed");
+        let mut last = config_stamp(&config);
+        let mut changed = || {
+            let now = config_stamp(&config);
+            std::mem::replace(&mut last, now.clone()) != now
+        };
+        resolve(&config, CONSUMER_FACTS).expect("resolve");
+        assert!(!changed(), "resolving changes nothing");
+        // What a save leaves beside the file for a moment, before it renames it into place.
+        let unfinished = backends.dir().join("ollama.toml.1234.0.tmp");
+        std::fs::write(&unfinished, "model = ").expect("write");
+        assert!(!changed(), "a file that is no backend");
+
+        settings
+            .assignments
+            .insert(CONSUMER_KNOWLEDGE.into(), "ollama".into());
+        settings
+            .save(&config.module(EMBEDDINGS_MODULE))
+            .expect("assign");
+        assert!(changed(), "an assignment");
+
+        let mut manifest = backends
+            .get("ollama")
+            .expect("get")
+            .expect("present")
+            .manifest;
+        manifest.model = "embeddinggemma".into();
+        backends.save("ollama", manifest.clone()).expect("save");
+        assert!(changed(), "a backend");
+        backends.save("another", manifest).expect("save");
+        assert!(changed(), "a new backend");
+        // Still the first by name, so that only the name differs.
+        std::fs::rename(
+            backends.dir().join("another.toml"),
+            backends.dir().join("any.toml"),
+        )
+        .expect("rename");
+        assert!(changed(), "the same backend under another id");
+        assert!(backends.delete("any").expect("delete"));
+        assert!(changed(), "a backend that is gone");
+        assert!(!changed());
     }
 }

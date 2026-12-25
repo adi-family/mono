@@ -230,11 +230,11 @@ impl KnowledgeStore {
         // Resolved against *this* config, not the ambient one `EmbedderSlot::default` would
         // reach for — a store opened on a scratch root must resolve `embeddings/settings.toml`
         // under that same root, not the real machine's.
-        let embedder_config = config.clone();
+        let embedder = EmbedderSlot::following(config.clone(), embed::default_embedder);
         Self {
             bases: BaseRegistry::new(config, KNOWLEDGE_MODULE),
             providers: Arc::new(Providers::builtin()),
-            embedder: EmbedderSlot::lazily(move || embed::default_embedder(&embedder_config)),
+            embedder,
             reader: Reader::admin(),
         }
     }
@@ -253,7 +253,8 @@ impl KnowledgeStore {
         self
     }
 
-    /// Drop any lazily cached embedder so subsequent calls pick up updated `embeddings/settings.toml`.
+    /// Drop the embedder this store has built, or its failure to build one, so that the next call
+    /// that needs one builds it again. Changed settings do not need this: the store notices them.
     pub fn reload_embedder(&self) {
         self.embedder.reset();
     }
@@ -294,8 +295,8 @@ impl KnowledgeStore {
     /// For the places that merely *label* an answer: a status line, a listing, a page header. The
     /// distinction matters because loading is the expensive thing this crate does, and a panel
     /// that printed the model name would otherwise pull ~300MB of weights into memory to fill in
-    /// a column nobody asked a question of. `None` means "nothing has needed it yet", which is
-    /// not the same as "there isn't one".
+    /// a column nobody asked a question of. `None` means "nothing has needed it yet", or not since
+    /// the embedding settings changed, which is not the same as "there isn't one".
     #[must_use]
     pub fn model_name_if_loaded(&self) -> Option<String> {
         self.embedder.model_name_if_known()
