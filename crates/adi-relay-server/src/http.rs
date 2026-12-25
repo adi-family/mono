@@ -31,6 +31,10 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 /// The slowest that the largest body allowed may come in, in bytes a second.
 const SLOWEST_BODY: u64 = 16 * 1024;
 
+/// How long an answer may take to be read in all. A node gives up on a poll after 40 seconds
+/// (`adi_relay::register::LONG_POLL_TIMEOUT`), so whoever still wants the answer has it by then.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// The longest line that a chunk's size needs: the 16 digits of the biggest one, and a CRLF.
 const SIZE_LINE: usize = 16 + 2;
 
@@ -386,45 +390,17 @@ fn parse_head(head: &[u8]) -> (String, String, HashMap<String, String>) {
 /// Write a JSON response and close the connection — every response this service ever sends.
 ///
 /// # Errors
-/// Fails if the socket write fails.
+/// Fails if the socket write fails, or the peer takes too long to read the response.
 pub async fn write_json(stream: &mut TcpStream, status: u16, json: &str) -> anyhow::Result<()> {
-    let reason = reason_phrase(status);
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\n\
-         Content-Type: application/json; charset=utf-8\r\n\
-         Content-Length: {len}\r\n\
-         Cache-Control: no-store\r\n\
-         Connection: close\r\n\
-         \r\n",
-        len = json.len(),
-    );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(json.as_bytes()).await?;
-    stream.flush().await?;
-    let _ = stream.shutdown().await;
-    Ok(())
+    write_answer(stream, status, "application/json", json).await
 }
 
 /// Write a plain-text response — only `GET /healthz` uses this.
 ///
 /// # Errors
-/// Fails if the socket write fails.
+/// Fails if the socket write fails, or the peer takes too long to read the response.
 pub async fn write_text(stream: &mut TcpStream, status: u16, text: &str) -> anyhow::Result<()> {
-    let reason = reason_phrase(status);
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\n\
-         Content-Type: text/plain; charset=utf-8\r\n\
-         Content-Length: {len}\r\n\
-         Cache-Control: no-store\r\n\
-         Connection: close\r\n\
-         \r\n",
-        len = text.len(),
-    );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(text.as_bytes()).await?;
-    stream.flush().await?;
-    let _ = stream.shutdown().await;
-    Ok(())
+    write_answer(stream, status, "text/plain", text).await
 }
 
 /// Write an HTML response — the browser-facing callback-ingress page
@@ -432,21 +408,43 @@ pub async fn write_text(stream: &mut TcpStream, status: u16, text: &str) -> anyh
 /// read rather than a machine to parse.
 ///
 /// # Errors
-/// Fails if the socket write fails.
+/// Fails if the socket write fails, or the peer takes too long to read the response.
 pub async fn write_html(stream: &mut TcpStream, status: u16, html: &str) -> anyhow::Result<()> {
+    write_answer(stream, status, "text/html", html).await
+}
+
+/// Write one answer, within [`ANSWER_TIMEOUT`], and close the connection.
+///
+/// How fast an answer goes out is up to whoever reads it. Until then it is held in memory along with
+/// the connection, and any key at all can ask a public relay for megabytes and not read them.
+async fn write_answer(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &str,
+) -> anyhow::Result<()> {
     let reason = reason_phrase(status);
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
-         Content-Type: text/html; charset=utf-8\r\n\
+         Content-Type: {content_type}; charset=utf-8\r\n\
          Content-Length: {len}\r\n\
          Cache-Control: no-store\r\n\
          Connection: close\r\n\
          \r\n",
-        len = html.len(),
+        len = body.len(),
     );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(html.as_bytes()).await?;
-    stream.flush().await?;
+    let writing = async {
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(body.as_bytes()).await?;
+        stream.flush().await
+    };
+    let Ok(written) = tokio::time::timeout(ANSWER_TIMEOUT, writing).await else {
+        // After an ordinary close the kernel would keep its part of the answer, up to a few
+        // megabytes, and go on offering it to the peer.
+        let _ = stream.set_zero_linger();
+        anyhow::bail!("the answer was not read in time");
+    };
+    written?;
     let _ = stream.shutdown().await;
     Ok(())
 }

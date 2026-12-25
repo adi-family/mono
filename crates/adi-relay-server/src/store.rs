@@ -13,6 +13,15 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
+/// Where one [`Store::pull`] ends, in bytes of its records before sealing: a record goes along as
+/// long as those ahead of it come to less than this, so the first one always does.
+///
+/// An answer is held in memory until its node has read it, and is lost whole if that takes the node
+/// longer than it gives a poll. The number of records is no bound on that: 50 with bodies of 256 KiB,
+/// a full batch of a public relay, make an answer of 23 MB, and 200 with bodies of 2 MiB one of
+/// nearly 750 MB.
+const MAX_PULL_BYTES: i64 = 4 << 20;
+
 /// Same order as `adi-db`'s own `PRAGMAS`, and the same reason: `busy_timeout` first, because
 /// setting `journal_mode` takes a lock that would otherwise fail instantly with none in effect.
 const PRAGMAS: &str = "\
@@ -432,7 +441,8 @@ impl Store {
     /// Delete-at-handout: atomically take up to `batch_max` queued records across every
     /// *unpaused* endpoint `owner_fingerprint` owns, oldest first, and return them — gone from
     /// the store the instant this call returns, by construction (`DELETE … RETURNING`), not by a
-    /// second step the caller has to remember to run.
+    /// second step the caller has to remember to run. Large records make it fewer: see
+    /// `MAX_PULL_BYTES`.
     ///
     /// # Errors
     /// Any `rusqlite` error.
@@ -444,13 +454,19 @@ impl Store {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "DELETE FROM records WHERE id IN (
-                SELECT r.id FROM records r JOIN endpoints e ON e.id = r.endpoint_id
-                WHERE e.owner_fingerprint = ?1 AND e.paused = 0
-                ORDER BY r.id ASC LIMIT ?2
+                SELECT id FROM (
+                    SELECT id, SUM(byte_len) OVER (ORDER BY id) - byte_len AS ahead
+                    FROM records WHERE id IN (
+                        SELECT r.id FROM records r JOIN endpoints e ON e.id = r.endpoint_id
+                        WHERE e.owner_fingerprint = ?1 AND e.paused = 0
+                        ORDER BY r.id ASC LIMIT ?2
+                    )
+                ) WHERE ahead < ?3
              )
              RETURNING id, endpoint_id, received_at, ephemeral_pubkey, nonce, ciphertext",
         )?;
-        let rows = stmt.query_map(params![owner_fingerprint, batch_max], |row| {
+        let limits = params![owner_fingerprint, batch_max, MAX_PULL_BYTES];
+        let rows = stmt.query_map(limits, |row| {
             Ok(PulledRecord {
                 id: row.get(0)?,
                 endpoint_id: row.get(1)?,
@@ -1061,6 +1077,25 @@ mod tests {
             3,
             "the rest is still queued"
         );
+    }
+
+    /// The lengths are those that ingress would have recorded, and need no such records here.
+    #[test]
+    fn a_pull_ends_where_its_records_come_to_enough_and_the_next_one_goes_on() {
+        let (sealing_public, _secret) = node();
+        let s = store();
+        s.insert_endpoint("wh_a", "fp1", "k", "seal", 300, 1000)
+            .unwrap();
+        let half = MAX_PULL_BYTES / 2;
+        for (i, byte_len) in (0..).zip([half, half - 1, 1, 3 * MAX_PULL_BYTES, 1]) {
+            s.insert_sealed_record("wh_a", &sealing_public, i, 9_999, byte_len, b"x")
+                .unwrap();
+        }
+        for expected in [vec![0, 1, 2], vec![3], vec![4], vec![]] {
+            let pulled = s.pull("fp1", 10).expect("pull");
+            let pulled: Vec<_> = pulled.iter().map(|record| record.received_at).collect();
+            assert_eq!(pulled, expected);
+        }
     }
 
     #[test]

@@ -758,9 +758,12 @@ Host: relay"
         x25519_dalek::StaticSecret::from([13u8; 32])
     }
 
+    fn sealing_public() -> [u8; 32] {
+        *x25519_dalek::PublicKey::from(&sealing_secret()).as_bytes()
+    }
+
     fn sealing_key_b64() -> String {
-        base64::engine::general_purpose::STANDARD
-            .encode(x25519_dalek::PublicKey::from(&sealing_secret()).as_bytes())
+        base64::engine::general_purpose::STANDARD.encode(sealing_public())
     }
 
     /// A node's HTTP timeout (or its restart, or a proxy giving up) closes the connection while
@@ -893,6 +896,64 @@ Host: relay"
             .await
             .expect("the handler task joins")
             .expect("cutting a client off is not a connection error");
+    }
+
+    /// Any key at all may poll a public relay, and need not read what it is answered. The relay holds
+    /// that answer in memory, so it must not wait for as long as the client likes.
+    #[tokio::test]
+    async fn a_client_that_does_not_read_its_answer_is_cut_off() {
+        let relay = Relay::start().await;
+        let signing = SigningKey::from_bytes(&[53u8; 32]);
+        relay.endpoint(&signing, "wh_h");
+        // More than the sockets of both ends hold.
+        let record = vec![b'r'; 8 << 20];
+        relay
+            .state
+            .store
+            .insert_sealed_record("wh_h", &sealing_public(), 0, 0, 0, &record)
+            .unwrap();
+        let (client, handler) = relay
+            .request(&signed_head(&signing, "GET", "/v1/pull", b""))
+            .await;
+        client.peek(&mut [0]).await.expect("the answer begins");
+
+        tokio::time::pause();
+        let began = tokio::time::Instant::now();
+        let cut_off = tokio::time::timeout(Duration::from_secs(3600), handler)
+            .await
+            .expect("an answer that nobody reads must not be held for ever")
+            .expect("the handler task joins")
+            .expect_err("nobody read the answer");
+        let held = began.elapsed();
+        assert_eq!(cut_off.to_string(), "the answer was not read in time");
+        assert!(
+            held > adi_relay::register::LONG_POLL_TIMEOUT,
+            "a node still wants its answer after {held:?}"
+        );
+        assert!(held < Duration::from_secs(61), "held for {held:?}");
+    }
+
+    /// A pull that its node cannot read within the 40 seconds of a poll is lost whole. So a backlog
+    /// of the largest webhooks must not come as one, and what does come has to arrive.
+    #[tokio::test]
+    async fn a_backlog_of_the_largest_webhooks_comes_in_several_answers() {
+        let relay = Relay::start().await;
+        let signing = SigningKey::from_bytes(&[54u8; 32]);
+        relay.endpoint(&signing, "wh_i");
+        let limit = usize::try_from(relay.state.config.limits.max_body_bytes).unwrap();
+        let body = vec![b'b'; limit];
+        for _ in 0..13 {
+            let headers = std::collections::HashMap::new();
+            let queued = routes::ingress(&relay.state, "wh_i", "POST", "", &headers, &body);
+            assert_eq!(queued.status, 202, "{}", queued.body);
+        }
+        let mut ids = Vec::new();
+        for expected in [12, 1] {
+            let records = relay.poll(&signing, "/v1/pull").await;
+            assert_eq!(records.len(), expected);
+            ids.extend(records.iter().map(|record| record["id"].as_i64().unwrap()));
+        }
+        assert!(ids.is_sorted_by(|a, b| a < b), "{ids:?}");
     }
 
     /// A sender that crashed, or whose connection dropped, sends its webhook again. The part that
