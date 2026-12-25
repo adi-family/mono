@@ -20,6 +20,19 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.71.0 — 2026-12-25
+
+### Added
+
+- **Edit messages in the messenger**: hover any of your own messages and click **Edit** (or press `ArrowUp` in an empty composer) to edit it in place (`POST /api/custom-chats/message/edit`). Edited messages show an `edited` indicator with timestamp tooltip, automatically refresh reply quotes referencing them, and preserve unsent drafts while editing.
+- **Emoji ("smiles") and stickers in the messenger**: a Telegram-style picker button in the messenger composer adds categorized emoji with keyword search, recents, and large jumboji rendering for 1–3 emoji messages, plus two built-in die-cut sticker packs (**ADI Mascots** and **Vibes**) that send immediately and format cleanly in reply quotes and the sidebar.
+- **Multi-server profile and avatar sync**: **Settings → Profile** now syncs your avatar, display name, and `@username` across all unlocked paired servers on save (with a 1-click **Sync to servers** button and graceful fallback if a username is taken on a peer), and your own avatar displays across remote chats, starred users, and call participant tiles.
+
+### Fixed
+
+- **Images in remote chats**: `GET /api/node/<node>/api/agents/attachment/<id>` now streams raw binary bytes with the proper image/file `Content-Type` instead of falling through to the JSON proxy, fixing "failed to load image" in remote agent chats, and markdown images referencing internal `/api/...` paths now rewrite to the message's node with retry/open fallbacks.
+- **Notifications arriving before chat messages**: `/api/custom-chats` and `/api/custom-chats/get` now stream over `/api/ws`, and incoming chat or agent notifications refresh the affected room and thread before playing the sound or showing the desktop alert so new messages are already rendered.
+
 ## 1.70.0 — 2026-12-25
 
 ### Added
