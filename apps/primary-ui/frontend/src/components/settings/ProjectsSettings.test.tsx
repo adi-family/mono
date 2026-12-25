@@ -546,6 +546,28 @@ for (const kind of ["file", "hook"] as const) {
     await page.type("one, by an agent");
     assert.deepEqual(page.shows(), [path("one"), "one, by an agent", "Saved"]);
     assert.equal(page.refusal(), undefined);
+
+    await page.type("one, by both");
+    assert.deepEqual(page.shows(), [path("one"), "one, by both", "Unsaved changes"]);
+    assert.equal(page.refusal(), undefined, "it is an edit of what is on disk now");
+    await page.click("Save");
+    assert.equal(machine.disk("one"), "one, by both");
+    assert.deepEqual(machine.named(), ["version of one", "version of one, by an agent"]);
+  });
+
+  test(`a ${kind} whose text is what is on disk before its save is refused can be edited on`, async (context) => {
+    const { page, machine, startSaving } = await openProject(context, kind);
+    const answer = await startSaving();
+    machine.change("one", "one, by an agent");
+    await page.type("one, by an agent");
+    await answer();
+    assert.deepEqual(page.shows(), [path("one"), "one, by an agent", "Saved"]);
+    assert.equal(page.refusal(), undefined);
+
+    await page.type("one, by both");
+    assert.equal(page.refusal(), undefined, "it is an edit of what is on disk now");
+    await page.click("Save");
+    assert.equal(machine.disk("one"), "one, by both");
   });
 
   test(`Save anyway replaces the version of a ${kind} that was found then, and no later one`, async (context) => {

@@ -25,7 +25,10 @@ type OpenFile<A extends Answer> = Target & {
   loading: boolean;
   /** The text of the save that is on its way, if there is one. */
   sent?: string;
-  /** The last save found another version than its own, and `original` is what it found. */
+  /**
+   * The last save found another version than its own, and `original` is what it found. Settled once
+   * the text is the same, because what is typed from then on is an edit of that version.
+   */
   refused?: boolean;
 };
 
@@ -76,6 +79,14 @@ export function useFileEditor<A extends Answer>({
   const saving = file?.sent !== undefined;
   // Until a save is answered the machine may end up with either text, so neither counts as saved.
   const dirty = file !== null && (saving || file.buffer !== file.original);
+
+  function change(part: Partial<OpenFile<A>>) {
+    setFile((open) => {
+      if (!open) return open;
+      const next = { ...open, ...part };
+      return { ...next, refused: next.refused && next.buffer !== next.original };
+    });
+  }
 
   async function show(to: Target | null) {
     const mine = (opening.current = {});
@@ -140,8 +151,8 @@ export function useFileEditor<A extends Answer>({
     if (!file || !dirty || saving) return;
     const { path, name, buffer } = file;
     const mine = opening.current;
-    const update = (change: Partial<OpenFile<A>>) => {
-      if (opening.current === mine) setFile((open) => open && { ...open, ...change });
+    const update = (part: Partial<OpenFile<A>>) => {
+      if (opening.current === mine) change(part);
     };
     update({ sent: buffer, refused: false });
     const request = replace(file).finally(() => saves.delete(keyOf(path)));
@@ -166,11 +177,11 @@ export function useFileEditor<A extends Answer>({
     dirty,
     saving,
     /** The text was not saved, because the file is no longer what it was made from. */
-    refused: dirty && file.refused === true,
+    refused: file?.refused === true,
     /** Opens a file, or reads the open one again. */
     open: (path: string, name = path) => leave({ path, name }),
     close: () => leave(null),
-    edit: (buffer: string) => setFile((open) => open && { ...open, buffer }),
+    edit: (buffer: string) => change({ buffer }),
     /** Once `refused`, this replaces a version that nobody has seen here, so ask first. */
     save,
     leaving,
