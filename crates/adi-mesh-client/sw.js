@@ -154,6 +154,9 @@ self.addEventListener("message", (event) => {
       port.postMessage({ type: "ready" });
       // A page from before `since` was sent counts as the oldest.
       hosts.set(event.source.id, { port, since: message.since || 0 });
+      // Should this be a tab that was loaded again, what its last page still owed fails now. No
+      // request need follow that would find out: what waits for an answer does not ask again.
+      hostPort();
     }
     announced();
   } else if (message.type === "claim") {
@@ -181,19 +184,24 @@ async function findHost() {
   return newestHost();
 }
 
-/** The port of the newest host that is still open. What a closed one was asked for fails here. */
+/** The port of the newest host that is still open. What the others were asked for fails here. */
 async function newestHost() {
-  const newestFirst = [...hosts].sort(([, a], [, b]) => b.since - a.since);
-  for (const [clientId, { port }] of newestFirst) {
-    if (await self.clients.get(clientId)) return port;
+  let newest;
+  // Every one is looked at, because a tab that was loaded again comes before the page it had.
+  for (const [clientId, host] of [...hosts]) {
+    if (await self.clients.get(clientId)) {
+      if (!newest || host.since > newest.since) newest = host;
+      continue;
+    }
     hosts.delete(clientId);
     for (const [id, waiting] of pending) {
-      if (waiting.port !== port) continue;
+      if (waiting.port !== host.port) continue;
       pending.delete(id);
       // Never sent again to another tab: the node may have it already, and a POST would run twice.
-      waiting.fail("The tab that was holding the mesh open was closed. Try again.");
+      waiting.fail("The tab that was holding the mesh open was closed or reloaded. Try again.");
     }
   }
+  return newest?.port;
 }
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

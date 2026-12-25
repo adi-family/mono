@@ -25,6 +25,10 @@ const SHIMMED =
 
 const settled = () => new Promise((resolve) => setImmediate(resolve));
 
+/** How an answer without an end came to one. Asked at once, as a test that waits for it hangs. */
+const failure = (answer) =>
+  Promise.race([answer.text().catch(({ message }) => message), settled().then(() => "none")]);
+
 /** Delivers in microtasks, so that one turn of the event loop settles whatever was started. */
 class Port {
   postMessage(message, transfer) {
@@ -230,6 +234,35 @@ test("when the tab in use is closed, its requests fail and the next go to the on
 
   assert.equal(await next.text(), "older: GET box /api/health");
   await assert.rejects(open.text(), /closed/);
+});
+
+test("when the tab in use is loaded again, its requests fail at once", async () => {
+  const browser = new Browser();
+  browser.openTab("older", { since: 1 });
+  const newer = browser.openTab("newer", { since: 2 });
+  const panel = await browser.openPanel("box");
+  const open = await browser.fetch("/open", panel);
+
+  browser.closeTab(newer);
+  browser.openTab("newer, loaded again", { since: 3 });
+
+  assert.match(await failure(open), /closed or reloaded/);
+});
+
+test("requests through a page that lingers after a reload fail with the next one", async () => {
+  const browser = new Browser();
+  const newer = browser.openTab("newer", { since: 2 });
+  const panel = await browser.openPanel("box");
+  const open = await browser.fetch("/open", panel);
+
+  // The new page is there first, so nothing is wrong yet when it announces itself.
+  browser.openTab("newer, loaded again", { since: 3 });
+  await settled();
+  browser.closeTab(newer);
+  const next = await browser.fetch("/api/health", panel);
+
+  assert.equal(await next.text(), "newer, loaded again: GET box /api/health");
+  assert.match(await failure(open), /closed or reloaded/);
 });
 
 for (const [first, last] of [
