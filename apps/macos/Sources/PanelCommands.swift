@@ -80,6 +80,7 @@ final class FrontPanel: ObservableObject {
     }
 
     func openInDefaultBrowser() { active?.openInDefaultBrowser() }
+    func captureElement() { active?.startElementCapture() }
     func reload() { active?.reload() }
     func reloadFromOrigin() { active?.reloadFromOrigin() }
 
@@ -131,7 +132,7 @@ struct PanelCommands: Commands {
             Divider()
             CloseCommand()
         }
-        // View › Back, Forward, Reload, Zoom.
+        // View › Back, Forward, Reload, Zoom, Capture Element.
         CommandGroup(after: .toolbar) {
             BackCommand()
             ForwardCommand()
@@ -140,6 +141,8 @@ struct PanelCommands: Commands {
             HardReloadCommand()
             Divider()
             ZoomCommands()
+            Divider()
+            CaptureElementCommand()
         }
         // Edit › Find, where every Mac app has kept it.
         CommandGroup(after: .textEditing) { FindCommands() }
@@ -235,6 +238,17 @@ private struct ZoomCommands: View {
             .disabled(!panel.hasPage)
         Button("Zoom Out") { panel.zoomOut() }
             .keyboardShortcut("-", modifiers: .command)
+            .disabled(!panel.hasPage)
+    }
+}
+
+/// ⇧⌘E — select an element on the current panel page, screenshot it, and copy or send to ADI chat.
+private struct CaptureElementCommand: View {
+    @ObservedObject private var panel = FrontPanel.shared
+
+    var body: some View {
+        Button("Capture Element…") { panel.captureElement() }
+            .keyboardShortcut("e", modifiers: [.command, .shift])
             .disabled(!panel.hasPage)
     }
 }

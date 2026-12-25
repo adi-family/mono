@@ -18,7 +18,7 @@ import {
 export function ConversationRow({
   conversation,
   compact,
-  group,
+  group: _group,
   isActive,
   sourceCount,
   now,
@@ -52,7 +52,6 @@ export function ConversationRow({
       <a
         onContextMenu={(event) => {
           event.preventDefault();
-          actionsRef.current.setFilterMenuOpen(false);
           actionsRef.current.setAgentContextTarget(null);
           actionsRef.current.setContextTarget({
             conversation,
@@ -64,7 +63,6 @@ export function ConversationRow({
         onKeyDown={(event) => {
           if (isContextMenuKey(event)) {
             event.preventDefault();
-            actionsRef.current.setFilterMenuOpen(false);
             actionsRef.current.setAgentContextTarget(null);
             const bounds = event.currentTarget.getBoundingClientRect();
             actionsRef.current.setContextTarget({
@@ -104,7 +102,6 @@ export function ConversationRow({
           event.preventDefault();
           actionsRef.current.setContextTarget(null);
           actionsRef.current.setAgentContextTarget(null);
-          actionsRef.current.setFilterMenuOpen(false);
           void actionsRef.current.hideChat(conversation);
         }}
       >
@@ -184,7 +181,7 @@ export function ConversationRow({
             <span className="text-muted-foreground flex min-w-0 items-center gap-2 text-[11px] leading-4">
               <span className="min-w-0 flex-1 truncate">
                 {conversation.agentDisplayName ?? conversation.agent}
-                {sourceCount > 1 && group !== "machine" && (
+                {sourceCount > 1 && (
                   <span data-slot="app-conversation-machine">
                     {" "}
                     · {conversation.source ?? "This machine"}
@@ -222,7 +219,6 @@ export function ConversationRow({
           event.stopPropagation();
           actionsRef.current.setContextTarget(null);
           actionsRef.current.setAgentContextTarget(null);
-          actionsRef.current.setFilterMenuOpen(false);
           void actionsRef.current.hideChat(conversation, !conversation.hidden);
         }}
       >

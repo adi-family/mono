@@ -66,6 +66,35 @@ fn looks_local_in_zone(host: Option<&str>, domain: &str) -> bool {
         || (is_in_zone(name, domain) && !name.ends_with(&format!(".n.{domain}")))
 }
 
+/// Browser extension origin schemes that only an installed extension on this machine can emit.
+/// `Origin` is a browser-enforced forbidden header, so web pages cannot forge these schemes.
+const EXTENSION_SCHEMES: [&str; 3] = ["chrome-extension", "moz-extension", "safari-web-extension"];
+
+/// Return the trimmed browser-extension `Origin` header when it carries a well-formed extension
+/// authority (`<scheme>://<id>` with no path or control characters).
+#[must_use]
+pub fn extension_origin(req: &Request) -> Option<String> {
+    let raw = present(req.header("origin"))?.trim();
+    is_extension_origin(raw).then(|| raw.to_string())
+}
+
+fn is_extension_origin(origin: &str) -> bool {
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    if !EXTENSION_SCHEMES
+        .iter()
+        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+    {
+        return false;
+    }
+    !authority.is_empty()
+        && authority.len() <= 128
+        && authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 /// Validate a request against this install's names and browser-origin protections.
 ///
 /// # Errors
@@ -75,14 +104,6 @@ pub fn check(req: &Request) -> Result<(), Refusal> {
 }
 
 fn check_in_zone(req: &Request, domain: &str) -> Result<(), Refusal> {
-    // Cross-site navigations may omit Origin but still carry Fetch Metadata.
-    if req
-        .header("sec-fetch-site")
-        .is_some_and(|site| site.trim().eq_ignore_ascii_case("cross-site"))
-    {
-        return Err(cross_origin("another site"));
-    }
-
     // Check Host first: matching an attacker-controlled Origin and Host proves nothing.
     if let Some(host) = present(req.header("host"))
         && !is_a_name_we_answer_to(host, domain)
@@ -90,7 +111,20 @@ fn check_in_zone(req: &Request, domain: &str) -> Result<(), Refusal> {
         return Err(not_our_name(host.trim(), domain));
     }
 
-    if let Some(origin) = req.header("origin") {
+    let is_extension = extension_origin(req).is_some();
+
+    // Cross-site navigations may omit Origin but still carry Fetch Metadata. Installed browser
+    // extensions legitimately reach local APIs with `Sec-Fetch-Site: cross-site` or `none`, while
+    // web pages cannot emit an extension `Origin`.
+    if !is_extension
+        && req
+            .header("sec-fetch-site")
+            .is_some_and(|site| site.trim().eq_ignore_ascii_case("cross-site"))
+    {
+        return Err(cross_origin("another site"));
+    }
+
+    if !is_extension && let Some(origin) = req.header("origin") {
         let host = req.header("host").unwrap_or_default();
         if !origin_matches_host(origin, host) {
             return Err(cross_origin(origin.trim()));
@@ -697,5 +731,71 @@ mod tests {
         assert!(looks_local(None));
         assert!(looks_local(Some("")));
         assert!(looks_local(Some("   ")));
+    }
+
+    #[test]
+    fn browser_extension_origins_are_accepted_on_local_hosts() {
+        for origin in [
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+            "moz-extension://12345678-1234-1234-1234-123456789abc",
+            "safari-web-extension://A1B2C3D4-E5F6-4789-ABCD-0123456789AB",
+        ] {
+            let get = req(
+                "GET",
+                "/api/agents",
+                &[
+                    ("host", "app.adi"),
+                    ("origin", origin),
+                    ("sec-fetch-site", "cross-site"),
+                ],
+            );
+            assert_eq!(check(&get), Ok(()), "{origin}");
+            assert_eq!(extension_origin(&get).as_deref(), Some(origin));
+
+            let post = with_body(
+                "POST",
+                "/api/agents/attachment",
+                &[
+                    ("host", "127.0.0.1:8000"),
+                    ("origin", origin),
+                    ("content-type", "image/png"),
+                    ("sec-fetch-site", "cross-site"),
+                ],
+                b"\x89PNG",
+            );
+            assert_eq!(check(&post), Ok(()), "{origin}");
+        }
+    }
+
+    #[test]
+    fn malformed_or_foreign_host_extension_origins_are_rejected() {
+        for bad in [
+            "chrome-extension://",
+            "chrome-extension://abc/path",
+            "chrome-extension://abc def",
+            "chrome-extension://abc\r\nX-Test: 1",
+            "evil-extension://abc",
+        ] {
+            let call = req(
+                "GET",
+                "/api/agents",
+                &[("host", "app.adi"), ("origin", bad)],
+            );
+            assert_eq!(extension_origin(&call), None, "{bad}");
+            assert_eq!(check(&call).unwrap_err().status, 403, "{bad}");
+        }
+
+        let foreign_host = req(
+            "GET",
+            "/api/agents",
+            &[
+                ("host", "evil.example"),
+                (
+                    "origin",
+                    "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+                ),
+            ],
+        );
+        assert_eq!(check(&foreign_host).unwrap_err().status, 403);
     }
 }

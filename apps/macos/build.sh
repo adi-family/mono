@@ -163,6 +163,10 @@ plutil -replace CFBundleURLTypes -json "[
 # the app registers them at launch; missing, the views fall back to the system face.
 cp -R "$SCRIPT_DIR/Resources/Fonts" "$APP/Contents/Resources/Fonts"
 cp "$SCRIPT_DIR/Resources/background-activity-guide.png" "$APP/Contents/Resources/background-activity-guide.png"
+if [ ! -f "$SCRIPT_DIR/Resources/capture-overlay.js" ] && command -v bun >/dev/null 2>&1; then
+    ( cd "$ROOT/apps/browser-extension" && bun scripts/build.ts )
+fi
+[ -f "$SCRIPT_DIR/Resources/capture-overlay.js" ] && cp "$SCRIPT_DIR/Resources/capture-overlay.js" "$APP/Contents/Resources/capture-overlay.js"
 plutil -replace CFBundleIconFile -string "$APP_NAME" "$APP/Contents/Info.plist"
 # adi-mono resolves the service binaries as siblings, so they all live side by side
 # in Resources (the user Hive supervises adi-channelsd). Fuse the
@@ -225,6 +229,16 @@ cat > "$APP/Contents/Library/LaunchDaemons/${HELPER_LABEL}.plist" <<EOF
 </dict>
 </plist>
 EOF
+
+mkdir -p "$APP/Contents/PlugIns"
+if [ -f "$ROOT/apps/browser-extension/safari/build-appex.sh" ]; then
+    echo "==> building Safari Web Extension (ADI Capture.appex)"
+    DEPLOY_TARGET="$DEPLOY_TARGET" SIGN_ID="${SIGN_ID:-}" \
+        bash "$ROOT/apps/browser-extension/safari/build-appex.sh" \
+        "$APP/Contents/PlugIns/ADI Capture.appex" \
+        "$ADI_BUNDLE_ID" \
+        "$VERSION"
+fi
 
 # Sign nested Mach-O first, then the bundle. With SIGN_ID set (a "Developer ID
 # Application" identity) we sign for distribution: hardened runtime + secure

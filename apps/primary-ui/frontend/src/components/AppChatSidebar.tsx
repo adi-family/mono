@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useQueries, useQueryClient, type Query } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
-import { Filter, FolderKanban, MessageSquarePlus, Search, X } from "lucide-react";
+import { FolderKanban, MessageSquarePlus, Search, X } from "lucide-react";
 
 import { Button, cn, useLocalStorageState } from "@design-system/ui";
 
@@ -63,7 +63,6 @@ import {
   ACTIVE_THREADS_MIN_COUNT,
   ACTIVE_THREADS_PAGE_SIZE,
   activeThreadConversations,
-  conversationFilters,
   conversationSections,
   matchesConversationFilter,
   orderUnifiedSidebarItems,
@@ -103,7 +102,6 @@ import {
 } from "./chat-sidebar/CustomChatsSection";
 import { PinnedChatDragPreview, PinnedChatSidebarRow } from "./chat-sidebar/PinnedChatRow";
 import { SidebarEmptyState } from "./chat-sidebar/SidebarEmptyState";
-import { SidebarFilterMenu } from "./chat-sidebar/SidebarFilterMenu";
 import {
   sameSection,
   type AgentMachinePopoverHandle,
@@ -176,7 +174,6 @@ export function AppChatSidebar() {
     editFolderId?: string | null;
     createWithItem?: ChatFolderPickableItem | null;
   }>({ open: false });
-  const [filterMenuOpen, setFilterMenuOpen] = useState(false);
   const [findAgentOpen, setFindAgentOpen] = useState(false);
   const [findDialogMode, setFindDialogMode] = useState<"browse" | "custom">("browse");
   const [findInitialSelected, setFindInitialSelected] = useState<CustomChatParticipant[]>([]);
@@ -371,7 +368,6 @@ export function AppChatSidebar() {
   }, [customChatSources, customChatsResults, agentOrder, setAgentOrder]);
 
   const hoverPopoverRef = useRef<AgentMachinePopoverHandle>(null);
-  const filterRef = useRef<HTMLButtonElement>(null);
   const findAgentRef = useRef<HTMLButtonElement>(null);
   const folderTabRefs = useRef(new Map<string, HTMLElement>());
   const navigationId = useId();
@@ -399,7 +395,6 @@ export function AppChatSidebar() {
   );
 
   const dismissMenus = () => {
-    setFilterMenuOpen(false);
     setContextTarget(null);
     setAgentContextTarget(null);
     setCustomContextTarget(null);
@@ -666,7 +661,13 @@ export function AppChatSidebar() {
                 : {}),
             };
           })
-          .filter((row) => matchesConversationFilter(row, filter, active));
+          .filter(
+            (row) =>
+              matchesConversationFilter(row, filter, active) ||
+              activeFolderIncludedAgentKeys?.has(
+                JSON.stringify([sourceKey(row.source), row.agent]),
+              ),
+          );
       })
       .sort((a, b) => b.lastActivity - a.lastActivity);
     return activeThreadConversations(merged, query, now, {
@@ -680,6 +681,7 @@ export function AppChatSidebar() {
     agentsBySource,
     filter,
     active,
+    activeFolderIncludedAgentKeys,
     query,
     now,
     folderThreadsMinCount,
@@ -1077,12 +1079,6 @@ export function AppChatSidebar() {
   const canDragItems = !searchText && (draggableKeys.length > 1 || chatFolders.length > 0);
   const sourceCount = Number(sources.local) + sources.nodes.length;
 
-  const filterLabel = conversationFilters.find((option) => option.value === filter)?.label;
-  const currentFilter = includeHidden ? `${filterLabel}, including hidden` : filterLabel;
-  const closeFilterMenu = (restoreFocus = true) => {
-    if (restoreFocus) filterRef.current?.focus();
-    setFilterMenuOpen(false);
-  };
   const openFindAgent = (
     mode: "browse" | "custom" = "browse",
     initialSelected: CustomChatParticipant[] = [],
@@ -1212,7 +1208,6 @@ export function AppChatSidebar() {
     hoverPopoverRef,
     isDraggingAny: () => Boolean(agentDrag),
     beginAgentDrag,
-    setFilterMenuOpen,
     setContextTarget: openChatContextTarget,
     setAgentContextTarget: openAgentContextTarget,
     openConversation,
@@ -1227,7 +1222,6 @@ export function AppChatSidebar() {
     hoverPopoverRef,
     isDraggingAny: () => Boolean(agentDrag),
     beginAgentDrag,
-    setFilterMenuOpen,
     setContextTarget: openChatContextTarget,
     setAgentContextTarget: openAgentContextTarget,
     openConversation,
@@ -1272,24 +1266,6 @@ export function AppChatSidebar() {
             }}
           >
             <FolderKanban aria-hidden="true" className="size-3.5" />
-          </Button>
-          <Button
-            ref={filterRef}
-            variant="ghost"
-            size="icon"
-            className={cn(
-              "size-7 shrink-0",
-              filter === "all" && !includeHidden
-                ? "text-muted-foreground"
-                : "text-foreground bg-foreground/8",
-            )}
-            aria-label="Filter conversations"
-            title={currentFilter}
-            aria-haspopup="menu"
-            aria-expanded={filterMenuOpen}
-            onClick={() => setFilterMenuOpen((current) => !current)}
-          >
-            <Filter aria-hidden="true" className="size-3.5" />
           </Button>
         </div>
 
@@ -1543,7 +1519,6 @@ export function AppChatSidebar() {
                 filter={filter}
                 group={group}
                 onOpenFindAgent={() => openFindAgent("browse")}
-                onChangeFilter={() => filterRef.current?.click()}
               />
             ))}
         </nav>
@@ -1647,7 +1622,6 @@ export function AppChatSidebar() {
           onClose={() => setFoldersDialog({ open: false })}
         />
       )}
-      {filterMenuOpen && <SidebarFilterMenu anchor={filterRef} onClose={closeFilterMenu} />}
       {findAgentOpen && (
         <FindAgentDialog
           anchor={findAgentRef}

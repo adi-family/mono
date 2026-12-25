@@ -8,7 +8,6 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
-import { ConversationRow } from "../components/chat-sidebar/ConversationRow";
 import { ConversationSectionItem } from "../components/chat-sidebar/ConversationSectionItem";
 import { KnowledgeNoteActivityFeed } from "../components/knowledge/KnowledgeNoteActivityFeed";
 import { ResourceBlock } from "../components/ResourceBlock";
@@ -317,7 +316,7 @@ function openBrowser(context: TestContext, localStorage: Storage) {
 /** Opens a chat page in a browser that knows which agents are starred. */
 async function openChats(
   context: TestContext,
-  localStorage = browserWith("all", "machine"),
+  localStorage = browserWith("all", "agent"),
   starred: string[] = [],
   address = "/chats",
   refused = "",
@@ -402,15 +401,27 @@ class FakeWebSocket {
 }
 
 primaryTest("the list follows the address that it reads", async (context) => {
-  const { page, settled } = await openChats(context);
+  const { page, settled } = await openChats(context, browserWith("all", "agent"), ["writer"]);
   const socket = FakeWebSocket.last;
   await settled(() => socket.open());
   const listed = ({ method, path, body }: LiveWatch) => nameOf(method, path, body);
   const watches = socket.watches.filter((watch) => readsList(listed(watch)));
-  assert.deepEqual(watches.map(listed), [newestOf(100)]);
+  assert.deepEqual(watches.map(listed), [ofAgents(["writer"], 3)]);
 
-  const runs = [{ run_id: "run-new", title: "Just started", last_activity: 20_000 }];
-  const data = { agents: [{ name: "writer", runs }], total: 181 };
+  const data = {
+    data: {
+      agents: [
+        {
+          name: "writer",
+          project: "api",
+          conversations: {
+            total: 181,
+            items: [{ id: "run-new", title: "Just started", lastActivity: 20_000 }],
+          },
+        },
+      ],
+    },
+  };
   await settled(() => socket.push(watches[0]!, data));
   assert.deepEqual(
     page.list.conversations.map((chat) => chat.title),
@@ -419,50 +430,14 @@ primaryTest("the list follows the address that it reads", async (context) => {
   assert.equal(page.list.sourceStates[0]!.total, 181);
 });
 
-primaryTest("each Load more shows more chats, also when it has to read them", async (context) => {
-  const { page, asked, settled } = await openChats(context);
-  const shown = () => page.section.filter((element) => element.type === ConversationRow).length;
-  const loadMore = () =>
-    page.section.find((element) => element.props["data-slot"] === "app-conversation-group-more")!
-      .props.onClick as () => void;
-  for (let expected = 5; expected <= 100; expected += 5) {
-    assert.equal(shown(), expected);
-    await settled(loadMore());
-  }
-  assert.equal(shown(), 105);
-  assert.equal(asked.at(-1), newestOf(200));
-});
-
-primaryTest("no older chats are offered if none of their agents is starred", async (context) => {
-  const { page, settled } = await openChats(context);
-  const older = () =>
-    Math.max(0, page.list.sourceStates[0]!.total - page.list.sourceStates[0]!.loaded);
-  assert.equal(older(), 80);
-  await settled(() => page.selection.setFilter("starred"));
-  assert.deepEqual(page.list.conversations, []);
-  assert.equal(older(), 0);
-});
-
-const newestByProject = `${newestOf(100)}&group=project&group_limit=3`;
-
-primaryTest("only the starred filter leaves out the other agents", async (context) => {
-  const browser = browserWith("all", "project");
-  const { page, asked, lengths, settled } = await openChats(context, browser, ["writer"]);
-  const listed = () => new Set(page.list.conversations.map((chat) => chat.agent));
-  assert.deepEqual(asked, [newestByProject]);
-  assert.deepEqual(listed(), new Set(agentNames));
-
-  lengths.length = 0;
-  await settled(() => page.selection.setFilter("starred"));
-  assert.equal(asked.at(-1), ofAgents(["writer"], 3));
-  assert.deepEqual(listed(), new Set(["writer"]));
-  await settled(() => page.selection.setFilter("all"));
-  assert.deepEqual(listed(), new Set(agentNames));
-  assert.ok(Math.min(...lengths) > 0, "the list never empties on the way");
-
-  await settled(() => page.selection.setFilter("mine"));
-  assert.equal(asked.at(-1), `${newestOf(100)}&filter=mine&group=project&group_limit=3`);
-});
+primaryTest(
+  "no chats are shown if none of their agents is starred, even with legacy stored filter",
+  async (context) => {
+    const { page, headings } = await openChats(context, browserWith("all", "agent"), []);
+    assert.deepEqual(page.list.conversations, []);
+    assert.equal(headings.at(-1), "");
+  },
+);
 
 test("the projects of a GraphQL answer have the headings that the REST route gives them", () => {
   const agents = [
@@ -484,54 +459,6 @@ test("the projects of a GraphQL answer have the headings that the REST route giv
   );
 });
 
-/** The two projects by their names, and in the order that the machine gives them. */
-const byName = "Backend | Website";
-
-for (const [what, refused] of [
-  ["", ""],
-  [" if the machine refuses to list them", "Projects"],
-] as const)
-  primaryTest(`projects keep their headings under another filter${what}`, async (context) => {
-    const browser = browserWith("all", "project");
-    const open = () => openChats(context, browser, agentNames, "/chats", refused);
-    const { page, headings, settled } = await open();
-    for (const filter of ["starred", "all", "starred"] as const)
-      await settled(() => page.selection.setFilter(filter));
-    assert.deepEqual([...new Set(headings)], ["", byName]);
-    // This one starts from the list that the browser has saved.
-    assert.deepEqual([...new Set((await open()).headings)], [byName]);
-  });
-
-primaryTest(
-  "a page that opens with the starred chats has the names of projects",
-  async (context) => {
-    const { headings } = await openChats(context, browserWith("starred", "project"), agentNames);
-    assert.deepEqual([...new Set(headings)], ["", byName]);
-  },
-);
-
-primaryTest("a live list has the names of projects, also of those new to it", async (context) => {
-  const starred = ["planner"];
-  const browser = browserWith("starred", "machine");
-  const { page, headings, settled } = await openChats(context, browser, starred);
-  const socket = FakeWebSocket.last;
-  // Answers at once, which is sooner than any read over HTTP.
-  socket.send = (data) => {
-    for (const watch of JSON.parse(data).sub as LiveWatch[]) {
-      const name = nameOf(watch.method, watch.path, watch.body);
-      if (readsList(name)) socket.push(watch, answerOf(name, starred));
-    }
-  };
-  await settled(() => socket.open());
-  headings.length = 0;
-  await settled(() => page.selection.setGroup("project"));
-  assert.deepEqual([...new Set(headings)], ["", "Website"]);
-
-  starred.push("writer");
-  await settled(() => page.selection.toggleFeaturedAgent({ name: "writer" }));
-  assert.equal(headings.at(-1), byName);
-});
-
 primaryTest("the list by agent is about the starred ones under any filter", async (context) => {
   const browser = browserWith("all", "agent");
   const { page, asked, settled } = await openChats(context, browser, ["writer"]);
@@ -540,7 +467,7 @@ primaryTest("the list by agent is about the starred ones under any filter", asyn
 });
 
 primaryTest("a link to a chat opens with the agent that the saved list has", async (context) => {
-  const browser = browserWith("starred", "project");
+  const browser = browserWith("starred", "agent");
   await openChats(context, browser, ["writer"]);
   const { agents } = await openChats(context, browser, ["writer"], "/chats/run-1");
   assert.equal(agents[0], "writer");
@@ -553,7 +480,7 @@ for (const [agent, expected] of [
 ] as const)
   primaryTest(`a chat card that names ${agent} finds the chat`, async (context) => {
     const asked = serve(context);
-    const { show } = openBrowser(context, browserWith("all", "flat"));
+    const { show } = openBrowser(context, browserWith("all", "agent"));
     const drawn: { title?: string; subtitle?: string }[] = [];
     // Nothing here can be drawn, so the card is called for what it would draw.
     function Card() {

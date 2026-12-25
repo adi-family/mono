@@ -40,21 +40,15 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
   actionsRef: RefObject<SidebarSectionActions>;
 }) {
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
-  const [visibleCountMap, setVisibleCountMap] = useState<Record<string, number>>({});
 
   const agentMeta = section.agent;
   const isCollapsed = !hasQuery && (collapsedMap[sectionKey] ?? false);
-  const localLimit = group === "machine" ? (visibleCountMap[sectionKey] ?? 5) : undefined;
 
-  const visibleConversations =
-    agentMeta || hasQuery || localLimit === undefined
-      ? section.conversations
-      : section.conversations.slice(0, localLimit);
-
-  const hiddenCount = Math.max(0, section.conversations.length - visibleConversations.length);
-  const remaining =
-    hiddenCount +
-    section.pages.reduce((total, page) => total + Math.max(0, page.total - page.loaded), 0);
+  const visibleConversations = section.conversations;
+  const remaining = section.pages.reduce(
+    (total, page) => total + Math.max(0, page.total - page.loaded),
+    0,
+  );
 
   const toggleCollapsed = () =>
     setCollapsedMap((current) => ({ ...current, [sectionKey]: !isCollapsed }));
@@ -110,7 +104,6 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
               onContextMenu={(event) => {
                 if (!agentMeta.record) return;
                 event.preventDefault();
-                actionsRef.current.setFilterMenuOpen(false);
                 actionsRef.current.setContextTarget(null);
                 actionsRef.current.setAgentContextTarget({
                   agent: agentMeta.record,
@@ -135,7 +128,6 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
                 onKeyDown={(event) => {
                   if (agentMeta.record && isContextMenuKey(event)) {
                     event.preventDefault();
-                    actionsRef.current.setFilterMenuOpen(false);
                     actionsRef.current.setContextTarget(null);
                     const bounds = event.currentTarget.getBoundingClientRect();
                     actionsRef.current.setAgentContextTarget({
@@ -201,16 +193,10 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
               className="text-muted-foreground focus-visible:ring-ring hover:text-foreground mt-1 rounded px-2 py-1.5 text-left text-[11px] outline-none focus-visible:ring-2"
               data-slot="app-conversation-group-more"
               onClick={() => {
-                if (localLimit !== undefined)
-                  setVisibleCountMap((current) => ({
-                    ...current,
-                    [sectionKey]: localLimit + 5,
-                  }));
-                if (hiddenCount === 0)
-                  section.pages.forEach((page) => {
-                    if (page.total > page.loaded)
-                      actionsRef.current.loadMore(page.source, page.agent ?? page.project);
-                  });
+                section.pages.forEach((page) => {
+                  if (page.total > page.loaded)
+                    actionsRef.current.loadMore(page.source, page.agent ?? page.project);
+                });
               }}
             >
               Load more · {remaining} older

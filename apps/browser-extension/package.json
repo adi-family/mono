@@ -1,0 +1,13 @@
+{
+  "name": "@adi/browser-extension",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ADI Capture browser plugin for Chrome, Firefox, Safari, and ADI.app — select any element, screenshot it, copy or send straight to ADI chat.",
+  "type": "module",
+  "scripts": {
+    "build": "bun scripts/build.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "build:safari-appex": "bash safari/build-appex.sh"
+  }
+}

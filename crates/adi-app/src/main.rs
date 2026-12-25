@@ -504,13 +504,33 @@ async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
         return http::write_json(&mut stream, response.status, &response.body).await;
     }
 
+    let extension_origin = if req.route_path().starts_with("/api") {
+        origin::extension_origin(&req)
+    } else {
+        None
+    };
+
+    if req.method == "OPTIONS"
+        && req.route_path().starts_with("/api")
+        && let Some(ext_origin) = extension_origin.as_deref()
+    {
+        record_api_access(&req, 204, started, 0);
+        return http::write_cors_preflight(&mut stream, ext_origin).await;
+    }
+
     // Enforce comprehensive ACL on EVERY /api/* request (including WebSocket upgrades, binary
     // downloads, remote node proxies, and GraphiQL) before any fast-path branch runs.
     if req.route_path().starts_with("/api")
         && let Some(refusal) = acl_refusal(&app.projects, &req)
     {
         record_api_access(&req, i32::from(refusal.status), started, refusal.body.len());
-        return http::write_json(&mut stream, refusal.status, &refusal.body).await;
+        return http::write_json_with_cors(
+            &mut stream,
+            refusal.status,
+            &refusal.body,
+            extension_origin.as_deref(),
+        )
+        .await;
     }
 
     if req.method == "GET" && req.route_path() == "/api/ws" && req.is_websocket_upgrade() {
@@ -677,7 +697,13 @@ async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
         actor: Some("local"),
         meta: Some(serde_json::json!({ "bytes_out": response.body.len() })),
     }));
-    http::write_json(&mut stream, response.status, &response.body).await
+    http::write_json_with_cors(
+        &mut stream,
+        response.status,
+        &response.body,
+        extension_origin.as_deref(),
+    )
+    .await
 }
 
 fn record_api_access(req: &http::Request, status: i32, started: Instant, bytes_out: usize) {

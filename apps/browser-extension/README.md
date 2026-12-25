@@ -1,0 +1,34 @@
+# ADI Capture — Browser & App Element Screenshot Plugin
+
+Select any element (or Shift+Drag a region) on any web page, take a crisp Retina screenshot, and either **copy it to your clipboard** or **send it straight to an ADI chat** (an existing agent thread, a custom chat room, or a new agent conversation).
+
+One shared TypeScript codebase builds for all four targets:
+- **Chrome / Chromium** (`dist/chrome/`) — Manifest V3
+- **Mozilla Firefox** (`dist/firefox/`) — Manifest V3 (`browser_specific_settings.gecko`)
+- **Safari** (`dist/safari/` + `dist/ADI Capture.appex`, embedded inside `ADI.app/Contents/PlugIns/`)
+- **ADI.app & Primary UI** (`dist/app/capture-overlay.js`, integrated natively into `apps/macos` via `WKWebView.takeSnapshot` and into `apps/primary-ui`)
+
+## Build & Test
+
+```bash
+cd apps/browser-extension
+bun run build               # builds chrome, firefox, safari, and app overlay
+bun test                    # runs unit tests
+bun run build:safari-appex  # builds Safari Web Extension .appex (macOS)
+```
+
+## Installing Locally
+
+- **Chrome / Brave / Arc / Edge**: Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and pick `apps/browser-extension/dist/chrome`.
+- **Firefox**: Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on…**, and pick `apps/browser-extension/dist/firefox/manifest.json`.
+- **Safari**: Build `ADI.app` (`apps/macos/build.sh` automatically embeds `ADI Capture.appex` into `ADI.app/Contents/PlugIns/`), launch `ADI.app`, then enable **ADI Capture** in **Safari → Settings → Extensions**. (For unsigned local builds, enable **Safari → Develop → Allow Unsigned Extensions**.)
+- **ADI.app**: Press `⇧⌘E` (or **View → Capture Element…**) in any Control Panel window, or click the Capture button in the top bar / Command Palette (`⌘K`).
+
+## Controls
+
+- **Hover**: highlight element under cursor
+- **↑ / ↓**: expand to parent element / return to child element
+- **Shift + Drag**: select a freehand rectangle
+- **Click / Enter**: take screenshot and open Copy / Send to ADI chat modal
+- **⌘Enter / Ctrl+Enter**: send screenshot straight to the selected ADI chat
+- **Esc**: cancel

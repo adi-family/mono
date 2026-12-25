@@ -1,0 +1,1931 @@
+(() => {
+  // src/shared/image.ts
+  function computeCropBox(rect, imageWidth, imageHeight) {
+    const vw = Math.max(1, rect.viewportWidth);
+    const vh = Math.max(1, rect.viewportHeight);
+    const scaleX = imageWidth / vw;
+    const scaleY = imageHeight / vh;
+    const left = Math.max(0, Math.min(vw, rect.x));
+    const top = Math.max(0, Math.min(vh, rect.y));
+    const right = Math.max(left, Math.min(vw, rect.x + rect.width));
+    const bottom = Math.max(top, Math.min(vh, rect.y + rect.height));
+    const sx = Math.max(0, Math.min(imageWidth - 1, Math.round(left * scaleX)));
+    const sy = Math.max(0, Math.min(imageHeight - 1, Math.round(top * scaleY)));
+    const sw = Math.max(1, Math.min(imageWidth - sx, Math.round((right - left) * scaleX)));
+    const sh = Math.max(1, Math.min(imageHeight - sy, Math.round((bottom - top) * scaleY)));
+    return { sx, sy, sw, sh };
+  }
+  function dataUrlToBytes(dataUrl) {
+    const comma = dataUrl.indexOf(",");
+    if (comma === -1) {
+      throw new Error("Invalid data URL");
+    }
+    const b64 = dataUrl.slice(comma + 1);
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0;i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  }
+  function dataUrlToBlob(dataUrl, mime = "image/png") {
+    const bytes = dataUrlToBytes(dataUrl);
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    return new Blob([copy.buffer], { type: mime });
+  }
+  function estimateDataUrlBytes(dataUrl) {
+    const comma = dataUrl.indexOf(",");
+    if (comma === -1)
+      return 0;
+    const b64Len = dataUrl.length - (comma + 1);
+    const padding = dataUrl.endsWith("==") ? 2 : dataUrl.endsWith("=") ? 1 : 0;
+    return Math.max(0, Math.floor(b64Len * 3 / 4) - padding);
+  }
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0)
+      return "0 B";
+    if (bytes < 1024)
+      return `${Math.round(bytes)} B`;
+    const kb = bytes / 1024;
+    if (kb < 1024)
+      return `${kb >= 100 ? Math.round(kb) : kb.toFixed(1)} KB`;
+    const mb = kb / 1024;
+    return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)} MB`;
+  }
+  async function cropScreenshotDataUrl(fullDataUrl, rect) {
+    const img = await loadImage(fullDataUrl);
+    const { sx, sy, sw, sh } = computeCropBox(rect, img.naturalWidth, img.naturalHeight);
+    const canvas = document.createElement("canvas");
+    canvas.width = sw;
+    canvas.height = sh;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("Could not create 2D canvas context to crop screenshot");
+    }
+    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+    const dataUrl = canvas.toDataURL("image/png");
+    return {
+      dataUrl,
+      width: Math.max(1, Math.round(rect.width)),
+      height: Math.max(1, Math.round(rect.height)),
+      bytes: estimateDataUrlBytes(dataUrl)
+    };
+  }
+  async function measureDataUrl(dataUrl, fallbackWidth, fallbackHeight) {
+    try {
+      const img = await loadImage(dataUrl);
+      const dpr = Math.max(1, window.devicePixelRatio || 1);
+      return {
+        width: Math.max(1, Math.round(img.naturalWidth / dpr)),
+        height: Math.max(1, Math.round(img.naturalHeight / dpr)),
+        bytes: estimateDataUrlBytes(dataUrl)
+      };
+    } catch {
+      return {
+        width: Math.max(1, Math.round(fallbackWidth)),
+        height: Math.max(1, Math.round(fallbackHeight)),
+        bytes: estimateDataUrlBytes(dataUrl)
+      };
+    }
+  }
+  function loadImage(src) {
+    return new Promise((resolve, reject) => {
+      const img = new Image;
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("Failed to decode captured screenshot"));
+      img.src = src;
+    });
+  }
+  async function copyPngToClipboardOrDownload(dataUrl, filename) {
+    const blob = dataUrlToBlob(dataUrl, "image/png");
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.write === "function" && typeof ClipboardItem !== "undefined") {
+      try {
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+        return { method: "clipboard" };
+      } catch {}
+    }
+    triggerPngDownload(blob, filename);
+    return { method: "download" };
+  }
+  function triggerPngDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  // src/shared/api.ts
+  function normalizeBaseUrl(raw) {
+    const trimmed = raw.trim().replace(/\/+$/, "");
+    if (!trimmed)
+      return "";
+    if (/^https?:\/\//i.test(trimmed))
+      return trimmed;
+    return `https://${trimmed}`;
+  }
+  function asRecord(value) {
+    return value && typeof value === "object" ? value : {};
+  }
+  function oneLine(text, max = 72) {
+    const cleaned = (text ?? "").trim().replace(/\s+/g, " ");
+    if (cleaned.length <= max)
+      return cleaned;
+    return `${cleaned.slice(0, max - 1)}…`;
+  }
+  async function fetchAdiTargets(baseUrl, fetchImpl = fetch) {
+    const clean = baseUrl ? normalizeBaseUrl(baseUrl) : "";
+    const api = (path) => `${clean}${path}`;
+    const [agentsRes, runsRes, customRes] = await Promise.allSettled([
+      fetchImpl(api("/api/agents"), { method: "GET" }),
+      fetchImpl(api("/api/agents/runs/all?hidden=false&limit=30"), { method: "GET" }),
+      fetchImpl(api("/api/custom-chats"), { method: "GET" })
+    ]);
+    const targets = [];
+    const agentDisplay = new Map;
+    const agentTargets = [];
+    if (agentsRes.status === "fulfilled" && agentsRes.value.ok) {
+      const json = asRecord(await agentsRes.value.json());
+      const agents = Array.isArray(json.agents) ? json.agents : [];
+      for (const agent of agents) {
+        const name = agent.name?.trim();
+        if (!name)
+          continue;
+        const label = (agent.display_name || agent.displayName || name).trim();
+        agentDisplay.set(name, label);
+        if (agent.runnable === false || agent.caps?.answerable === false)
+          continue;
+        agentTargets.push({
+          key: `agent:${name}`,
+          kind: "agent",
+          title: label,
+          subtitle: agent.backend ? `New chat · ${agent.backend}` : "New chat",
+          agent: name,
+          running: Boolean(agent.running),
+          lastActivity: agent.starred ? 2 : name === "adi-agent" ? 1 : 0
+        });
+      }
+    }
+    const recentChats = [];
+    if (runsRes.status === "fulfilled" && runsRes.value.ok) {
+      const json = asRecord(await runsRes.value.json());
+      const groups = Array.isArray(json.agents) ? json.agents : [];
+      for (const group of groups) {
+        const agentName = group.name?.trim();
+        if (!agentName || !Array.isArray(group.runs))
+          continue;
+        const agentLabel = (group.display_name || agentDisplay.get(agentName) || agentName).trim();
+        for (const run of group.runs) {
+          const runId = run.run_id?.trim();
+          if (!runId || run.hidden)
+            continue;
+          const title = oneLine(run.title) || oneLine(run.agent_title) || oneLine(run.message) || agentLabel;
+          recentChats.push({
+            key: `thread:${agentName}:${runId}`,
+            kind: "thread",
+            title,
+            subtitle: agentLabel,
+            agent: agentName,
+            runId,
+            running: Boolean(run.running),
+            lastActivity: run.last_activity ?? run.started_at ?? 0
+          });
+        }
+      }
+    }
+    if (customRes.status === "fulfilled" && customRes.value.ok) {
+      const json = asRecord(await customRes.value.json());
+      const rooms = Array.isArray(json.rooms) ? json.rooms : [];
+      for (const room of rooms) {
+        const roomId = room.id?.trim();
+        if (!roomId || room.hidden)
+          continue;
+        const participantNames = (room.participants ?? []).map((p) => (p.label || p.id || "").trim()).filter(Boolean).slice(0, 3).join(", ");
+        recentChats.push({
+          key: `custom:${roomId}`,
+          kind: "custom",
+          title: oneLine(room.title) || participantNames || "Custom chat",
+          subtitle: participantNames ? `Chat · ${participantNames}` : "Custom chat",
+          roomId,
+          running: Boolean(room.running_agents && room.running_agents.length > 0),
+          lastActivity: room.updated_at ?? 0
+        });
+      }
+    }
+    recentChats.sort((a, b) => (b.lastActivity ?? 0) - (a.lastActivity ?? 0));
+    agentTargets.sort((a, b) => (b.lastActivity ?? 0) - (a.lastActivity ?? 0) || a.title.localeCompare(b.title));
+    targets.push(...recentChats, ...agentTargets);
+    if (targets.length === 0) {
+      throw new Error("No ADI chats or agents found. Configure an agent in ADI first.");
+    }
+    return { baseUrl: clean, targets };
+  }
+  function buildChatMessage(note, includeContext, meta) {
+    const parts = [];
+    const trimmedNote = note.trim();
+    if (trimmedNote) {
+      parts.push(trimmedNote);
+    }
+    if (includeContext) {
+      const contextLines = [];
+      if (meta.url)
+        contextLines.push(`Page: ${meta.url}`);
+      if (meta.selector)
+        contextLines.push(`Element: \`${meta.selector}\` (${meta.width}×${meta.height})`);
+      if (contextLines.length > 0) {
+        parts.push(contextLines.join(`
+`));
+      }
+    }
+    if (parts.length === 0) {
+      return "Captured screenshot from page.";
+    }
+    return parts.join(`
+
+`);
+  }
+  async function readErrorMessage(res) {
+    try {
+      const text = await res.text();
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed.error)
+          return parsed.error;
+        if (parsed.message)
+          return parsed.message;
+      } catch {}
+      return text.trim() || `HTTP ${res.status}`;
+    } catch {
+      return `HTTP ${res.status}`;
+    }
+  }
+  async function uploadAttachment(baseUrl, imageDataUrl, filename, fetchImpl = fetch) {
+    const clean = baseUrl ? normalizeBaseUrl(baseUrl) : "";
+    const raw = dataUrlToBytes(imageDataUrl);
+    const body = new Uint8Array(raw.byteLength);
+    body.set(raw);
+    const res = await fetchImpl(`${clean}/api/agents/attachment`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "image/png",
+        "X-Adi-Filename": filename
+      },
+      body
+    });
+    if (!res.ok) {
+      throw new Error(`Upload failed: ${await readErrorMessage(res)}`);
+    }
+    const data = await res.json();
+    if (!data.id) {
+      throw new Error("ADI did not return an attachment id");
+    }
+    return data.id;
+  }
+  async function deliverToChat(baseUrl, request, fetchImpl = fetch) {
+    const clean = baseUrl ? normalizeBaseUrl(baseUrl) : "";
+    const attachmentId = await uploadAttachment(clean, request.imageDataUrl, request.filename, fetchImpl);
+    const message = buildChatMessage(request.note, request.includeContext, request.meta);
+    const { target } = request;
+    if (target.kind === "thread" && target.agent && target.runId) {
+      const res = await fetchImpl(`${clean}/api/agents/run/reply`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: target.agent,
+          run_id: target.runId,
+          message,
+          attachments: [attachmentId]
+        })
+      });
+      if (!res.ok) {
+        throw new Error(`Could not reply to chat: ${await readErrorMessage(res)}`);
+      }
+      const chatPath = `/chats/${encodeURIComponent(target.runId)}`;
+      return {
+        chatPath,
+        chatUrl: `${clean || window.location.origin}${chatPath}`,
+        attachmentId,
+        runId: target.runId
+      };
+    }
+    if (target.kind === "custom" && target.roomId) {
+      const res = await fetchImpl(`${clean}/api/custom-chats/message`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: target.roomId,
+          text: message,
+          attachments: [attachmentId]
+        })
+      });
+      if (!res.ok) {
+        throw new Error(`Could not send to chat room: ${await readErrorMessage(res)}`);
+      }
+      const chatPath = `/chats/custom/${encodeURIComponent(target.roomId)}`;
+      return {
+        chatPath,
+        chatUrl: `${clean || window.location.origin}${chatPath}`,
+        attachmentId,
+        roomId: target.roomId
+      };
+    }
+    if (target.kind === "agent" && target.agent) {
+      const res = await fetchImpl(`${clean}/api/agents/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: target.agent,
+          message,
+          attachments: [attachmentId],
+          launched_by: "human"
+        })
+      });
+      if (!res.ok) {
+        throw new Error(`Could not start agent chat: ${await readErrorMessage(res)}`);
+      }
+      const data = await res.json();
+      const runId = data.run_id?.trim();
+      const chatPath = runId ? `/chats/${encodeURIComponent(runId)}` : `/chats?agent=${encodeURIComponent(target.agent)}`;
+      return {
+        chatPath,
+        chatUrl: `${clean || window.location.origin}${chatPath}`,
+        attachmentId,
+        runId
+      };
+    }
+    throw new Error("Invalid ADI chat target");
+  }
+
+  // src/shared/icons.ts
+  var ICON_PATHS = {
+    "arrow-up": '<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>',
+    bot: '<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>',
+    camera: '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/>',
+    check: '<path d="M20 6 9 17l-5-5"/>',
+    copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+    crop: '<path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/>',
+    download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
+    "external-link": '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+    "message-square": '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+    "refresh-cw": '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+    search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+    users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+    x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>'
+  };
+  function iconSvg(name, size = 16) {
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON_PATHS[name]}</svg>`;
+  }
+
+  // src/shared/modal.ts
+  function openCaptureModal(shadow, image, bridge, callbacks) {
+    const scrim = document.createElement("div");
+    scrim.className = "scrim";
+    scrim.setAttribute("role", "dialog");
+    scrim.setAttribute("aria-modal", "true");
+    scrim.setAttribute("aria-label", "Captured screenshot");
+    const dialog = document.createElement("div");
+    dialog.className = "dialog";
+    const head = document.createElement("div");
+    head.className = "dialog-head";
+    const titleWrap = document.createElement("div");
+    const title = document.createElement("h2");
+    title.className = "dialog-title";
+    title.innerHTML = `${iconSvg("camera", 16)}<span>Capture</span>`;
+    const metaLine = document.createElement("div");
+    metaLine.className = "dialog-meta";
+    metaLine.textContent = `${image.width} × ${image.height} · ${formatBytes(image.bytes)}`;
+    titleWrap.append(title, metaLine);
+    const headActions = document.createElement("div");
+    headActions.className = "dialog-head-actions";
+    const retakeBtn = document.createElement("button");
+    retakeBtn.type = "button";
+    retakeBtn.className = "btn quiet";
+    retakeBtn.innerHTML = `${iconSvg("crop", 14)}<span>Retake</span>`;
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "btn quiet icon-only";
+    closeBtn.setAttribute("aria-label", "Close");
+    closeBtn.innerHTML = iconSvg("x", 16);
+    headActions.append(retakeBtn, closeBtn);
+    head.append(titleWrap, headActions);
+    const body = document.createElement("div");
+    body.className = "dialog-body";
+    const previewFrame = document.createElement("div");
+    previewFrame.className = "preview-frame";
+    const previewStage = document.createElement("div");
+    previewStage.className = "preview-stage";
+    const img = document.createElement("img");
+    img.src = image.dataUrl;
+    img.alt = "Captured element screenshot";
+    previewStage.appendChild(img);
+    const previewFoot = document.createElement("div");
+    previewFoot.className = "preview-foot";
+    const selectorEl = document.createElement("span");
+    selectorEl.className = "preview-selector";
+    selectorEl.textContent = image.meta.selector;
+    selectorEl.title = image.meta.selector;
+    const quickActions = document.createElement("div");
+    quickActions.className = "quick-actions";
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "btn";
+    copyBtn.innerHTML = `${iconSvg("copy", 14)}<span>Copy image</span>`;
+    const downloadBtn = document.createElement("button");
+    downloadBtn.type = "button";
+    downloadBtn.className = "btn quiet";
+    downloadBtn.innerHTML = `${iconSvg("download", 14)}<span>Save PNG</span>`;
+    quickActions.append(copyBtn, downloadBtn);
+    previewFoot.append(selectorEl, quickActions);
+    previewFrame.append(previewStage, previewFoot);
+    const targetGroup = document.createElement("div");
+    targetGroup.className = "field-group";
+    const targetHeader = document.createElement("div");
+    targetHeader.className = "section-label";
+    const targetLabel = document.createElement("span");
+    targetLabel.textContent = "Send to ADI chat";
+    const refreshTargetsBtn = document.createElement("button");
+    refreshTargetsBtn.type = "button";
+    refreshTargetsBtn.className = "btn quiet";
+    refreshTargetsBtn.style.padding = "2px 6px";
+    refreshTargetsBtn.style.fontSize = "12px";
+    refreshTargetsBtn.innerHTML = `${iconSvg("refresh-cw", 14)}<span>Refresh</span>`;
+    targetHeader.append(targetLabel, refreshTargetsBtn);
+    const searchWrap = document.createElement("div");
+    searchWrap.className = "search-wrap";
+    const searchIcon = document.createElement("span");
+    searchIcon.className = "search-ico";
+    searchIcon.innerHTML = iconSvg("search", 14);
+    const searchInput = document.createElement("input");
+    searchInput.type = "search";
+    searchInput.className = "input";
+    searchInput.placeholder = "Filter chats and agents…";
+    searchInput.setAttribute("aria-label", "Filter chats and agents");
+    searchWrap.append(searchIcon, searchInput);
+    const targetList = document.createElement("div");
+    targetList.className = "target-list";
+    targetList.setAttribute("role", "listbox");
+    targetList.setAttribute("aria-label", "ADI chat destination");
+    targetGroup.append(targetHeader, searchWrap, targetList);
+    const noteGroup = document.createElement("div");
+    noteGroup.className = "field-group";
+    const noteLabel = document.createElement("label");
+    noteLabel.className = "section-label";
+    noteLabel.textContent = "Note (optional)";
+    const noteInput = document.createElement("textarea");
+    noteInput.className = "textarea";
+    noteInput.placeholder = "Add instructions or context for ADI…";
+    noteGroup.append(noteLabel, noteInput);
+    const contextRow = document.createElement("label");
+    contextRow.className = "check-row";
+    const contextCheckbox = document.createElement("input");
+    contextCheckbox.type = "checkbox";
+    contextCheckbox.checked = true;
+    const contextText = document.createElement("span");
+    contextText.textContent = "Include page URL and element selector";
+    contextRow.append(contextCheckbox, contextText);
+    const statusWrap = document.createElement("div");
+    statusWrap.style.display = "none";
+    body.append(previewFrame, targetGroup, noteGroup, contextRow, statusWrap);
+    const foot = document.createElement("div");
+    foot.className = "dialog-foot";
+    const cancelFootBtn = document.createElement("button");
+    cancelFootBtn.type = "button";
+    cancelFootBtn.className = "btn quiet";
+    cancelFootBtn.textContent = "Close";
+    const sendBtn = document.createElement("button");
+    sendBtn.type = "button";
+    sendBtn.className = "btn primary";
+    sendBtn.disabled = true;
+    sendBtn.innerHTML = `${iconSvg("arrow-up", 16)}<span>Send to ADI chat</span>`;
+    foot.append(cancelFootBtn, sendBtn);
+    dialog.append(head, body, foot);
+    scrim.appendChild(dialog);
+    shadow.appendChild(scrim);
+    let closed = false;
+    let allTargets = [];
+    let selectedKey = null;
+    let loadingTargets = false;
+    let sending = false;
+    let sentResult = null;
+    let targetError = null;
+    function selectedTarget() {
+      return allTargets.find((t) => t.key === selectedKey);
+    }
+    function showStatus(kind, message, action) {
+      statusWrap.style.display = "block";
+      statusWrap.innerHTML = "";
+      const line = document.createElement("div");
+      line.className = `status-line ${kind}`;
+      const left = document.createElement("div");
+      left.className = "status-left";
+      const dot = document.createElement("span");
+      dot.className = kind === "ok" ? "dot-ok" : "dot-err";
+      const text = document.createElement("span");
+      text.textContent = message;
+      left.append(dot, text);
+      line.appendChild(left);
+      if (action) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn";
+        btn.innerHTML = `<span>${action.label}</span>${iconSvg("external-link", 14)}`;
+        btn.addEventListener("click", action.onClick);
+        line.appendChild(btn);
+      }
+      statusWrap.appendChild(line);
+    }
+    function updateSendButton() {
+      const target = selectedTarget();
+      sendBtn.disabled = sending || loadingTargets || !target;
+      if (sending) {
+        sendBtn.innerHTML = `<span>Sending…</span>`;
+      } else if (sentResult) {
+        sendBtn.innerHTML = `${iconSvg("check", 16)}<span>Send again</span>`;
+      } else {
+        sendBtn.innerHTML = `${iconSvg("arrow-up", 16)}<span>Send to ADI chat</span>`;
+      }
+    }
+    function renderTargets() {
+      targetList.innerHTML = "";
+      if (loadingTargets) {
+        const empty = document.createElement("div");
+        empty.className = "target-empty";
+        empty.textContent = "Loading ADI chats…";
+        targetList.appendChild(empty);
+        updateSendButton();
+        return;
+      }
+      if (targetError) {
+        const empty = document.createElement("div");
+        empty.className = "target-empty";
+        const msg = document.createElement("span");
+        msg.textContent = targetError;
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "btn";
+        retry.textContent = "Retry";
+        retry.addEventListener("click", () => void loadTargets());
+        empty.append(msg, retry);
+        targetList.appendChild(empty);
+        updateSendButton();
+        return;
+      }
+      const query = searchInput.value.trim().toLowerCase();
+      const filtered = query ? allTargets.filter((t) => t.title.toLowerCase().includes(query) || t.subtitle.toLowerCase().includes(query) || (t.agent?.toLowerCase().includes(query) ?? false)) : allTargets;
+      if (filtered.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "target-empty";
+        empty.textContent = query ? "No matching chats or agents." : "No chats or agents available.";
+        targetList.appendChild(empty);
+        updateSendButton();
+        return;
+      }
+      if (!selectedKey || !allTargets.some((t) => t.key === selectedKey)) {
+        selectedKey = filtered[0].key;
+      }
+      const recent = filtered.filter((t) => t.kind === "thread" || t.kind === "custom");
+      const agents = filtered.filter((t) => t.kind === "agent");
+      const appendGroup = (heading, items) => {
+        if (items.length === 0)
+          return;
+        const label = document.createElement("div");
+        label.className = "target-group-label";
+        label.textContent = heading;
+        targetList.appendChild(label);
+        for (const item of items) {
+          const row = document.createElement("button");
+          row.type = "button";
+          row.className = "target-item";
+          row.setAttribute("role", "option");
+          row.setAttribute("aria-selected", String(item.key === selectedKey));
+          const iconName = item.kind === "agent" ? "bot" : item.kind === "custom" ? "users" : "message-square";
+          const ico = document.createElement("span");
+          ico.className = "ico";
+          ico.innerHTML = iconSvg(iconName, 14);
+          const textWrap = document.createElement("span");
+          textWrap.className = "target-text";
+          const titleRow = document.createElement("span");
+          titleRow.className = "target-title";
+          if (item.running) {
+            const liveDot = document.createElement("span");
+            liveDot.className = "dot-live";
+            titleRow.appendChild(liveDot);
+          }
+          const titleText = document.createElement("span");
+          titleText.textContent = item.title;
+          titleRow.appendChild(titleText);
+          const sub = document.createElement("span");
+          sub.className = "target-sub";
+          sub.textContent = item.subtitle;
+          textWrap.append(titleRow, sub);
+          row.append(ico, textWrap);
+          row.addEventListener("click", () => {
+            selectedKey = item.key;
+            bridge.setLastTargetKey?.(item.key).catch(() => {});
+            renderTargets();
+          });
+          targetList.appendChild(row);
+        }
+      };
+      appendGroup("Recent chats", recent);
+      appendGroup("New chat with agent", agents);
+      updateSendButton();
+    }
+    async function loadTargets() {
+      loadingTargets = true;
+      targetError = null;
+      renderTargets();
+      try {
+        const [res, lastKey] = await Promise.all([
+          bridge.listTargets(),
+          bridge.getLastTargetKey?.().catch(() => null) ?? Promise.resolve(null)
+        ]);
+        if (closed)
+          return;
+        allTargets = res.targets;
+        if (lastKey && allTargets.some((t) => t.key === lastKey)) {
+          selectedKey = lastKey;
+        } else if (!selectedKey && allTargets.length > 0) {
+          selectedKey = allTargets[0].key;
+        }
+      } catch (error) {
+        if (closed)
+          return;
+        targetError = error instanceof Error ? error.message : "Could not load ADI chats";
+      } finally {
+        if (!closed) {
+          loadingTargets = false;
+          renderTargets();
+        }
+      }
+    }
+    async function handleCopy() {
+      copyBtn.disabled = true;
+      try {
+        const result = bridge.copyImage ? await bridge.copyImage(image) : await copyPngToClipboardOrDownload(image.dataUrl, image.filename);
+        if (closed)
+          return;
+        if (result.method === "clipboard") {
+          copyBtn.innerHTML = `${iconSvg("check", 14)}<span>Copied</span>`;
+          showStatus("ok", "Screenshot copied to clipboard.");
+        } else {
+          copyBtn.innerHTML = `${iconSvg("download", 14)}<span>Saved PNG</span>`;
+          showStatus("ok", "Clipboard unavailable on this page — downloaded PNG instead.");
+        }
+        setTimeout(() => {
+          if (!closed) {
+            copyBtn.innerHTML = `${iconSvg("copy", 14)}<span>Copy image</span>`;
+          }
+        }, 2200);
+      } catch (error) {
+        if (closed)
+          return;
+        showStatus("err", error instanceof Error ? error.message : "Could not copy image");
+      } finally {
+        if (!closed)
+          copyBtn.disabled = false;
+      }
+    }
+    function handleDownload() {
+      const blob = dataUrlToBlob(image.dataUrl, "image/png");
+      triggerPngDownload(blob, image.filename);
+      showStatus("ok", `Saved ${image.filename}.`);
+    }
+    async function handleSend() {
+      const target = selectedTarget();
+      if (!target || sending)
+        return;
+      sending = true;
+      updateSendButton();
+      try {
+        const result = await bridge.sendToChat({
+          target,
+          imageDataUrl: image.dataUrl,
+          filename: image.filename,
+          note: noteInput.value,
+          includeContext: contextCheckbox.checked,
+          meta: image.meta
+        });
+        if (closed)
+          return;
+        sentResult = result;
+        bridge.setLastTargetKey?.(target.key).catch(() => {});
+        showStatus("ok", `Sent to ${target.title}.`, {
+          label: "Open chat",
+          onClick: () => {
+            bridge.openChat(result);
+            close();
+          }
+        });
+      } catch (error) {
+        if (closed)
+          return;
+        showStatus("err", error instanceof Error ? error.message : "Failed to send to ADI chat");
+      } finally {
+        if (!closed) {
+          sending = false;
+          updateSendButton();
+        }
+      }
+    }
+    function close() {
+      if (closed)
+        return;
+      closed = true;
+      window.removeEventListener("keydown", onKeyDown, true);
+      scrim.remove();
+      callbacks.onClose();
+    }
+    function onKeyDown(event) {
+      if (closed)
+        return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+        return;
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+        event.preventDefault();
+        event.stopPropagation();
+        handleSend();
+      }
+    }
+    copyBtn.addEventListener("click", () => void handleCopy());
+    downloadBtn.addEventListener("click", handleDownload);
+    sendBtn.addEventListener("click", () => void handleSend());
+    refreshTargetsBtn.addEventListener("click", () => void loadTargets());
+    searchInput.addEventListener("input", renderTargets);
+    closeBtn.addEventListener("click", close);
+    cancelFootBtn.addEventListener("click", close);
+    retakeBtn.addEventListener("click", () => {
+      if (closed)
+        return;
+      closed = true;
+      window.removeEventListener("keydown", onKeyDown, true);
+      scrim.remove();
+      callbacks.onRetake();
+    });
+    scrim.addEventListener("click", (event) => {
+      if (event.target === scrim)
+        close();
+    });
+    window.addEventListener("keydown", onKeyDown, true);
+    loadTargets();
+    return { close };
+  }
+
+  // src/shared/overlay-styles.ts
+  var OVERLAY_CSS = `
+:host {
+  all: initial;
+  --bg-side: #101010;
+  --bg: #161616;
+  --bg-hover: #1B1B1B;
+  --bg-raise: #1E1E1E;
+  --bg-active: #232323;
+  --line: rgba(255, 255, 255, .07);
+  --line-strong: rgba(255, 255, 255, .13);
+  --ink: #ECEAE6;
+  --ink-2: #A9A6A0;
+  --ink-3: #6F6C67;
+  --code: #D6D3CD;
+  --accent: #E8532A;
+  --accent-hover: #F05F35;
+  --on-accent: #FFFFFF;
+  --ok: #4CB77A;
+  --ok-soft: rgba(76, 183, 122, .12);
+  --err: #E25C5C;
+  --err-soft: rgba(226, 92, 92, .12);
+  --btn: rgba(255, 255, 255, .08);
+  --btn-hover: rgba(255, 255, 255, .12);
+  --chip: rgba(255, 255, 255, .07);
+  --scrim: rgba(0, 0, 0, .55);
+  --sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --r-sm: 4px;
+  --r: 6px;
+  --r-lg: 10px;
+  --r-pill: 999px;
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--ink);
+  font-feature-settings: "tnum";
+  -webkit-font-smoothing: antialiased;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+/* ---- Picker mode -------------------------------------------------------------------- */
+
+.picker-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483646;
+  cursor: crosshair;
+  user-select: none;
+  pointer-events: none;
+}
+
+.picker-box {
+  position: fixed;
+  border: 2px solid var(--ink);
+  background: rgba(236, 234, 230, .06);
+  box-shadow: 0 0 0 99999px rgba(0, 0, 0, .38);
+  border-radius: 2px;
+  pointer-events: none;
+  display: none;
+}
+
+.picker-badge {
+  position: fixed;
+  display: none;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: var(--r);
+  background: var(--bg-side);
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  font-size: 12px;
+  pointer-events: none;
+  max-width: min(440px, calc(100vw - 16px));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.picker-badge .tag {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--code);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.picker-badge .dims {
+  color: var(--ink-3);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.picker-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  background: var(--bg-side);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  color: var(--ink-2);
+  font-size: 13px;
+  pointer-events: auto;
+  z-index: 2147483647;
+}
+
+.picker-bar strong {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.picker-bar kbd {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--code);
+  background: var(--chip);
+  padding: 1px 5px;
+  border-radius: var(--r-sm);
+}
+
+.picker-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--line-strong);
+}
+
+/* ---- Post-capture modal ------------------------------------------------------------- */
+
+.scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  background: var(--scrim);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.dialog {
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  overflow: hidden;
+}
+
+.dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  background: var(--bg-side);
+  border-bottom: 1px solid var(--line);
+}
+
+.dialog-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+  margin: 0;
+}
+
+.dialog-meta {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.dialog-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dialog-body {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  overflow-y: auto;
+}
+
+.preview-frame {
+  background: var(--bg-side);
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.preview-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 88px;
+  max-height: 220px;
+  overflow: hidden;
+  border-radius: var(--r-sm);
+  background-image:
+    linear-gradient(45deg, rgba(255,255,255,.03) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(255,255,255,.03) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(255,255,255,.03) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(255,255,255,.03) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+.preview-stage img {
+  max-width: 100%;
+  max-height: 220px;
+  object-fit: contain;
+  display: block;
+}
+
+.preview-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.preview-selector {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--code);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.section-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-3);
+  margin-bottom: 6px;
+}
+
+.field-group {
+  display: flex;
+  flex-direction: column;
+}
+
+.search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.search-wrap .search-ico {
+  position: absolute;
+  left: 10px;
+  color: var(--ink-3);
+  display: inline-flex;
+  pointer-events: none;
+}
+
+.input, .textarea {
+  width: 100%;
+  background: var(--bg-raise);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 13.5px;
+  line-height: 1.5;
+  padding: 8px 10px;
+  outline: none;
+}
+
+.search-wrap .input {
+  padding-left: 32px;
+}
+
+.input::placeholder, .textarea::placeholder {
+  color: var(--ink-3);
+}
+
+.input:focus, .textarea:focus {
+  border-color: var(--ink-2);
+}
+
+.textarea {
+  resize: vertical;
+  min-height: 64px;
+  max-height: 140px;
+}
+
+.target-list {
+  margin-top: 8px;
+  max-height: 168px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--bg-side);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.target-group-label {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  padding: 6px 8px 2px;
+}
+
+.target-item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--sans);
+  text-align: left;
+  padding: 7px 8px;
+  border-radius: var(--r);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.target-item:hover {
+  background: var(--bg-hover);
+}
+
+.target-item[aria-selected="true"] {
+  background: var(--bg-active);
+}
+
+.target-item .ico {
+  color: var(--ink-3);
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.target-item[aria-selected="true"] .ico {
+  color: var(--ink-2);
+}
+
+.target-text {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.target-title {
+  font-size: 13.5px;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.target-sub {
+  font-size: 12px;
+  color: var(--ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dot-live {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.dot-ok {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-pill);
+  background: var(--ok);
+  flex-shrink: 0;
+}
+
+.dot-err {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-pill);
+  background: var(--err);
+  flex-shrink: 0;
+}
+
+.target-empty {
+  padding: 12px 10px;
+  font-size: 13px;
+  color: var(--ink-3);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink-2);
+  cursor: pointer;
+  user-select: none;
+}
+
+.check-row input {
+  accent-color: var(--ink);
+  width: 14px;
+  height: 14px;
+  margin: 0;
+}
+
+.status-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--r);
+  font-size: 13px;
+}
+
+.status-line.ok {
+  background: var(--ok-soft);
+  color: var(--ink);
+}
+
+.status-line.err {
+  background: var(--err-soft);
+  color: var(--ink);
+}
+
+.status-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dialog-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 16px;
+  background: var(--bg-side);
+  border-top: 1px solid var(--line);
+}
+
+/* ---- Buttons (DESIGN.md §6: exactly one orange primary button) ---------------------- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: var(--r);
+  border: 0;
+  font-family: var(--sans);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.25;
+  color: var(--ink);
+  background: var(--btn);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--btn-hover);
+}
+
+.btn:disabled {
+  opacity: .45;
+  cursor: default;
+}
+
+.btn.primary {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.btn.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.btn.quiet {
+  background: transparent;
+  color: var(--ink-2);
+  padding: 6px 10px;
+}
+
+.btn.quiet:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+.btn.icon-only {
+  padding: 6px;
+}
+`;
+
+  // src/shared/selector.ts
+  var MAX_CLASS_NAMES = 2;
+  var MAX_SELECTOR_DEPTH = 4;
+  function escapeCssIdent(value) {
+    if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+      return CSS.escape(value);
+    }
+    return value.replace(/([^a-zA-Z0-9_-])/g, "\\$1");
+  }
+  function significantClasses(el) {
+    const raw = typeof el.className === "string" ? el.className : el.getAttribute("class") ?? "";
+    return raw.trim().split(/\s+/).filter((c) => c.length > 0 && c.length <= 36 && !/^(hover|focus|active|js-|ng-|css-)/.test(c)).slice(0, MAX_CLASS_NAMES);
+  }
+  function describeElementTag(el) {
+    const tag = el.tagName.toLowerCase();
+    const id = el.id?.trim();
+    if (id && id.length <= 32) {
+      return `${tag}#${id}`;
+    }
+    const classes = significantClasses(el);
+    if (classes.length > 0) {
+      return `${tag}.${classes.join(".")}`;
+    }
+    const role = el.getAttribute("role")?.trim();
+    if (role) {
+      return `${tag}[role="${role}"]`;
+    }
+    return tag;
+  }
+  function buildCssSelector(el) {
+    const segments = [];
+    let current = el;
+    while (current && current.nodeType === 1 && segments.length < MAX_SELECTOR_DEPTH) {
+      const tag = current.tagName.toLowerCase();
+      if (tag === "html" || tag === "body") {
+        segments.unshift(tag);
+        break;
+      }
+      const id = current.id?.trim();
+      if (id && id.length <= 48) {
+        segments.unshift(`#${escapeCssIdent(id)}`);
+        break;
+      }
+      const testId = current.getAttribute("data-testid")?.trim() || current.getAttribute("data-test-id")?.trim();
+      if (testId && testId.length <= 48) {
+        segments.unshift(`${tag}[data-testid="${testId.replace(/"/g, "\\\"")}"]`);
+        break;
+      }
+      const classes = significantClasses(current);
+      let piece = tag;
+      if (classes.length > 0) {
+        piece += "." + classes.map(escapeCssIdent).join(".");
+      } else if (current.parentElement) {
+        const sameTagSiblings = Array.from(current.parentElement.children).filter((child) => child.tagName === current.tagName);
+        if (sameTagSiblings.length > 1) {
+          const index = sameTagSiblings.indexOf(current) + 1;
+          piece += `:nth-of-type(${index})`;
+        }
+      }
+      segments.unshift(piece);
+      current = current.parentElement;
+    }
+    return segments.join(" > ") || el.tagName.toLowerCase();
+  }
+  function buildCaptureFilename(meta) {
+    let host = "page";
+    try {
+      host = new URL(meta.url).hostname.replace(/^www\./, "") || "page";
+    } catch {}
+    const slug = `${host}-${meta.tagLabel}`.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    return `capture-${slug || "element"}-${stamp}.png`;
+  }
+  function extractElementMeta(el, width, height) {
+    return {
+      url: typeof window !== "undefined" ? window.location.href : "",
+      pageTitle: typeof document !== "undefined" ? document.title.trim() : "",
+      selector: buildCssSelector(el),
+      tagLabel: describeElementTag(el),
+      width: Math.round(width),
+      height: Math.round(height)
+    };
+  }
+
+  // src/shared/picker.ts
+  function startElementPicker(shadow, hostEl, onPick, onCancel) {
+    const layer = document.createElement("div");
+    layer.className = "picker-layer";
+    const box = document.createElement("div");
+    box.className = "picker-box";
+    const badge = document.createElement("div");
+    badge.className = "picker-badge";
+    const badgeTag = document.createElement("span");
+    badgeTag.className = "tag";
+    const badgeDims = document.createElement("span");
+    badgeDims.className = "dims";
+    badge.append(badgeTag, badgeDims);
+    const bar = document.createElement("div");
+    bar.className = "picker-bar";
+    bar.innerHTML = `
+    <strong>Select element</strong>
+    <span class="picker-sep"></span>
+    <span><kbd>Click</kbd> capture</span>
+    <span><kbd>↑</kbd><kbd>↓</kbd> parent/child</span>
+    <span><kbd>Shift+Drag</kbd> area</span>
+    <span><kbd>Esc</kbd> cancel</span>
+  `;
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn quiet";
+    cancelBtn.textContent = "Cancel";
+    bar.appendChild(cancelBtn);
+    layer.append(box, badge);
+    shadow.append(layer, bar);
+    let active = true;
+    let hoveredEl = null;
+    const childHistory = [];
+    let dragging = false;
+    let dragStartX = 0;
+    let dragStartY = 0;
+    let dragRect = null;
+    function clampToViewport(raw) {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const left = Math.max(0, Math.min(vw, raw.left));
+      const top = Math.max(0, Math.min(vh, raw.top));
+      const right = Math.max(left, Math.min(vw, raw.left + raw.width));
+      const bottom = Math.max(top, Math.min(vh, raw.top + raw.height));
+      return { x: left, y: top, width: right - left, height: bottom - top };
+    }
+    function renderHighlight(rect, label) {
+      if (rect.width < 2 || rect.height < 2) {
+        box.style.display = "none";
+        badge.style.display = "none";
+        return;
+      }
+      box.style.display = "block";
+      box.style.left = `${rect.x}px`;
+      box.style.top = `${rect.y}px`;
+      box.style.width = `${rect.width}px`;
+      box.style.height = `${rect.height}px`;
+      badgeTag.textContent = label;
+      badgeDims.textContent = `${Math.round(rect.width)} × ${Math.round(rect.height)}`;
+      badge.style.display = "flex";
+      const badgeHeight = 28;
+      const preferTop = rect.y - badgeHeight - 8;
+      const top = preferTop >= 8 ? preferTop : Math.min(window.innerHeight - badgeHeight - 64, rect.y + rect.height + 8);
+      const left = Math.max(8, Math.min(window.innerWidth - 280, rect.x));
+      badge.style.left = `${left}px`;
+      badge.style.top = `${Math.max(8, top)}px`;
+    }
+    function highlightElement(el) {
+      hoveredEl = el;
+      if (!el) {
+        box.style.display = "none";
+        badge.style.display = "none";
+        return;
+      }
+      const domRect = el.getBoundingClientRect();
+      const clamped = clampToViewport(domRect);
+      const meta = extractElementMeta(el, clamped.width, clamped.height);
+      renderHighlight(clamped, meta.tagLabel);
+    }
+    function elementAtPoint(x, y) {
+      const prev = hostEl.style.pointerEvents;
+      hostEl.style.pointerEvents = "none";
+      const candidates = document.elementsFromPoint(x, y);
+      hostEl.style.pointerEvents = prev;
+      for (const el of candidates) {
+        if (el === hostEl || hostEl.contains(el))
+          continue;
+        return el;
+      }
+      return null;
+    }
+    function isInBar(event) {
+      const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+      return path.includes(bar);
+    }
+    function cleanup() {
+      if (!active)
+        return;
+      active = false;
+      window.removeEventListener("mousemove", onMouseMove, true);
+      window.removeEventListener("mousedown", onMouseDown, true);
+      window.removeEventListener("mouseup", onMouseUp, true);
+      window.removeEventListener("click", onClick, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("scroll", onViewportChange, true);
+      window.removeEventListener("resize", onViewportChange, true);
+      layer.remove();
+      bar.remove();
+    }
+    function confirmCapture(rect, meta) {
+      if (rect.width < 2 || rect.height < 2)
+        return;
+      cleanup();
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          onPick({
+            rect: {
+              x: rect.x,
+              y: rect.y,
+              width: rect.width,
+              height: rect.height,
+              viewportWidth: window.innerWidth,
+              viewportHeight: window.innerHeight,
+              devicePixelRatio: window.devicePixelRatio || 1
+            },
+            meta
+          });
+        });
+      });
+    }
+    function onMouseMove(event) {
+      if (!active)
+        return;
+      if (dragging) {
+        event.preventDefault();
+        event.stopPropagation();
+        const x = Math.min(dragStartX, event.clientX);
+        const y = Math.min(dragStartY, event.clientY);
+        const width = Math.abs(event.clientX - dragStartX);
+        const height = Math.abs(event.clientY - dragStartY);
+        dragRect = clampToViewport({ left: x, top: y, width, height });
+        renderHighlight(dragRect, "Selected area");
+        return;
+      }
+      if (isInBar(event))
+        return;
+      const el = elementAtPoint(event.clientX, event.clientY);
+      if (el && el !== hoveredEl) {
+        childHistory.length = 0;
+        highlightElement(el);
+      }
+    }
+    function onMouseDown(event) {
+      if (!active || isInBar(event))
+        return;
+      if (event.button !== 0)
+        return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.shiftKey) {
+        dragging = true;
+        dragStartX = event.clientX;
+        dragStartY = event.clientY;
+        dragRect = { x: dragStartX, y: dragStartY, width: 0, height: 0 };
+        renderHighlight(dragRect, "Selected area");
+      }
+    }
+    function onMouseUp(event) {
+      if (!active || !dragging)
+        return;
+      event.preventDefault();
+      event.stopPropagation();
+      dragging = false;
+      const finalRect = dragRect;
+      dragRect = null;
+      if (finalRect && finalRect.width >= 6 && finalRect.height >= 6) {
+        confirmCapture(finalRect, {
+          url: window.location.href,
+          pageTitle: document.title.trim(),
+          selector: "region",
+          tagLabel: "area",
+          width: Math.round(finalRect.width),
+          height: Math.round(finalRect.height)
+        });
+      }
+    }
+    function onClick(event) {
+      if (!active || isInBar(event))
+        return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (dragging)
+        return;
+      const target = hoveredEl ?? elementAtPoint(event.clientX, event.clientY);
+      if (!target)
+        return;
+      const clamped = clampToViewport(target.getBoundingClientRect());
+      const meta = extractElementMeta(target, clamped.width, clamped.height);
+      confirmCapture(clamped, meta);
+    }
+    function onKeyDown(event) {
+      if (!active)
+        return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        cleanup();
+        onCancel();
+        return;
+      }
+      if (event.key === "ArrowUp" && hoveredEl?.parentElement) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (hoveredEl.parentElement.tagName.toLowerCase() !== "html") {
+          childHistory.push(hoveredEl);
+          highlightElement(hoveredEl.parentElement);
+        }
+        return;
+      }
+      if (event.key === "ArrowDown" && childHistory.length > 0) {
+        event.preventDefault();
+        event.stopPropagation();
+        const child = childHistory.pop() ?? null;
+        if (child)
+          highlightElement(child);
+        return;
+      }
+      if (event.key === "Enter" && hoveredEl) {
+        event.preventDefault();
+        event.stopPropagation();
+        const clamped = clampToViewport(hoveredEl.getBoundingClientRect());
+        const meta = extractElementMeta(hoveredEl, clamped.width, clamped.height);
+        confirmCapture(clamped, meta);
+      }
+    }
+    function onViewportChange() {
+      if (!active || dragging || !hoveredEl)
+        return;
+      highlightElement(hoveredEl);
+    }
+    cancelBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      cleanup();
+      onCancel();
+    });
+    window.addEventListener("mousemove", onMouseMove, true);
+    window.addEventListener("mousedown", onMouseDown, true);
+    window.addEventListener("mouseup", onMouseUp, true);
+    window.addEventListener("click", onClick, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("scroll", onViewportChange, true);
+    window.addEventListener("resize", onViewportChange, true);
+    return {
+      cancel() {
+        cleanup();
+      }
+    };
+  }
+
+  // src/shared/controller.ts
+  var HOST_ELEMENT_ID = "adi-capture-overlay-host";
+
+  class CaptureController {
+    bridge;
+    host = null;
+    shadow = null;
+    picker = null;
+    modal = null;
+    capturing = false;
+    constructor(bridge) {
+      this.bridge = bridge;
+    }
+    isActive() {
+      return this.picker !== null || this.modal !== null || this.capturing;
+    }
+    start() {
+      this.stop();
+      const { host, shadow } = this.ensureMount();
+      this.picker = startElementPicker(shadow, host, (picked) => {
+        this.picker = null;
+        this.captureAndOpenModal(picked.rect, picked.meta);
+      }, () => {
+        this.picker = null;
+        this.unmount();
+      });
+    }
+    stop() {
+      this.capturing = false;
+      if (this.picker) {
+        this.picker.cancel();
+        this.picker = null;
+      }
+      if (this.modal) {
+        this.modal.close();
+        this.modal = null;
+      }
+      this.unmount();
+    }
+    ensureMount() {
+      if (this.host && this.shadow && document.documentElement.contains(this.host)) {
+        return { host: this.host, shadow: this.shadow };
+      }
+      const existing = document.getElementById(HOST_ELEMENT_ID);
+      existing?.remove();
+      const host = document.createElement("div");
+      host.id = HOST_ELEMENT_ID;
+      host.style.position = "fixed";
+      host.style.inset = "0";
+      host.style.zIndex = "2147483647";
+      host.style.pointerEvents = "none";
+      const shadow = host.attachShadow({ mode: "open" });
+      const style = document.createElement("style");
+      style.textContent = OVERLAY_CSS;
+      shadow.appendChild(style);
+      document.documentElement.appendChild(host);
+      this.host = host;
+      this.shadow = shadow;
+      return { host, shadow };
+    }
+    unmount() {
+      this.host?.remove();
+      this.host = null;
+      this.shadow = null;
+    }
+    showErrorToast(message) {
+      const { shadow } = this.ensureMount();
+      const toast = document.createElement("div");
+      toast.className = "picker-bar";
+      toast.innerHTML = `<span class="dot-err"></span><strong>Capture failed</strong><span></span>`;
+      const detail = toast.querySelector("span:last-child");
+      if (detail)
+        detail.textContent = message;
+      shadow.appendChild(toast);
+      setTimeout(() => {
+        toast.remove();
+        if (!this.isActive())
+          this.unmount();
+      }, 3500);
+    }
+    async captureAndOpenModal(rect, meta) {
+      this.capturing = true;
+      try {
+        const captured = await this.bridge.captureRegion(rect);
+        let image;
+        const filename = buildCaptureFilename(meta);
+        if (captured.cropped) {
+          const dims = await measureDataUrl(captured.dataUrl, rect.width, rect.height);
+          image = {
+            dataUrl: captured.dataUrl,
+            width: dims.width,
+            height: dims.height,
+            bytes: dims.bytes,
+            filename,
+            meta: { ...meta, width: dims.width, height: dims.height }
+          };
+        } else {
+          const cropped = await cropScreenshotDataUrl(captured.dataUrl, rect);
+          image = {
+            dataUrl: cropped.dataUrl,
+            width: cropped.width,
+            height: cropped.height,
+            bytes: cropped.bytes,
+            filename,
+            meta: { ...meta, width: cropped.width, height: cropped.height }
+          };
+        }
+        if (!this.capturing)
+          return;
+        this.capturing = false;
+        const { host, shadow } = this.ensureMount();
+        host.style.pointerEvents = "auto";
+        this.modal = openCaptureModal(shadow, image, this.bridge, {
+          onRetake: () => {
+            this.modal = null;
+            this.start();
+          },
+          onClose: () => {
+            this.modal = null;
+            this.unmount();
+          }
+        });
+      } catch (error) {
+        this.capturing = false;
+        this.showErrorToast(error instanceof Error ? error.message : "Could not capture screenshot");
+      }
+    }
+  }
+
+  // src/app/capture-overlay.ts
+  var LAST_TARGET_STORAGE_KEY = "adi.capture.lastTargetKey.v1";
+  var win = window;
+  var pendingNative = new Map;
+  var nextReqId = 1;
+  win.__adiNativeCaptureCallback = (requestId, payload, error) => {
+    const entry = pendingNative.get(requestId);
+    if (!entry)
+      return;
+    pendingNative.delete(requestId);
+    if (error) {
+      entry.reject(new Error(error));
+    } else {
+      entry.resolve(payload ?? "");
+    }
+  };
+  function callNative(action, payload) {
+    const handler = win.webkit?.messageHandlers?.adiCapture;
+    if (!handler) {
+      return Promise.reject(new Error("Native ADI capture bridge is unavailable"));
+    }
+    const requestId = `cap-${Date.now()}-${nextReqId++}`;
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        if (pendingNative.delete(requestId)) {
+          reject(new Error("Native capture timed out"));
+        }
+      }, 15000);
+      pendingNative.set(requestId, {
+        resolve: (val) => {
+          clearTimeout(timeout);
+          resolve(val);
+        },
+        reject: (err) => {
+          clearTimeout(timeout);
+          reject(err);
+        }
+      });
+      handler.postMessage({ action, requestId, ...payload });
+    });
+  }
+  function hasNativeBridge() {
+    return Boolean(win.webkit?.messageHandlers?.adiCapture);
+  }
+  async function captureViaDisplayMedia() {
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== "function") {
+      throw new Error("Install the ADI Capture browser extension or use ADI.app to capture screenshots here.");
+    }
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { displaySurface: "browser" },
+      audio: false,
+      preferCurrentTab: true
+    });
+    try {
+      const video = document.createElement("video");
+      video.srcObject = stream;
+      video.muted = true;
+      await video.play();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const width = video.videoWidth || window.innerWidth;
+      const height = video.videoHeight || window.innerHeight;
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx)
+        throw new Error("Could not create canvas context");
+      ctx.drawImage(video, 0, 0, width, height);
+      return canvas.toDataURL("image/png");
+    } finally {
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+    }
+  }
+  function createAppBridge() {
+    return {
+      async captureRegion(rect) {
+        if (hasNativeBridge()) {
+          const dataUrl = await callNative("capture", {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height
+          });
+          if (!dataUrl) {
+            throw new Error("ADI.app returned an empty screenshot");
+          }
+          return { dataUrl, cropped: true };
+        }
+        const fullDataUrl = await captureViaDisplayMedia();
+        return { dataUrl: fullDataUrl, cropped: false };
+      },
+      async copyImage(image) {
+        if (hasNativeBridge()) {
+          await callNative("copy", { dataUrl: image.dataUrl, filename: image.filename });
+          return { method: "clipboard" };
+        }
+        return copyPngToClipboardOrDownload(image.dataUrl, image.filename);
+      },
+      async listTargets() {
+        return fetchAdiTargets("");
+      },
+      async sendToChat(request) {
+        return deliverToChat("", request);
+      },
+      openChat(result) {
+        const event = new CustomEvent("adi:capture-navigate", {
+          detail: { path: result.chatPath, url: result.chatUrl },
+          cancelable: true
+        });
+        const handled = !window.dispatchEvent(event);
+        if (!handled) {
+          window.location.assign(result.chatPath);
+        }
+      },
+      async getLastTargetKey() {
+        try {
+          return localStorage.getItem(LAST_TARGET_STORAGE_KEY);
+        } catch {
+          return null;
+        }
+      },
+      async setLastTargetKey(key) {
+        try {
+          localStorage.setItem(LAST_TARGET_STORAGE_KEY, key);
+        } catch {}
+      }
+    };
+  }
+  if (!win.__adiAppCapture) {
+    const controller = new CaptureController(createAppBridge());
+    win.__adiAppCapture = {
+      start: () => controller.start(),
+      stop: () => controller.stop(),
+      isActive: () => controller.isActive()
+    };
+  }
+})();

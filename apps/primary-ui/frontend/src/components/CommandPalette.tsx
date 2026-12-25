@@ -8,6 +8,7 @@ import {
   BookOpen,
   Bot,
   Brain,
+  Crop,
   Database,
   Download,
   FolderGit2,
@@ -46,6 +47,7 @@ import { useNavigate } from "react-router-dom";
 import { cn } from "@design-system/ui";
 
 import { useChatSelection } from "../lib/app-chat-selection";
+import { startElementCapture } from "../lib/element-capture";
 import { useExpertMode } from "../lib/expert-mode";
 import { getLocalApps, savedLocalApps } from "../lib/home-apps";
 import { usePwaInstall } from "../lib/pwa";
@@ -133,6 +135,18 @@ export function CommandPalette() {
         run: () => {
           setOpen(false);
           newConversation();
+        },
+      },
+      {
+        id: "action:capture-element",
+        group: "Actions",
+        label: "Capture element screenshot",
+        hint: "Select any element, copy or send to ADI chat (⇧⌘E)",
+        icon: Crop,
+        keywords: "screenshot capture element crop snap copy image chat",
+        run: () => {
+          setOpen(false);
+          requestAnimationFrame(() => void startElementCapture());
         },
       },
       {

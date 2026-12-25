@@ -9,12 +9,13 @@ import {
   useState,
   type RefObject,
 } from "react";
-import { ChevronRight, Search } from "lucide-react";
-import { Outlet, useLocation } from "react-router-dom";
+import { ChevronRight, Crop, Search } from "lucide-react";
+import { Outlet, useLocation, useNavigate } from "react-router-dom";
 
 import { AppLayout, Button } from "@design-system/ui";
 
 import { chatRouteRunId, customChatRouteId, isChatRoute } from "../lib/app-chat-queries";
+import { startElementCapture } from "../lib/element-capture";
 import { useTheme } from "../lib/theme";
 import { CommandPalette } from "./CommandPalette";
 import { ComponentSidebar } from "./ComponentSidebar";
@@ -358,6 +359,18 @@ const ShowcaseLayoutFrame = memo(function ShowcaseLayoutFrame({
             <Button
               type="button"
               variant="ghost"
+              size="icon"
+              aria-label="Capture element screenshot (⇧⌘E)"
+              title="Capture element (⇧⌘E)"
+              data-slot="topbar-capture-element"
+              onClick={() => void startElementCapture()}
+              className="text-muted-foreground hover:text-foreground hidden size-7 rounded-md sm:inline-flex"
+            >
+              <Crop aria-hidden="true" strokeWidth={1.5} className="size-3.5" />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
               size="sm"
               aria-label="Open command palette (⌘K)"
               title="Command palette (⌘K)"
@@ -399,6 +412,7 @@ const ShowcaseLayoutFrame = memo(function ShowcaseLayoutFrame({
 export function ShowcaseLayout() {
   const [focusMode, setFocusMode] = useState(false);
   const { pathname, search, hash } = useLocation();
+  const navigate = useNavigate();
   const { theme, setTheme } = useTheme();
   const section = resolveRouteSection(pathname);
   const route = ROUTE_LAYOUT[section];
@@ -407,6 +421,34 @@ export function ShowcaseLayout() {
   useLayoutEffect(() => {
     if (!hash && section !== "chats") window.scrollTo(0, 0);
   }, [pathname, hash, section]);
+
+  useEffect(() => {
+    const onCaptureNavigate = (event: Event) => {
+      const detail = (event as CustomEvent<{ path?: string }>).detail;
+      if (detail?.path) {
+        event.preventDefault();
+        navigate(detail.path);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.shiftKey &&
+        !event.altKey &&
+        event.code === "KeyE"
+      ) {
+        event.preventDefault();
+        void startElementCapture();
+      }
+    };
+    window.addEventListener("adi:capture-navigate", onCaptureNavigate);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("adi:capture-navigate", onCaptureNavigate);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [navigate]);
 
   const onToggleFocus = useCallback(() => setFocusMode((current) => !current), []);
   const outletContext = useMemo(() => ({ theme, setTheme }), [theme, setTheme]);

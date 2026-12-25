@@ -36,7 +36,6 @@ export interface SidebarSectionActions {
     sectionKey: string,
     isCollapsed: boolean,
   ) => void;
-  setFilterMenuOpen: (open: boolean) => void;
   setContextTarget: (target: ChatContextTarget | null) => void;
   setAgentContextTarget: (target: AgentContextTarget | null) => void;
   openConversation: (conversation: Conversation) => void;

@@ -492,15 +492,71 @@ pub async fn write_download(
 /// # Errors
 /// Fails if the socket write fails.
 pub async fn write_json(stream: &mut TcpStream, status: u16, json: &str) -> anyhow::Result<()> {
+    write_json_with_cors(stream, status, json, None).await
+}
+
+/// Write a JSON response, optionally echoing `Access-Control-Allow-Origin` for a validated
+/// browser-extension origin.
+///
+/// # Errors
+/// Fails if the socket write fails.
+pub async fn write_json_with_cors(
+    stream: &mut TcpStream,
+    status: u16,
+    json: &str,
+    allow_origin: Option<&str>,
+) -> anyhow::Result<()> {
     let reason = reason_phrase(status);
-    write_response(
-        stream,
-        status,
-        reason,
-        "application/json; charset=utf-8",
-        json.as_bytes(),
-    )
-    .await
+    let Some(origin) = allow_origin else {
+        return write_response(
+            stream,
+            status,
+            reason,
+            "application/json; charset=utf-8",
+            json.as_bytes(),
+        )
+        .await;
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: application/json; charset=utf-8\r\n\
+         Content-Length: {len}\r\n\
+         Access-Control-Allow-Origin: {origin}\r\n\
+         Vary: Origin\r\n\
+         Connection: close\r\n\
+         \r\n",
+        len = json.len(),
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(json.as_bytes()).await?;
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+/// Answer a CORS preflight request from a validated browser extension origin.
+///
+/// # Errors
+/// Fails if the socket write fails.
+pub async fn write_cors_preflight(
+    stream: &mut TcpStream,
+    allow_origin: &str,
+) -> anyhow::Result<()> {
+    let head = format!(
+        "HTTP/1.1 204 No Content\r\n\
+         Access-Control-Allow-Origin: {allow_origin}\r\n\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Content-Type, X-Adi-Filename, X-Adi-Media-Type\r\n\
+         Access-Control-Max-Age: 600\r\n\
+         Vary: Origin\r\n\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\
+         \r\n",
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
+    Ok(())
 }
 
 /// Write an HTML response.
@@ -522,6 +578,7 @@ pub async fn write_html(stream: &mut TcpStream, status: u16, html: &str) -> anyh
 fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",

@@ -2,6 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  filterStorageCodec,
+  readGroup,
   readLastLaunchedAgent,
   conversationKey,
   hasSource,
@@ -80,6 +82,33 @@ test("last launched agent is browser-local, validates the owning machine and tol
       },
     });
     assert.equal(readLastLaunchedAgent(), undefined);
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, "localStorage", descriptor);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  }
+});
+
+test("readGroup always resolves legacy grouping preferences to agent", () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  try {
+    for (const stored of [
+      '"agent"',
+      '"project"',
+      '"machine"',
+      '"flat"',
+      '"activity"',
+      "null",
+      "broken",
+    ]) {
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: { getItem: () => stored },
+      });
+      assert.equal(readGroup(), "agent");
+    }
+    for (const stored of ['"starred"', '"all"', '"mine"', '"me"']) {
+      assert.equal(filterStorageCodec.parse(stored), "starred");
+    }
   } finally {
     if (descriptor) Object.defineProperty(globalThis, "localStorage", descriptor);
     else Reflect.deleteProperty(globalThis, "localStorage");

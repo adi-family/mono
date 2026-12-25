@@ -56,8 +56,6 @@ import {
   defaultSources,
   filterPreferenceKey,
   filterStorageCodec,
-  groupPreferenceKey,
-  groupStorageCodec,
   hasSource,
   lastLaunchedAgentCodec,
   lastLaunchedAgentKey,
@@ -125,14 +123,10 @@ function useSelectionState() {
   );
   // Like the filter it starts off on every visit: hidden chats are looked up, not lived with.
   const [includeHidden, setIncludeHidden] = useState(false);
-  const [group, setGroup] = useLocalStorageState<ChatGroup>(
-    groupPreferenceKey,
-    "agent",
-    groupStorageCodec,
-  );
-  // Whether the list asks for the chats of starred agents alone. Grouped by agent it always does,
-  // because the sidebar then shows agents and not their chats.
-  const starredOnly = filter === "starred" || group === "agent";
+  const group: ChatGroup = "agent";
+  const setGroup = (_next: ChatGroup) => {};
+  // Grouped by agent, the per-agent sidebar index always asks for starred agents alone.
+  const starredOnly = true;
   const sourceList = useMemo(() => selectedSources(sources), [sources]);
   const activeSource = resolveActiveSource(params, sources, lastLaunchedAgent, Boolean(routeRun));
 
@@ -259,7 +253,7 @@ function useSelectionState() {
         filter: filter === "starred" ? "all" : filter,
         starredOnly,
         hidden: includeHidden ? "include" : undefined,
-        group: group === "project" || group === "agent" ? group : undefined,
+        group: "agent",
       })?.data ?? savedConversationIndex(activeSource, {})?.data;
     const savedMatch = indexRows(saved).find(
       (row) => row.runId === runId && row.source === activeSource && row.agent,

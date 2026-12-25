@@ -59,7 +59,6 @@ import {
   chatQueryKeys,
   indexPageSize,
   indexPollMs,
-  projectPageSize,
   queryOutcomes,
 } from "./app-chat-queries";
 import { useChatSelection } from "./app-chat-selection";
@@ -121,7 +120,6 @@ function useListState() {
   const { snapshot } = useChatThread();
   const client = useQueryClient();
   const [indexLimits, setIndexLimits] = useState<Record<string, number>>({});
-  const [projectMore, setProjectMore] = useState<Record<string, Record<string, number>>>({});
   const [agentMore, setAgentMore] = useState<Record<string, Record<string, number>>>({});
   const [activeThreadsMinCount, setActiveThreadsMinCount] = useState(ACTIVE_THREADS_MIN_COUNT);
   const [overlays, setOverlays] = useState<ChatOverlays>({});
@@ -148,19 +146,13 @@ function useListState() {
   const sourceSpecs = sourceList.map((source) => {
     const key = sourceKey(source);
     const limit = indexLimits[key] ?? indexPageSize;
-    const groupMoreForSource =
-      group === "project" ? projectMore[key] : group === "agent" ? agentMore[key] : undefined;
+    const groupMoreForSource = agentMore[key];
     const agentsForSource = starredOnly ? featuredAgentsForSource(featuredAgents, source) : [];
     const extraPerGroup = Object.values(groupMoreForSource ?? {}).reduce(
       (max, n) => (Number.isSafeInteger(n) && n > max ? n : max),
       0,
     );
-    const chatLimit =
-      group === "project"
-        ? projectPageSize + extraPerGroup
-        : group === "agent"
-          ? agentPageSize + extraPerGroup
-          : limit;
+    const chatLimit = agentPageSize + extraPerGroup;
     // One list, however far it is loaded, and also if it is read for the starred agents only: the
     // page filters the rows too.
     const listId = JSON.stringify([key, serverFilter, includeHidden, group]);
@@ -185,11 +177,9 @@ function useListState() {
       filter: serverFilter,
       limit,
       ...(includeHidden ? { hidden: "include" as const } : {}),
-      ...(group === "project"
-        ? { group: "project" as const, groupLimit: projectPageSize, groupMore: projectMore[key] }
-        : group === "agent"
-          ? { group: "agent" as const, groupLimit: agentPageSize, groupMore: agentMore[key] }
-          : {}),
+      group: "agent" as const,
+      groupLimit: agentPageSize,
+      groupMore: agentMore[key],
     };
     const activeSavedOptions = {
       filter: serverFilter,
@@ -222,29 +212,14 @@ function useListState() {
     };
   });
 
-  /**
-   * The projects that the page can name in a list by project, once it has the list. Over HTTP it
-   * asks for all their names too, but a live answer has only the ids of those in the list.
-   */
-  const projectsOf = ({ indexKey, listId }: (typeof sourceSpecs)[number]) => {
-    if (group !== "project") return undefined;
-    const index =
-      client.getQueryData<ConversationIndex>(indexKey) ?? lastIndexes.current.get(listId);
-    return (
-      index?.projects ??
-      index?.groups.flatMap(({ project, label }) => (project ? [{ id: project, name: label }] : []))
-    );
-  };
   const liveAgentIndexes = useLiveGraphqlMany(
     ConversationsDocument,
     sourceSpecs.map((spec) => ({
-      // A live answer that came first would show ids for headings until the read is through.
-      enabled: enabled && spec.perAgent && (group !== "project" || projectsOf(spec) !== undefined),
+      enabled: enabled && spec.perAgent,
       source: spec.source,
       variables: spec.indexVars,
       queryKey: spec.indexKey,
-      transform: (data) =>
-        conversationIndexFromGraphql(data, spec.source, includeHidden, group, projectsOf(spec)),
+      transform: (data) => conversationIndexFromGraphql(data, spec.source, includeHidden, group),
     })),
   );
   const liveWholeIndexes = useLiveEndpoints(
@@ -262,7 +237,7 @@ function useListState() {
   const liveActiveThreads = useLiveGraphqlMany(
     ActiveThreadsDocument,
     sourceSpecs.map((spec) => ({
-      enabled: enabled && group === "agent",
+      enabled,
       source: spec.source,
       variables: spec.activeThreadsVars,
       queryKey: spec.activeThreadsKey,
@@ -286,7 +261,7 @@ function useListState() {
             minCount: activeThreadsMinCount,
             ...spec.activeSavedOptions,
           }),
-        enabled: enabled && group === "agent",
+        enabled,
         refetchInterval: liveActiveThreads[position] ? false : indexPollMs,
         retry: false,
       }),
@@ -298,10 +273,7 @@ function useListState() {
     queries: sourceSpecs.map((spec, position) => ({
       queryKey: spec.indexKey,
       queryFn: ({ signal }: { signal: AbortSignal }) =>
-        getConversationIndex(signal, spec.source, {
-          ...spec.indexOptions,
-          projects: projectsOf(spec),
-        }),
+        getConversationIndex(signal, spec.source, spec.indexOptions),
       enabled,
       refetchInterval: liveIndexes[position] ? false : indexPollMs,
       retry: false,
@@ -354,7 +326,6 @@ function useListState() {
     const index = shownIndexes[position];
     const error = result.error ?? agentResults[position]?.error;
     const agents = agentsBySource[position] ?? [];
-    const noneStarred = filter === "starred" && !agents.some((agent) => agent.starred);
     return {
       ...buildSourceRows({
         source,
@@ -368,9 +339,6 @@ function useListState() {
         snapshot,
         remembered,
       }),
-      // The stars are the user's own, so the machine counts the chats of all its agents. If none of
-      // them is starred, "Load more" would only bring chats that this filter leaves out.
-      ...(noneStarred && group !== "agent" ? { total: 0, groups: [] } : {}),
       isLoading: result.isPending,
       /** Still the rows saved on an earlier visit; this machine has not answered on this one. */
       saved: index?.saved === true,
@@ -494,16 +462,9 @@ function useListState() {
       }));
       return;
     }
-    if (group === "agent") {
-      setAgentMore((current) => ({
-        ...current,
-        [key]: { ...current[key], [groupKey]: (current[key]?.[groupKey] ?? 0) + agentLoadMoreSize },
-      }));
-      return;
-    }
-    setProjectMore((current) => ({
+    setAgentMore((current) => ({
       ...current,
-      [key]: { ...current[key], [groupKey]: (current[key]?.[groupKey] ?? 0) + projectPageSize },
+      [key]: { ...current[key], [groupKey]: (current[key]?.[groupKey] ?? 0) + agentLoadMoreSize },
     }));
   }
 

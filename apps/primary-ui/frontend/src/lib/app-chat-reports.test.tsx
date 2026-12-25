@@ -146,7 +146,6 @@ async function openPages(
           filter: page.selection.filter,
           group: page.selection.group,
           onOpenFindAgent() {},
-          onChangeFilter() {},
         }),
       ),
     );
@@ -286,7 +285,7 @@ test("Home is one error per outage, also if it is left and opened again meanwhil
 
 const loading = "Loading conversations…";
 const unavailable = "Conversations are unavailable.Open event log";
-const noneStarred = "No agents starred yet, find an agent.Change filter";
+const noneStarred = "No agents starred yet, find an agent.";
 
 for (const address of [newChat, openChat])
   for (const failing of [[list, agents], [list], [agents]])
@@ -331,7 +330,7 @@ test("the empty sidebar says that it is loading until every machine was asked", 
 });
 
 /** The newest 100 of 180 chats, all of one agent. */
-const chatsOf = (agent: string) => ({
+const chatsOf = (agent: string, launched_by = "human") => ({
   agents: [
     {
       name: agent,
@@ -339,6 +338,7 @@ const chatsOf = (agent: string) => ({
         run_id: `run-${n}`,
         title: `Chat ${n}`,
         last_activity: 1_000 - n,
+        launched_by,
       })),
     },
   ],
@@ -346,11 +346,11 @@ const chatsOf = (agent: string) => ({
 });
 
 /** Opens "All sessions" of two machines with the chats of `agent`. Their agent `designer` is starred. */
-async function openAllSessions(context: TestContext, agent: string) {
+async function openAllSessions(context: TestContext, agent: string, launchedBy = "human") {
   const answers: Record<string, object> = {
     "/user/me/config": { featured_agents: ["designer", "studio:designer"] },
     [agents]: { agents: [{ name: "designer" }, { name: "writer" }] },
-    [list]: chatsOf(agent),
+    [list]: chatsOf(agent, launchedBy),
   };
   const pages = await openPages(
     context,
@@ -359,17 +359,15 @@ async function openAllSessions(context: TestContext, agent: string) {
     async (path) => answers[path] && Response.json(answers[path]),
   );
   const { page, rows, settled, sidebar } = pages;
-  // In this order, or "Only starred" is read by machine as well, and has an answer of its own.
   await settled(() => page.selection.setFilter("all"));
-  await settled(() => page.selection.setGroup("machine"));
   assert.equal(rows.at(-1), 200);
   rows.length = sidebar.length = 0;
   return { ...pages, answers };
 }
 
 const changes: [string, (page: Awaited<ReturnType<typeof openPages>>["page"]) => void][] = [
-  ["after Load more", ({ list }) => list.loadMore()],
-  ["under Only starred", ({ selection }) => selection.setFilter("starred")],
+  ["after Load more", ({ list }) => list.loadMore(undefined, "designer")],
+  ["after Load more on studio", ({ list }) => list.loadMore("studio", "designer")],
 ];
 for (const [when, change] of changes)
   test(`the chats stay ${when} while their machines are failing, and that is one error`, async (context) => {
@@ -396,10 +394,14 @@ for (const [when, change] of changes)
     assert.deepEqual(reports, { Chats: recovered, "Chats studio": recovered });
   });
 
-test("the sidebar is loading until it knows whether Only starred has chats", async (context) => {
-  const { answers, page, rows, settled, sidebar } = await openAllSessions(context, "writer");
-  answers[list] = chatsOf("designer");
-  await settled(() => page.selection.setFilter("starred"));
+test("the sidebar is loading until it knows whether Only started by any user has chats", async (context) => {
+  const { answers, page, rows, settled, sidebar } = await openAllSessions(
+    context,
+    "writer",
+    "automation",
+  );
+  answers[list] = chatsOf("designer", "human");
+  await settled(() => page.selection.setFilter("mine"));
   assert.deepEqual([...new Set(sidebar.filter((_, render) => rows[render] === 0))], [loading]);
   assert.equal(rows.at(-1), 200);
 });

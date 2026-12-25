@@ -86,7 +86,6 @@ export const ActiveThreadsSection = memo(function ActiveThreadsSection({
     (index: number) => {
       const conversation = activeThreadsRef.current[index];
       if (!conversation) return;
-      actionsRef.current.setFilterMenuOpen(false);
       actionsRef.current.setContextTarget(null);
       actionsRef.current.setAgentContextTarget(null);
       void actionsRef.current.hideChat(conversation);
@@ -98,7 +97,6 @@ export const ActiveThreadsSection = memo(function ActiveThreadsSection({
     (index: number, coords: { x: number; y: number; trigger: HTMLElement }) => {
       const conversation = activeThreadsRef.current[index];
       if (!conversation) return;
-      actionsRef.current.setFilterMenuOpen(false);
       actionsRef.current.setAgentContextTarget(null);
       actionsRef.current.setContextTarget({ conversation, ...coords });
     },

@@ -12,7 +12,7 @@ export interface ChatSources {
   nodes: string[];
 }
 export type ChatFilter = "all" | "starred" | "mine" | "me";
-export type ChatGroup = "agent" | "flat" | "machine" | "project";
+export type ChatGroup = "agent";
 export const localSource = "";
 export const sourcesPreferenceKey = "adi-session-sources";
 export const filterPreferenceKey = "adi-session-filter";
@@ -44,9 +44,7 @@ export const filterStorageCodec: LocalStorageCodec<ChatFilter> = {
   ...jsonStorageCodec,
   parse: (stored) => {
     const value = jsonStorageCodec.parse(stored);
-    return value === "all" || value === "starred" || value === "mine" || value === "me"
-      ? value
-      : undefined;
+    return typeof value === "string" ? "starred" : undefined;
   },
 };
 
@@ -54,11 +52,7 @@ export const groupStorageCodec: LocalStorageCodec<ChatGroup> = {
   ...jsonStorageCodec,
   parse: (stored) => {
     const value = jsonStorageCodec.parse(stored);
-    return value === "agent" || value === "machine" || value === "project" || value === "flat"
-      ? value
-      : value === "activity"
-        ? "flat"
-        : undefined;
+    return typeof value === "string" ? "agent" : undefined;
   },
 };
 

@@ -37,6 +37,9 @@ final class WebPanel: NSObject, ObservableObject, Identifiable {
     /// the current page.
     var onOpenWindow: ((URL) -> Void)?
 
+    /// Script message handler name registered on `WKUserContentController` for element capture.
+    private static let captureHandlerName = "adiCapture"
+
     /// Held for as long as the panel is: dropping these stops the observations.
     private var observations: [NSKeyValueObservation] = []
 
@@ -50,6 +53,11 @@ final class WebPanel: NSObject, ObservableObject, Identifiable {
         configuration.websiteDataStore = .default()
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
+
+        configuration.userContentController.add(
+            WeakCaptureMessageHandler(self),
+            name: Self.captureHandlerName
+        )
 
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -73,6 +81,113 @@ final class WebPanel: NSObject, ObservableObject, Identifiable {
                 self?.title = view.title ?? ""
             },
         ]
+    }
+
+    deinit {
+        webView.configuration.userContentController.removeScriptMessageHandler(
+            forName: Self.captureHandlerName
+        )
+    }
+
+    // MARK: element screenshot capture
+
+    /// Start the interactive element selector inside the panel's web view. Injects the bundled
+    /// `capture-overlay.js` if the current page has not already loaded it, then activates picking.
+    func startElementCapture() {
+        webView.evaluateJavaScript("Boolean(window.__adiAppCapture)") { [weak self] ready, _ in
+            guard let self else { return }
+            if ready as? Bool == true {
+                self.webView.evaluateJavaScript("window.__adiAppCapture.start()", completionHandler: nil)
+                return
+            }
+            guard let url = Bundle.main.url(forResource: "capture-overlay", withExtension: "js"),
+                  let script = try? String(contentsOf: url, encoding: .utf8) else {
+                return
+            }
+            self.webView.evaluateJavaScript(script + "\nwindow.__adiAppCapture?.start();", completionHandler: nil)
+        }
+    }
+
+    fileprivate func handleCaptureMessage(_ body: Any) {
+        guard let payload = body as? [String: Any],
+              let action = payload["action"] as? String,
+              let requestId = payload["requestId"] as? String else {
+            return
+        }
+
+        switch action {
+        case "capture":
+            let x = (payload["x"] as? NSNumber)?.doubleValue ?? 0
+            let y = (payload["y"] as? NSNumber)?.doubleValue ?? 0
+            let width = (payload["width"] as? NSNumber)?.doubleValue ?? 0
+            let height = (payload["height"] as? NSNumber)?.doubleValue ?? 0
+            captureSnapshot(requestId: requestId, rect: CGRect(x: x, y: y, width: width, height: height))
+
+        case "copy":
+            guard let dataUrl = payload["dataUrl"] as? String else {
+                resolveNativeCapture(requestId: requestId, payload: nil, error: "Missing image data")
+                return
+            }
+            copySnapshotToPasteboard(requestId: requestId, dataUrl: dataUrl)
+
+        default:
+            resolveNativeCapture(requestId: requestId, payload: nil, error: "Unknown capture action")
+        }
+    }
+
+    private func captureSnapshot(requestId: String, rect: CGRect) {
+        let clamped = rect.intersection(webView.bounds)
+        guard clamped.width >= 2, clamped.height >= 2 else {
+            resolveNativeCapture(requestId: requestId, payload: nil, error: "Selected region is outside the visible window")
+            return
+        }
+        let config = WKSnapshotConfiguration()
+        config.rect = clamped
+        config.afterScreenUpdates = true
+        webView.takeSnapshot(with: config) { [weak self] image, error in
+            guard let self else { return }
+            if let error {
+                self.resolveNativeCapture(requestId: requestId, payload: nil, error: error.localizedDescription)
+                return
+            }
+            guard let image,
+                  let tiff = image.tiffRepresentation,
+                  let rep = NSBitmapImageRep(data: tiff),
+                  let png = rep.representation(using: .png, properties: [:]) else {
+                self.resolveNativeCapture(requestId: requestId, payload: nil, error: "Could not encode screenshot as PNG")
+                return
+            }
+            let dataUrl = "data:image/png;base64," + png.base64EncodedString()
+            self.resolveNativeCapture(requestId: requestId, payload: dataUrl, error: nil)
+        }
+    }
+
+    private func copySnapshotToPasteboard(requestId: String, dataUrl: String) {
+        guard let comma = dataUrl.firstIndex(of: ",") else {
+            resolveNativeCapture(requestId: requestId, payload: nil, error: "Invalid PNG data URL")
+            return
+        }
+        let b64 = String(dataUrl[dataUrl.index(after: comma)...])
+        guard let pngData = Data(base64Encoded: b64), !pngData.isEmpty else {
+            resolveNativeCapture(requestId: requestId, payload: nil, error: "Could not decode screenshot PNG")
+            return
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        let wrotePng = pasteboard.setData(pngData, forType: .png)
+        if !wrotePng, let image = NSImage(data: pngData) {
+            pasteboard.writeObjects([image])
+        }
+        resolveNativeCapture(requestId: requestId, payload: "ok", error: nil)
+    }
+
+    private func resolveNativeCapture(requestId: String, payload: String?, error: String?) {
+        let args: [Any] = [requestId, payload ?? NSNull(), error ?? NSNull()]
+        guard let json = try? JSONSerialization.data(withJSONObject: args),
+              let encoded = String(data: json, encoding: .utf8) else {
+            return
+        }
+        webView.evaluateJavaScript("window.__adiNativeCaptureCallback?.(...\(encoded));", completionHandler: nil)
     }
 
     // MARK: navigation controls
@@ -538,5 +653,22 @@ extension WebPanel: WKUIDelegate {
         } else {
             answer(alert.runModal())
         }
+    }
+}
+
+/// Breaks the strong reference `WKUserContentController` holds on its script message handlers so
+/// closing a panel window releases its `WebPanel` cleanly.
+private final class WeakCaptureMessageHandler: NSObject, WKScriptMessageHandler {
+    private weak var panel: WebPanel?
+
+    init(_ panel: WebPanel) {
+        self.panel = panel
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        panel?.handleCaptureMessage(message.body)
     }
 }

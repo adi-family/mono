@@ -312,7 +312,7 @@ export function buildSourceRows({
   overlays,
   filter,
   includeHidden = false,
-  group,
+  group: _group,
   active,
   snapshot,
   remembered,
@@ -356,23 +356,6 @@ export function buildSourceRows({
       loaded: section.conversations.length,
       conversations: visibleRows(section.conversations),
     })) ?? [];
-  const activeRow = active ? conversations.find((row) => sameConversation(row, active)) : undefined;
-  if (
-    group === "project" &&
-    activeRow &&
-    !groups.some((section) => section.conversations.some((row) => sameConversation(row, activeRow)))
-  ) {
-    const section = groups.find((candidate) => candidate.project === activeRow.project);
-    if (section) section.conversations.push(activeRow);
-    else
-      groups.push({
-        project: activeRow.project,
-        label: activeRow.projectName || "No project",
-        conversations: [activeRow],
-        total: 0,
-        loaded: 0,
-      });
-  }
 
   return {
     source,

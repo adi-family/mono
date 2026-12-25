@@ -92,7 +92,7 @@ const rows = (extra: Partial<SourceRowsInput>) =>
     agents: [],
     overlays: {},
     filter: "all",
-    group: "machine",
+    group: "agent",
     active: null,
     remembered: new Map(),
     ...extra,
@@ -392,30 +392,6 @@ test("the open conversation stays listed when its filter would drop it", () => {
       overlays: { [conversationKey(active)]: { hidden: true } },
     }).conversations,
     [],
-  );
-});
-
-test("project grouping files the open conversation without counting it as loaded", () => {
-  const active = { agent: "designer", runId: "open" };
-  const remembered = rememberRows(new Map(), [
-    row("open", { project: "p", projectName: "Design" }),
-  ]);
-  const data = index([], {
-    groups: [
-      { project: "p", label: "Design", conversations: [row("other", { project: "p" })], total: 1 },
-    ],
-  });
-  const section = rows({ index: data, group: "project", active, remembered }).groups[0];
-  assert.deepEqual(
-    section.conversations.map((item) => item.runId),
-    ["other", "open"],
-  );
-  assert.equal(section.loaded, 1);
-
-  const created = rows({ index: index([]), group: "project", active, remembered }).groups[0];
-  assert.deepEqual(
-    { label: created.label, total: created.total, loaded: created.loaded },
-    { label: "Design", total: 0, loaded: 0 },
   );
 });
 

@@ -23,9 +23,8 @@ export function SidebarEmptyState({
   hasQuery,
   indexFailing,
   filter,
-  group,
+  group: _group,
   onOpenFindAgent,
-  onChangeFilter,
 }: {
   isLoading: boolean;
   conversationCount: number;
@@ -34,7 +33,6 @@ export function SidebarEmptyState({
   filter: ConversationFilter;
   group: ConversationGroup;
   onOpenFindAgent: () => void;
-  onChangeFilter: () => void;
 }) {
   // A machine that never answered is loading again at every poll.
   const loading = isLoading && !indexFailing;
@@ -45,7 +43,7 @@ export function SidebarEmptyState({
     message = "No conversations match your search.";
   } else if (indexFailing) {
     message = "Conversations are unavailable.";
-  } else if (filter === "starred" && group === "agent") {
+  } else if (filter === "starred") {
     message = (
       <>
         No agents starred yet,{" "}
@@ -83,15 +81,6 @@ export function SidebarEmptyState({
             Open event log
           </Link>
         </span>
-      )}
-      {!loading && !hasQuery && !indexFailing && filter !== "all" && (
-        <button
-          type="button"
-          className="focus-visible:ring-ring mt-1 block rounded underline underline-offset-4 outline-none focus-visible:ring-2"
-          onClick={onChangeFilter}
-        >
-          Change filter
-        </button>
       )}
     </p>
   );
