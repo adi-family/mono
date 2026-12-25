@@ -11,6 +11,8 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 
 import type { ChatMentionTarget } from "../components/ChatMarkdown";
+import { attachmentUrl, uploadImage } from "./app-chat";
+import type { DraftImage } from "./app-chat-composer";
 import { errorText } from "./app-chat-errors";
 import { chatQueryKeys } from "./app-chat-queries";
 import {
@@ -21,9 +23,15 @@ import {
 import { useStableList } from "./local-model-store";
 import type { McpAppModelContext } from "./mcp-apps";
 
+const maxFilesPerMessage = 6;
+const tooManyFilesMessage = "Attach up to six files per message.";
+let nextDraftFileId = 0;
+
 /** What has been prepared in one room, and how the last thing done there went. */
 interface RoomComposer {
   draft: string;
+  attachments: DraftImage[];
+  attachmentError: string | null;
   replyingTo: CustomChatMessage | null;
   editingMessage: CustomChatMessage | null;
   /** Unsent draft saved while editing a message, restored when editing finishes or cancels. */
@@ -35,6 +43,8 @@ interface RoomComposer {
 
 const emptyComposer: RoomComposer = {
   draft: "",
+  attachments: [],
+  attachmentError: null,
   replyingTo: null,
   editingMessage: null,
   stashedDraft: null,
@@ -98,22 +108,76 @@ export function useCustomChatComposer(roomId: string, source?: string) {
       if (store.read(key).sending) change({ ...fields, sending: false });
     };
 
+    const settleAttachment = (
+      id: string,
+      upload:
+        | { status: "ready"; attachmentId: string; mediaType: string; url: string }
+        | { status: "failed"; error: string },
+    ) => {
+      const current = store.read(key).attachments;
+      if (!current.some((item) => item.id === id)) return;
+      change({
+        attachments: current.map((item) =>
+          item.id === id ? { id: item.id, name: item.name, ...upload } : item,
+        ),
+      });
+    };
+
+    function addFiles(files: File[]) {
+      if (!files.length) return;
+      const current = store.read(key).attachments;
+      const room = Math.max(0, maxFilesPerMessage - current.length);
+      const attachmentError = files.length > room ? tooManyFilesMessage : null;
+      const toAdd = files.slice(0, room);
+      const pending: DraftImage[] = toAdd.map((file) => ({
+        id: `custom-draft-file-${++nextDraftFileId}`,
+        name: file.name,
+        status: "uploading",
+      }));
+      change({
+        attachments: [...current, ...pending],
+        attachmentError,
+      });
+      toAdd.forEach((file, index) => {
+        const draftId = pending[index]!.id;
+        void uploadImage(file, source).then(
+          (uploaded) =>
+            settleAttachment(draftId, {
+              status: "ready",
+              attachmentId: uploaded.id,
+              mediaType: uploaded.media_type,
+              url: attachmentUrl(uploaded.id, source),
+            }),
+          (error: unknown) =>
+            settleAttachment(draftId, { status: "failed", error: errorText(error) }),
+        );
+      });
+    }
+
+    function removeAttachment(id: string) {
+      const current = store.read(key).attachments;
+      change({
+        attachments: current.filter((item) => item.id !== id),
+        attachmentError: null,
+      });
+    }
+
     /**
-     * Sends a message to the room. One from the composer takes the reply target and the context of
-     * an MCP app along, and brings all of it back if it is not delivered: the text above whatever
-     * has been written since, the other two unless there are new ones. The failure is passed on as
-     * well, because the composer and MCP apps answer to it themselves.
+     * Sends a message to the room. One from the composer takes staged files, the reply target, and
+     * the context of an MCP app along, and brings all of it back if it is not delivered: the text
+     * above whatever has been written since, the attachments before any newly added ones, and the
+     * other two unless there are new ones. The failure is passed on as well, because the composer
+     * and MCP apps answer to it themselves.
      */
     async function send(message: string, { fromComposer }: { fromComposer: boolean }) {
-      const { sending, replyingTo, editingMessage, stashedDraft, appContext } = store.read(key);
+      const { sending, replyingTo, editingMessage, stashedDraft, appContext, attachments } =
+        store.read(key);
       if (sending) throw new Error("A message is already being sent.");
       const text = message.trim();
-      if (!text) {
-        if (!fromComposer) throw new Error("Message text is empty.");
-        return;
-      }
 
       if (fromComposer && editingMessage) {
+        const hasAttachments = Boolean(editingMessage.attachments?.length);
+        if (!text && !hasAttachments) return;
         if (text === editingMessage.text.trim()) {
           change({
             draft: stashedDraft ?? "",
@@ -156,20 +220,41 @@ export function useCustomChatComposer(roomId: string, source?: string) {
         return;
       }
 
-      const taken = fromComposer ? { replyingTo, appContext } : null;
+      const takenAttachments = fromComposer ? attachments : [];
+      const readyAttachmentIds = takenAttachments.flatMap((item) =>
+        item.status === "ready" ? [item.attachmentId] : [],
+      );
+      if (fromComposer && readyAttachmentIds.length !== takenAttachments.length) {
+        throw new Error("Wait for files to upload, or remove failed attachments.");
+      }
+      if (!text && readyAttachmentIds.length === 0) {
+        if (!fromComposer) throw new Error("Message text is empty.");
+        return;
+      }
+
+      const taken = fromComposer ? { replyingTo, appContext, attachments: takenAttachments } : null;
       change({
         error: null,
         sending: true,
-        ...(taken ? { draft: "", replyingTo: null, appContext: null } : {}),
+        ...(taken
+          ? {
+              draft: "",
+              attachments: [],
+              attachmentError: null,
+              replyingTo: null,
+              appContext: null,
+            }
+          : {}),
       });
       try {
         const updated = await sendCustomChatMessage(
           {
             id: roomId,
             text: taken?.appContext
-              ? `[Context from MCP App ${taken.appContext.toolName} (${taken.appContext.serverId})]\n${taken.appContext.text}\n\n${text}`
+              ? `[Context from MCP App ${taken.appContext.toolName} (${taken.appContext.serverId})]\n${taken.appContext.text}${text ? `\n\n${text}` : ""}`
               : text,
             ...(taken?.replyingTo ? { reply_to_id: taken.replyingTo.id } : {}),
+            ...(readyAttachmentIds.length > 0 ? { attachments: readyAttachmentIds } : {}),
           },
           source,
         );
@@ -183,11 +268,19 @@ export function useCustomChatComposer(roomId: string, source?: string) {
         );
       } catch (error) {
         const since = store.read(key);
+        const restoredAttachments = taken
+          ? [...taken.attachments, ...since.attachments]
+          : since.attachments;
         settle({
           error: errorText(error),
           ...(taken
             ? {
                 draft: [text, since.draft].filter((part) => part.trim()).join("\n\n"),
+                attachments: restoredAttachments.slice(0, maxFilesPerMessage),
+                attachmentError:
+                  restoredAttachments.length > maxFilesPerMessage
+                    ? tooManyFilesMessage
+                    : since.attachmentError,
                 replyingTo: since.replyingTo ?? taken.replyingTo,
                 appContext: since.appContext ?? taken.appContext,
               }
@@ -278,6 +371,8 @@ export function useCustomChatComposer(roomId: string, source?: string) {
       },
       setAppContext: (appContext: McpAppModelContext | null) => change({ appContext }),
       setError: (error: string | null) => change({ error }),
+      addFiles,
+      removeAttachment,
       send,
       sendSticker,
       /** Drops everything prepared in the room, for when it has been deleted. */

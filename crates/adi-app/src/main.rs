@@ -1569,7 +1569,9 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         }
         ("POST", "/api/agents/attachment") => handlers::store_attachment(
             agents,
-            req.header("content-type").unwrap_or_default(),
+            req.header("x-adi-media-type")
+                .or_else(|| req.header("content-type"))
+                .unwrap_or_default(),
             req.header("x-adi-filename").unwrap_or_default(),
             &req.body,
         ),
@@ -2003,11 +2005,28 @@ async fn serve_remote_avatar(
 
 /// Attachments are immutable; their random IDs also serve as cache keys.
 async fn serve_attachment(stream: &mut TcpStream, agents: &Agents, id: &str) -> anyhow::Result<()> {
-    let Some((media_type, bytes)) = handlers::attachment_bytes(agents, id) else {
+    let Some((filename, media_type, bytes)) = handlers::attachment_download(agents, id) else {
         return http::write_json(stream, 404, r#"{"ok":false,"error":"no such attachment"}"#).await;
     };
-    let (media_type, disposition) = attachment_content_headers(&media_type);
-    http::write_cached(stream, &media_type, disposition, &bytes).await
+    let (media_type, base_disposition) = attachment_content_headers(&media_type);
+    let disposition = attachment_disposition(base_disposition, &filename);
+    http::write_cached(stream, &media_type, &disposition, &bytes).await
+}
+
+/// Format a safe `Content-Disposition` header preserving the original filename when valid.
+fn attachment_disposition(base_disposition: &str, filename: &str) -> String {
+    let clean: String = filename
+        .chars()
+        .filter(|&c| {
+            (c.is_ascii_graphic() || c == ' ') && !matches!(c, '"' | '\\' | '/' | '\r' | '\n' | ';')
+        })
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        base_disposition.to_string()
+    } else {
+        format!("{base_disposition}; filename=\"{trimmed}\"")
+    }
 }
 
 /// Stream a paired node's chat attachment through `/api/node/<node>/api/agents/attachment/<id>`
@@ -3280,5 +3299,22 @@ mod tests {
             attachment_content_headers("text/html; charset=utf-8"),
             ("application/octet-stream".to_string(), "attachment")
         );
+    }
+
+    #[test]
+    fn attachment_disposition_preserves_safe_names_and_strips_header_chars() {
+        assert_eq!(
+            attachment_disposition("attachment", "Q4 Report.pdf"),
+            "attachment; filename=\"Q4 Report.pdf\""
+        );
+        assert_eq!(
+            attachment_disposition("inline", "shot.png"),
+            "inline; filename=\"shot.png\""
+        );
+        assert_eq!(
+            attachment_disposition("attachment", "../bad\"name;\r\n.txt"),
+            "attachment; filename=\"..badname.txt\""
+        );
+        assert_eq!(attachment_disposition("attachment", "   "), "attachment");
     }
 }

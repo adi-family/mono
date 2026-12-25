@@ -1348,6 +1348,24 @@ impl SessionStore {
         self.read(|conn| attachments::resolve(conn, ids))
     }
 
+    /// Claim unclaimed attachments for an owner `(agent, session)` (for example a custom chat room
+    /// using `("__custom_chat__", room_id)`) so the unclaimed sweep keeps them until deleted.
+    pub fn claim_attachments(&self, agent: &str, session: &str, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(conn) = self.conn() {
+            attachments::claim(&conn, agent, session, ids);
+        }
+    }
+
+    /// Remove all attachments owned by `(agent, session)`. Returns how many were removed.
+    pub fn delete_attachments_for(&self, agent: &str, session: &str) -> usize {
+        self.conn()
+            .map(|conn| attachments::delete_for_session(&conn, &self.dir, agent, session))
+            .unwrap_or(0)
+    }
+
     /// Keep only the newest [`MAX_SESSIONS`] sessions of `agent`, deleting older ones.
     /// Returns how many were removed.
     ///

@@ -7,7 +7,11 @@ import { cn } from "@design-system/ui";
 import type { Agent } from "../../lib/app-chat";
 import { useCall } from "../../lib/call-context";
 import { callRoomKeyForCustomChat } from "../../lib/call-protocol";
-import { agentRunningKey, type CustomChatSummary } from "../../lib/custom-chats";
+import {
+  agentRunningKey,
+  formatAttachmentsPreview,
+  type CustomChatSummary,
+} from "../../lib/custom-chats";
 import { sourceKey } from "../../lib/app-chat-sources";
 import { formatSidebarTimestamp } from "../../lib/messenger-format";
 import { formatMessengerPreview } from "../../lib/messenger-stickers";
@@ -53,8 +57,10 @@ function roomSubtitle(room: CustomChatSummary): string {
   }
   if (room.last_message) {
     const snippet = formatMessengerPreview(room.last_message.text).replace(/\s+/g, " ").trim();
+    const attachmentSnippet = formatAttachmentsPreview(room.last_message.attachments);
+    const preview = snippet || attachmentSnippet;
     const who = room.last_message.sender_label;
-    return snippet ? `${who}: ${snippet}` : who;
+    return preview ? `${who}: ${preview}` : who;
   }
   return room.participants.map((p) => p.label || p.id).join(", ");
 }

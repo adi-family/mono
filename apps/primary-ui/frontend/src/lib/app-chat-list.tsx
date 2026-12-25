@@ -32,7 +32,12 @@ import {
   type ConversationRef,
 } from "./app-chat";
 import { fileReport } from "./app-chat/reports";
-import { ACTIVE_THREAD_RECENT_MS, matchesConversationFilter } from "./app-chat-sidebar";
+import {
+  ACTIVE_THREAD_RECENT_MS,
+  ACTIVE_THREADS_MIN_COUNT,
+  ACTIVE_THREADS_PAGE_SIZE,
+  matchesConversationFilter,
+} from "./app-chat-sidebar";
 import { useLiveEndpoints, useLiveGraphqlMany } from "./live-ws";
 import { persistedEndpointOptions, useStableList } from "./local-model-store";
 import { errorText } from "./app-chat-errors";
@@ -118,6 +123,7 @@ function useListState() {
   const [indexLimits, setIndexLimits] = useState<Record<string, number>>({});
   const [projectMore, setProjectMore] = useState<Record<string, Record<string, number>>>({});
   const [agentMore, setAgentMore] = useState<Record<string, Record<string, number>>>({});
+  const [activeThreadsMinCount, setActiveThreadsMinCount] = useState(ACTIVE_THREADS_MIN_COUNT);
   const [overlays, setOverlays] = useState<ChatOverlays>({});
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [hiddenUndoStack, setHiddenUndoStack] = useState<HiddenChatUndo[]>([]);
@@ -126,11 +132,18 @@ function useListState() {
   const pendingEdits = useRef(new Set<string>());
   /** What each list had last, by `listId`. */
   const lastIndexes = useRef(new Map<string, ConversationIndex>());
+  /** Previous active threads page per source view so infinite-scroll loads never flash empty. */
+  const lastActiveThreads = useRef(new Map<string, Conversation[]>());
   const nextUndoId = useRef(0);
 
   // Agent starring is client-side (including personal overrides), so don't let the server drop
   // chats belonging to locally starred agents.
   const serverFilter = filter === "starred" ? "all" : filter;
+
+  const activeThreadsScopeKey = JSON.stringify([serverFilter, includeHidden, sourceList]);
+  useEffect(() => {
+    setActiveThreadsMinCount(ACTIVE_THREADS_MIN_COUNT);
+  }, [activeThreadsScopeKey]);
 
   const sourceSpecs = sourceList.map((source) => {
     const key = sourceKey(source);
@@ -182,9 +195,15 @@ function useListState() {
       filter: serverFilter,
       ...(includeHidden ? { hidden: "include" as const } : {}),
     };
-    const activeThreadsKey = chatQueryKeys.activeThreads(source, serverFilter, includeHidden);
+    const activeThreadsKey = chatQueryKeys.activeThreads(
+      source,
+      serverFilter,
+      includeHidden,
+      activeThreadsMinCount,
+    );
     const activeThreadsVars = {
       recentMs: ACTIVE_THREAD_RECENT_MS,
+      minCount: activeThreadsMinCount,
       ...(includeHidden ? {} : { hidden: false }),
       ...(serverFilter !== "all" ? { filter: serverFilter } : {}),
     };
@@ -264,6 +283,7 @@ function useListState() {
         fetchFn: ({ signal }) =>
           getActiveThreads(signal, spec.source, {
             recentMs: ACTIVE_THREAD_RECENT_MS,
+            minCount: activeThreadsMinCount,
             ...spec.activeSavedOptions,
           }),
         enabled: enabled && group === "agent",
@@ -300,9 +320,11 @@ function useListState() {
     ({ listId }, position) => indexResults[position].data ?? lastIndexes.current.get(listId),
   );
   useEffect(() => {
-    sourceSpecs.forEach(({ listId }, position) => {
+    sourceSpecs.forEach(({ listId, activeThreadsView }, position) => {
       const { data } = indexResults[position];
       if (data) lastIndexes.current.set(listId, data);
+      const threadData = activeThreadsResults[position]?.data;
+      if (threadData) lastActiveThreads.current.set(activeThreadsView, threadData);
     });
   });
 
@@ -371,12 +393,14 @@ function useListState() {
       sourceList
         .flatMap((_, position) => {
           const result = activeThreadsResults[position];
+          const spec = sourceSpecs[position];
+          const rows = result?.data ?? lastActiveThreads.current.get(spec.activeThreadsView);
           // Fall back to the source's loaded conversations if an older remote node does not support activeThreads.
-          if (!result?.data) {
+          if (!rows) {
             return result?.error ? sourceStates[position].conversations : [];
           }
           const agents = agentsBySource[position] ?? [];
-          return result.data
+          return rows
             .map((row): Conversation => {
               const owner = agents.find((agent) => agent.name === row.agent);
               const isLiveActive = hasSnapshot && sameConversation(row, active);
@@ -410,6 +434,7 @@ function useListState() {
         .sort((a, b) => b.lastActivity - a.lastActivity),
     [
       sourceList,
+      sourceSpecs,
       activeThreadsResults,
       sourceStates,
       agentsBySource,
@@ -424,6 +449,24 @@ function useListState() {
     ],
   );
   const activeThreads = useStableList(rawActiveThreads, conversationKey);
+
+  const loadingMoreActiveThreads =
+    activeThreadsMinCount > ACTIVE_THREADS_MIN_COUNT &&
+    activeThreadsResults.some((result) => result.isPending);
+  const hasMoreActiveThreads = activeThreadsResults.some((result) => {
+    const rows = result.data;
+    if (!rows) return false;
+    const unstarredCount = rows.filter((row) => !row.starred).length;
+    return unstarredCount >= activeThreadsMinCount;
+  });
+
+  function loadMoreActiveThreads() {
+    if (loadingMoreActiveThreads) return;
+    setActiveThreadsMinCount((current) => {
+      const visibleUnstarred = activeThreads.filter((row) => !row.starred).length;
+      return Math.max(current, visibleUnstarred) + ACTIVE_THREADS_PAGE_SIZE;
+    });
+  }
 
   // A machine's polls fail in the background, so a failure goes to the event log rather than
   // the page: once when it starts, once more if the reason changes, and a note when the machine
@@ -621,6 +664,10 @@ function useListState() {
     sourceStates,
     conversations,
     activeThreads,
+    activeThreadsMinCount,
+    hasMoreActiveThreads,
+    loadingMoreActiveThreads,
+    loadMoreActiveThreads,
     loadMore,
     renameChat,
     hideChat,

@@ -278,15 +278,19 @@ pub(super) fn resolve(conn: &Connection, ids: &[String]) -> Vec<Attachment> {
     ids.iter().filter_map(|id| get(conn, id)).collect()
 }
 
-/// Stamp these attachments as belonging to one conversation — what recording the turn that carries
-/// them does.
+/// Stamp unclaimed attachments as belonging to one conversation or custom chat room — what
+/// recording the turn or message that carries them does.
+///
+/// Only unclaimed rows (`session = ''`) are stamped so the original owner (e.g. a custom chat
+/// room that also forwards attachments to one or more agent runs) retains lifetime ownership and
+/// pruning an agent run never deletes files still shown in the room.
 ///
 /// Best-effort by design: an id that names no row is one that was swept, and the turn holding it
 /// renders as a missing image rather than failing to be recorded at all.
 pub(super) fn claim(conn: &Connection, agent: &str, session: &str, ids: &[String]) {
     for id in ids {
         let _ = conn.execute(
-            "UPDATE attachments SET agent = ?1, session = ?2 WHERE id = ?3",
+            "UPDATE attachments SET agent = ?1, session = ?2 WHERE id = ?3 AND session = ''",
             rusqlite::params![agent, session, id],
         );
     }

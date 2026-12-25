@@ -83,6 +83,18 @@ async function openRooms(t: TestContext) {
       HTMLIFrameElement: class {},
     },
     fetch: async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/agents/attachment")) {
+        const name =
+          (init?.headers as Record<string, string> | undefined)?.["X-Adi-Filename"] ?? "file";
+        return Response.json({
+          id: `att-${name.replace(/[^a-zA-Z0-9]/g, "-")}`,
+          name,
+          media_type:
+            (init?.headers as Record<string, string> | undefined)?.["Content-Type"] ??
+            "application/octet-stream",
+          size: 4,
+        });
+      }
       if (!url.endsWith("/custom-chats/message") && !url.endsWith("/custom-chats/message/edit"))
         return Response.json({ nodes: [], agents: chats });
       return new Promise<Response>((resolve, reject) => {
@@ -611,4 +623,47 @@ test("sending a sticker carries reply_to while keeping the unsent text draft int
     reply: "m1",
     error: "no route to hub",
   });
+});
+
+test("staged files upload per room, send without text, and restore on delivery failure", async (t) => {
+  const page = await openRooms(t);
+  const file = new File(["hello"], "report.pdf", { type: "application/pdf" });
+
+  await page.change(({ addFiles }) => addFiles([file]));
+  await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+
+  assert.equal(page.composer.attachments.length, 1);
+  assert.equal(page.composer.attachments[0]?.status, "ready");
+
+  // Staged attachments stay in room A across switches to room B and back.
+  await page.go(roomB);
+  assert.equal(page.composer.attachments.length, 0);
+  await page.go(roomA);
+  assert.equal(page.composer.attachments.length, 1);
+
+  // Sending a file-only message works and passes the uploaded attachment id.
+  const sent = await page.send("");
+  assert.deepEqual(page.requests[0].body, {
+    id: "a",
+    text: "",
+    attachments: ["att-report-pdf"],
+  });
+  assert.equal(page.composer.attachments.length, 0);
+
+  // Failed delivery restores the staged file back into room A.
+  await page.answer(0, refused());
+  assert.equal(await sent.ended, "no route to hub");
+  assert.equal(page.composer.attachments.length, 1);
+  assert.equal(page.composer.attachments[0]?.name, "report.pdf");
+
+  // Retry succeeds and clears the staged file.
+  const retry = await page.send("See attached");
+  assert.deepEqual(page.requests[1].body, {
+    id: "a",
+    text: "See attached",
+    attachments: ["att-report-pdf"],
+  });
+  await page.answer(1, saved("a"));
+  assert.equal(await retry.ended, null);
+  assert.equal(page.composer.attachments.length, 0);
 });

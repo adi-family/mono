@@ -163,6 +163,8 @@ function sorted(conversations: Conversation[]): Conversation[] {
 }
 
 export const ACTIVE_THREAD_RECENT_MS = 12 * 60 * 60 * 1000;
+export const ACTIVE_THREADS_MIN_COUNT = 10;
+export const ACTIVE_THREADS_PAGE_SIZE = 20;
 export const PINNED_CHAT_KEY_PREFIX = "pinned:";
 
 export function pinnedChatItemKey(ref: ConversationRef): string {
@@ -206,26 +208,44 @@ export function pinnedConversations(
   );
 }
 
-/** Running, waiting, and recently finished (within 12h) unstarred chats matching the current search, ordered by urgency then recency. Starred chats are pinned in the top list instead. */
+/**
+ * Running, waiting, and recently finished (within 12h) unstarred chats matching the current
+ * search, ordered by urgency then recency. Starred chats are pinned in the top list instead.
+ *
+ * When `minCount` is provided (e.g. `10` by default or a higher lazy-loaded target), older
+ * unstarred threads are kept in descending `lastActivity` order until at least `minCount`
+ * threads are included.
+ */
 export function activeThreadConversations(
   conversations: Conversation[],
   query: string,
   now = Date.now(),
+  options?: { minCount?: number },
 ): Conversation[] {
   const search = query.trim().toLocaleLowerCase();
   const cutoff = now - ACTIVE_THREAD_RECENT_MS;
-  return sorted(
-    conversations.filter((conversation) => {
-      if (conversation.starred) return false;
-      const isActive =
-        conversation.pendingQuestion ||
-        conversation.running ||
-        conversation.awaiting ||
-        (Number.isFinite(conversation.lastActivity) && conversation.lastActivity >= cutoff);
-      if (!isActive) return false;
-      return matchesConversationSearch(conversation, search);
-    }),
+  const minCount = options?.minCount ?? 0;
+  const unstarredMatching = conversations.filter(
+    (conversation) => !conversation.starred && matchesConversationSearch(conversation, search),
   );
+  const active: Conversation[] = [];
+  const older: Conversation[] = [];
+  for (const conversation of unstarredMatching) {
+    const isActive =
+      conversation.pendingQuestion ||
+      conversation.running ||
+      conversation.awaiting ||
+      (Number.isFinite(conversation.lastActivity) && conversation.lastActivity >= cutoff);
+    if (isActive) active.push(conversation);
+    else older.push(conversation);
+  }
+  const orderedActive = sorted(active);
+  if (minCount <= orderedActive.length || older.length === 0) {
+    return orderedActive;
+  }
+  const orderedOlder = [...older].sort((left, right) => right.lastActivity - left.lastActivity);
+  const needed = minCount - orderedActive.length;
+  return [...orderedActive, ...orderedOlder.slice(0, needed)];
 }
 
 export interface OrderableSidebarItem {

@@ -9,6 +9,8 @@ import {
   folderItemKeyFromSidebarKey,
   folderPinnedItemKey,
   folderRoomItemKey,
+  folderThreadItemKey,
+  folderThreadQueryAgentsForSource,
   folderUserItemKey,
   makeChatFolderId,
   matchesChatFolder,
@@ -197,5 +199,84 @@ describe("chat-folders", () => {
       recs.some((r) => r.folder.name === "adi-family"),
       true,
     );
+  });
+
+  test("applies folder filters to threads owned by included agents and computes per-source query agents", () => {
+    const slavaFolder = blankFolder({
+      id: "moe",
+      name: "МОЁ",
+      include_items: [folderAgentItemKey("slava-base")],
+    });
+    const slavaThread: ChatFolderMatchCandidate = {
+      folderKey: folderThreadItemKey({ agent: "slava-base", runId: "r-1" }),
+      agentFolderKey: folderAgentItemKey("slava-base"),
+      type: "threads",
+      running: true,
+    };
+    const otherThread: ChatFolderMatchCandidate = {
+      folderKey: folderThreadItemKey({ agent: "adi-agent", runId: "r-2" }),
+      agentFolderKey: folderAgentItemKey("adi-agent"),
+      type: "threads",
+    };
+
+    assert.equal(matchesChatFolder(slavaFolder, slavaThread), true);
+    assert.equal(matchesChatFolder(slavaFolder, otherThread), false);
+
+    // Explicit thread exclusion still wins over agent inclusion.
+    const withExcludedThread = blankFolder({
+      ...slavaFolder,
+      exclude_items: [slavaThread.folderKey],
+    });
+    assert.equal(matchesChatFolder(withExcludedThread, slavaThread), false);
+
+    // Excluding an agent also excludes its threads under a rule-based folder.
+    const excludedAgentFolder = blankFolder({
+      include_types: ["agents", "threads"],
+      exclude_items: [folderAgentItemKey("slava-base")],
+    });
+    assert.equal(matchesChatFolder(excludedAgentFolder, slavaThread), false);
+    assert.equal(matchesChatFolder(excludedAgentFolder, otherThread), true);
+
+    // Rooms-only folder does not leak agent threads.
+    const roomsOnly = blankFolder({ include_types: ["rooms", "users"] });
+    assert.equal(matchesChatFolder(roomsOnly, slavaThread), false);
+
+    // Badge avoids double-counting a running agent and its own running thread.
+    const slavaAgent: ChatFolderMatchCandidate = {
+      folderKey: folderAgentItemKey("slava-base"),
+      type: "agents",
+      running: true,
+    };
+    const badge = computeFolderBadge(slavaFolder, [slavaAgent, slavaThread]);
+    assert.equal(badge.runningCount, 1);
+
+    // Per-source query planning narrows strictly to slava-base on local and skips remote nodes.
+    const localCatalog = [
+      { name: "slava-base", project: "personal" },
+      { name: "adi-agent", project: "adi-family" },
+    ];
+    const remoteCatalog = [{ name: "builder", source: "hetzner", project: "infra" }];
+
+    assert.deepEqual(folderThreadQueryAgentsForSource(null, undefined, localCatalog), {
+      enabled: true,
+    });
+    assert.deepEqual(folderThreadQueryAgentsForSource(slavaFolder, undefined, localCatalog), {
+      enabled: true,
+      agents: ["slava-base"],
+    });
+    assert.deepEqual(folderThreadQueryAgentsForSource(slavaFolder, "hetzner", remoteCatalog), {
+      enabled: false,
+      agents: [],
+    });
+    assert.deepEqual(folderThreadQueryAgentsForSource(roomsOnly, undefined, localCatalog), {
+      enabled: false,
+      agents: [],
+    });
+
+    const projectFolder = blankFolder({ include_projects: ["adi-family"] });
+    assert.deepEqual(folderThreadQueryAgentsForSource(projectFolder, undefined, localCatalog), {
+      enabled: true,
+      agents: ["adi-agent"],
+    });
   });
 });

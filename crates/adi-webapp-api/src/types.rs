@@ -4021,6 +4021,9 @@ pub struct CustomChatMessage {
     /// Unix milliseconds when this message was last edited, if ever.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edited_at: Option<u64>,
+    /// Files or images attached to this message (stored via `POST /api/agents/attachment`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AgentAttachment>,
 }
 
 /// Full persisted state of a custom chat room (`custom-chats/<id>.json`).
@@ -4087,12 +4090,16 @@ pub struct CreateCustomChat {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendCustomChatMessage {
     pub id: String,
+    #[serde(default)]
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_label: Option<String>,
     /// Optional message id within the room that this message replies to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to_id: Option<String>,
+    /// Attachment ids previously uploaded via `POST /api/agents/attachment`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
 }
 
 /// `POST /api/custom-chats/message/edit` request.

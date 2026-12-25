@@ -13,16 +13,25 @@ import {
   customChatHref,
   detectCustomChatAtMention,
   findDirectUserRoom,
+  formatAttachmentsPreview,
   isOwnCustomChatMessage,
   isUnsupportedCustomChatsError,
+  normalizeParticipantsForHub,
   participantKey,
   participantMentionHandle,
   removeSavedCustomChat,
+  resolveCustomChatTargetHub,
   roomReplyRuleHint,
+  roomViewFromWire,
   savedCustomChats,
   type CustomChatParticipant,
   type CustomChatSummary,
 } from "./custom-chats";
+import {
+  attachmentExtensionLabel,
+  formatAttachmentBytes,
+  isRenderableAttachmentImage,
+} from "../components/MessengerAttachments";
 import {
   customChatItemKey,
   customChatKeySource,
@@ -344,5 +353,101 @@ describe("custom chat helpers", () => {
     assert.equal(messageMentionsAny("Hi (@Igor)!", ["all", "igor"]), true);
     assert.equal(messageMentionsAny("Ignore `@all` and ```\n@igor\n```", ["all", "igor"]), false);
     assert.equal(messageMentionsAny("Ask @slava-base", ["all", "igor"]), false);
+  });
+
+  it("parses message attachments from wire and formats attachment metadata", () => {
+    const parsed = roomViewFromWire({
+      room: {
+        id: "cc-files",
+        title: "Files",
+        participants: [{ kind: "user", id: "alice", label: "Alice" }],
+        messages: [
+          {
+            id: "m1",
+            sender_kind: "user",
+            sender_id: "local",
+            sender_label: "You",
+            text: "",
+            at: 1000,
+            attachments: [
+              {
+                id: "att-1",
+                name: "report.pdf",
+                media_type: "application/pdf",
+                size: 2048,
+              },
+              {
+                id: "att-2",
+                name: "photo.png",
+                media_type: "image/png",
+                size: 1_572_864,
+              },
+            ],
+          },
+        ],
+        created_at: 1000,
+        updated_at: 1000,
+      },
+      running_agents: [],
+    });
+
+    const attachments = parsed.room.messages[0]?.attachments ?? [];
+    assert.equal(attachments.length, 2);
+    assert.equal(attachments[0]?.id, "att-1");
+    assert.equal(attachments[0]?.name, "report.pdf");
+    assert.equal(formatAttachmentsPreview(attachments.slice(0, 1)), "📎 report.pdf");
+    assert.equal(formatAttachmentsPreview(attachments), "📎 2 files");
+    assert.equal(formatAttachmentsPreview([]), "");
+
+    assert.equal(isRenderableAttachmentImage("image/png"), true);
+    assert.equal(isRenderableAttachmentImage("image/jpeg; charset=binary"), true);
+    assert.equal(isRenderableAttachmentImage("application/pdf"), false);
+    assert.equal(isRenderableAttachmentImage("image/svg+xml"), false);
+
+    assert.equal(formatAttachmentBytes(512), "512 B");
+    assert.equal(formatAttachmentBytes(2048), "2.0 KB");
+    assert.equal(formatAttachmentBytes(1_572_864), "1.5 MB");
+    assert.equal(formatAttachmentBytes(0), "");
+
+    assert.equal(attachmentExtensionLabel("archive.tar.gz", "application/gzip"), "GZ");
+    assert.equal(attachmentExtensionLabel("README", "text/plain"), "TXT");
+    assert.equal(attachmentExtensionLabel("blob", "application/octet-stream"), "FILE");
+  });
+
+  it("selects the target hub and strips local hub source when creating multi-hub custom chats", () => {
+    const slava: CustomChatParticipant = {
+      kind: "user",
+      id: "teremec",
+      label: "Mr. Viacheslav",
+      source: "hetzner-nosh",
+    };
+    const noshAgent: CustomChatParticipant = {
+      kind: "agent",
+      id: "ihor-base",
+      label: "Ihor NOSH",
+      source: "hetzner-nosh",
+    };
+    const localAgent: CustomChatParticipant = {
+      kind: "agent",
+      id: "adi-agent",
+      label: "ADI",
+    };
+
+    // Single-hub user + agents on that hub -> host on that hub and normalize participants.
+    assert.equal(resolveCustomChatTargetHub([slava, noshAgent]), "hetzner-nosh");
+    assert.deepEqual(normalizeParticipantsForHub([slava, noshAgent], "hetzner-nosh"), [
+      { kind: "user", id: "teremec", label: "Mr. Viacheslav" },
+      { kind: "agent", id: "ihor-base", label: "Ihor NOSH" },
+    ]);
+
+    // Remote-only agents on the same hub -> host on that hub so its teammates can be added.
+    assert.equal(resolveCustomChatTargetHub([noshAgent]), "hetzner-nosh");
+
+    // Mixed local + remote agents without remote users -> host locally.
+    assert.equal(resolveCustomChatTargetHub([localAgent, noshAgent]), undefined);
+    assert.deepEqual(normalizeParticipantsForHub([localAgent, noshAgent], undefined), [
+      localAgent,
+      noshAgent,
+    ]);
   });
 });

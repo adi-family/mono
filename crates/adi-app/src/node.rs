@@ -241,8 +241,33 @@ pub(crate) async fn post_bytes(
     payload: Vec<u8>,
     timeout: std::time::Duration,
 ) -> Result<String, CallError> {
-    call_at(
+    post_bytes_at(
         adi_mesh::gateway::configured_addr(),
+        node,
+        path,
+        auth,
+        content_type,
+        filename,
+        payload,
+        timeout,
+    )
+    .await
+}
+
+/// [`post_bytes`] through the gateway at an explicit address.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn post_bytes_at(
+    gateway: std::net::SocketAddr,
+    node: &str,
+    path: &str,
+    auth: &str,
+    content_type: &str,
+    filename: Option<&str>,
+    payload: Vec<u8>,
+    timeout: std::time::Duration,
+) -> Result<String, CallError> {
+    call_at(
+        gateway,
         node,
         reqwest::Method::POST,
         path,

@@ -18,17 +18,21 @@ import { appChatTranscriptEntries } from "../components/AppChatTranscript";
 import { RichComposerInput } from "../components/RichComposerInput";
 import { loadTools, toolsKey } from "../lib/agents";
 import {
+  attachmentUrl,
   getAgents,
   getConversation,
   getConversationIndex,
   replyToConversation,
   startConversation,
   stopConversation,
+  uploadImage,
   type Agent,
   type AgentPeek,
   type Conversation,
   type ConversationRef,
 } from "../lib/app-chat";
+import type { DraftImage } from "../lib/app-chat-composer";
+import { errorText } from "../lib/app-chat-errors";
 import { conversationAge } from "../lib/app-chat-sidebar";
 import { conversationKey, sameConversation } from "../lib/app-chat-sources";
 import { useChatPreferences } from "../lib/chat-preferences";
@@ -61,6 +65,9 @@ function contextBlock(ctx: McpAppModelContext): string {
   return `[Context from MCP App ${ctx.toolName} (${ctx.serverId})]\n${parts.join("\n")}`;
 }
 
+const maxEmbedFilesPerMessage = 6;
+const tooManyEmbedFilesMessage = "Attach up to six files per message.";
+
 export function EmbedMessanger() {
   const [params, setParams] = useSearchParams();
   const qc = useQueryClient();
@@ -79,6 +86,10 @@ export function EmbedMessanger() {
   const [selectedNewAgent, setSelectedNewAgent] = useState<string>(agentFilter[0] ?? "");
   const [search, setSearch] = useState("");
   const [draft, setDraft] = useState(initialDraft);
+  const [attachments, setAttachments] = useState<DraftImage[]>([]);
+  const attachmentsRef = useRef<DraftImage[]>([]);
+  const nextAttachmentIdRef = useRef(0);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   /** Whether the user or the host page has left the chat since the last message was sent from it. */
@@ -292,10 +303,58 @@ export function EmbedMessanger() {
     }
   }, [indexQuery.data, noteRun, qc]);
 
+  const updateAttachments = (updater: (current: DraftImage[]) => DraftImage[]) => {
+    const next = updater(attachmentsRef.current);
+    attachmentsRef.current = next;
+    setAttachments(next);
+  };
+
+  const addFiles = (files: File[]) => {
+    if (!files.length) return;
+    const room = Math.max(0, maxEmbedFilesPerMessage - attachmentsRef.current.length);
+    setAttachmentError(files.length > room ? tooManyEmbedFilesMessage : null);
+    for (const file of files.slice(0, room)) {
+      const id = `embed-file-${++nextAttachmentIdRef.current}`;
+      updateAttachments((current) => [...current, { id, name: file.name, status: "uploading" }]);
+      void uploadImage(file).then(
+        (uploaded) =>
+          updateAttachments((current) =>
+            current.map((item) =>
+              item.id === id
+                ? {
+                    id,
+                    name: item.name,
+                    status: "ready",
+                    attachmentId: uploaded.id,
+                    mediaType: uploaded.media_type,
+                    url: attachmentUrl(uploaded.id),
+                  }
+                : item,
+            ),
+          ),
+        (err: unknown) =>
+          updateAttachments((current) =>
+            current.map((item) =>
+              item.id === id
+                ? { id, name: item.name, status: "failed", error: errorText(err) }
+                : item,
+            ),
+          ),
+      );
+    }
+  };
+
+  const removeAttachment = (id: string) => {
+    updateAttachments((current) => current.filter((item) => item.id !== id));
+    setAttachmentError(null);
+  };
+
   const openConversation = (ref: ConversationRef) => {
     leftChatRef.current = true;
     setActive(ref);
     setSendError(null);
+    updateAttachments(() => []);
+    setAttachmentError(null);
     setMobileView("thread");
     const next = new URLSearchParams(params);
     next.set("run", ref.runId);
@@ -307,6 +366,8 @@ export function EmbedMessanger() {
     leftChatRef.current = true;
     setActive(null);
     setSendError(null);
+    updateAttachments(() => []);
+    setAttachmentError(null);
     setMobileView("thread");
     const next = new URLSearchParams(params);
     next.delete("run");
@@ -322,7 +383,14 @@ export function EmbedMessanger() {
   const sendMessage = async (overrideText?: string) => {
     const isProgrammatic = overrideText !== undefined;
     const rawText = (overrideText ?? draft).trim();
-    if (!rawText) {
+    const takenAttachments = isProgrammatic ? [] : attachmentsRef.current;
+    const readyAttachmentIds = takenAttachments.flatMap((item) =>
+      item.status === "ready" ? [item.attachmentId] : [],
+    );
+    if (!isProgrammatic && readyAttachmentIds.length !== takenAttachments.length) {
+      throw new Error("Wait for files to upload, or remove failed attachments.");
+    }
+    if (!rawText && readyAttachmentIds.length === 0) {
       if (isProgrammatic) throw new Error("Message cannot be empty.");
       return;
     }
@@ -332,6 +400,13 @@ export function EmbedMessanger() {
     const restoreDraft = () => {
       if (!isProgrammatic) setDraft((current) => current || draft);
     };
+    const restoreAttachments = () => {
+      if (!isProgrammatic && takenAttachments.length > 0) {
+        updateAttachments((current) =>
+          [...takenAttachments, ...current].slice(0, maxEmbedFilesPerMessage),
+        );
+      }
+    };
     if (sendingRef.current) {
       restoreDraft();
       throw new Error("A message is already being sent.");
@@ -339,14 +414,20 @@ export function EmbedMessanger() {
     const sentContexts = new Map(
       isProgrammatic ? [] : activeAppContexts.map(([key, ctx]) => [key, contextBlock(ctx)]),
     );
-    const text = [...sentContexts.values(), rawText].join("\n\n");
+    const text = [...sentContexts.values(), ...(rawText ? [rawText] : [])].join("\n\n");
     setSendError(null);
+    if (!isProgrammatic && takenAttachments.length > 0) {
+      updateAttachments(() => []);
+      setAttachmentError(null);
+    }
     sendingRef.current = true;
     leftChatRef.current = false;
     setSending(true);
     try {
       if (active) {
-        const updated = await replyToConversation(active, text);
+        const updated = await replyToConversation(active, text, {
+          attachments: readyAttachmentIds,
+        });
         // What an app has attached meanwhile is for the next message. So is all that is attached in
         // another chat, if one was opened, even if it is the same as what was sent.
         if (sameConversation(active, activeRef.current)) {
@@ -364,7 +445,9 @@ export function EmbedMessanger() {
       } else {
         const agentName = selectedNewAgent || availableAgents[0]?.name || agentFilter[0];
         if (!agentName) throw new Error("No agent selected.");
-        const created = await startConversation(agentName, text);
+        const created = await startConversation(agentName, text, {
+          attachments: readyAttachmentIds,
+        });
         awaitRun(created);
         // Whoever has gone elsewhere meanwhile stays there. A draft that the host page put into a
         // new chat would even become a reply here.
@@ -373,6 +456,7 @@ export function EmbedMessanger() {
       }
     } catch (err) {
       restoreDraft();
+      restoreAttachments();
       setSendError(err instanceof Error ? err.message : "Failed to send message.");
       throw err;
     } finally {
@@ -622,6 +706,11 @@ export function EmbedMessanger() {
 
         {/* Composer */}
         <div ref={composerBoxRef} className="border-border shrink-0 border-t px-3 py-2.5 sm:px-4">
+          {attachmentError && (
+            <p role="alert" className="text-destructive mb-2 text-xs">
+              {attachmentError}
+            </p>
+          )}
           {sendError && (
             <p role="alert" className="text-destructive mb-2 text-xs">
               {sendError}
@@ -661,6 +750,10 @@ export function EmbedMessanger() {
             value={draft}
             onValueChange={setDraft}
             onSend={() => void sendMessage().catch(() => {})}
+            attachments={attachments}
+            attachmentsBusy={attachments.some((item) => item.status === "uploading")}
+            onFilesSelect={addFiles}
+            onAttachmentRemove={removeAttachment}
             {...(sending
               ? { disabled: true, disabledReason: "Sending message…" }
               : needsSetup

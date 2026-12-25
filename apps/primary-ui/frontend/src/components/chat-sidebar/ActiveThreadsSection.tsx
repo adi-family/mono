@@ -20,6 +20,9 @@ export interface ActiveThreadsSectionProps {
   activeHref: string | null;
   sourceCount: number;
   now: number;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
   actionsRef: RefObject<SidebarSectionActions>;
 }
 
@@ -28,6 +31,9 @@ export const ActiveThreadsSection = memo(function ActiveThreadsSection({
   activeHref,
   sourceCount,
   now,
+  hasMore,
+  loadingMore,
+  onLoadMore,
   actionsRef,
 }: ActiveThreadsSectionProps) {
   const [collapsed, setCollapsed] = useState(false);
@@ -103,6 +109,9 @@ export const ActiveThreadsSection = memo(function ActiveThreadsSection({
     <ActiveThreadsView
       items={items}
       collapsed={collapsed}
+      hasMore={hasMore}
+      loadingMore={loadingMore}
+      onLoadMore={onLoadMore}
       onToggleCollapse={handleToggleCollapse}
       onOpen={handleOpen}
       onHide={handleHide}

@@ -928,16 +928,21 @@ impl AgentsQuery {
             .collect())
     }
 
-    /// Active conversation threads across all agents (needing answer, running, awaiting, starred, or recent).
+    /// Active conversation threads across agents (needing answer, running, awaiting, starred, or recent).
     ///
-    /// Independent of `featured_agents` and per-agent pagination limits so active work on any agent
-    /// is always surfaced.
+    /// Pass `agents` to restrict results to a specific set of agents (e.g. a chat folder filter).
+    /// Pass `min_count` to backfill older threads (newest first) when fewer than `min_count`
+    /// unstarred active/recent threads exist — also powering infinite lazy loading as `min_count`
+    /// grows.
+    #[allow(clippy::too_many_arguments)]
     async fn active_threads(
         &self,
         ctx: &Context<'_>,
         recent_ms: Option<u64>,
         hidden: Option<bool>,
         filter: Option<String>,
+        agents: Option<Vec<String>>,
+        min_count: Option<usize>,
         limit: Option<usize>,
     ) -> async_graphql::Result<Vec<ConversationGql>> {
         super::require_acl(ctx, false, "activeThreads", None)?;
@@ -946,7 +951,22 @@ impl AgentsQuery {
         let window_ms = recent_ms.unwrap_or(DEFAULT_ACTIVE_THREAD_RECENT_MS);
 
         let threads: Vec<ConversationGql> = run_blocking(move || {
-            let definitions = store.list().map_err(|e| e.to_string())?;
+            let mut definitions = store.list().map_err(|e| e.to_string())?;
+            if let Some(wanted_agents) = agents {
+                let wanted: std::collections::HashSet<&str> = wanted_agents
+                    .iter()
+                    .map(|name| name.trim())
+                    .filter(|name| !name.is_empty())
+                    .collect();
+                if wanted.is_empty() {
+                    return Ok::<_, String>(Vec::new());
+                }
+                definitions.retain(|agent| wanted.contains(agent.name.as_str()));
+                if definitions.is_empty() {
+                    return Ok::<_, String>(Vec::new());
+                }
+            }
+
             let state = agents_state_among(&store, &definitions);
             let agents_by_name: std::collections::HashMap<String, AgentGql> = state
                 .agents
@@ -965,7 +985,7 @@ impl AgentsQuery {
             let cutoff_ms = now_ms.saturating_sub(window_ms);
             let asking_user = all.asking_user;
 
-            let mut entries: Vec<(u8, u64, ConversationGql)> = Vec::new();
+            let mut entries: Vec<(u8, u64, bool, bool, ConversationGql)> = Vec::new();
             for group in all.agents {
                 let agent = agents_by_name
                     .get(&group.name)
@@ -973,11 +993,17 @@ impl AgentsQuery {
                     .unwrap_or_else(|| AgentGql::fallback(&group.name));
                 let group_caps = group.caps;
                 for run in group.runs {
-                    if !is_active_thread(&run, cutoff_ms) {
+                    let is_active = is_active_thread(&run, cutoff_ms);
+                    if !is_active && min_count.is_none() {
                         continue;
                     }
-                    let priority = active_thread_priority(&run);
+                    let priority = if is_active {
+                        active_thread_priority(&run)
+                    } else {
+                        5
+                    };
                     let last_activity = run.last_activity;
+                    let is_starred = run.starred;
                     let thread = ConversationGql::from_run(
                         agent.clone(),
                         group.interactive,
@@ -986,14 +1012,31 @@ impl AgentsQuery {
                         &group_caps,
                         run,
                     );
-                    entries.push((priority, last_activity, thread));
+                    entries.push((priority, last_activity, is_active, is_starred, thread));
                 }
             }
             entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+            let mut selected: Vec<ConversationGql> = if let Some(min_unstarred) = min_count {
+                let mut unstarred_kept = 0usize;
+                let mut out = Vec::new();
+                for (_, _, is_active, is_starred, thread) in entries {
+                    if is_active || unstarred_kept < min_unstarred {
+                        if !is_starred {
+                            unstarred_kept += 1;
+                        }
+                        out.push(thread);
+                    }
+                }
+                out
+            } else {
+                entries.into_iter().map(|(_, _, _, _, t)| t).collect()
+            };
+
             if let Some(max) = limit {
-                entries.truncate(max);
+                selected.truncate(max);
             }
-            Ok::<_, String>(entries.into_iter().map(|(_, _, t)| t).collect())
+            Ok::<_, String>(selected)
         })
         .await?;
 
@@ -1898,5 +1941,97 @@ mod tests {
         let active_json: serde_json::Value = serde_json::from_str(&active_resp.body).expect("json");
         assert!(active_json.get("errors").is_none(), "{}", active_resp.body);
         assert!(active_json["data"]["activeThreads"].is_array());
+    }
+
+    #[tokio::test]
+    async fn active_threads_supports_agent_filter_and_min_count_backfill() {
+        let (dir, schema) = test_schema();
+        let store = store_in(&dir);
+        for name in ["slava-base", "other-agent"] {
+            let saved = save_agent(
+                &store,
+                serde_json::to_vec(&serde_json::json!({
+                    "name": name,
+                    "backend": "harness:adi",
+                }))
+                .expect("json")
+                .as_slice(),
+                None,
+            );
+            assert_eq!(saved.status, 200, "{}", saved.body);
+        }
+
+        let sessions = SessionStore::new(store.config().module("sessions").dir());
+        for i in 0..4 {
+            sessions
+                .create_as(
+                    "slava-base",
+                    Backend::from("harness:adi"),
+                    None,
+                    store.dir(),
+                    &format!("slava thread {i}"),
+                    "human",
+                )
+                .expect("create slava run");
+        }
+        for i in 0..3 {
+            sessions
+                .create_as(
+                    "other-agent",
+                    Backend::from("harness:adi"),
+                    None,
+                    store.dir(),
+                    &format!("other thread {i}"),
+                    "human",
+                )
+                .expect("create other run");
+        }
+
+        // Wait 2ms so `recentMs: 0` places all finished threads outside the recent window.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+        // Legacy behavior (no minCount): returns 0 when all runs are older than `recentMs`.
+        let legacy = data(
+            &schema,
+            r#"{ activeThreads(recentMs: 0, agents: ["slava-base"]) { id agent { name } } }"#,
+        )
+        .await;
+        assert_eq!(legacy["activeThreads"].as_array().expect("arr").len(), 0);
+
+        // Folder-scoped backfill (`agents: ["slava-base"], minCount: 2`) returns only 2 slava-base threads.
+        let paged = data(
+            &schema,
+            r#"{ activeThreads(recentMs: 0, agents: ["slava-base"], minCount: 2) { id agent { name } } }"#,
+        )
+        .await;
+        let paged_rows = paged["activeThreads"].as_array().expect("arr");
+        assert_eq!(paged_rows.len(), 2);
+        assert!(
+            paged_rows
+                .iter()
+                .all(|row| row["agent"]["name"] == "slava-base")
+        );
+
+        // Requesting minCount: 10 returns all 4 slava-base threads and never leaks other-agent.
+        let full = data(
+            &schema,
+            r#"{ activeThreads(recentMs: 0, agents: ["slava-base"], minCount: 10) { id agent { name } } }"#,
+        )
+        .await;
+        let full_rows = full["activeThreads"].as_array().expect("arr");
+        assert_eq!(full_rows.len(), 4);
+        assert!(
+            full_rows
+                .iter()
+                .all(|row| row["agent"]["name"] == "slava-base")
+        );
+
+        // Empty agents list returns empty immediately.
+        let empty = data(
+            &schema,
+            r#"{ activeThreads(recentMs: 0, agents: [], minCount: 10) { id } }"#,
+        )
+        .await;
+        assert_eq!(empty["activeThreads"].as_array().expect("arr").len(), 0);
     }
 }

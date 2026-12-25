@@ -608,10 +608,44 @@ export type ActiveThreadsQueryVariables = Exact<{
   recentMs?: number | null | undefined;
   hidden?: boolean | null | undefined;
   filter?: string | null | undefined;
+  agents?: Array<string> | string | null | undefined;
+  minCount?: number | null | undefined;
   limit?: number | null | undefined;
 }>;
 
 export type ActiveThreadsQuery = {
+  activeThreads: Array<{
+    id: string;
+    interactive: boolean;
+    answerable: boolean;
+    askingUser: string | null;
+    caps: unknown;
+    startedAt: number;
+    lastActivity: number;
+    message: string;
+    title: string | null;
+    agentTitle: string | null;
+    running: boolean;
+    state: string | null;
+    hidden: boolean;
+    starred: boolean;
+    launchedBy: string;
+    overrides: string;
+    pendingQuestion: unknown;
+    outcome: unknown;
+    awaits: unknown;
+    agent: { name: string; starred: boolean; project: string | null };
+  }>;
+};
+
+export type LegacyActiveThreadsQueryVariables = Exact<{
+  recentMs?: number | null | undefined;
+  hidden?: boolean | null | undefined;
+  filter?: string | null | undefined;
+  limit?: number | null | undefined;
+}>;
+
+export type LegacyActiveThreadsQuery = {
   activeThreads: Array<{
     id: string;
     interactive: boolean;
@@ -2459,7 +2493,44 @@ export const ConversationsDocument = new TypedDocumentString(`
   caps
 }`) as unknown as TypedDocumentString<ConversationsQuery, ConversationsQueryVariables>;
 export const ActiveThreadsDocument = new TypedDocumentString(`
-    query ActiveThreads($recentMs: Int, $hidden: Boolean, $filter: String, $limit: Int) {
+    query ActiveThreads($recentMs: Int, $hidden: Boolean, $filter: String, $agents: [String!], $minCount: Int, $limit: Int) {
+  activeThreads(
+    recentMs: $recentMs
+    hidden: $hidden
+    filter: $filter
+    agents: $agents
+    minCount: $minCount
+    limit: $limit
+  ) {
+    id
+    agent {
+      name
+      starred
+      project
+    }
+    interactive
+    answerable
+    askingUser
+    caps
+    startedAt
+    lastActivity
+    message
+    title
+    agentTitle
+    running
+    state
+    hidden
+    starred
+    launchedBy
+    overrides
+    pendingQuestion
+    outcome
+    awaits
+  }
+}
+    `) as unknown as TypedDocumentString<ActiveThreadsQuery, ActiveThreadsQueryVariables>;
+export const LegacyActiveThreadsDocument = new TypedDocumentString(`
+    query LegacyActiveThreads($recentMs: Int, $hidden: Boolean, $filter: String, $limit: Int) {
   activeThreads(
     recentMs: $recentMs
     hidden: $hidden
@@ -2492,7 +2563,10 @@ export const ActiveThreadsDocument = new TypedDocumentString(`
     awaits
   }
 }
-    `) as unknown as TypedDocumentString<ActiveThreadsQuery, ActiveThreadsQueryVariables>;
+    `) as unknown as TypedDocumentString<
+  LegacyActiveThreadsQuery,
+  LegacyActiveThreadsQueryVariables
+>;
 export const ConversationDocument = new TypedDocumentString(`
     query Conversation($input: ConversationViewInput!) {
   conversation(input: $input) {

@@ -210,7 +210,7 @@ pub fn http_route_requirement(
 
     // Prefix / dynamic-segment routes.
     if method == "GET" && path.starts_with("/api/agents/attachment/") {
-        return RouteRequirement::require(perm::AGENTS_READ);
+        return RouteRequirement::require_any(&[perm::AGENTS_READ, perm::CHATS_READ], None);
     }
     if method == "GET" && path.starts_with("/api/agents/avatar/") {
         return RouteRequirement::require(perm::AGENTS_READ);
@@ -655,12 +655,14 @@ pub fn http_route_requirement(
             perm::AGENTS_READ,
             json_str(body, &["agent", "name"]),
         ),
+        ("POST", "/api/agents/attachment") => {
+            RouteRequirement::require_any(&[perm::AGENTS_RUN, perm::CHATS_MESSAGE], None)
+        }
         (
             "POST",
             "/api/agents/run"
             | "/api/agents/run/reply"
             | "/api/agents/run/answer"
-            | "/api/agents/attachment"
             | "/api/agents/goal/set"
             | "/api/agents/goal/close"
             | "/api/agents/await/ignore"

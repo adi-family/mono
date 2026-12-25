@@ -96,6 +96,49 @@ query ActiveThreads(
   $recentMs: Int
   $hidden: Boolean
   $filter: String
+  $agents: [String!]
+  $minCount: Int
+  $limit: Int
+) {
+  activeThreads(
+    recentMs: $recentMs
+    hidden: $hidden
+    filter: $filter
+    agents: $agents
+    minCount: $minCount
+    limit: $limit
+  ) {
+    id
+    agent {
+      name
+      starred
+      project
+    }
+    interactive
+    answerable
+    askingUser
+    caps
+    startedAt
+    lastActivity
+    message
+    title
+    agentTitle
+    running
+    state
+    hidden
+    starred
+    launchedBy
+    overrides
+    pendingQuestion
+    outcome
+    awaits
+  }
+}
+
+query LegacyActiveThreads(
+  $recentMs: Int
+  $hidden: Boolean
+  $filter: String
   $limit: Int
 ) {
   activeThreads(recentMs: $recentMs, hidden: $hidden, filter: $filter, limit: $limit) {

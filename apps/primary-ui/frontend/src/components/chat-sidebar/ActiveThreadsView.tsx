@@ -1,5 +1,5 @@
-import { memo } from "react";
-import { ChevronDown } from "lucide-react";
+import { memo, useEffect, useRef } from "react";
+import { ChevronDown, Loader2 } from "lucide-react";
 
 import { cn } from "@design-system/ui";
 
@@ -8,6 +8,9 @@ import { ActiveThreadRow, type ActiveThreadItem } from "./ActiveThreadRow";
 export interface ActiveThreadsViewProps {
   items: ActiveThreadItem[];
   collapsed: boolean;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
   onToggleCollapse: () => void;
   onOpen: (index: number) => void;
   onHide: (index: number) => void;
@@ -17,11 +20,34 @@ export interface ActiveThreadsViewProps {
 export const ActiveThreadsView = memo(function ActiveThreadsView({
   items,
   collapsed,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
   onToggleCollapse,
   onOpen,
   onHide,
   onContextMenu,
 }: ActiveThreadsViewProps) {
+  const sentinelRef = useRef<HTMLDivElement>(null);
+  const onLoadMoreRef = useRef(onLoadMore);
+  onLoadMoreRef.current = onLoadMore;
+
+  useEffect(() => {
+    if (collapsed || !hasMore || loadingMore || !onLoadMoreRef.current) return;
+    const node = sentinelRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          onLoadMoreRef.current?.();
+        }
+      },
+      { rootMargin: "120px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [collapsed, hasMore, loadingMore, items.length]);
+
   if (items.length === 0) return null;
 
   return (
@@ -47,18 +73,38 @@ export const ActiveThreadsView = memo(function ActiveThreadsView({
         </button>
       </h3>
       {!collapsed && (
-        <ul className="space-y-0.5">
-          {items.map((item, index) => (
-            <ActiveThreadRow
-              key={item.key}
-              item={item}
-              index={index}
-              onOpen={onOpen}
-              onHide={onHide}
-              onContextMenu={onContextMenu}
-            />
-          ))}
-        </ul>
+        <>
+          <ul className="space-y-0.5">
+            {items.map((item, index) => (
+              <ActiveThreadRow
+                key={item.key}
+                item={item}
+                index={index}
+                onOpen={onOpen}
+                onHide={onHide}
+                onContextMenu={onContextMenu}
+              />
+            ))}
+          </ul>
+          {(hasMore || loadingMore) && (
+            <div ref={sentinelRef} data-slot="app-active-threads-sentinel" className="pt-1.5 pb-1">
+              {loadingMore ? (
+                <p className="text-muted-foreground flex items-center justify-center gap-1.5 py-1 text-[11px]">
+                  <Loader2 aria-hidden="true" className="size-3 animate-spin" />
+                  <span>Loading more threads…</span>
+                </p>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onLoadMore?.()}
+                  className="text-muted-foreground hover:bg-foreground/5 hover:text-foreground focus-visible:ring-ring w-full rounded py-1 text-center text-[11px] font-medium transition-colors outline-none focus-visible:ring-2"
+                >
+                  Load more threads
+                </button>
+              )}
+            </div>
+          )}
+        </>
       )}
     </section>
   );

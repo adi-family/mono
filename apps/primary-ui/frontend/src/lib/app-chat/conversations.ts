@@ -590,6 +590,8 @@ export async function getActiveThreads(
       ...(options.recentMs !== undefined ? { recentMs: options.recentMs } : {}),
       ...(options.hidden === "include" ? {} : { hidden: options.hidden === true }),
       ...(options.filter && options.filter !== "all" ? { filter: options.filter } : {}),
+      ...(options.agents !== undefined ? { agents: options.agents } : {}),
+      ...(options.minCount !== undefined ? { minCount: options.minCount } : {}),
       ...(options.limit !== undefined ? { limit: options.limit } : {}),
     },
     signal,
@@ -1035,16 +1037,29 @@ export function attachmentUrl(id: string, source?: string): string {
   return `${appApiBase(source)}/agents/attachment/${encodeURIComponent(id)}`;
 }
 
+const CORS_SIMPLE_UPLOAD_TYPES = new Set([
+  "text/plain",
+  "application/x-www-form-urlencoded",
+  "multipart/form-data",
+]);
+
 export async function uploadImage(file: File, source?: string): Promise<AgentAttachment> {
   const mediaType = file.type || "application/octet-stream";
-  const isImage = ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mediaType);
+  const baseMediaType = mediaType.split(";")[0]?.trim().toLowerCase() ?? "application/octet-stream";
+  const isImage = ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(baseMediaType);
   const limit = isImage ? 5 : 25;
   if (file.size > limit * 1024 * 1024)
     throw new Error(`${isImage ? "Images" : "Files"} must be ${limit} MB or smaller.`);
+  // `origin.rs` rejects CORS-simple POST Content-Types (e.g. `text/plain` for .txt files) with 415.
+  // Send `application/octet-stream` on the wire and pass the real type via `X-Adi-Media-Type`.
+  const wireContentType = CORS_SIMPLE_UPLOAD_TYPES.has(baseMediaType)
+    ? "application/octet-stream"
+    : mediaType;
   const response = await fetch(`${appApiBase(source)}/agents/attachment`, {
     method: "POST",
     headers: {
-      "Content-Type": mediaType,
+      "Content-Type": wireContentType,
+      "X-Adi-Media-Type": mediaType,
       "X-Adi-Filename": file.name.replace(/[^\x20-\x7e]/g, "_"),
     },
     body: file,

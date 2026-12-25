@@ -19,15 +19,17 @@ use adi_config::Config;
 use super::agents::{FleetSender, attribute_human};
 use super::response::{FromBody, Response, error, ok_json};
 use crate::types::{
-    AgentTurn, CreateCustomChat, CustomChatAgentLink, CustomChatMessage, CustomChatParticipant,
-    CustomChatParticipantKind, CustomChatRef, CustomChatReplyRef, CustomChatRoom,
-    CustomChatRoomView, CustomChatSummary, CustomChatsState, EditCustomChatMessage,
+    AgentAttachment, AgentTurn, CreateCustomChat, CustomChatAgentLink, CustomChatMessage,
+    CustomChatParticipant, CustomChatParticipantKind, CustomChatRef, CustomChatReplyRef,
+    CustomChatRoom, CustomChatRoomView, CustomChatSummary, CustomChatsState, EditCustomChatMessage,
     SendCustomChatMessage, UpdateCustomChat,
 };
 
 const MODULE_NAME: &str = "custom-chats";
 const MAX_ID_LEN: usize = 64;
 const MAX_CONTEXT_MESSAGES: usize = 20;
+/// Owner namespace used in the attachment store for files attached to custom chat rooms.
+pub const CUSTOM_CHAT_ATTACHMENT_OWNER: &str = "__custom_chat__";
 /// Sender id used for room-level system notices (e.g. relay cap reached).
 pub const CUSTOM_CHAT_SYSTEM_SENDER_ID: &str = "system";
 /// Maximum agent-to-agent relay rounds allowed since the last human message before requiring a
@@ -92,7 +94,7 @@ impl FromBody for CreateCustomChat {
 }
 
 impl FromBody for SendCustomChatMessage {
-    const EXPECTED: &'static str = "expected { id, text, sender_label? }";
+    const EXPECTED: &'static str = "expected { id, text?, attachments?, sender_label? }";
 }
 
 impl FromBody for EditCustomChatMessage {
@@ -216,7 +218,10 @@ pub fn merge_and_save_custom_chat_room(
             if msg.edited_at > existing.edited_at {
                 existing.text = msg.text.clone();
                 existing.edited_at = msg.edited_at;
-                edited_ids.insert(existing.id.clone(), existing.text.clone());
+                edited_ids.insert(
+                    existing.id.clone(),
+                    custom_chat_message_preview(&existing.text, &existing.attachments),
+                );
             } else if base_by_id
                 .get(msg.id.as_str())
                 .is_some_and(|b| b.reply_to != msg.reply_to)
@@ -231,9 +236,9 @@ pub fn merge_and_save_custom_chat_room(
     if !edited_ids.is_empty() {
         for msg in &mut disk.messages {
             if let Some(reply) = msg.reply_to.as_mut()
-                && let Some(new_text) = edited_ids.get(&reply.id)
+                && let Some(new_preview) = edited_ids.get(&reply.id)
             {
-                reply.text = reply_preview_snippet(new_text);
+                reply.text = new_preview.clone();
             }
         }
     }
@@ -640,6 +645,7 @@ pub fn append_custom_chat_system_notice(room: &mut CustomChatRoom, text: &str) -
         run_id: None,
         reply_to: None,
         edited_at: None,
+        attachments: Vec::new(),
     });
     if at > room.updated_at {
         room.updated_at = at;
@@ -871,13 +877,99 @@ fn reply_preview_snippet(text: &str) -> String {
     collapsed.chars().take(240).collect()
 }
 
+/// Concise preview string for reply quotes, sidebar subtitles, and notifications, falling back to
+/// an attachment summary when a message carries files without text.
+#[must_use]
+pub fn custom_chat_message_preview(text: &str, attachments: &[AgentAttachment]) -> String {
+    let snippet = reply_preview_snippet(text);
+    if !snippet.is_empty() {
+        return snippet;
+    }
+    match attachments {
+        [] => String::new(),
+        [only] => {
+            let name = only.name.trim();
+            if name.is_empty() {
+                "📎 Attachment".to_string()
+            } else {
+                format!("📎 {name}")
+            }
+        }
+        many => format!("📎 {} files", many.len()),
+    }
+}
+
+/// Resolve uploaded attachment ids from the store into wire [`AgentAttachment`] records,
+/// deduplicating while preserving order.
+#[must_use]
+pub fn resolve_custom_chat_attachments(store: &Agents, ids: &[String]) -> Vec<AgentAttachment> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::with_capacity(ids.len());
+    for raw in ids {
+        let id = raw.trim();
+        if !id.is_empty() && seen.insert(id.to_string()) {
+            deduped.push(id.to_string());
+        }
+    }
+    store
+        .resolve_attachments(&deduped)
+        .into_iter()
+        .map(|a| AgentAttachment {
+            id: a.id,
+            name: a.name,
+            media_type: a.media_type,
+            size: a.size,
+        })
+        .collect()
+}
+
+/// Claim attachments for `room_id` so the unclaimed upload sweep keeps them until the room is
+/// deleted.
+pub fn claim_custom_chat_attachments(
+    store: &Agents,
+    room_id: &str,
+    attachments: &[AgentAttachment],
+) {
+    if attachments.is_empty() {
+        return;
+    }
+    let ids: Vec<String> = attachments.iter().map(|a| a.id.clone()).collect();
+    store.claim_attachments(CUSTOM_CHAT_ATTACHMENT_OWNER, room_id, &ids);
+}
+
+/// Collect attachment ids from the message window that will be forwarded to an agent.
+#[must_use]
+pub fn custom_chat_window_attachment_ids(room: &CustomChatRoom, start_idx: usize) -> Vec<String> {
+    let total = room.messages.len();
+    let window_start = if start_idx >= total {
+        total.saturating_sub(1)
+    } else if total - start_idx > MAX_CONTEXT_MESSAGES {
+        total - MAX_CONTEXT_MESSAGES
+    } else {
+        start_idx
+    };
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for msg in &room.messages[window_start..] {
+        for att in &msg.attachments {
+            if !att.id.is_empty() && seen.insert(att.id.clone()) {
+                ids.push(att.id.clone());
+            }
+        }
+    }
+    ids
+}
+
 fn build_reply_ref(room: &CustomChatRoom, reply_to_id: Option<&str>) -> Option<CustomChatReplyRef> {
     let target_id = reply_to_id?.trim();
     if target_id.is_empty() {
         return None;
     }
     let parent = room.messages.iter().find(|m| m.id == target_id)?;
-    let preview = reply_preview_snippet(&parent.text);
+    let preview = custom_chat_message_preview(&parent.text, &parent.attachments);
     Some(CustomChatReplyRef {
         id: parent.id.clone(),
         sender_kind: parent.sender_kind,
@@ -903,9 +995,6 @@ pub fn apply_custom_chat_message_edit(
         return Err((400, "message_id is required".to_string()));
     }
     let trimmed = new_text.trim();
-    if trimmed.is_empty() {
-        return Err((400, "message text is required".to_string()));
-    }
     let viewer_id = custom_chat_viewer_id(sender);
     let Some(idx) = room.messages.iter().position(|m| m.id == message_id) else {
         return Err((404, "message not found".to_string()));
@@ -916,6 +1005,9 @@ pub fn apply_custom_chat_message_edit(
     {
         return Err((403, "you can only edit your own messages".to_string()));
     }
+    if trimmed.is_empty() && target.attachments.is_empty() {
+        return Err((400, "message text is required".to_string()));
+    }
     if target.text == trimmed {
         return Ok(false);
     }
@@ -925,7 +1017,7 @@ pub fn apply_custom_chat_message_edit(
     room.messages[idx].text = trimmed.to_string();
     room.messages[idx].edited_at = Some(now);
 
-    let preview = reply_preview_snippet(trimmed);
+    let preview = custom_chat_message_preview(trimmed, &room.messages[idx].attachments);
     for msg in &mut room.messages {
         if let Some(reply) = msg.reply_to.as_mut()
             && reply.id == message_id
@@ -976,6 +1068,7 @@ pub fn append_custom_chat_human_message_with_reply(
         sender_label,
         text,
         reply_to_id,
+        Vec::new(),
     );
 }
 
@@ -988,6 +1081,27 @@ pub fn append_custom_chat_human_message_for_config(
     text: &str,
     reply_to_id: Option<&str>,
 ) {
+    append_custom_chat_human_message_with_attachments_for_config(
+        config,
+        room,
+        sender,
+        override_label,
+        text,
+        reply_to_id,
+        Vec::new(),
+    );
+}
+
+/// Append a human message with optional file attachments, using the caller's server `UserProfile`.
+pub fn append_custom_chat_human_message_with_attachments_for_config(
+    config: &Config,
+    room: &mut CustomChatRoom,
+    sender: Option<FleetSender<'_>>,
+    override_label: Option<&str>,
+    text: &str,
+    reply_to_id: Option<&str>,
+    attachments: Vec<AgentAttachment>,
+) {
     let (sender_id, sender_label) =
         custom_chat_sender_info_for_config(config, sender, override_label);
     append_custom_chat_human_message_resolved(
@@ -997,6 +1111,7 @@ pub fn append_custom_chat_human_message_for_config(
         sender_label,
         text,
         reply_to_id,
+        attachments,
     );
 }
 
@@ -1007,6 +1122,7 @@ fn append_custom_chat_human_message_resolved(
     sender_label: String,
     text: &str,
     reply_to_id: Option<&str>,
+    attachments: Vec<AgentAttachment>,
 ) {
     let sender_source = sender
         .map(|s| s.petname.trim())
@@ -1025,6 +1141,7 @@ fn append_custom_chat_human_message_resolved(
         run_id: None,
         reply_to,
         edited_at: None,
+        attachments,
     });
     room.updated_at = at;
 }
@@ -1091,6 +1208,7 @@ pub fn apply_custom_chat_remote_turns(
                     run_id: Some(run_id.clone()),
                     reply_to: None,
                     edited_at: None,
+                    attachments: Vec::new(),
                 });
                 if at > room.updated_at {
                     room.updated_at = at;
@@ -1174,6 +1292,7 @@ pub fn sync_local_room_agent_turns_detailed(
                         run_id: Some(run_id.clone()),
                         reply_to: None,
                         edited_at: None,
+                        attachments: Vec::new(),
                     });
                     if at > room.updated_at {
                         room.updated_at = at;
@@ -1262,14 +1381,36 @@ pub fn build_custom_chat_prompt(
             }
             CustomChatParticipantKind::User => msg.sender_label.clone(),
         };
+        let body = if msg.attachments.is_empty() {
+            msg.text.clone()
+        } else {
+            let names: Vec<&str> = msg
+                .attachments
+                .iter()
+                .map(|a| {
+                    let trimmed = a.name.trim();
+                    if trimmed.is_empty() {
+                        a.id.as_str()
+                    } else {
+                        trimmed
+                    }
+                })
+                .collect();
+            let note = format!("[Attached: {}]", names.join(", "));
+            if msg.text.trim().is_empty() {
+                note
+            } else {
+                format!("{} {note}", msg.text)
+            }
+        };
         if let Some(reply) = &msg.reply_to {
             let quoted: String = reply.text.chars().take(120).collect();
             lines.push(format!(
-                "{prefix} (replying to {}: \"{quoted}\"): {}",
-                reply.sender_label, msg.text
+                "{prefix} (replying to {}: \"{quoted}\"): {body}",
+                reply.sender_label
             ));
         } else {
-            lines.push(format!("{prefix}: {}", msg.text));
+            lines.push(format!("{prefix}: {body}"));
         }
     }
 
@@ -1295,11 +1436,18 @@ pub fn dispatch_local_custom_chat_agent_scoped(
         let run_id = room.agent_links[idx].run_id.clone();
         let start_idx = room.agent_links[idx].last_prompted_msg_idx;
         let prompt = build_custom_chat_prompt(room, agent_name, None, start_idx, false);
+        let attachment_ids = custom_chat_window_attachment_ids(room, start_idx);
+        let forwarded_ids: &[String] =
+            if !attachment_ids.is_empty() && store.run_takes_images(agent_name, &run_id) {
+                &attachment_ids
+            } else {
+                &[]
+            };
         match store.reply_as(
             agent_name,
             &run_id,
             &prompt,
-            &[],
+            forwarded_ids,
             markers,
             adi_agents::store::QueueMode::Asap,
         ) {
@@ -1317,22 +1465,38 @@ pub fn dispatch_local_custom_chat_agent_scoped(
     }
 
     let prompt = build_custom_chat_prompt(room, agent_name, None, 0, true);
+    let attachment_ids = custom_chat_window_attachment_ids(room, 0);
     let launched_by = attribute_human(store.config(), adi_agents::launcher::HUMAN, sender);
     let owner_instructions = custom_chat_owner_instructions(store.config(), sender);
     let lease = custom_chat_lease_for(store, agent_name, user_scope);
-    let launch = store
-        .launch_async(
-            agent_name,
-            &prompt,
-            &adi_agents::LaunchOptions {
-                launched_by: Some(&launched_by),
-                owner_instructions: owner_instructions.as_deref(),
-                markers,
-                lease,
-                ..adi_agents::LaunchOptions::default()
-            },
-        )
-        .map_err(|e| format!("could not launch @{agent_name}: {e}"))?;
+    let launch_res = store.launch_async(
+        agent_name,
+        &prompt,
+        &adi_agents::LaunchOptions {
+            launched_by: Some(&launched_by),
+            owner_instructions: owner_instructions.as_deref(),
+            image_ids: &attachment_ids,
+            markers,
+            lease: lease.clone(),
+            ..adi_agents::LaunchOptions::default()
+        },
+    );
+    let launch = match launch_res {
+        Err(AgentError::Unsupported(_)) if !attachment_ids.is_empty() => store
+            .launch_async(
+                agent_name,
+                &prompt,
+                &adi_agents::LaunchOptions {
+                    launched_by: Some(&launched_by),
+                    owner_instructions: owner_instructions.as_deref(),
+                    markers,
+                    lease,
+                    ..adi_agents::LaunchOptions::default()
+                },
+            )
+            .map_err(|e| format!("could not launch @{agent_name}: {e}"))?,
+        other => other.map_err(|e| format!("could not launch @{agent_name}: {e}"))?,
+    };
 
     let run_id = match launch {
         adi_agents::Launch::Process { run_id, .. } => run_id,
@@ -1494,8 +1658,9 @@ pub fn custom_chat_message(
         return error(400, "invalid custom chat id");
     }
     let text = req.text.trim();
-    if text.is_empty() {
-        return error(400, "message text is required");
+    let attachments = resolve_custom_chat_attachments(store, &req.attachments);
+    if text.is_empty() && attachments.is_empty() {
+        return error(400, "message text or attachments are required");
     }
 
     let mut room = match load_custom_chat_room(store.config(), id) {
@@ -1510,14 +1675,16 @@ pub fn custom_chat_message(
     let (synced_mutated, mut running_agents, pending_questions) =
         sync_local_room_agent_turns_detailed(store, &mut room);
     let pre_human_snapshot = room.clone();
-    append_custom_chat_human_message_for_config(
+    append_custom_chat_human_message_with_attachments_for_config(
         store.config(),
         &mut room,
         sender,
         req.sender_label.as_deref(),
         text,
         req.reply_to_id.as_deref(),
+        attachments.clone(),
     );
+    claim_custom_chat_attachments(store, &room.id, &attachments);
 
     let triggered = select_triggered_agents(&room.participants, text);
     let triggered_count = triggered.len();
@@ -1675,7 +1842,10 @@ pub fn custom_chat_delete(store: &Agents, body: &[u8]) -> Response {
 
     let _guard = room_lock().lock().unwrap_or_else(|e| e.into_inner());
     match std::fs::remove_file(&path) {
-        Ok(()) => ok_json(&serde_json::json!({ "deleted": id })),
+        Ok(()) => {
+            store.delete_attachments_for(CUSTOM_CHAT_ATTACHMENT_OWNER, id);
+            ok_json(&serde_json::json!({ "deleted": id }))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             error(404, &format!("custom chat “{id}” not found"))
         }
@@ -1836,6 +2006,7 @@ mod tests {
                 text: "Hello Alice!".to_string(),
                 sender_label: None,
                 reply_to_id: None,
+                attachments: Vec::new(),
             })
             .expect("json")
             .as_slice(),
@@ -1855,6 +2026,7 @@ mod tests {
                 text: "Checking in!".to_string(),
                 sender_label: None,
                 reply_to_id: Some(first_id.clone()),
+                attachments: Vec::new(),
             })
             .expect("json")
             .as_slice(),
@@ -1934,6 +2106,7 @@ mod tests {
                 text: "Original text".to_string(),
                 sender_label: None,
                 reply_to_id: None,
+                attachments: Vec::new(),
             })
             .expect("json")
             .as_slice(),
@@ -1957,6 +2130,7 @@ mod tests {
                 text: "Replying to you".to_string(),
                 sender_label: None,
                 reply_to_id: Some(first_id.clone()),
+                attachments: Vec::new(),
             })
             .expect("json")
             .as_slice(),
@@ -2280,6 +2454,7 @@ mod tests {
             run_id: None,
             reply_to: None,
             edited_at: None,
+            attachments: Vec::new(),
         }];
         for i in 1..=8 {
             messages.push(CustomChatMessage {
@@ -2293,6 +2468,7 @@ mod tests {
                 run_id: Some(format!("run-{i}")),
                 reply_to: None,
                 edited_at: None,
+                attachments: Vec::new(),
             });
         }
         let mut room = CustomChatRoom {
@@ -2320,6 +2496,7 @@ mod tests {
             run_id: Some("run-1".to_string()),
             reply_to: None,
             edited_at: None,
+            attachments: Vec::new(),
         });
         assert_eq!(relay_rounds_since_last_human(&room), 1);
     }
@@ -2342,6 +2519,7 @@ mod tests {
                 text: "hello ghost".to_string(),
                 sender_label: None,
                 reply_to_id: None,
+                attachments: Vec::new(),
             })
             .expect("json")
             .as_slice(),
@@ -2401,5 +2579,132 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn file_attachments_persist_claim_quote_prompt_edit_and_cleanup_on_delete() {
+        let store = scratch_agents("attachments");
+        let created = custom_chat_create(
+            &store,
+            br#"{"title":"Files Room","participants":[{"kind":"user","id":"alice","label":"Alice"}]}"#,
+        );
+        assert_eq!(created.status, 200);
+        let view: CustomChatRoomView = serde_json::from_str(&created.body).expect("view");
+        let room_id = view.room.id;
+
+        // Upload two files into the attachment store.
+        let pdf = store
+            .store_attachment("Q4 Report.pdf", "application/pdf", b"%PDF-1.7 test")
+            .expect("pdf");
+        let img = store
+            .store_attachment("chart.png", "image/png", b"\x89PNG\r\n\x1a\n")
+            .expect("img");
+
+        // Reject completely empty message with unknown attachment id.
+        let empty = custom_chat_message(
+            &store,
+            serde_json::to_vec(&SendCustomChatMessage {
+                id: room_id.clone(),
+                text: "   ".to_string(),
+                sender_label: None,
+                reply_to_id: None,
+                attachments: vec!["nonexistent-id".to_string()],
+            })
+            .expect("json")
+            .as_slice(),
+            None,
+        );
+        assert_eq!(empty.status, 400);
+
+        // File-only message (empty text) succeeds and records attachment metadata.
+        let posted = custom_chat_message(
+            &store,
+            serde_json::to_vec(&SendCustomChatMessage {
+                id: room_id.clone(),
+                text: String::new(),
+                sender_label: None,
+                reply_to_id: None,
+                attachments: vec![pdf.id.clone(), img.id.clone()],
+            })
+            .expect("json")
+            .as_slice(),
+            None,
+        );
+        assert_eq!(posted.status, 200, "{}", posted.body);
+        let after_post: CustomChatRoomView = serde_json::from_str(&posted.body).expect("view");
+        assert_eq!(after_post.room.messages.len(), 1);
+        let first = &after_post.room.messages[0];
+        assert_eq!(first.text, "");
+        assert_eq!(first.attachments.len(), 2);
+        assert_eq!(first.attachments[0].name, "Q4 Report.pdf");
+        assert_eq!(first.attachments[1].name, "chart.png");
+
+        // Reply to the file-only message uses an attachment preview snippet.
+        let replied = custom_chat_message(
+            &store,
+            serde_json::to_vec(&SendCustomChatMessage {
+                id: room_id.clone(),
+                text: "Got them, thanks!".to_string(),
+                sender_label: None,
+                reply_to_id: Some(first.id.clone()),
+                attachments: Vec::new(),
+            })
+            .expect("json")
+            .as_slice(),
+            None,
+        );
+        assert_eq!(replied.status, 200, "{}", replied.body);
+        let after_reply: CustomChatRoomView = serde_json::from_str(&replied.body).expect("view");
+        let quote = after_reply.room.messages[1]
+            .reply_to
+            .as_ref()
+            .expect("reply_to");
+        assert_eq!(quote.text, "📎 2 files");
+
+        // Agent prompt includes attachment names.
+        let prompt = build_custom_chat_prompt(&after_reply.room, "helper", None, 0, true);
+        assert!(
+            prompt.contains("[Attached: Q4 Report.pdf, chart.png]"),
+            "prompt missing attachment summary: {prompt}"
+        );
+
+        // Editing caption on a message with attachments preserves attachments and updates quote.
+        let edited = custom_chat_edit_message(
+            &store,
+            serde_json::to_vec(&EditCustomChatMessage {
+                id: room_id.clone(),
+                message_id: first.id.clone(),
+                text: "Here is the Q4 report".to_string(),
+            })
+            .expect("json")
+            .as_slice(),
+            None,
+        );
+        assert_eq!(edited.status, 200, "{}", edited.body);
+        let after_edit: CustomChatRoomView = serde_json::from_str(&edited.body).expect("view");
+        assert_eq!(after_edit.room.messages[0].text, "Here is the Q4 report");
+        assert_eq!(after_edit.room.messages[0].attachments.len(), 2);
+        assert_eq!(
+            after_edit.room.messages[1]
+                .reply_to
+                .as_ref()
+                .map(|r| r.text.as_str()),
+            Some("Here is the Q4 report")
+        );
+
+        // Claimed attachments are still readable, and deleting the room cleans them up.
+        assert!(store.attachment(&pdf.id).is_some());
+        assert!(store.attachment(&img.id).is_some());
+        let deleted = custom_chat_delete(
+            &store,
+            serde_json::to_vec(&CustomChatRef {
+                id: room_id.clone(),
+            })
+            .expect("json")
+            .as_slice(),
+        );
+        assert_eq!(deleted.status, 200);
+        assert!(store.attachment(&pdf.id).is_none());
+        assert!(store.attachment(&img.id).is_none());
     }
 }

@@ -1134,6 +1134,13 @@ pub fn attachment_bytes(store: &Agents, id: &str) -> Option<(String, Vec<u8>)> {
     Some((attachment.media_type, bytes))
 }
 
+/// `GET /api/agents/attachment/<id>` — one stored attachment's filename, content type, and bytes.
+#[must_use]
+pub fn attachment_download(store: &Agents, id: &str) -> Option<(String, String, Vec<u8>)> {
+    let (attachment, bytes) = store.attachment(id)?;
+    Some((attachment.name, attachment.media_type, bytes))
+}
+
 /// `POST /api/agents/run/unqueue` — drop one message from a conversation's queue before it is asked,
 /// and reply with a fresh snapshot. Idempotent: an index that is no longer queued (it started its
 /// turn a moment ago) simply changes nothing.

@@ -2636,6 +2636,23 @@ impl Agents {
         Some((attachment, bytes))
     }
 
+    /// Resolve stored attachment metadata by id, preserving order and dropping missing ids.
+    #[must_use]
+    pub fn resolve_attachments(&self, ids: &[String]) -> Vec<store::Attachment> {
+        self.sessions().resolve_attachments(ids)
+    }
+
+    /// Claim unclaimed attachments for an owner `(owner_kind, owner_id)` so they survive the
+    /// unclaimed sweep until explicitly deleted.
+    pub fn claim_attachments(&self, owner_kind: &str, owner_id: &str, ids: &[String]) {
+        self.sessions().claim_attachments(owner_kind, owner_id, ids);
+    }
+
+    /// Delete all attachments owned by `(owner_kind, owner_id)`.
+    pub fn delete_attachments_for(&self, owner_kind: &str, owner_id: &str) -> usize {
+        self.sessions().delete_attachments_for(owner_kind, owner_id)
+    }
+
     /// Answer a conversation's pending question with one reply per question — what the card in the
     /// chat sends, and what `adi-mono agents answer` sends.
     ///

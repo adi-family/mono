@@ -452,6 +452,36 @@ test("activeThreadConversations returns unstarred running, waiting, and recently
   );
 });
 
+test("activeThreadConversations backfills older unstarred threads up to minCount without truncating active threads", () => {
+  const now = Date.UTC(2026, 11, 13, 6, 45, 0);
+  const rows = [
+    conversation("running-1", {
+      running: true,
+      lastActivity: now - 5 * 60_000,
+      agent: "slava-base",
+    }),
+    conversation("starred-old", {
+      starred: true,
+      lastActivity: now - 20 * 60 * 60_000,
+      agent: "slava-base",
+    }),
+    conversation("old-newest", { lastActivity: now - 24 * 60 * 60_000, agent: "slava-base" }),
+    conversation("old-middle", { lastActivity: now - 48 * 60 * 60_000, agent: "slava-base" }),
+    conversation("old-oldest", { lastActivity: now - 72 * 60 * 60_000, agent: "slava-base" }),
+  ];
+
+  // With minCount: 3, keeps the active running thread + 2 most recent older threads (skipping starred).
+  assert.deepEqual(
+    activeThreadConversations(rows, "", now, { minCount: 3 }).map((item) => item.runId),
+    ["running-1", "old-newest", "old-middle"],
+  );
+  // Higher minCount returns all remaining older threads in descending recency order.
+  assert.deepEqual(
+    activeThreadConversations(rows, "", now, { minCount: 10 }).map((item) => item.runId),
+    ["running-1", "old-newest", "old-middle", "old-oldest"],
+  );
+});
+
 test("pinnedConversations deduplicates starred chats across active threads and index rows, respecting search and urgency", () => {
   const now = Date.UTC(2026, 11, 13, 6, 45, 0);
   const activeThreads = [

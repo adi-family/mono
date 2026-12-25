@@ -8,7 +8,7 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, Pencil, Plus, Trash2 } from "lucide-react";
+import { ArrowLeft, ArrowRight, Pencil, Trash2 } from "lucide-react";
 
 import { cn } from "@design-system/ui";
 
@@ -32,7 +32,6 @@ export const ChatFolderTabs = memo(function ChatFolderTabs({
   dropTargetFolderId,
   folderTabRefs,
   onSelectFolder,
-  onManageFolders,
   onEditFolder,
   onMoveFolder,
   onDeleteFolder,
@@ -44,7 +43,6 @@ export const ChatFolderTabs = memo(function ChatFolderTabs({
   dropTargetFolderId: string | null;
   folderTabRefs: RefObject<Map<string, HTMLElement>>;
   onSelectFolder: (folderId: string) => void;
-  onManageFolders: () => void;
   onEditFolder: (folderId: string) => void;
   onMoveFolder: (folderId: string, delta: -1 | 1) => void;
   onDeleteFolder: (folderId: string) => void;
@@ -157,16 +155,6 @@ export const ChatFolderTabs = memo(function ChatFolderTabs({
             );
           })}
         </div>
-
-        <button
-          type="button"
-          aria-label="Manage chat folders"
-          title="Manage chat folders"
-          onClick={onManageFolders}
-          className="text-muted-foreground hover:bg-foreground/5 hover:text-foreground focus-visible:ring-ring flex size-7 shrink-0 items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-2"
-        >
-          <Plus aria-hidden="true" className="size-3.5" />
-        </button>
       </div>
 
       {contextTarget && (

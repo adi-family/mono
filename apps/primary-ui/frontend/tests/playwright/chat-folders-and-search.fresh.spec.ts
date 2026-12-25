@@ -91,7 +91,7 @@ test.describe("Chat folders & full agent search — isolated adi-app instance", 
     ]);
 
     // Rename "Ops" -> "Infra" and delete "Design" via the manage dialog.
-    await tabs.getByRole("button", { name: "Manage chat folders" }).click();
+    await sidebar.getByRole("button", { name: "Chat folders" }).click();
     await expect(dialog).toBeVisible();
     await dialog.getByRole("button", { name: "Edit Ops" }).click();
     await dialog.locator("#chat-folder-name").fill("Infra");

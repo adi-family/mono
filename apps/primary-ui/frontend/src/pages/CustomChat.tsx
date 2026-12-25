@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   AlertCircle,
@@ -16,6 +16,7 @@ import {
   Link2,
   Loader2,
   MoreHorizontal,
+  Paperclip,
   Pencil,
   RefreshCw,
   Reply,
@@ -38,6 +39,7 @@ import { CallButton } from "../components/call/CallButton";
 import { CallStage } from "../components/call/CallStage";
 import { ChatMarkdown, type ChatMentionTarget } from "../components/ChatMarkdown";
 import { ChatMicrophone } from "../components/ChatMicrophone";
+import { MessengerAttachments } from "../components/MessengerAttachments";
 import { MessengerMediaPicker, MessengerStickerView } from "../components/MessengerMediaPicker";
 import { renderRoomMessagesContext } from "../lib/voice-realtime";
 import { RichComposerInput, serializeRichComposer } from "../components/RichComposerInput";
@@ -49,18 +51,21 @@ import { useChatList } from "../lib/app-chat-list";
 import { customChatFailure, isLaunchable } from "../lib/app-chat-model";
 import { chatQueryKeys } from "../lib/app-chat-queries";
 import { useChatSelection } from "../lib/app-chat-selection";
-import { sourceName } from "../lib/app-chat-sources";
+import { sourceKey, sourceName } from "../lib/app-chat-sources";
 import { conversationHref } from "../lib/app-chat-transcript";
 import { callRoomKeyForCustomChat } from "../lib/call-protocol";
 import { copyText } from "../lib/copy-text";
 import { useCustomChatComposer, useMessageMentions } from "../lib/custom-chat-composer";
 import {
   agentRunningKey,
+  createCustomChat,
   customChatHref,
   deleteCustomChat,
   detectCustomChatAtMention,
+  formatAttachmentsPreview,
   getCustomChat,
   isOwnCustomChatMessage,
+  normalizeParticipantsForHub,
   participantKey,
   participantMentionHandle,
   removeSavedCustomChat,
@@ -99,6 +104,7 @@ import {
   resolveUserDisplay,
   savedUserProfile,
   savedUserProfiles,
+  type UserProfile,
 } from "../lib/user-profiles";
 import { loadUsers, usersKey } from "../lib/users";
 
@@ -140,12 +146,16 @@ export function CustomChat() {
   const { hash } = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { newChatAgents } = useChatSelection();
+  const { newChatAgents, fleetNodes, sources } = useChatSelection();
   const { conversations } = useChatList();
 
   const {
     draft,
     setDraft,
+    attachments,
+    attachmentError,
+    addFiles,
+    removeAttachment,
     replyingTo,
     setReplyingTo,
     editingMessage,
@@ -163,6 +173,8 @@ export function CustomChat() {
   const [caretOffset, setCaretOffset] = useState(0);
   const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
   const [mediaPickerOpen, setMediaPickerOpen] = useState(false);
+  const [draggingFiles, setDraggingFiles] = useState(false);
+  const dragDepthRef = useRef(0);
   const [stopping, setStopping] = useState(false);
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -196,6 +208,8 @@ export function CustomChat() {
     setCaretOffset(0);
     setDismissedMentionKey(null);
     setMediaPickerOpen(false);
+    dragDepthRef.current = 0;
+    setDraggingFiles(false);
     setMentionIndex(0);
     setEditingTitle(false);
     setTitleDraft("");
@@ -315,23 +329,63 @@ export function CustomChat() {
     roomQuery.data?.room.participants.length === 1 &&
     roomQuery.data.room.participants[0]?.kind === "user";
 
-  const fleetUsersQuery = useQuery({
-    queryKey: usersKey(source),
-    queryFn: loadUsers(source),
-    enabled: managingParticipants || isSingleUserRoom,
-    staleTime: 15_000,
-    retry: false,
-  });
+  const memberUserSources = useMemo<Array<string | undefined>>(() => {
+    if (source) return [source];
+    const list: Array<string | undefined> = [undefined];
+    const seen = new Set<string>();
+    for (const entry of fleetNodes) {
+      if (!entry.locked && entry.node && !seen.has(entry.node)) {
+        seen.add(entry.node);
+        list.push(entry.node);
+      }
+    }
+    const locked = new Set(fleetNodes.filter((n) => n.locked).map((n) => n.node));
+    for (const node of sources.nodes) {
+      if (node && !locked.has(node) && !seen.has(node)) {
+        seen.add(node);
+        list.push(node);
+      }
+    }
+    return list;
+  }, [source, fleetNodes, sources.nodes]);
 
-  const userProfilesQuery = useQuery({
-    queryKey: chatQueryKeys.userProfiles(source),
-    queryFn: ({ signal }) => listUserProfiles(signal, source),
-    staleTime: 30_000,
-    refetchInterval: 30_000,
-    retry: false,
-    initialData: () => savedUserProfiles(source)?.data,
-    initialDataUpdatedAt: () => savedUserProfiles(source)?.savedAt,
+  const pairedMachinePetnames = useMemo(
+    () => new Set(fleetNodes.map((entry) => entry.node.toLowerCase())),
+    [fleetNodes],
+  );
+
+  const memberFleetUsersResults = useQueries({
+    queries: memberUserSources.map((userSource) => ({
+      queryKey: usersKey(userSource),
+      queryFn: loadUsers(userSource),
+      enabled: managingParticipants || (isSingleUserRoom && userSource === source),
+      staleTime: 15_000,
+      retry: false,
+    })),
   });
+  const fleetUsersQuery = memberFleetUsersResults[0];
+
+  const memberProfilesResults = useQueries({
+    queries: memberUserSources.map((userSource) => ({
+      queryKey: chatQueryKeys.userProfiles(userSource),
+      queryFn: ({ signal }: { signal: AbortSignal }) => listUserProfiles(signal, userSource),
+      enabled: userSource === source || managingParticipants,
+      staleTime: 30_000,
+      refetchInterval: userSource === source ? 30_000 : false,
+      retry: false,
+      initialData: () => savedUserProfiles(userSource)?.data,
+      initialDataUpdatedAt: () => savedUserProfiles(userSource)?.savedAt,
+    })),
+  });
+  const userProfilesQuery = memberProfilesResults[0];
+
+  const memberProfilesBySource = useMemo(() => {
+    const map = new Map<string, ReadonlyMap<string, UserProfile>>();
+    memberUserSources.forEach((userSource, idx) => {
+      map.set(sourceKey(userSource), indexUserProfiles(memberProfilesResults[idx]?.data));
+    });
+    return map;
+  }, [memberUserSources, memberProfilesResults]);
 
   // Fallback for own avatar in remote rooms when the user uploaded an avatar locally before syncing.
   const localProfileQuery = useQuery({
@@ -719,6 +773,35 @@ export function CustomChat() {
     setSavingMeta(true);
     setSendError(null);
     try {
+      // If adding a user from a remote hub `H` into an empty local room whose participants all
+      // belong to `H`, move the room onto `H` so the invited teammate can access and reply in it.
+      if (
+        !source &&
+        !exists &&
+        participant.kind === "user" &&
+        participant.source &&
+        room.messages.length === 0 &&
+        nextParticipants.every((p) => p.source === participant.source)
+      ) {
+        const targetHub = participant.source;
+        const migrated = await createCustomChat(
+          {
+            title: room.title,
+            participants: normalizeParticipantsForHub(nextParticipants, targetHub),
+          },
+          targetHub,
+        );
+        await deleteCustomChat(room.id, undefined).catch(() => {});
+        removeSavedCustomChat(room.id, undefined);
+        queryClient.setQueryData(chatQueryKeys.customChat(migrated.room.id, targetHub), migrated);
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(undefined) }),
+          queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(targetHub) }),
+        ]);
+        navigate(customChatHref(migrated.room.id, targetHub), { replace: true });
+        return;
+      }
+
       const updated = await updateCustomChat(
         { id: room.id, participants: nextParticipants },
         source,
@@ -768,11 +851,23 @@ export function CustomChat() {
   }
 
   const candidateParticipants = useMemo<
-    Array<{ participant: CustomChatParticipant; unavailable?: boolean }>
+    Array<{
+      participant: CustomChatParticipant;
+      unavailable?: boolean;
+      avatar?: string;
+      avatarSource?: string;
+      online?: boolean;
+    }>
   >(() => {
     const q = participantSearch.trim().toLowerCase();
     const seen = new Set<string>();
-    const list: Array<{ participant: CustomChatParticipant; unavailable?: boolean }> = [];
+    const list: Array<{
+      participant: CustomChatParticipant;
+      unavailable?: boolean;
+      avatar?: string;
+      avatarSource?: string;
+      online?: boolean;
+    }> = [];
 
     const liveAgentKeys = new Set<string>();
     for (const agent of newChatAgents) {
@@ -804,19 +899,65 @@ export function CustomChat() {
     }
 
     const liveUserKeys = new Set<string>();
-    for (const node of fleetUsersQuery.data?.nodes ?? []) {
-      const label = node.nickname.trim() || node.petname;
-      const participant: CustomChatParticipant = {
-        kind: "user",
-        id: node.petname,
-        label,
-      };
-      const key = participantKey(participant);
-      liveUserKeys.add(key);
-      if (q && !`${label} ${node.petname}`.toLowerCase().includes(q)) continue;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      list.push({ participant });
+    const userCandidates: Array<{
+      participant: CustomChatParticipant;
+      avatar?: string;
+      avatarSource?: string;
+      online?: boolean;
+      hasProfile: boolean;
+      isLocalServer: boolean;
+    }> = [];
+    memberUserSources.forEach((userSource, idx) => {
+      const profiles = memberProfilesBySource.get(sourceKey(userSource));
+      for (const node of memberFleetUsersResults[idx]?.data?.nodes ?? []) {
+        const profile = profiles?.get(node.petname.toLowerCase());
+        const fallbackLabel = node.nickname.trim() || node.petname;
+        const resolved = resolveUserDisplay(node.petname, fallbackLabel, profile);
+        const participantSource = source ? undefined : userSource;
+        const participant: CustomChatParticipant = {
+          kind: "user",
+          id: node.petname,
+          label: resolved.displayName,
+          ...(participantSource ? { source: participantSource } : {}),
+        };
+        const key = participantKey(participant);
+        liveUserKeys.add(key);
+        if (
+          q &&
+          !`${resolved.displayName} ${resolved.username ?? ""} ${node.nickname} ${node.petname} ${userSource ?? ""} ${sourceName(userSource)}`
+            .toLowerCase()
+            .includes(q)
+        ) {
+          continue;
+        }
+        if (seen.has(key)) continue;
+        seen.add(key);
+        userCandidates.push({
+          participant,
+          avatar: resolved.avatar,
+          avatarSource: userSource,
+          online: Boolean(node.active),
+          hasProfile: Boolean(profile?.display_name || profile?.username || profile?.avatar),
+          isLocalServer: !userSource && pairedMachinePetnames.has(node.petname.toLowerCase()),
+        });
+      }
+    });
+    userCandidates.sort((left, right) => {
+      const onlineDiff = Number(Boolean(right.online)) - Number(Boolean(left.online));
+      if (onlineDiff !== 0) return onlineDiff;
+      const profileDiff = Number(right.hasProfile) - Number(left.hasProfile);
+      if (profileDiff !== 0) return profileDiff;
+      const serverDiff = Number(left.isLocalServer) - Number(right.isLocalServer);
+      if (serverDiff !== 0) return serverDiff;
+      return left.participant.label.localeCompare(right.participant.label);
+    });
+    for (const item of userCandidates) {
+      list.push({
+        participant: item.participant,
+        avatar: item.avatar,
+        avatarSource: item.avatarSource,
+        online: item.online,
+      });
     }
 
     // Always include existing room participants so offline, deleted, or non-launchable members
@@ -838,7 +979,16 @@ export function CustomChat() {
     }
 
     return list;
-  }, [newChatAgents, fleetUsersQuery.data, participantSearch, room?.participants, source]);
+  }, [
+    newChatAgents,
+    memberUserSources,
+    memberFleetUsersResults,
+    memberProfilesBySource,
+    pairedMachinePetnames,
+    participantSearch,
+    room?.participants,
+    source,
+  ]);
 
   if (!roomId) {
     return (
@@ -938,8 +1088,59 @@ export function CustomChat() {
     <main
       data-slot="custom-chat"
       aria-label={room.title}
-      className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
+      className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col"
+      onDragEnter={(event) => {
+        if (
+          editingMessage ||
+          sending ||
+          voiceBusy ||
+          !Array.from(event.dataTransfer.types).includes("Files")
+        ) {
+          return;
+        }
+        dragDepthRef.current += 1;
+        setDraggingFiles(true);
+      }}
+      onDragOver={(event) => {
+        if (
+          editingMessage ||
+          sending ||
+          voiceBusy ||
+          !Array.from(event.dataTransfer.types).includes("Files")
+        ) {
+          return;
+        }
+        event.preventDefault();
+      }}
+      onDragLeave={() => {
+        if (dragDepthRef.current <= 0) return;
+        dragDepthRef.current -= 1;
+        if (dragDepthRef.current === 0) setDraggingFiles(false);
+      }}
+      onDrop={(event) => {
+        dragDepthRef.current = 0;
+        setDraggingFiles(false);
+        if (event.defaultPrevented || editingMessage || sending || voiceBusy) return;
+        if (event.dataTransfer.files.length > 0) {
+          event.preventDefault();
+          addFiles(Array.from(event.dataTransfer.files));
+        }
+      }}
     >
+      {draggingFiles && (
+        <div
+          data-slot="messenger-drop-overlay"
+          className="bg-background/85 border-primary/60 pointer-events-none absolute inset-2 z-50 flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed backdrop-blur-xs"
+        >
+          <span className="bg-primary/12 text-primary flex size-11 items-center justify-center rounded-full">
+            <Paperclip aria-hidden="true" className="size-5" />
+          </span>
+          <p className="text-sm font-semibold">Drop files to attach</p>
+          <p className="text-muted-foreground text-xs">
+            Images up to 5 MB · other files up to 25 MB
+          </p>
+        </div>
+      )}
       {/* Clean Telegram-inspired header */}
       <header className="border-border/70 shrink-0 border-b px-3 py-2.5 sm:px-4">
         <div className="flex min-w-0 items-center gap-3">
@@ -1295,31 +1496,47 @@ export function CustomChat() {
                 Done
               </Button>
             </div>
-            {fleetUsersQuery.isPending && (
+            {memberFleetUsersResults.some((r) => r.isPending) && (
               <p className="text-muted-foreground mb-1.5 flex items-center gap-1.5 text-[11px]">
                 <Loader2 aria-hidden="true" className="size-3 animate-spin" />
                 Loading paired users…
               </p>
             )}
-            {fleetUsersQuery.isError && (
-              <div
-                role="alert"
-                className="border-destructive/30 bg-destructive/5 text-destructive mb-1.5 flex items-center justify-between gap-2 rounded border px-2 py-1 text-[11px]"
-              >
-                <span className="min-w-0 flex-1">
-                  Could not load paired users: {errorText(fleetUsersQuery.error)}
-                </span>
-                <button
-                  type="button"
-                  className="shrink-0 font-medium underline underline-offset-2"
-                  onClick={() => void fleetUsersQuery.refetch()}
+            {memberFleetUsersResults.length > 0 &&
+              memberFleetUsersResults.every((r) => r.isError) && (
+                <div
+                  role="alert"
+                  className="border-destructive/30 bg-destructive/5 text-destructive mb-1.5 flex items-center justify-between gap-2 rounded border px-2 py-1 text-[11px]"
                 >
-                  Retry
-                </button>
-              </div>
-            )}
-            <div className="grid max-h-40 grid-cols-1 gap-1 overflow-y-auto sm:grid-cols-2">
-              {candidateParticipants.map(({ participant: candidate, unavailable }) => {
+                  <span className="min-w-0 flex-1">
+                    Could not load paired users:{" "}
+                    {errorText(memberFleetUsersResults.find((r) => r.isError)?.error)}
+                  </span>
+                  <button
+                    type="button"
+                    className="shrink-0 font-medium underline underline-offset-2"
+                    onClick={() => {
+                      for (const r of memberFleetUsersResults) void r.refetch();
+                    }}
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+            {(() => {
+              const userCandidates = candidateParticipants.filter(
+                (item) => item.participant.kind === "user",
+              );
+              const agentCandidates = candidateParticipants.filter(
+                (item) => item.participant.kind === "agent",
+              );
+              const renderCandidate = ({
+                participant: candidate,
+                unavailable,
+                avatar,
+                avatarSource,
+                online,
+              }: (typeof candidateParticipants)[number]) => {
                 const key = participantKey(candidate);
                 const included = currentParticipantKeys.has(key);
                 const isLastRemaining = included && room.participants.length <= 1;
@@ -1349,7 +1566,15 @@ export function CustomChat() {
                     {candidate.kind === "agent" ? (
                       <Bot aria-hidden="true" className="size-3.5 shrink-0 opacity-75" />
                     ) : (
-                      <User aria-hidden="true" className="size-3.5 shrink-0 opacity-75" />
+                      <UserAvatar
+                        id={candidate.id}
+                        label={candidate.label}
+                        avatar={avatar}
+                        source={avatarSource ?? source}
+                        size="2xs"
+                        online={online}
+                        className="size-4 text-[9px]"
+                      />
                     )}
                     <span className="min-w-0 flex-1 truncate font-medium">
                       {candidate.label}
@@ -1366,8 +1591,43 @@ export function CustomChat() {
                     </span>
                   </button>
                 );
-              })}
-            </div>
+              };
+
+              if (userCandidates.length === 0 && agentCandidates.length === 0) {
+                return (
+                  <p className="text-muted-foreground py-3 text-center text-xs">
+                    {participantSearch.trim()
+                      ? "No agents or users match your search."
+                      : "No agents or users available."}
+                  </p>
+                );
+              }
+
+              return (
+                <div className="max-h-60 space-y-2.5 overflow-y-auto pr-0.5">
+                  {userCandidates.length > 0 && (
+                    <div>
+                      <p className="text-muted-foreground mb-1 px-0.5 text-[10px] font-semibold tracking-wider uppercase">
+                        Users ({userCandidates.length})
+                      </p>
+                      <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
+                        {userCandidates.map(renderCandidate)}
+                      </div>
+                    </div>
+                  )}
+                  {agentCandidates.length > 0 && (
+                    <div>
+                      <p className="text-muted-foreground mb-1 px-0.5 text-[10px] font-semibold tracking-wider uppercase">
+                        Agents ({agentCandidates.length})
+                      </p>
+                      <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
+                        {agentCandidates.map(renderCandidate)}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         )}
       </header>
@@ -1590,8 +1850,10 @@ export function CustomChat() {
               : msg.sender_label || (isOwnUser ? "You" : msg.sender_id);
             const clock = msg.at > 0 ? formatMessageClock(msg.at) : "";
             const fullTime = msg.at > 0 ? formatFullTimestamp(msg.at) : "";
-            const sticker = parseStickerMessage(msg.text);
-            const emojiOnly = !sticker && isEmojiOnlyMessage(msg.text);
+            const hasText = Boolean(msg.text.trim());
+            const hasAttachments = Boolean(msg.attachments?.length);
+            const sticker = !hasAttachments ? parseStickerMessage(msg.text) : null;
+            const emojiOnly = !sticker && !hasAttachments && isEmojiOnlyMessage(msg.text);
 
             return (
               <div key={msg.id}>
@@ -1607,7 +1869,7 @@ export function CustomChat() {
                     if (window.getSelection()?.toString()) return;
                     if (
                       (event.target as HTMLElement | null)?.closest(
-                        "a, button, pre, code, input, textarea",
+                        "a, button, pre, code, input, textarea, img",
                       )
                     ) {
                       return;
@@ -1754,7 +2016,7 @@ export function CustomChat() {
                       >
                         {msg.text.trim()}
                       </p>
-                    ) : (
+                    ) : hasText ? (
                       <div className="text-foreground text-[14px] leading-[1.45] [&_img]:max-h-96 [&_img]:rounded-xl [&_img]:border [&_img]:border-border/40">
                         <ChatMarkdown
                           source={isOwnUser ? source : effectiveAgentSource}
@@ -1767,6 +2029,9 @@ export function CustomChat() {
                           {msg.text}
                         </ChatMarkdown>
                       </div>
+                    ) : null}
+                    {hasAttachments && (
+                      <MessengerAttachments attachments={msg.attachments} source={source} />
                     )}
                     {msg.edited_at && (
                       <span
@@ -1806,22 +2071,24 @@ export function CustomChat() {
                         <span className="hidden sm:inline">Edit</span>
                       </button>
                     )}
-                    <button
-                      type="button"
-                      title="Copy message"
-                      aria-label="Copy message"
-                      className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex size-6 items-center justify-center rounded transition-colors"
-                      onClick={() => {
-                        void copyText(msg.text);
-                        flashCopied(`copy:${msg.id}`);
-                      }}
-                    >
-                      {copiedKey === `copy:${msg.id}` ? (
-                        <Check aria-hidden="true" className="size-3 text-emerald-500" />
-                      ) : (
-                        <Copy aria-hidden="true" className="size-3" />
-                      )}
-                    </button>
+                    {hasText && (
+                      <button
+                        type="button"
+                        title="Copy message"
+                        aria-label="Copy message"
+                        className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex size-6 items-center justify-center rounded transition-colors"
+                        onClick={() => {
+                          void copyText(msg.text);
+                          flashCopied(`copy:${msg.id}`);
+                        }}
+                      >
+                        {copiedKey === `copy:${msg.id}` ? (
+                          <Check aria-hidden="true" className="size-3 text-emerald-500" />
+                        ) : (
+                          <Copy aria-hidden="true" className="size-3" />
+                        )}
+                      </button>
+                    )}
                     <button
                       type="button"
                       title="Copy link to message"
@@ -2006,7 +2273,10 @@ export function CustomChat() {
             <div className="min-w-0 flex-1">
               <p className="text-primary truncate text-[11px] font-semibold">Editing message</p>
               <p className="text-muted-foreground truncate text-[11px]">
-                {replyPreviewText(editingMessage.text, 120)}
+                {replyPreviewText(
+                  editingMessage.text || formatAttachmentsPreview(editingMessage.attachments),
+                  120,
+                )}
               </p>
             </div>
             <button
@@ -2045,7 +2315,11 @@ export function CustomChat() {
                     Replying to {replyingTo.sender_label}
                   </p>
                   <p className="text-muted-foreground truncate text-[11px]">
-                    {replyPreviewText(formatMessengerPreview(replyingTo.text), 120)}
+                    {replyPreviewText(
+                      formatMessengerPreview(replyingTo.text) ||
+                        formatAttachmentsPreview(replyingTo.attachments),
+                      120,
+                    )}
                   </p>
                 </div>
                 <button
@@ -2060,6 +2334,12 @@ export function CustomChat() {
               </div>
             );
           })()}
+
+        {!editingMessage && attachmentError && (
+          <p role="alert" className="text-destructive mb-2 text-xs">
+            {attachmentError}
+          </p>
+        )}
 
         {sendError && (
           <p role="alert" className="text-destructive mb-2 text-xs">
@@ -2083,6 +2363,12 @@ export function CustomChat() {
               window.requestAnimationFrame(syncCaretFromDom);
             }}
             onSend={handleComposerSend}
+            attachments={editingMessage ? [] : attachments}
+            attachmentsBusy={
+              !editingMessage && attachments.some((item) => item.status === "uploading")
+            }
+            onFilesSelect={editingMessage ? undefined : addFiles}
+            onAttachmentRemove={editingMessage ? undefined : removeAttachment}
             disabled={Boolean(composerDisabledReason)}
             disabledReason={composerDisabledReason || "The chat is unavailable."}
             placeholder={

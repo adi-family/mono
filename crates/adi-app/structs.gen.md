@@ -4,13 +4,13 @@
 
 > The adi app: a Rust HTTP backend serving a control-panel SPA at / and a JSON API at /api, fronted by adi-hive at app.adi.
 
-41 structs · 3 enums · 2 type aliases across 12 files.
+44 structs · 3 enums · 2 type aliases across 12 files.
 
 ## Index
 
 - [`src/awaits.rs`](#srcawaitsrs) — `Posted`, `Isolated`
 - [`src/calls.rs`](#srccallsrs) — `CallPeerInfo`, `ActiveCallRoom`, `ActiveCallsResponse`, `ClientControl`, `WriterDirect`, `PeerMediaQueueInner`, `PeerMediaQueue`, `PeerHandle`, `RoomState`, `CallHub`
-- [`src/custom_chats.rs`](#srccustom_chatsrs) — `RemoteRunId`, `RelayState`, `SyncRoomResult`
+- [`src/custom_chats.rs`](#srccustom_chatsrs) — `RemoteRunId`, `RemoteAttachmentId`, `RemoteAttachmentPayload`, `RemoteDispatchJob`, `RelayState`, `SyncRoomResult`
 - [`src/leases.rs`](#srcleasesrs) — `LeaseGranted`, `LeaseRevoked`, `Lease`, `LeaseTable`, `LeaseSummary`, `SessionInfo`, `SealedEntry`, `UnlockRequest`, `RenewRequest`
 - [`src/live.rs`](#srclivers) — `Watch`, `Topic`, `ConnSender`, `Inner`, `Hub`
 - [`src/main.rs`](#srcmainrs) — `App`, `MeshCtl`, `Reads`, `EmbeddedHit`
@@ -180,6 +180,40 @@ pub struct CallHub {
 struct RemoteRunId {
     #[serde(default)]
     run_id: String,
+}
+```
+
+### struct `RemoteAttachmentId`
+
+```rust
+#[derive(serde::Deserialize)]
+struct RemoteAttachmentId {
+    #[serde(default)]
+    id: String,
+}
+```
+
+### struct `RemoteAttachmentPayload`
+
+```rust
+struct RemoteAttachmentPayload {
+    name: String,
+    media_type: String,
+    bytes: Vec<u8>,
+}
+```
+
+### struct `RemoteDispatchJob`
+
+```rust
+struct RemoteDispatchJob {
+    participant: CustomChatParticipant,
+    existing_idx: Option<usize>,
+    existing_run_id: Option<String>,
+    reply_prompt: Option<String>,
+    reply_attachments: Vec<RemoteAttachmentPayload>,
+    fresh_prompt: String,
+    fresh_attachments: Vec<RemoteAttachmentPayload>,
 }
 ```
 

@@ -639,12 +639,14 @@ type QueryRoot {
 	"""
 	agents(ids: [String!]): [Agent!]!
 	"""
-	Active conversation threads across all agents (needing answer, running, awaiting, starred, or recent).
+	Active conversation threads across agents (needing answer, running, awaiting, starred, or recent).
 	
-	Independent of `featured_agents` and per-agent pagination limits so active work on any agent
-	is always surfaced.
+	Pass `agents` to restrict results to a specific set of agents (e.g. a chat folder filter).
+	Pass `min_count` to backfill older threads (newest first) when fewer than `min_count`
+	unstarred active/recent threads exist — also powering infinite lazy loading as `min_count`
+	grows.
 	"""
-	activeThreads(recentMs: Int, hidden: Boolean, filter: String, limit: Int): [Conversation!]!
+	activeThreads(recentMs: Int, hidden: Boolean, filter: String, agents: [String!], minCount: Int, limit: Int): [Conversation!]!
 	"""
 	Look up one agent by name.
 	"""

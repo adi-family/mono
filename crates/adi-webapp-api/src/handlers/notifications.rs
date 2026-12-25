@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use super::agents::{FleetSender, agent_ask, asking_user, title_of};
 use super::custom_chats::{
-    CUSTOM_CHAT_SYSTEM_SENDER_ID, custom_chat_sender_allowed, custom_chat_viewer_id,
-    extract_mentions, list_custom_chat_rooms,
+    CUSTOM_CHAT_SYSTEM_SENDER_ID, custom_chat_message_preview, custom_chat_sender_allowed,
+    custom_chat_viewer_id, extract_mentions, list_custom_chat_rooms,
 };
 use super::response::{Response, error, ok_json};
 use super::user_config::{read_user_file, save_user_file};
@@ -306,7 +306,7 @@ fn collect_tagged_in_chats(
                 kind: kind.to_string(),
                 tier: "blocking".to_string(),
                 title,
-                body: preview_text(&msg.text),
+                body: preview_text(&custom_chat_message_preview(&msg.text, &msg.attachments)),
                 href: custom_chat_href(&room.id),
                 agent: (msg.sender_kind == CustomChatParticipantKind::Agent)
                     .then(|| msg.sender_id.clone()),
@@ -1334,6 +1334,7 @@ mod tests {
                         run_id: None,
                         reply_to: None,
                         edited_at: None,
+                        attachments: vec![],
                     },
                     CustomChatMessage {
                         id: "m2".into(),
@@ -1346,6 +1347,7 @@ mod tests {
                         run_id: None,
                         reply_to: None,
                         edited_at: None,
+                        attachments: vec![],
                     },
                     // Own message should never notify self even with @all.
                     CustomChatMessage {
@@ -1359,6 +1361,7 @@ mod tests {
                         run_id: None,
                         reply_to: None,
                         edited_at: None,
+                        attachments: vec![],
                     },
                 ],
                 agent_links: vec![],
@@ -1390,6 +1393,7 @@ mod tests {
                     run_id: None,
                     reply_to: None,
                     edited_at: None,
+                    attachments: vec![],
                 }],
                 agent_links: vec![],
                 hidden: false,

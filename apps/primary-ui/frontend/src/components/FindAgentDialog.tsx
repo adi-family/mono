@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { Bot, Check, MessageSquarePlus, Search, Star, User, Users, X } from "lucide-react";
 
@@ -13,26 +13,39 @@ import { errorText } from "../lib/app-chat-errors";
 import { isLaunchable } from "../lib/app-chat-model";
 import { chatQueryKeys } from "../lib/app-chat-queries";
 import { useChatSelection } from "../lib/app-chat-selection";
-import { sourceName } from "../lib/app-chat-sources";
+import { sourceKey, sourceName } from "../lib/app-chat-sources";
 import {
   createCustomChat,
   customChatHref,
   findDirectUserRoom,
   listCustomChats,
+  normalizeParticipantsForHub,
   participantKey,
+  resolveCustomChatTargetHub,
   savedCustomChats,
   updateCustomChat,
   type CustomChatParticipant,
+  type CustomChatSummary,
 } from "../lib/custom-chats";
 import {
   indexUserProfiles,
   listUserProfiles,
   resolveUserDisplay,
   savedUserProfiles,
+  type UserProfile,
 } from "../lib/user-profiles";
 import { loadUsers, normalizeRole, usersKey, type FleetNode } from "../lib/users";
 
 type FilterTab = "all" | "agents" | "users";
+
+interface SourcedFleetUser {
+  node: FleetNode;
+  source?: string;
+  displayName: string;
+  username?: string;
+  avatar?: string;
+  hasProfile: boolean;
+}
 
 function agentSubtitle(agent: Agent, multipleSources: boolean): string {
   const parts: string[] = [];
@@ -50,11 +63,15 @@ function userDisplayLabel(node: FleetNode): string {
   return nick || node.petname;
 }
 
-function userSubtitle(node: FleetNode, username?: string): string {
+function userSubtitle(user: SourcedFleetUser, showSource: boolean): string {
+  const { node, username, source } = user;
   const parts: string[] = [];
   const handle = username || node.petname;
   const nick = node.nickname.trim();
-  if (username || (nick && nick !== node.petname)) parts.push(`@${handle}`);
+  if (username || (nick && nick !== node.petname) || user.displayName !== node.petname) {
+    parts.push(`@${handle}`);
+  }
+  if (showSource) parts.push(sourceName(source));
   parts.push(normalizeRole(node.role) === "admin" ? "Admin" : "Member");
   if (node.active) parts.push("Online");
   return parts.join(" · ");
@@ -74,6 +91,7 @@ export function FindAgentDialog({
   const {
     newChatAgents,
     sources,
+    fleetNodes,
     agentsLoading,
     featuredUserSet,
     newConversationOn,
@@ -90,39 +108,104 @@ export function FindAgentDialog({
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const multipleSources = Number(sources.local) + sources.nodes.length > 1;
 
-  // Custom chats and paired fleet users are always hosted on this machine (the multimachine hub),
-  // even when the user is currently viewing a thread on a remote node.
-  const usersQuery = useQuery({
-    queryKey: usersKey(undefined),
-    queryFn: loadUsers(undefined),
-    retry: false,
-    staleTime: 15_000,
-  });
-  const userProfilesQuery = useQuery({
-    queryKey: chatQueryKeys.userProfiles(undefined),
-    queryFn: ({ signal }) => listUserProfiles(signal, undefined),
-    retry: false,
-    staleTime: 30_000,
-    initialData: () => savedUserProfiles(undefined)?.data,
-    initialDataUpdatedAt: () => savedUserProfiles(undefined)?.savedAt,
-  });
-  const profilesById = useMemo(
-    () => indexUserProfiles(userProfilesQuery.data),
-    [userProfilesQuery.data],
+  // Query paired users, profiles, and custom chats across this machine plus every unlocked
+  // paired hub so teammates paired with team servers (e.g. hetzner-nosh) are always discoverable.
+  const userSources = useMemo<Array<string | undefined>>(() => {
+    const list: Array<string | undefined> = [undefined];
+    const seen = new Set<string>();
+    for (const entry of fleetNodes) {
+      if (!entry.locked && entry.node && !seen.has(entry.node)) {
+        seen.add(entry.node);
+        list.push(entry.node);
+      }
+    }
+    const locked = new Set(fleetNodes.filter((n) => n.locked).map((n) => n.node));
+    for (const node of sources.nodes) {
+      if (node && !locked.has(node) && !seen.has(node)) {
+        seen.add(node);
+        list.push(node);
+      }
+    }
+    return list;
+  }, [fleetNodes, sources.nodes]);
+
+  const pairedMachinePetnames = useMemo(
+    () => new Set(fleetNodes.map((entry) => entry.node.toLowerCase())),
+    [fleetNodes],
   );
-  const roomsQuery = useQuery({
-    queryKey: chatQueryKeys.customChats(undefined),
-    queryFn: ({ signal }) => listCustomChats(signal),
-    retry: false,
-    staleTime: 30_000,
-    refetchOnMount: false,
-    initialData: () => savedCustomChats()?.data,
-    initialDataUpdatedAt: () => savedCustomChats()?.savedAt,
+  const multipleSources =
+    userSources.length > 1 || Number(sources.local) + sources.nodes.length > 1;
+
+  const usersResults = useQueries({
+    queries: userSources.map((source) => ({
+      queryKey: usersKey(source),
+      queryFn: loadUsers(source),
+      retry: false,
+      staleTime: 15_000,
+    })),
+  });
+  const userProfilesResults = useQueries({
+    queries: userSources.map((source) => ({
+      queryKey: chatQueryKeys.userProfiles(source),
+      queryFn: ({ signal }: { signal: AbortSignal }) => listUserProfiles(signal, source),
+      retry: false,
+      staleTime: 30_000,
+      initialData: () => savedUserProfiles(source)?.data,
+      initialDataUpdatedAt: () => savedUserProfiles(source)?.savedAt,
+    })),
+  });
+  const roomsResults = useQueries({
+    queries: userSources.map((source) => ({
+      queryKey: chatQueryKeys.customChats(source),
+      queryFn: ({ signal }: { signal: AbortSignal }) => listCustomChats(signal, source),
+      retry: false,
+      staleTime: 30_000,
+      refetchOnMount: false,
+      initialData: () => savedCustomChats(source)?.data,
+      initialDataUpdatedAt: () => savedCustomChats(source)?.savedAt,
+    })),
   });
 
-  const fleetUsers = usersQuery.data?.nodes ?? [];
+  const profilesBySource = useMemo(() => {
+    const map = new Map<string, ReadonlyMap<string, UserProfile>>();
+    userSources.forEach((source, idx) => {
+      map.set(sourceKey(source), indexUserProfiles(userProfilesResults[idx]?.data));
+    });
+    return map;
+  }, [userSources, userProfilesResults]);
+
+  const roomsBySource = useMemo(() => {
+    const map = new Map<string, CustomChatSummary[]>();
+    userSources.forEach((source, idx) => {
+      map.set(sourceKey(source), roomsResults[idx]?.data ?? []);
+    });
+    return map;
+  }, [userSources, roomsResults]);
+
+  const allFleetUsers = useMemo<SourcedFleetUser[]>(() => {
+    const list: SourcedFleetUser[] = [];
+    userSources.forEach((source, idx) => {
+      const profiles = profilesBySource.get(sourceKey(source));
+      for (const node of usersResults[idx]?.data?.nodes ?? []) {
+        const profile = profiles?.get(node.petname.toLowerCase());
+        const resolved = resolveUserDisplay(node.petname, userDisplayLabel(node), profile);
+        list.push({
+          node,
+          ...(source ? { source } : {}),
+          displayName: resolved.displayName,
+          ...(resolved.username ? { username: resolved.username } : {}),
+          ...(resolved.avatar ? { avatar: resolved.avatar } : {}),
+          hasProfile: Boolean(profile?.display_name || profile?.username || profile?.avatar),
+        });
+      }
+    });
+    return list;
+  }, [userSources, usersResults, profilesBySource]);
+
+  const usersPending = usersResults.some((result) => result.isPending);
+  const allUsersErrored = usersResults.length > 0 && usersResults.every((result) => result.isError);
+  const firstUsersError = usersResults.find((result) => result.isError)?.error;
 
   function close(restoreFocus = true) {
     onClose();
@@ -174,24 +257,41 @@ export function FindAgentDialog({
 
   const matchingUsers = useMemo(
     () =>
-      [...fleetUsers]
-        .filter((node) => {
+      [...allFleetUsers]
+        .filter((user) => {
           if (!search) return true;
-          return [node.nickname, node.petname, node.role, node.key]
+          return [
+            user.displayName,
+            user.username ?? "",
+            user.node.nickname,
+            user.node.petname,
+            user.node.role,
+            user.node.key,
+            sourceName(user.source),
+          ]
             .join(" ")
             .toLocaleLowerCase()
             .includes(search);
         })
         .sort((left, right) => {
-          const leftStarred = featuredUserSet.has(userFeatureId(left.petname));
-          const rightStarred = featuredUserSet.has(userFeatureId(right.petname));
+          const leftStarred = featuredUserSet.has(userFeatureId(left.node.petname, left.source));
+          const rightStarred = featuredUserSet.has(userFeatureId(right.node.petname, right.source));
           const starredDiff = Number(rightStarred) - Number(leftStarred);
           if (starredDiff !== 0) return starredDiff;
-          const activeDiff = Number(Boolean(right.active)) - Number(Boolean(left.active));
+          const activeDiff = Number(Boolean(right.node.active)) - Number(Boolean(left.node.active));
           if (activeDiff !== 0) return activeDiff;
-          return userDisplayLabel(left).localeCompare(userDisplayLabel(right));
+          const profileDiff = Number(right.hasProfile) - Number(left.hasProfile);
+          if (profileDiff !== 0) return profileDiff;
+          // Prefer people on shared hubs over bare paired server entries on this local machine.
+          const leftIsLocalServer =
+            !left.source && pairedMachinePetnames.has(left.node.petname.toLowerCase());
+          const rightIsLocalServer =
+            !right.source && pairedMachinePetnames.has(right.node.petname.toLowerCase());
+          const serverDiff = Number(leftIsLocalServer) - Number(rightIsLocalServer);
+          if (serverDiff !== 0) return serverDiff;
+          return left.displayName.localeCompare(right.displayName);
         }),
-    [fleetUsers, search, featuredUserSet],
+    [allFleetUsers, search, featuredUserSet, pairedMachinePetnames],
   );
 
   const selectedKeys = useMemo(() => new Set(selected.map((p) => participantKey(p))), [selected]);
@@ -206,17 +306,18 @@ export function FindAgentDialog({
     );
   }
 
-  async function openDirectUserChat(node: FleetNode) {
+  async function openDirectUserChat(user: SourcedFleetUser) {
     if (creating) return;
-    const label = userDisplayLabel(node);
-    const existing = findDirectUserRoom(roomsQuery.data ?? [], node.petname);
+    const hub = user.source;
+    const label = user.displayName;
+    const existing = findDirectUserRoom(roomsBySource.get(sourceKey(hub)) ?? [], user.node.petname);
     if (existing) {
       if (existing.hidden) {
         setCreating(true);
         setCreateError(null);
         try {
-          await updateCustomChat({ id: existing.id, hidden: false });
-          await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(undefined) });
+          await updateCustomChat({ id: existing.id, hidden: false }, hub);
+          await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(hub) });
         } catch (error) {
           setCreateError(errorText(error));
           setCreating(false);
@@ -225,19 +326,22 @@ export function FindAgentDialog({
           setCreating(false);
         }
       }
-      navigate(customChatHref(existing.id));
+      navigate(customChatHref(existing.id, hub));
       close(false);
       return;
     }
     setCreating(true);
     setCreateError(null);
     try {
-      const view = await createCustomChat({
-        title: label,
-        participants: [{ kind: "user", id: node.petname, label }],
-      });
-      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(undefined) });
-      navigate(customChatHref(view.room.id));
+      const view = await createCustomChat(
+        {
+          title: label,
+          participants: [{ kind: "user", id: user.node.petname, label }],
+        },
+        hub,
+      );
+      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(hub) });
+      navigate(customChatHref(view.room.id, hub));
       close(false);
     } catch (error) {
       setCreateError(errorText(error));
@@ -251,12 +355,17 @@ export function FindAgentDialog({
     setCreating(true);
     setCreateError(null);
     try {
-      const view = await createCustomChat({
-        title: roomTitle.trim(),
-        participants: selected,
-      });
-      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(undefined) });
-      navigate(customChatHref(view.room.id));
+      const targetHub = resolveCustomChatTargetHub(selected);
+      const participants = normalizeParticipantsForHub(selected, targetHub);
+      const view = await createCustomChat(
+        {
+          title: roomTitle.trim(),
+          participants,
+        },
+        targetHub,
+      );
+      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(targetHub) });
+      navigate(customChatHref(view.room.id, targetHub));
       close(false);
     } catch (error) {
       setCreateError(errorText(error));
@@ -414,20 +523,22 @@ export function FindAgentDialog({
         )}
 
         <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
-          {showUsers && usersQuery.isError && visibleUsers.length === 0 && (
+          {showUsers && allUsersErrored && visibleUsers.length === 0 && (
             <div
               role="alert"
               className="border-destructive/30 bg-destructive/5 text-destructive mx-1 mb-2 flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs"
             >
               <span className="min-w-0 flex-1">
-                Could not load paired users: {errorText(usersQuery.error)}
+                Could not load paired users: {errorText(firstUsersError)}
               </span>
               <Button
                 type="button"
                 variant="ghost"
                 size="sm"
                 className="h-6 px-2 text-[11px]"
-                onClick={() => void usersQuery.refetch()}
+                onClick={() => {
+                  for (const result of usersResults) void result.refetch();
+                }}
               >
                 Retry
               </Button>
@@ -541,28 +652,28 @@ export function FindAgentDialog({
                     </p>
                   )}
                   <ul className="space-y-0.5">
-                    {visibleUsers.map((node) => {
-                      const profile = profilesById.get(node.petname.toLowerCase());
-                      const resolved = resolveUserDisplay(
-                        node.petname,
-                        userDisplayLabel(node),
-                        profile,
-                      );
-                      const label = resolved.displayName;
-                      const subtitle = userSubtitle(node, resolved.username);
-                      const starred = featuredUserSet.has(userFeatureId(node.petname));
+                    {visibleUsers.map((user) => {
+                      const { node } = user;
+                      const label = user.displayName;
+                      const subtitle = userSubtitle(user, multipleSources);
+                      const starred = featuredUserSet.has(userFeatureId(node.petname, user.source));
                       const participant: CustomChatParticipant = {
                         kind: "user",
                         id: node.petname,
                         label,
+                        ...(user.source ? { source: user.source } : {}),
                       };
                       const isPicked = selectedKeys.has(participantKey(participant));
                       return (
-                        <li key={node.petname} className="flex items-center gap-1">
+                        <li
+                          key={`${user.source ?? ""}:${node.petname}`}
+                          className="flex items-center gap-1"
+                        >
                           <button
                             type="button"
                             data-slot="find-user-item"
                             data-user={node.petname}
+                            data-source={user.source ?? ""}
                             disabled={creating}
                             className={cn(
                               "hover:bg-accent focus-visible:ring-ring flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 py-2 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset disabled:cursor-not-allowed disabled:opacity-50",
@@ -572,7 +683,7 @@ export function FindAgentDialog({
                               if (customMode) {
                                 toggleParticipant(participant);
                               } else {
-                                void openDirectUserChat(node);
+                                void openDirectUserChat(user);
                               }
                             }}
                           >
@@ -592,7 +703,8 @@ export function FindAgentDialog({
                             <UserAvatar
                               id={node.petname}
                               label={label}
-                              avatar={resolved.avatar}
+                              avatar={user.avatar}
+                              source={user.source}
                               size="xs"
                               online={node.active}
                             />
@@ -619,7 +731,7 @@ export function FindAgentDialog({
                                   : "text-muted-foreground hover:text-foreground",
                               )}
                               onClick={() => {
-                                toggleFeaturedUser(node.petname);
+                                toggleFeaturedUser(node.petname, user.source);
                               }}
                             >
                               <Star
@@ -637,10 +749,10 @@ export function FindAgentDialog({
             </div>
           ) : (
             <p className="text-muted-foreground px-3 py-6 text-center text-xs">
-              {agentsLoading || usersQuery.isPending
+              {agentsLoading || usersPending
                 ? "Loading agents and users…"
-                : tab === "users" && usersQuery.isError
-                  ? `Could not load paired users: ${errorText(usersQuery.error)}`
+                : tab === "users" && allUsersErrored
+                  ? `Could not load paired users: ${errorText(firstUsersError)}`
                   : search
                     ? "No agents or users match your search."
                     : tab === "users"

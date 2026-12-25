@@ -1,5 +1,5 @@
 import { findAdiRefMatches } from "./adi-refs";
-import { AppChatError } from "./app-chat/types";
+import { AppChatError, type AgentAttachment } from "./app-chat/types";
 import { browserStorage, readSaved, writeSaved, type Saved } from "./saved-results";
 import { sourceKey } from "./app-chat-sources";
 import {
@@ -47,6 +47,7 @@ export interface CustomChatMessage {
   run_id?: string;
   reply_to?: CustomChatReplyRef;
   edited_at?: number;
+  attachments?: AgentAttachment[];
 }
 
 export interface CustomChatAgentLink {
@@ -115,6 +116,53 @@ export function participantKey(
   participant: Pick<CustomChatParticipant, "kind" | "id" | "source">,
 ): string {
   return `${participant.kind}:${participant.source ?? ""}:${participant.id.toLowerCase()}`;
+}
+
+/**
+ * Pick the machine that should host a new custom chat for `participants`:
+ * - If all selected users belong to a single hub `H`, host on `H` so those users can access it.
+ * - Otherwise, if no users are selected and all selected agents belong to a single remote hub `H`,
+ *   host on `H` so teammates on `H` can be added directly later.
+ * - Otherwise host on this local machine (`undefined`).
+ */
+export function resolveCustomChatTargetHub(
+  participants: readonly CustomChatParticipant[],
+): string | undefined {
+  const users = participants.filter((p) => p.kind === "user");
+  if (users.length > 0) {
+    const userHubs = new Set(users.map((u) => u.source ?? ""));
+    if (userHubs.size === 1) {
+      const only = users[0]?.source?.trim();
+      return only || undefined;
+    }
+    return undefined;
+  }
+  if (participants.length > 0) {
+    const agentHubs = new Set(participants.map((p) => p.source ?? ""));
+    if (agentHubs.size === 1) {
+      const only = participants[0]?.source?.trim();
+      return only || undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Strip `source` from participants that live directly on `targetHub` (since they are local to that
+ * hub), preserving `source` for participants on other machines.
+ */
+export function normalizeParticipantsForHub(
+  participants: readonly CustomChatParticipant[],
+  targetHub: string | undefined,
+): CustomChatParticipant[] {
+  if (!targetHub) return participants.map((p) => ({ ...p }));
+  return participants.map((p) => {
+    if (p.source === targetHub) {
+      const { source: _stripped, ...rest } = p;
+      return rest;
+    }
+    return { ...p };
+  });
 }
 
 export function findDirectUserRoom(
@@ -248,6 +296,27 @@ function replyRefOf(value: unknown): CustomChatReplyRef | null {
   };
 }
 
+export function formatAttachmentsPreview(attachments?: readonly AgentAttachment[]): string {
+  if (!attachments || attachments.length === 0) return "";
+  if (attachments.length === 1) {
+    const name = attachments[0]?.name.trim();
+    return name ? `📎 ${name}` : "📎 Attachment";
+  }
+  return `📎 ${attachments.length} files`;
+}
+
+function attachmentOf(value: unknown): AgentAttachment | null {
+  if (!isObject(value)) return null;
+  const id = optionalText(value.id);
+  if (!id) return null;
+  return {
+    id,
+    name: optionalText(value.name) ?? "Attached file",
+    media_type: optionalText(value.media_type) ?? "application/octet-stream",
+    size: number(value.size),
+  };
+}
+
 function messageOf(value: unknown): CustomChatMessage {
   const item = object(value);
   const runId = optionalText(item.run_id);
@@ -257,6 +326,9 @@ function messageOf(value: unknown): CustomChatMessage {
     typeof item.edited_at === "number" && Number.isFinite(item.edited_at) && item.edited_at > 0
       ? item.edited_at
       : undefined;
+  const attachments = Array.isArray(item.attachments)
+    ? item.attachments.map(attachmentOf).filter((entry): entry is AgentAttachment => entry !== null)
+    : [];
   return {
     id: requiredText(item.id),
     sender_kind: participantKindOf(item.sender_kind),
@@ -268,6 +340,7 @@ function messageOf(value: unknown): CustomChatMessage {
     ...(runId ? { run_id: runId } : {}),
     ...(replyTo ? { reply_to: replyTo } : {}),
     ...(editedAt ? { edited_at: editedAt } : {}),
+    ...(attachments.length > 0 ? { attachments } : {}),
   };
 }
 
@@ -460,7 +533,13 @@ export async function createCustomChat(
 }
 
 export async function sendCustomChatMessage(
-  payload: { id: string; text: string; sender_label?: string; reply_to_id?: string },
+  payload: {
+    id: string;
+    text: string;
+    sender_label?: string;
+    reply_to_id?: string;
+    attachments?: string[];
+  },
   source?: string,
 ): Promise<CustomChatRoomView> {
   const raw = await request("/custom-chats/message", undefined, payload, source);

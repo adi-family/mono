@@ -99,8 +99,22 @@ export const chatQueryKeys = {
       limit,
       offset,
     ] as const,
-  activeThreads: (source: string | undefined, filter: ChatFilter, includeHidden: boolean) =>
-    [...chatRoot, "active-threads", sourceKey(source), filter, includeHidden] as const,
+  activeThreads: (
+    source: string | undefined,
+    filter: ChatFilter,
+    includeHidden: boolean,
+    minCount?: number,
+    agents?: readonly string[],
+  ) =>
+    [
+      ...chatRoot,
+      "active-threads",
+      sourceKey(source),
+      filter,
+      includeHidden,
+      ...(minCount !== undefined ? [minCount] : []),
+      ...(agents !== undefined ? [agents.join(",")] : []),
+    ] as const,
   index: (
     source: string | undefined,
     filter: ChatFilter,

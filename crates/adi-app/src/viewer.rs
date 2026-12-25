@@ -434,6 +434,30 @@ pub(crate) async fn post(
     node::post_at(gateway, node, path, &auth, body, CONTROL_TIMEOUT).await
 }
 
+/// POST raw attachment bytes to a paired node through `gateway`.
+pub(crate) async fn post_bytes(
+    secrets: &Secrets,
+    gateway: std::net::SocketAddr,
+    node: &str,
+    path: &str,
+    content_type: &str,
+    filename: Option<&str>,
+    body: Vec<u8>,
+) -> Result<String, node::CallError> {
+    let auth = held_auth(secrets, node)?;
+    node::post_bytes_at(
+        gateway,
+        node,
+        path,
+        &auth,
+        content_type,
+        filename,
+        body,
+        CONTROL_TIMEOUT,
+    )
+    .await
+}
+
 /// The credential held for a paired node, or why this machine will not dial it.
 fn held_auth(secrets: &Secrets, node: &str) -> Result<String, node::CallError> {
     node::require_paired_in(secrets.config(), node)?;

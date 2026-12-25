@@ -1,15 +1,23 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
+import { useQueries, useQueryClient, type Query } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
-import { Filter, FolderKanban, MessageSquarePlus, Plus, Search, X } from "lucide-react";
+import { Filter, FolderKanban, MessageSquarePlus, Search, X } from "lucide-react";
 
 import { Button, cn, useLocalStorageState } from "@design-system/ui";
 
+import { ActiveThreadsDocument } from "../graphql/generated/graphql";
 import { errorText } from "../lib/app-chat-errors";
-import type { Conversation } from "../lib/app-chat";
+import { activeThreadsFromGraphql, getActiveThreads, type Conversation } from "../lib/app-chat";
 import { useChatList } from "../lib/app-chat-list";
-import { chatQueryKeys, customChatRouteId, customChatsPollMs } from "../lib/app-chat-queries";
+import {
+  chatQueryKeys,
+  customChatRouteId,
+  customChatsPollMs,
+  indexPollMs,
+  queryOutcomes,
+} from "../lib/app-chat-queries";
 import { useChatSelection } from "../lib/app-chat-selection";
+import { useLiveGraphqlMany } from "../lib/live-ws";
 import {
   agentRunningKey,
   createCustomChat,
@@ -27,10 +35,11 @@ import { useStableList } from "../lib/local-model-store";
 import {
   indexUserProfiles,
   listUserProfiles,
+  resolveUserDisplay,
   savedUserProfiles,
   type UserProfile,
 } from "../lib/user-profiles";
-import { loadUsers, usersKey } from "../lib/users";
+import { loadUsers, usersKey, type FleetNode } from "../lib/users";
 import {
   ALL_FOLDER_ID,
   activeFolderPreferenceKey,
@@ -41,6 +50,7 @@ import {
   folderPinnedItemKey,
   folderRoomItemKey,
   folderThreadItemKey,
+  folderThreadQueryAgentsForSource,
   folderUserItemKey,
   matchesChatFolder,
   moveChatFolder,
@@ -49,9 +59,13 @@ import {
   type ChatFolderMatchCandidate,
 } from "../lib/chat-folders";
 import {
+  ACTIVE_THREAD_RECENT_MS,
+  ACTIVE_THREADS_MIN_COUNT,
+  ACTIVE_THREADS_PAGE_SIZE,
   activeThreadConversations,
   conversationFilters,
   conversationSections,
+  matchesConversationFilter,
   orderUnifiedSidebarItems,
   pinnedChatItemKey,
   pinnedConversations,
@@ -103,6 +117,8 @@ export function AppChatSidebar() {
     agent: selectedAgent,
     activeSource,
     sources,
+    sourceList,
+    agentsBySource,
     fleetNodes,
     newChatAgents,
     agentsLoading,
@@ -122,12 +138,15 @@ export function AppChatSidebar() {
     group,
     openConversation,
     openAgent,
-    newConversation,
     newConversationOn,
   } = useChatSelection();
   const {
     conversations,
     activeThreads: loadedActiveThreads,
+    activeThreadsMinCount,
+    hasMoreActiveThreads,
+    loadingMoreActiveThreads,
+    loadMoreActiveThreads,
     isLoading,
     indexFailing,
     sourceStates,
@@ -230,11 +249,13 @@ export function AppChatSidebar() {
   const allCustomChats = useStableList(rawCustomChats, (room) =>
     customChatItemKey(room.id, room.source),
   );
-  const fleetUsersQuery = useQuery({
-    queryKey: usersKey(undefined),
-    queryFn: loadUsers(undefined),
-    staleTime: 30_000,
-    retry: false,
+  const fleetUsersResults = useQueries({
+    queries: customChatSources.map((source) => ({
+      queryKey: usersKey(source),
+      queryFn: loadUsers(source),
+      staleTime: 30_000,
+      retry: false,
+    })),
   });
 
   const userProfilesResults = useQueries({
@@ -285,29 +306,39 @@ export function AppChatSidebar() {
     );
   }, [allCustomChats, includeHidden, activeCustomChatId, activeCustomChatSource, searchText]);
 
+  const fleetUsersBySource = useMemo(() => {
+    const map = new Map<string, FleetNode[]>();
+    customChatSources.forEach((source, idx) => {
+      map.set(sourceKey(source), fleetUsersResults[idx]?.data?.nodes ?? []);
+    });
+    return map;
+  }, [customChatSources, fleetUsersResults]);
+
   const starredUsers = useMemo<StarredUserItem[]>(() => {
-    const nodesByPetname = new Map(
-      (fleetUsersQuery.data?.nodes ?? []).map((node) => [node.petname, node]),
-    );
     return featuredUsers
       .map((entry): StarredUserItem => {
         const sep = entry.indexOf(":");
         const source = sep === -1 ? undefined : entry.slice(0, sep);
         const petname = sep === -1 ? entry : entry.slice(sep + 1);
-        const node = nodesByPetname.get(petname);
+        const nodes = fleetUsersBySource.get(sourceKey(source)) ?? [];
+        const node = nodes.find((n) => n.petname.toLowerCase() === petname.toLowerCase());
+        const profile = userProfilesBySource.get(sourceKey(source))?.get(petname.toLowerCase());
+        const resolved = resolveUserDisplay(petname, node?.nickname.trim() || petname, profile);
         return {
           petname,
           source,
-          label: node?.nickname.trim() || petname,
+          label: resolved.displayName,
           active: Boolean(node?.active),
           node,
         };
       })
       .filter((item) => {
         if (!searchText) return true;
-        return `${item.label} ${item.petname}`.toLocaleLowerCase().includes(searchText);
+        return `${item.label} ${item.petname} ${item.source ?? ""}`
+          .toLocaleLowerCase()
+          .includes(searchText);
       });
-  }, [featuredUsers, fleetUsersQuery.data, searchText]);
+  }, [featuredUsers, fleetUsersBySource, userProfilesBySource, searchText]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 30_000);
@@ -507,10 +538,152 @@ export function AppChatSidebar() {
   const activeThreads = useMemo(
     () =>
       group === "agent" && !noStarredAgents
-        ? activeThreadConversations(loadedActiveThreads, query, now)
+        ? activeThreadConversations(loadedActiveThreads, query, now, {
+            minCount: activeThreadsMinCount,
+          })
         : [],
-    [group, noStarredAgents, loadedActiveThreads, query, now],
+    [group, noStarredAgents, loadedActiveThreads, query, now, activeThreadsMinCount],
   );
+
+  const serverFilter = filter === "starred" ? "all" : filter;
+  const [folderThreadsMinCount, setFolderThreadsMinCount] = useState(ACTIVE_THREADS_MIN_COUNT);
+  const lastFolderThreadsRef = useRef(new Map<string, Conversation[]>());
+  useEffect(() => {
+    setFolderThreadsMinCount(ACTIVE_THREADS_MIN_COUNT);
+  }, [activeFolderId, serverFilter, includeHidden]);
+
+  const folderThreadSpecs = useMemo(
+    () =>
+      sourceList.map((source, position) => {
+        const plan = folderThreadQueryAgentsForSource(
+          activeFolder,
+          source,
+          agentsBySource[position] ?? [],
+        );
+        const scopeKey = JSON.stringify([
+          activeFolderId,
+          sourceKey(source),
+          serverFilter,
+          includeHidden,
+          plan.agents ?? null,
+        ]);
+        return {
+          source,
+          position,
+          plan,
+          scopeKey,
+          queryKey: chatQueryKeys.activeThreads(
+            source,
+            serverFilter,
+            includeHidden,
+            folderThreadsMinCount,
+            plan.agents,
+          ),
+          vars: {
+            recentMs: ACTIVE_THREAD_RECENT_MS,
+            minCount: folderThreadsMinCount,
+            ...(plan.agents !== undefined ? { agents: plan.agents } : {}),
+            ...(includeHidden ? {} : { hidden: false }),
+            ...(serverFilter !== "all" ? { filter: serverFilter } : {}),
+          },
+        };
+      }),
+    [
+      sourceList,
+      activeFolder,
+      activeFolderId,
+      agentsBySource,
+      serverFilter,
+      includeHidden,
+      folderThreadsMinCount,
+    ],
+  );
+
+  const usesDedicatedFolderThreads =
+    Boolean(activeFolder) &&
+    group === "agent" &&
+    folderThreadSpecs.some((spec) => !spec.plan.enabled || spec.plan.agents !== undefined);
+
+  const liveFolderThreads = useLiveGraphqlMany(
+    ActiveThreadsDocument,
+    folderThreadSpecs.map((spec) => ({
+      enabled: usesDedicatedFolderThreads && spec.plan.enabled,
+      source: spec.source,
+      variables: spec.vars,
+      queryKey: spec.queryKey,
+      transform: (data) => activeThreadsFromGraphql(data, spec.source),
+    })),
+  );
+
+  const folderThreadsResults = useQueries({
+    queries: folderThreadSpecs.map((spec, idx) => ({
+      queryKey: spec.queryKey,
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        getActiveThreads(signal, spec.source, {
+          recentMs: ACTIVE_THREAD_RECENT_MS,
+          minCount: folderThreadsMinCount,
+          ...(spec.plan.agents !== undefined ? { agents: spec.plan.agents } : {}),
+          filter: serverFilter,
+          ...(includeHidden ? { hidden: "include" as const } : {}),
+        }),
+      enabled: usesDedicatedFolderThreads && spec.plan.enabled,
+      refetchInterval: liveFolderThreads[idx] ? false : indexPollMs,
+      retry: false,
+    })),
+    combine: queryOutcomes<Conversation[]>,
+  });
+
+  useEffect(() => {
+    if (!usesDedicatedFolderThreads) return;
+    folderThreadSpecs.forEach((spec, idx) => {
+      const rows = folderThreadsResults[idx]?.data;
+      if (rows) lastFolderThreadsRef.current.set(spec.scopeKey, rows);
+    });
+  });
+
+  const dedicatedFolderThreads = useMemo(() => {
+    if (!usesDedicatedFolderThreads) return [];
+    const merged = folderThreadSpecs
+      .flatMap((spec, idx) => {
+        if (!spec.plan.enabled) return [];
+        const result = folderThreadsResults[idx];
+        const rows = result?.data ?? lastFolderThreadsRef.current.get(spec.scopeKey);
+        if (!rows) {
+          return result?.error ? (sourceStates[spec.position]?.conversations ?? []) : [];
+        }
+        const agents = agentsBySource[spec.position] ?? [];
+        return rows
+          .map((row): Conversation => {
+            const owner = agents.find((agent) => agent.name === row.agent);
+            return {
+              ...row,
+              ...(owner
+                ? {
+                    agentStarred: owner.starred,
+                    agentDisplayName: owner.displayName,
+                    project: row.project ?? owner.project,
+                  }
+                : {}),
+            };
+          })
+          .filter((row) => matchesConversationFilter(row, filter, active));
+      })
+      .sort((a, b) => b.lastActivity - a.lastActivity);
+    return activeThreadConversations(merged, query, now, {
+      minCount: folderThreadsMinCount,
+    });
+  }, [
+    usesDedicatedFolderThreads,
+    folderThreadSpecs,
+    folderThreadsResults,
+    sourceStates,
+    agentsBySource,
+    filter,
+    active,
+    query,
+    now,
+    folderThreadsMinCount,
+  ]);
 
   // Full set of folder candidates (unfiltered by active folder or search) for live tab badges,
   // drag-to-folder lookup, and the folder editor picker.
@@ -587,6 +760,7 @@ export function AppChatSidebar() {
     for (const conv of allActiveThreads) {
       pushUnique({
         folderKey: folderThreadItemKey(conv),
+        agentFolderKey: folderAgentItemKey(conv.agent, conv.source),
         type: "threads",
         source: conv.source,
         project: conv.project,
@@ -628,19 +802,30 @@ export function AppChatSidebar() {
         subtitle: agent.source ?? "This machine",
       });
     }
-    for (const node of fleetUsersQuery.data?.nodes ?? []) {
-      const folderKey = folderUserItemKey(node.petname);
-      if (seenKeys.has(folderKey)) continue;
-      seenKeys.add(folderKey);
-      list.push({
-        folderKey,
-        type: "users",
-        label: node.nickname.trim() || node.petname,
-        subtitle: `@${node.petname}`,
-      });
+    for (const userSource of customChatSources) {
+      const profiles = userProfilesBySource.get(sourceKey(userSource));
+      for (const node of fleetUsersBySource.get(sourceKey(userSource)) ?? []) {
+        const folderKey = folderUserItemKey(node.petname, userSource);
+        if (seenKeys.has(folderKey)) continue;
+        seenKeys.add(folderKey);
+        const resolved = resolveUserDisplay(
+          node.petname,
+          node.nickname.trim() || node.petname,
+          profiles?.get(node.petname.toLowerCase()),
+        );
+        list.push({
+          folderKey,
+          type: "users",
+          source: userSource,
+          label: resolved.displayName,
+          subtitle: userSource
+            ? `@${resolved.username || node.petname} · ${userSource}`
+            : `@${resolved.username || node.petname}`,
+        });
+      }
     }
     return list;
-  }, [allFolderItems, newChatAgents, fleetUsersQuery.data]);
+  }, [allFolderItems, newChatAgents, customChatSources, fleetUsersBySource, userProfilesBySource]);
 
   folderCandidatesByKeyRef.current = new Map(allFolderItems.map((item) => [item.folderKey, item]));
 
@@ -694,6 +879,7 @@ export function AppChatSidebar() {
     return pinnedChats.filter((conv) =>
       matchesChatFolder(activeFolder, {
         folderKey: folderPinnedItemKey(conv),
+        agentFolderKey: folderAgentItemKey(conv.agent, conv.source),
         type: "pinned",
         source: conv.source,
         project: conv.project,
@@ -746,36 +932,90 @@ export function AppChatSidebar() {
       }),
     );
     const seen = new Set(out.map((u) => folderUserItemKey(u.petname, u.source)));
-    for (const node of fleetUsersQuery.data?.nodes ?? []) {
-      const folderKey = folderUserItemKey(node.petname);
-      if (seen.has(folderKey) || !activeFolder.include_items.includes(folderKey)) continue;
-      const label = node.nickname.trim() || node.petname;
-      if (searchText && !`${label} ${node.petname}`.toLocaleLowerCase().includes(searchText)) {
-        continue;
+    for (const userSource of customChatSources) {
+      const profiles = userProfilesBySource.get(sourceKey(userSource));
+      for (const node of fleetUsersBySource.get(sourceKey(userSource)) ?? []) {
+        const folderKey = folderUserItemKey(node.petname, userSource);
+        if (seen.has(folderKey) || !activeFolder.include_items.includes(folderKey)) continue;
+        const resolved = resolveUserDisplay(
+          node.petname,
+          node.nickname.trim() || node.petname,
+          profiles?.get(node.petname.toLowerCase()),
+        );
+        if (
+          searchText &&
+          !`${resolved.displayName} ${resolved.username ?? ""} ${node.petname} ${userSource ?? ""}`
+            .toLocaleLowerCase()
+            .includes(searchText)
+        ) {
+          continue;
+        }
+        seen.add(folderKey);
+        out.push({
+          petname: node.petname,
+          source: userSource,
+          label: resolved.displayName,
+          active: Boolean(node.active),
+          node,
+        });
       }
-      seen.add(folderKey);
-      out.push({
-        petname: node.petname,
-        label,
-        active: Boolean(node.active),
-        node,
-      });
     }
     return out;
-  }, [activeFolder, starredUsers, fleetUsersQuery.data, searchText]);
+  }, [
+    activeFolder,
+    starredUsers,
+    customChatSources,
+    fleetUsersBySource,
+    userProfilesBySource,
+    searchText,
+  ]);
 
   const folderActiveThreads = useMemo(() => {
     if (!activeFolder) return activeThreads;
-    return activeThreads.filter((conv) =>
+    const pool = usesDedicatedFolderThreads ? dedicatedFolderThreads : activeThreads;
+    return pool.filter((conv) =>
       matchesChatFolder(activeFolder, {
         folderKey: folderThreadItemKey(conv),
+        agentFolderKey: folderAgentItemKey(conv.agent, conv.source),
         type: "threads",
         source: conv.source,
         project: conv.project,
         projectName: conv.projectName,
       }),
     );
-  }, [activeFolder, activeThreads]);
+  }, [activeFolder, usesDedicatedFolderThreads, dedicatedFolderThreads, activeThreads]);
+
+  const loadingMoreFolderThreads =
+    usesDedicatedFolderThreads &&
+    folderThreadsMinCount > ACTIVE_THREADS_MIN_COUNT &&
+    folderThreadSpecs.some(
+      (spec, idx) => spec.plan.enabled && folderThreadsResults[idx]?.isPending,
+    );
+
+  const hasMoreFolderThreads =
+    usesDedicatedFolderThreads &&
+    folderThreadSpecs.some((spec, idx) => {
+      if (!spec.plan.enabled) return false;
+      const rows = folderThreadsResults[idx]?.data;
+      if (!rows) return false;
+      const unstarredCount = rows.filter((row) => !row.starred).length;
+      return unstarredCount >= folderThreadsMinCount;
+    });
+
+  const activeThreadsHasMore = usesDedicatedFolderThreads
+    ? hasMoreFolderThreads
+    : hasMoreActiveThreads;
+  const activeThreadsLoadingMore = usesDedicatedFolderThreads
+    ? loadingMoreFolderThreads
+    : loadingMoreActiveThreads;
+  const handleLoadMoreActiveThreads = usesDedicatedFolderThreads
+    ? () => {
+        if (loadingMoreFolderThreads) return;
+        setFolderThreadsMinCount(
+          (current) => Math.max(current, folderActiveThreads.length) + ACTIVE_THREADS_PAGE_SIZE,
+        );
+      }
+    : loadMoreActiveThreads;
 
   type UnifiedSidebarItem =
     | { kind: "section"; key: string; section: ConversationSection }
@@ -914,27 +1154,33 @@ export function AppChatSidebar() {
   }
 
   async function openDirectUserChat(user: StarredUserItem) {
-    const guardKey = user.petname.trim().toLowerCase();
-    if (!guardKey || openingDirectUserRef.current.has(guardKey)) return;
+    const hub = user.source;
+    const guardKey = `${hub ?? ""}:${user.petname.trim().toLowerCase()}`;
+    if (!user.petname.trim() || openingDirectUserRef.current.has(guardKey)) return;
     openingDirectUserRef.current.add(guardKey);
     setCustomActionError(null);
     try {
-      const existing = findDirectUserRoom(localCustomChatsResult?.data ?? [], user.petname);
+      const sourceIndex = customChatSources.indexOf(hub);
+      const hubRooms = sourceIndex >= 0 ? (customChatsResults[sourceIndex]?.data ?? []) : [];
+      const existing = findDirectUserRoom(hubRooms, user.petname);
       if (existing) {
         if (existing.hidden) {
-          const updated = await updateCustomChat({ id: existing.id, hidden: false });
-          queryClient.setQueryData(chatQueryKeys.customChat(existing.id, undefined), updated);
-          await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(undefined) });
+          const updated = await updateCustomChat({ id: existing.id, hidden: false }, hub);
+          queryClient.setQueryData(chatQueryKeys.customChat(existing.id, hub), updated);
+          await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(hub) });
         }
-        navigate(customChatHref(existing.id));
+        navigate(customChatHref(existing.id, hub));
         return;
       }
-      const view = await createCustomChat({
-        title: user.label,
-        participants: [{ kind: "user", id: user.petname, label: user.label }],
-      });
-      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(undefined) });
-      navigate(customChatHref(view.room.id));
+      const view = await createCustomChat(
+        {
+          title: user.label,
+          participants: [{ kind: "user", id: user.petname, label: user.label }],
+        },
+        hub,
+      );
+      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(hub) });
+      navigate(customChatHref(view.room.id, hub));
     } catch (error) {
       setCustomActionError(errorText(error));
     } finally {
@@ -999,7 +1245,7 @@ export function AppChatSidebar() {
   const activeThreadHref =
     active &&
     activeConversationHref &&
-    activeThreads.some((conversation) => sameConversation(conversation, active))
+    folderActiveThreads.some((conversation) => sameConversation(conversation, active))
       ? activeConversationHref
       : null;
 
@@ -1045,16 +1291,6 @@ export function AppChatSidebar() {
           >
             <Filter aria-hidden="true" className="size-3.5" />
           </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="text-muted-foreground size-7 shrink-0 hover:text-foreground"
-            aria-label="New conversation"
-            title="New conversation"
-            onClick={() => newConversation()}
-          >
-            <Plus aria-hidden="true" className="size-4" />
-          </Button>
         </div>
 
         <div className="relative mb-2 shrink-0">
@@ -1081,10 +1317,6 @@ export function AppChatSidebar() {
             dropTargetFolderId={dropTargetFolderId}
             folderTabRefs={folderTabRefs}
             onSelectFolder={setActiveFolderId}
-            onManageFolders={() => {
-              dismissMenus();
-              setFoldersDialog({ open: true });
-            }}
             onEditFolder={(folderId) => {
               dismissMenus();
               setFoldersDialog({ open: true, editFolderId: folderId });
@@ -1270,6 +1502,9 @@ export function AppChatSidebar() {
             activeHref={activeThreadHref}
             sourceCount={sourceCount}
             now={now}
+            hasMore={activeThreadsHasMore}
+            loadingMore={activeThreadsLoadingMore}
+            onLoadMore={handleLoadMoreActiveThreads}
             actionsRef={sectionActionsRef}
           />
 
@@ -1381,7 +1616,14 @@ export function AppChatSidebar() {
           onDeleteRoom={deleteCustomRoom}
           onOpenUser={(user) => void openDirectUserChat(user)}
           onCreateCustomChatWithUser={(user) =>
-            openFindAgent("custom", [{ kind: "user", id: user.petname, label: user.label }])
+            openFindAgent("custom", [
+              {
+                kind: "user",
+                id: user.petname,
+                label: user.label,
+                ...(user.source ? { source: user.source } : {}),
+              },
+            ])
           }
           onUnstarUser={(user) => toggleFeaturedUser(user.petname, user.source)}
           onCreateFolderWithItem={(item) => setFoldersDialog({ open: true, createWithItem: item })}

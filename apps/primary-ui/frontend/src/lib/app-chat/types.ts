@@ -276,6 +276,8 @@ export interface ActiveThreadsOptions {
   recentMs?: number;
   hidden?: boolean | "include";
   filter?: "all" | "starred" | "mine" | "me";
+  agents?: string[];
+  minCount?: number;
   limit?: number;
 }
 

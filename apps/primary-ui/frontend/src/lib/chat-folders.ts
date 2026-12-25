@@ -3,6 +3,7 @@ import { jsonStorageCodec, type LocalStorageCodec } from "@design-system/ui";
 import {
   agentFeatureId,
   userFeatureId,
+  type Agent,
   type ChatFolder,
   type ChatFolderItemType,
   type ConversationRef,
@@ -48,6 +49,8 @@ export interface ChatFolderMatchCandidate {
   /** Canonical folder item key (`agent:*`, `custom:*`, `pinned:*`, `user:*`, or `thread:*`). */
   folderKey: string;
   type: ChatFolderItemType;
+  /** Owning agent's canonical folder key (`agent:...`) when this item is a thread or pinned chat. */
+  agentFolderKey?: string;
   /** Machine petname (`undefined` means this local machine). */
   source?: string;
   /** Optional project id/name associated with this item (agents/pinned/threads). */
@@ -168,7 +171,114 @@ export function matchesChatFolderRules(
 export function matchesChatFolder(folder: ChatFolder, item: ChatFolderMatchCandidate): boolean {
   if (folder.exclude_items.includes(item.folderKey)) return false;
   if (folder.include_items.includes(item.folderKey)) return true;
-  return matchesChatFolderRules(folder, item);
+  if (item.agentFolderKey) {
+    if (folder.exclude_items.includes(item.agentFolderKey)) return false;
+    if (folder.include_items.includes(item.agentFolderKey)) return true;
+  }
+  if (matchesChatFolderRules(folder, item)) return true;
+  if (
+    item.agentFolderKey &&
+    item.type === "threads" &&
+    matchesChatFolderRules(folder, { ...item, folderKey: item.agentFolderKey, type: "agents" })
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Determine which agent names on `source` should be queried for Active Threads under `folder`.
+ *
+ * - `{ enabled: true, agents: undefined }`: query all agents on `source`.
+ * - `{ enabled: true, agents: [...] }`: query only these specific agents on `source`.
+ * - `{ enabled: false, agents: [] }`: `folder` cannot match any thread on `source`.
+ */
+export function folderThreadQueryAgentsForSource(
+  folder: ChatFolder | null,
+  source: string | undefined,
+  agentsOnSource: readonly Pick<Agent, "name" | "source" | "project">[],
+): { enabled: boolean; agents?: string[] } {
+  if (!folder) return { enabled: true };
+
+  const sourceToken = folderSourceToken(source);
+  const sourcePrefix = source ? `${source}:` : "";
+  const hasTypeRule = folder.include_types.length > 0;
+  const hasSourceRule = folder.include_sources.length > 0;
+  const hasProjectRule = folder.include_projects.length > 0;
+  const ruleMatchesThreadsOrAgents =
+    !hasTypeRule ||
+    folder.include_types.includes("threads") ||
+    folder.include_types.includes("agents");
+  const ruleMatchesSource = !hasSourceRule || folder.include_sources.includes(sourceToken);
+  const hasAnyRule = hasTypeRule || hasSourceRule || hasProjectRule;
+
+  // Check if rules match all agents/threads on this source without per-agent narrowing.
+  const excludesAgentOnSource = folder.exclude_items.some((key) => {
+    if (!key.startsWith("agent:")) return false;
+    const rest = key.slice("agent:".length);
+    return source ? rest.startsWith(sourcePrefix) : !rest.includes(":");
+  });
+  if (
+    hasAnyRule &&
+    ruleMatchesThreadsOrAgents &&
+    ruleMatchesSource &&
+    !hasProjectRule &&
+    !excludesAgentOnSource
+  ) {
+    return { enabled: true };
+  }
+
+  const matched = new Set<string>();
+  for (const agent of agentsOnSource) {
+    const agentKey = folderAgentItemKey(agent.name, source);
+    if (
+      matchesChatFolder(folder, {
+        folderKey: agentKey,
+        type: "agents",
+        source,
+        project: agent.project,
+      }) ||
+      matchesChatFolder(folder, {
+        folderKey: `thread:${source ?? ""}:${agent.name}:*`,
+        agentFolderKey: agentKey,
+        type: "threads",
+        source,
+        project: agent.project,
+      })
+    ) {
+      matched.add(agent.name);
+    }
+  }
+
+  // Also include agents explicitly referenced by `include_items` even if the catalog hasn't loaded
+  // them yet (e.g. `agent:<name>`, `agent:<source>:<name>`, or `thread:<source>:<agent>:<runId>`).
+  for (const key of folder.include_items) {
+    if (key.startsWith("agent:")) {
+      const rest = key.slice("agent:".length);
+      if (source) {
+        if (rest.startsWith(sourcePrefix)) {
+          const name = rest.slice(sourcePrefix.length);
+          if (name && !folder.exclude_items.includes(key)) matched.add(name);
+        }
+      } else if (rest && !rest.includes(":") && !folder.exclude_items.includes(key)) {
+        matched.add(rest);
+      }
+    } else if (key.startsWith("thread:")) {
+      const rest = key.slice("thread:".length);
+      const firstColon = rest.indexOf(":");
+      const secondColon = firstColon === -1 ? -1 : rest.indexOf(":", firstColon + 1);
+      if (firstColon !== -1 && secondColon !== -1) {
+        const keySource = rest.slice(0, firstColon);
+        const agentName = rest.slice(firstColon + 1, secondColon);
+        if (keySource === (source ?? "") && agentName && !folder.exclude_items.includes(key)) {
+          matched.add(agentName);
+        }
+      }
+    }
+  }
+
+  if (matched.size === 0) return { enabled: false, agents: [] };
+  return { enabled: true, agents: [...matched].sort() };
 }
 
 /**
@@ -204,12 +314,26 @@ export function computeFolderBadge(
   folder: ChatFolder,
   items: readonly ChatFolderMatchCandidate[],
 ): ChatFolderBadge {
+  const matchedAgentKeys = new Set<string>();
+  const matched: ChatFolderMatchCandidate[] = [];
+  for (const item of items) {
+    if (!matchesChatFolder(folder, item)) continue;
+    matched.push(item);
+    if (item.type === "agents") matchedAgentKeys.add(item.folderKey);
+  }
   let attentionCount = 0;
   let runningCount = 0;
   let totalCount = 0;
-  for (const item of items) {
-    if (!matchesChatFolder(folder, item)) continue;
+  for (const item of matched) {
     totalCount += 1;
+    // Avoid double-counting a running/attention thread when its owning agent is already counted.
+    if (
+      item.type === "threads" &&
+      item.agentFolderKey &&
+      matchedAgentKeys.has(item.agentFolderKey)
+    ) {
+      continue;
+    }
     if (item.needsAnswer) attentionCount += 1;
     if (item.running) runningCount += 1;
   }

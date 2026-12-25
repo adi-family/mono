@@ -45,6 +45,28 @@ struct RemoteRunId {
     run_id: String,
 }
 
+#[derive(serde::Deserialize)]
+struct RemoteAttachmentId {
+    #[serde(default)]
+    id: String,
+}
+
+struct RemoteAttachmentPayload {
+    name: String,
+    media_type: String,
+    bytes: Vec<u8>,
+}
+
+struct RemoteDispatchJob {
+    participant: CustomChatParticipant,
+    existing_idx: Option<usize>,
+    existing_run_id: Option<String>,
+    reply_prompt: Option<String>,
+    reply_attachments: Vec<RemoteAttachmentPayload>,
+    fresh_prompt: String,
+    fresh_attachments: Vec<RemoteAttachmentPayload>,
+}
+
 #[derive(Debug, Default, Clone)]
 struct RelayState {
     last_human_msg_id: Option<String>,
@@ -167,6 +189,89 @@ fn response_error_detail(resp: &Response) -> String {
         .unwrap_or_else(|| format!("HTTP {}", resp.status))
 }
 
+fn load_remote_attachment_payloads(
+    agents: &Agents,
+    ids: &[String],
+) -> Vec<RemoteAttachmentPayload> {
+    ids.iter()
+        .filter_map(|id| {
+            let (att, bytes) = agents.attachment(id)?;
+            Some(RemoteAttachmentPayload {
+                name: att.name,
+                media_type: att.media_type,
+                bytes,
+            })
+        })
+        .collect()
+}
+
+async fn upload_remote_attachments(
+    secrets: &Secrets,
+    gateway: SocketAddr,
+    node: &str,
+    payloads: &[RemoteAttachmentPayload],
+) -> Vec<String> {
+    let mut remote_ids = Vec::with_capacity(payloads.len());
+    for item in payloads {
+        let base_mime = item
+            .media_type
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let content_type = if base_mime.is_empty()
+            || matches!(
+                base_mime.as_str(),
+                "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
+            ) {
+            "application/octet-stream"
+        } else {
+            item.media_type.as_str()
+        };
+        let filename = (!item.name.trim().is_empty()).then_some(item.name.as_str());
+        let uploaded = tokio::time::timeout(
+            REMOTE_DISPATCH_TIMEOUT,
+            viewer::post_bytes(
+                secrets,
+                gateway,
+                node,
+                "/api/agents/attachment",
+                content_type,
+                filename,
+                item.bytes.clone(),
+            ),
+        )
+        .await;
+        match uploaded {
+            Ok(Ok(raw)) => {
+                if let Ok(parsed) = serde_json::from_str::<RemoteAttachmentId>(&raw)
+                    && !parsed.id.trim().is_empty()
+                {
+                    remote_ids.push(parsed.id);
+                }
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    node = %node,
+                    filename = %item.name,
+                    error = %err.message,
+                    "custom chat failed to forward attachment to remote node"
+                );
+            }
+            Err(_) => {
+                warn!(
+                    node = %node,
+                    filename = %item.name,
+                    "custom chat timed out forwarding attachment to remote node"
+                );
+            }
+        }
+    }
+    remote_ids
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_remote_agent(
     secrets: &Secrets,
     gateway: SocketAddr,
@@ -174,15 +279,26 @@ async fn dispatch_remote_agent(
     agent_name: &str,
     existing_run_id: Option<String>,
     reply_prompt: Option<String>,
+    reply_attachments: Vec<RemoteAttachmentPayload>,
     fresh_prompt: String,
+    fresh_attachments: Vec<RemoteAttachmentPayload>,
 ) -> Result<(String, bool /* reused_existing */), String> {
     if let (Some(run_id), Some(prompt)) = (existing_run_id, reply_prompt) {
-        let body = serde_json::to_vec(&serde_json::json!({
+        let remote_ids = if reply_attachments.is_empty() {
+            Vec::new()
+        } else {
+            upload_remote_attachments(secrets, gateway, node, &reply_attachments).await
+        };
+        let mut payload = serde_json::json!({
             "name": agent_name,
             "run_id": run_id,
             "message": prompt,
-        }))
-        .map_err(|e| format!("could not encode reply for @{node}:{agent_name}: {e}"))?;
+        });
+        if !remote_ids.is_empty() {
+            payload["attachments"] = serde_json::json!(remote_ids);
+        }
+        let body = serde_json::to_vec(&payload)
+            .map_err(|e| format!("could not encode reply for @{node}:{agent_name}: {e}"))?;
         let replied = tokio::time::timeout(
             REMOTE_DISPATCH_TIMEOUT,
             viewer::post(secrets, gateway, node, "/api/agents/run/reply", body),
@@ -200,6 +316,41 @@ async fn dispatch_remote_agent(
             // exists (404). Never duplicate runs on timeouts, unpaired or locked nodes, a node too
             // old to take replies, rate limits (429), or 5xx.
             Err(e) if e.node_status == Some(404) => {}
+            Err(e) if !remote_ids.is_empty() && matches!(e.node_status, Some(400 | 415 | 501)) => {
+                let fallback_body = serde_json::to_vec(&serde_json::json!({
+                    "name": agent_name,
+                    "run_id": run_id,
+                    "message": prompt,
+                }))
+                .map_err(|err| format!("could not encode reply for @{node}:{agent_name}: {err}"))?;
+                let retried = tokio::time::timeout(
+                    REMOTE_DISPATCH_TIMEOUT,
+                    viewer::post(
+                        secrets,
+                        gateway,
+                        node,
+                        "/api/agents/run/reply",
+                        fallback_body,
+                    ),
+                )
+                .await
+                .map_err(|_| {
+                    format!(
+                        "timed out replying to @{node}:{agent_name} after {}s",
+                        REMOTE_DISPATCH_TIMEOUT.as_secs()
+                    )
+                })?;
+                match retried {
+                    Ok(_) => return Ok((run_id, true)),
+                    Err(err) if err.node_status == Some(404) => {}
+                    Err(err) => {
+                        return Err(format!(
+                            "could not reply to @{node}:{agent_name}: {}",
+                            err.message
+                        ));
+                    }
+                }
+            }
             Err(e) => {
                 return Err(format!(
                     "could not reply to @{node}:{agent_name}: {}",
@@ -209,12 +360,21 @@ async fn dispatch_remote_agent(
         }
     }
 
-    let body = serde_json::to_vec(&serde_json::json!({
+    let remote_ids = if fresh_attachments.is_empty() {
+        Vec::new()
+    } else {
+        upload_remote_attachments(secrets, gateway, node, &fresh_attachments).await
+    };
+    let mut payload = serde_json::json!({
         "name": agent_name,
         "message": fresh_prompt,
-    }))
-    .map_err(|e| format!("could not encode launch for @{node}:{agent_name}: {e}"))?;
-    let launched = tokio::time::timeout(
+    });
+    if !remote_ids.is_empty() {
+        payload["attachments"] = serde_json::json!(remote_ids);
+    }
+    let body = serde_json::to_vec(&payload)
+        .map_err(|e| format!("could not encode launch for @{node}:{agent_name}: {e}"))?;
+    let launch_attempt = tokio::time::timeout(
         REMOTE_DISPATCH_TIMEOUT,
         viewer::post(secrets, gateway, node, "/api/agents/run", body),
     )
@@ -224,8 +384,35 @@ async fn dispatch_remote_agent(
             "timed out launching @{node}:{agent_name} after {}s",
             REMOTE_DISPATCH_TIMEOUT.as_secs()
         )
-    })?
-    .map_err(|e| format!("could not launch @{node}:{agent_name}: {}", e.message))?;
+    })?;
+    let launched = match launch_attempt {
+        Ok(ok) => ok,
+        Err(e) if !remote_ids.is_empty() && matches!(e.node_status, Some(400 | 415 | 501)) => {
+            let fallback_body = serde_json::to_vec(&serde_json::json!({
+                "name": agent_name,
+                "message": fresh_prompt,
+            }))
+            .map_err(|err| format!("could not encode launch for @{node}:{agent_name}: {err}"))?;
+            tokio::time::timeout(
+                REMOTE_DISPATCH_TIMEOUT,
+                viewer::post(secrets, gateway, node, "/api/agents/run", fallback_body),
+            )
+            .await
+            .map_err(|_| {
+                format!(
+                    "timed out launching @{node}:{agent_name} after {}s",
+                    REMOTE_DISPATCH_TIMEOUT.as_secs()
+                )
+            })?
+            .map_err(|err| format!("could not launch @{node}:{agent_name}: {}", err.message))?
+        }
+        Err(e) => {
+            return Err(format!(
+                "could not launch @{node}:{agent_name}: {}",
+                e.message
+            ));
+        }
+    };
     let parsed: RemoteRunId = serde_json::from_str(&launched)
         .map_err(|e| format!("unexpected response from @{node}:{agent_name}: {e}"))?;
     if parsed.run_id.trim().is_empty() {
@@ -252,13 +439,7 @@ async fn dispatch_participants(
 ) -> (usize, Vec<String>) {
     let mut dispatched_count = 0usize;
     let mut dispatch_errors = Vec::new();
-    let mut remote_jobs: Vec<(
-        CustomChatParticipant,
-        Option<usize>,
-        Option<String>,
-        Option<String>,
-        String,
-    )> = Vec::new();
+    let mut remote_jobs: Vec<RemoteDispatchJob> = Vec::new();
 
     for participant in participants {
         match participant.source.as_deref() {
@@ -285,7 +466,7 @@ async fn dispatch_participants(
                 let existing_idx = room.agent_links.iter().position(|link| {
                     link.agent == participant.id && link.source.as_deref() == Some(node)
                 });
-                let (existing_run_id, reply_prompt) = match existing_idx {
+                let (existing_run_id, reply_prompt, reply_attachments) = match existing_idx {
                     Some(idx) => {
                         let link = &room.agent_links[idx];
                         let prompt = handlers::build_custom_chat_prompt(
@@ -295,41 +476,54 @@ async fn dispatch_participants(
                             link.last_prompted_msg_idx,
                             false,
                         );
-                        (Some(link.run_id.clone()), Some(prompt))
+                        let ids = handlers::custom_chat_window_attachment_ids(
+                            room,
+                            link.last_prompted_msg_idx,
+                        );
+                        (
+                            Some(link.run_id.clone()),
+                            Some(prompt),
+                            load_remote_attachment_payloads(agents, &ids),
+                        )
                     }
-                    None => (None, None),
+                    None => (None, None, Vec::new()),
                 };
                 let fresh_prompt =
                     handlers::build_custom_chat_prompt(room, &participant.id, Some(node), 0, true);
-                remote_jobs.push((
+                let fresh_ids = handlers::custom_chat_window_attachment_ids(room, 0);
+                let fresh_attachments = load_remote_attachment_payloads(agents, &fresh_ids);
+                remote_jobs.push(RemoteDispatchJob {
                     participant,
                     existing_idx,
                     existing_run_id,
                     reply_prompt,
+                    reply_attachments,
                     fresh_prompt,
-                ));
+                    fresh_attachments,
+                });
             }
         }
     }
 
     if !remote_jobs.is_empty() {
         let mut set = JoinSet::new();
-        for (participant, existing_idx, existing_run_id, reply_prompt, fresh_prompt) in remote_jobs
-        {
+        for job in remote_jobs {
             let secrets = secrets.clone();
             set.spawn(async move {
-                let node = participant.source.clone().unwrap_or_default();
+                let node = job.participant.source.clone().unwrap_or_default();
                 let res = dispatch_remote_agent(
                     &secrets,
                     gateway,
                     &node,
-                    &participant.id,
-                    existing_run_id,
-                    reply_prompt,
-                    fresh_prompt,
+                    &job.participant.id,
+                    job.existing_run_id,
+                    job.reply_prompt,
+                    job.reply_attachments,
+                    job.fresh_prompt,
+                    job.fresh_attachments,
                 )
                 .await;
-                (participant, existing_idx, res)
+                (job.participant, job.existing_idx, res)
             });
         }
 
@@ -792,15 +986,16 @@ pub(crate) async fn message(
 ) -> Response {
     let req: SendCustomChatMessage = match serde_json::from_slice(body) {
         Ok(req) => req,
-        Err(_) => return error(400, "expected { id, text, sender_label? }"),
+        Err(_) => return error(400, "expected { id, text?, attachments?, sender_label? }"),
     };
     let id = req.id.trim();
     if !handlers::valid_custom_chat_id(id) {
         return error(400, "invalid custom chat id");
     }
     let text = req.text.trim();
-    if text.is_empty() {
-        return error(400, "message text is required");
+    let attachments = handlers::resolve_custom_chat_attachments(&app.agents, &req.attachments);
+    if text.is_empty() && attachments.is_empty() {
+        return error(400, "message text or attachments are required");
     }
 
     let lock = room_async_lock(id);
@@ -819,14 +1014,16 @@ pub(crate) async fn message(
     let mut sync = sync_room(app, &mut room).await;
     let pre_human_snapshot = room.clone();
 
-    handlers::append_custom_chat_human_message_for_config(
+    handlers::append_custom_chat_human_message_with_attachments_for_config(
         app.agents.config(),
         &mut room,
         sender,
         req.sender_label.as_deref(),
         text,
         req.reply_to_id.as_deref(),
+        attachments.clone(),
     );
+    handlers::claim_custom_chat_attachments(&app.agents, &room.id, &attachments);
     reset_relay_state(&room);
 
     let triggered = handlers::select_triggered_agents(&room.participants, text);
@@ -1061,6 +1258,7 @@ mod tests {
                 run_id: None,
                 reply_to: None,
                 edited_at: None,
+                attachments: Vec::new(),
             }],
             agent_links: Vec::new(),
             hidden: false,
@@ -1093,6 +1291,7 @@ mod tests {
             run_id: None,
             reply_to: None,
             edited_at: None,
+            attachments: Vec::new(),
         });
         assert_eq!(current_relay_rounds(&room), 0);
         remove_room_runtime_state(&room.id);
@@ -1313,6 +1512,7 @@ mod tests {
                 text: "hello".to_string(),
                 sender_label: None,
                 reply_to_id: None,
+                attachments: Vec::new(),
             })
             .expect("json")
             .as_slice(),
@@ -1342,5 +1542,65 @@ mod tests {
                 .expect("load")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn remote_agent_dispatch_forwards_hub_attachments() {
+        let hub = fake::Store::new("chat-remote-att-hub");
+        viewer::pair_unlocked(&Secrets::with_config(hub.0.clone()), "studio");
+        let hub_agents = Agents::with_config(hub.0.clone());
+        let stored = hub_agents
+            .store_attachment("spec.pdf", "application/pdf", b"%PDF-1.7 remote")
+            .expect("store");
+
+        let received_attachments = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_reply = Arc::clone(&received_attachments);
+        let node = fake::Node::start(move |req| match req.path.as_str() {
+            "/api/agents/attachment" => ok_json(&serde_json::json!({
+                "id": "remote-att-1",
+                "name": "spec.pdf",
+                "media_type": "application/pdf",
+                "size": req.body.len(),
+            })),
+            "/api/agents/run/reply" => {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).expect("json");
+                let atts: Vec<String> = body["attachments"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect();
+                *seen_reply.lock().expect("lock") = atts;
+                ok_json(&serde_json::json!({}))
+            }
+            _ => error(404, "no such API endpoint"),
+        })
+        .await;
+
+        let mut room = room_talking_to_beta("cc-remote-att");
+        room.messages[0]
+            .attachments
+            .push(adi_webapp_api::types::AgentAttachment {
+                id: stored.id,
+                name: stored.name,
+                media_type: stored.media_type,
+                size: stored.size,
+            });
+
+        let (sent, errors) = prompt_beta(&hub, node.gateway, &mut room).await;
+        assert_eq!(sent, 1);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            node.served(),
+            [
+                "POST /api/agents/attachment 200",
+                "POST /api/agents/run/reply 200"
+            ]
+        );
+        assert_eq!(
+            *received_attachments.lock().expect("lock"),
+            vec!["remote-att-1"]
+        );
+        remove_room_runtime_state(&room.id);
     }
 }

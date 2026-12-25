@@ -7,6 +7,7 @@ import {
   ConversationsDocument,
   HideConversationDocument,
   IgnoreAwaitDocument,
+  LegacyActiveThreadsDocument,
   MessageStepsDocument,
   ProjectsDocument,
   RenameConversationDocument,
@@ -273,12 +274,33 @@ export async function graphqlActiveThreads(
     recentMs?: number;
     hidden?: boolean;
     filter?: string;
+    agents?: string[];
+    minCount?: number;
     limit?: number;
   },
   signal?: AbortSignal,
 ): Promise<ActiveThreadsQuery["activeThreads"]> {
-  const { activeThreads } = await graphqlRequest(source, ActiveThreadsDocument, vars, signal);
-  return activeThreads;
+  try {
+    const { activeThreads } = await graphqlRequest(source, ActiveThreadsDocument, vars, signal);
+    return activeThreads;
+  } catch (error) {
+    // Older remote nodes lack `agents` / `minCount` arguments on `activeThreads`.
+    if (source !== undefined && error instanceof Error && /unknown argument/i.test(error.message)) {
+      const { activeThreads } = await graphqlRequest(
+        source,
+        LegacyActiveThreadsDocument,
+        {
+          ...(vars.recentMs === undefined ? {} : { recentMs: vars.recentMs }),
+          ...(vars.hidden === undefined ? {} : { hidden: vars.hidden }),
+          ...(vars.filter === undefined ? {} : { filter: vars.filter }),
+          ...(vars.limit === undefined ? {} : { limit: vars.limit }),
+        },
+        signal,
+      );
+      return activeThreads;
+    }
+    throw error;
+  }
 }
 
 export async function graphqlConversationWire(
