@@ -1,5 +1,6 @@
 """Protocol integration tests, without credentials or model requests."""
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -14,7 +15,7 @@ client = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(client)
 
 SERVER = '''
-import json, sys
+import json, os, sys
 for line in sys.stdin:
  v=json.loads(line); m=v['method']; p=v.get('params', {})
  if m=='initialized': continue
@@ -41,7 +42,10 @@ for line in sys.stdin:
    assert len(p['input'])==2 and p['input'][1]=={'type':'localImage','path':'/tmp/a.png'}
    assert p.get('summary')=='auto'
    mode='completed'
-  own={}
+  own,error={},None
+  if mode in ('refused','replaced'):
+   if mode=='replaced': open(os.path.join(os.environ['CODEX_HOME'],'auth.json'),'w').write('a new login')
+   mode,error='failed',{'message':'sign in again','codexErrorInfo':'unauthorized'}
   if mode.startswith('child-'):
    own={'threadId':p['threadId']}
    used=lambda n: {'tokenUsage':{'last':{'inputTokens':n,'cachedInputTokens':0,'outputTokens':n}}}
@@ -61,7 +65,7 @@ for line in sys.stdin:
    ('item/completed',{'item':{'id':'r1','type':'reasoning','summary':['Think hard'],'content':[]}}),
    ('item/agentMessage/delta',{'itemId':'msg','delta':'Hello'}),
    ('item/completed',{'item':{'id':'msg','type':'agentMessage','text':'Hello'}}),
-   ('turn/completed',{'turn':{'status':mode}}),
+   ('turn/completed',{'turn':{'status':mode,'error':error}}),
   ]:
    print(json.dumps({'method':method,'params':dict(params,**own)}),flush=True)
   # A client that took these for another thread's reads EOF here instead of waiting for ever. One
@@ -151,6 +155,26 @@ class ProtocolTests(unittest.TestCase):
                 client.prepare_session(['codex', 'app-server'], {'threadId': thread})
                 self.assertEqual(target.read_bytes(), b'private history\n')
                 self.assertTrue(rollout.read_bytes().endswith(b'partial'))
+
+    def test_a_login_that_codex_gave_up_is_named_in_the_backends_home(self):
+        for mode, of_a_backend, named in (
+            ('refused', True, True),
+            ('refused', False, False),
+            ('replaced', True, False),
+            ('failed', True, False),
+        ):
+            with self.subTest(mode=mode, of_a_backend=of_a_backend), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                (home / 'auth.json').write_text('a made-up login')
+                if of_a_backend:
+                    (home / 'import-home.txt').write_text('/desktop')
+                with patch.dict('os.environ', {'CODEX_HOME': directory}):
+                    with self.assertRaisesRegex(RuntimeError, 'failed' if mode == 'failed' else 'sign in again'):
+                        self.run_turn(mode)
+                note = home / 'refused-auth.txt'
+                self.assertEqual(note.exists(), named)
+                if named:
+                    self.assertEqual(note.read_text(), hashlib.sha256(b'a made-up login').hexdigest())
 
     def test_failures(self):
         for mode in ('failed', 'interrupted', 'eof', 'approval'):

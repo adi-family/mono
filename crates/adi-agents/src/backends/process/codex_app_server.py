@@ -1,4 +1,5 @@
 """Bounded stdio app-server client; stdout retains ADI's historical event log format."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -60,7 +61,29 @@ def prepare_session(command, params):
     return command
 
 
+def held_login():
+    """The SHA-256 of the login in a backend's own home; None in a home that is not ADI's."""
+    home = os.environ.get('CODEX_HOME')
+    if not home or not Path(home, 'import-home.txt').is_file():
+        return None
+    try:
+        return hashlib.sha256(Path(home, 'auth.json').read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def note_refused(login):
+    """Tell codex_home.rs that Codex has given up `login`, so that the next one may replace it."""
+    # Another run may have brought a new login into the home since this one began.
+    if login and login == held_login():
+        try:
+            Path(os.environ['CODEX_HOME'], 'refused-auth.txt').write_text(login)
+        except OSError:
+            pass  # The reader needs to see why the run failed, not this.
+
+
 def run(options, message):
+    login = held_login()
     command = prepare_session(options['command'], options['thread'])
     child = subprocess.Popen(command, stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, text=True, bufsize=1)
@@ -157,7 +180,12 @@ def run(options, message):
         elif method == 'turn/completed':
             turn = p['turn']
             if turn['status'] != 'completed':
-                raise RuntimeError(json.dumps(turn.get('error') or {'message': turn['status']}))
+                error = turn.get('error') or {'message': turn['status']}
+                # Said only of a login that cannot be renewed any more, not when the sign-in service
+                # is down or the model answers 401.
+                if error.get('codexErrorInfo') == 'unauthorized':
+                    note_refused(login)
+                raise RuntimeError(json.dumps(error))
             fields = {'usage': usage}
             if turn_started is not None:
                 fields['duration_ms'] = int((time.monotonic() - turn_started) * 1000)
