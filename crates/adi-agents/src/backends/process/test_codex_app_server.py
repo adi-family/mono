@@ -64,8 +64,11 @@ for line in sys.stdin:
    ('turn/completed',{'turn':{'status':mode}}),
   ]:
    print(json.dumps({'method':method,'params':dict(params,**own)}),flush=True)
-  # A client that took these for another thread's reads EOF here instead of waiting for ever.
-  if own: sys.exit(0)
+  # A client that took these for another thread's reads EOF here instead of waiting for ever. One
+  # that answers a request must find the server still there.
+  if own:
+   if 'id' in sent[0]: sys.stdin.readline()
+   sys.exit(0)
 '''
 
 class ProtocolTests(unittest.TestCase):
