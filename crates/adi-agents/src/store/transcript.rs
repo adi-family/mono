@@ -450,6 +450,95 @@ pub(super) fn count(conn: &Connection, agent: &str, id: &str) -> usize {
     .unwrap_or(0)
 }
 
+/// All recorded assistant turns for non-hidden sessions strictly after `after_ms` (or all recorded
+/// assistant turns when `after_ms == 0`), returned as `(agent, session, seq, at)` using covering
+/// index `turns_role_at` without reading turn JSON blobs.
+pub(super) fn assistant_turns_after(
+    conn: &Connection,
+    after_ms: u64,
+) -> Vec<(String, String, usize, u64)> {
+    let collect = |mut stmt: rusqlite::CachedStatement<'_>,
+                   params: &[&dyn rusqlite::ToSql]|
+     -> Vec<(String, String, usize, u64)> {
+        stmt.query_map(params, |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map(|rows| {
+            rows.flatten()
+                .map(|(agent, session, seq, at)| {
+                    (
+                        agent,
+                        session,
+                        usize::try_from(seq).unwrap_or(0),
+                        u64::try_from(at).unwrap_or(0),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    };
+
+    if after_ms > 0 {
+        let cutoff = i64::try_from(after_ms).unwrap_or(i64::MAX);
+        let Ok(stmt) = conn.prepare_cached(
+            "SELECT t.agent, t.session, t.seq, t.at \
+             FROM turns t \
+             JOIN sessions s ON s.agent = t.agent AND s.id = t.session \
+             WHERE t.role = 'assistant' AND t.at > ?1 AND s.hidden = 0",
+        ) else {
+            return Vec::new();
+        };
+        collect(stmt, &[&cutoff])
+    } else {
+        let Ok(stmt) = conn.prepare_cached(
+            "SELECT t.agent, t.session, t.seq, t.at \
+             FROM turns t \
+             JOIN sessions s ON s.agent = t.agent AND s.id = t.session \
+             WHERE t.role = 'assistant' AND s.hidden = 0",
+        ) else {
+            return Vec::new();
+        };
+        collect(stmt, &[])
+    }
+}
+
+/// Highest recorded `seq` of a `"user"` turn in `(agent, id)`, if any.
+pub(super) fn last_user_seq(conn: &Connection, agent: &str, id: &str) -> Option<usize> {
+    conn.query_row(
+        "SELECT seq FROM turns WHERE agent = ?1 AND session = ?2 AND role = 'user' \
+         ORDER BY seq DESC LIMIT 1",
+        [agent, id],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .and_then(|seq| usize::try_from(seq).ok())
+}
+
+/// `(seq, at)` of the newest recorded turn in `(agent, id)`, without reading its JSON payload.
+pub(super) fn latest_turn_cursor(conn: &Connection, agent: &str, id: &str) -> Option<(usize, u64)> {
+    conn.query_row(
+        "SELECT seq, at FROM turns WHERE agent = ?1 AND session = ?2 ORDER BY seq DESC LIMIT 1",
+        [agent, id],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .map(|(seq, at)| {
+        (
+            usize::try_from(seq).unwrap_or(0),
+            u64::try_from(at).unwrap_or(0),
+        )
+    })
+}
+
 /// Settle `turn` as the answer to the question the conversation ends on — or do nothing, returning
 /// `false`, when the last turn is not a question (somebody else settled it first).
 ///

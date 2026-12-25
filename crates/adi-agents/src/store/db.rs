@@ -313,6 +313,11 @@ const MIGRATIONS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS sessions_listing
          ON sessions (agent, started_at DESC, id DESC, runner, starred, launched_by, overrides,
                       title, agent_title, launching)",
+    // Covering indexes for fast per-conversation unread counting without reading `turns.json`.
+    "CREATE INDEX IF NOT EXISTS turns_role_at
+         ON turns (role, at, agent, session, seq)",
+    "CREATE INDEX IF NOT EXISTS turns_session_role_seq
+         ON turns (agent, session, role, seq DESC)",
 ];
 
 // One connection per thread per database.

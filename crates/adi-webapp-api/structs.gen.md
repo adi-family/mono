@@ -4,7 +4,7 @@
 
 > The wire contract and server handlers for the adi webapp: serde DTO types (compiled everywhere, incl. wasm) plus the /api/* logic over adi-ports-manager behind the `server` feature.
 
-540 structs · 28 enums · 3 type aliases across 22 files.
+545 structs · 28 enums · 3 type aliases across 23 files.
 
 ## Index
 
@@ -12,6 +12,7 @@
 - [`src/graphql/knowledge.rs`](#srcgraphqlknowledgers) — `KnowledgeBaseGql`, `KnowledgeProviderGql`, `KnowledgeStateGql`, `KnowledgeNoteGql`, `KnowledgeNotesGql`, `KnowledgeHitGql`, `KnowledgeResultsGql`, `KnowledgeSavedGql`, `KnowledgeReembedGql`, `KnowledgeSimilarResponseGql`, `KnowledgeSimilarPairGql`, `KnowledgeSimilarPairsResponseGql`, `KnowledgeSimilarityPointGql`, `KnowledgeSimilarityEdgeGql`, `KnowledgeSimilarityMapResponseGql`, `CreateKnowledgeBaseInput`, `AddKnowledgeNoteInput`, `EditKnowledgeNoteInput`, `SearchKnowledgeInput`, `SimilarKnowledgeNotesInput`, `SimilarKnowledgePairsInput`, `KnowledgeSimilarityMapInput`, `KnowledgeQuery`, `KnowledgeMutation`
 - [`src/graphql/mod.rs`](#srcgraphqlmodrs) — `AppSchema`, `QueryRoot`, `MutationRoot`, `GraphqlContext`, `GraphqlCaller`, `LiveQueryCadence`, `HealthGql`, `ProjectGql`, `TaskGql`, `TaskConversationCountGql`, `TaskConversationGql`, `TaskActivityGql`, `TaskCommentGql`, `TaskDetailGql`, `CreateProjectInput`, `CreateTaskInput`, `UpdateTaskInput`, `CoreQuery`, `CoreMutation`
 - [`src/handlers/agents.rs`](#srchandlersagentsrs) — `FleetSender`, `RunCaps`, `Counted`, `RunFilter`, `RunGroupKind`, `ProjectGrouping`, `Waiting`, `Awaiting`
+- [`src/handlers/chat_reads.rs`](#srchandlerschat_readsrs) — `ChatReadCursor`, `ChatReadState`
 - [`src/handlers/custom_chats.rs`](#srchandlerscustom_chatsrs) — `CustomChatPendingQuestion`, `CustomChatRoomViewEnvelope`
 - [`src/handlers/embedding_backends.rs`](#srchandlersembedding_backendsrs) — `InFlightGuard`
 - [`src/handlers/files.rs`](#srchandlersfilesrs) — `Saved`
@@ -29,7 +30,7 @@
 - [`src/handlers/voice.rs`](#srchandlersvoicers) — `Wire`, `Engine`, `AgentProvider`
 - [`src/http.rs`](#srchttprs) — `Request`
 - [`src/origin.rs`](#srcoriginrs) — `Refusal`
-- [`src/types.rs`](#srctypesrs) — `Health`, `UpdateState`, `ChangelogEntry`, `ChangelogPage`, `SystemStatus`, `SystemService`, `SystemAction`, `SystemSetup`, `RunSystemAction`, `SetSystemPower`, `Accepted`, `DiagnosticReport`, `SharedAssetsMode`, `SharedAssetsState`, `SetSharedAssets`, `UsageEventsState`, `SetUsageEvents`, `SetAgentReports`, `Range`, `Lease`, `PortsState`, `ProcessUsage`, `UsedPort`, `UsedPorts`, `LeaseRef`, `ReserveResponse`, `ReleaseResponse`, `MeshState`, `MeshForward`, `MeshPortRef`, `MeshPeerRef`, `MeshForwardRef`, `MeshListenRef`, `FleetState`, `FleetNode`, `FleetRef`, `FleetRename`, `FleetGrantRef`, `FleetInstructions`, `FleetRoleUpdate`, `FleetAclUpdate`, `AclMe`, `FleetInvite`, `FleetJoinRef`, `FleetInviteRequest`, `FleetInvites`, `FleetPendingInvite`, `FleetInviteCancel`, `FleetJoined`, `Project`, `ProjectsState`, `NewProject`, `ProjectRef`, `RenameProject`, `ProjectRenamed`, `StartService`, `StartResult`, `StopResult`, `NewService`, `NewServiceDocker`, `ServiceState`, `ServicePort`, `ProjectService`, `ProjectDetail`, `TaskRow`, `TasksState`, `NewTask`, `UpdateTask`, `TaskConversationsState`, `TaskConversationDto`, `TaskActivityDto`, `TaskCommentDto`, `TaskCommentsState`, `AddTaskComment`, `DeleteTaskComment`, `TaskDetailState`, `TaskRef`, `CompleteTask`, `GiveUpTask`, `ToolDto`, `ToolsState`, `NewTool`, `LinkTool`, `ToolRef`, `ToolScript`, `WriteToolScript`, `ToolUi`, `WriteToolUi`, `RunTool`, `ToolRunResult`, `McpValueDto`, `McpTransportDto`, `McpOAuthStatusDto`, `McpOAuthStarted`, `McpServerDto`, `McpServersState`, `SaveMcpServer`, `McpServerRef`, `McpOAuthRef`, `McpAppToolsReq`, `McpAppToolDto`, `McpAppToolsResp`, `McpAppAgentCatalogReq`, `McpAppServerCatalogDto`, `McpAppAgentCatalogResp`, `McpAppResourceReq`, `McpAppCspDto`, `McpAppResourceResp`, `McpAppCallReq`, `McpAppRpcResp`, `AgentFormSpec`, `AgentSetupPreset`, `AgentSetupSecret`, `AgentBackendOption`, `AgentFormField`, `AgentFieldOwner`, `AgentFormOption`, `AgentFormFieldKind`, `AgentBackendRowDto`, `AgentDto`, `AgentsState`, `CanSpawnRuleDto`, `SpawnedByDto`, `SpawnRefusalDto`, `ProjectRunLimit`, `SetRunLimit`, `SetSpawnPolicy`, `SpawnRuleEdit`, `SetAutoTitle`, `SaveAgent`, `AgentRef`, `SetAgentAvatar`, `RunAgent`, `AgentRunOverrides`, `TranscriptView`, `RunRef`, `RunSteps`, `AgentSteps`, `HideRun`, `StarRun`, `RenameRun`, `ReplyToRun`, `QueueMode`, `AgentAttachment`, `AnswerRun`, `AgentQuestion`, `AgentChoice`, `AgentAsk`, `PendingAsk`, `PendingAsks`, `AgentGoal`, `PromptsOf`, `AgentPrompt`, `AgentPrompts`, `GoalsOf`, `SetGoal`, `CloseGoal`, `AgentGoals`, `AgentAwaitMcpAuth`, `AgentAwaitAdiReport`, `AgentAwait`, `ResolveAdiReport`, `IgnoreAwait`, `AgentAwaits`, `UnqueueFromRun`, `RewindConversation`, `AgentTurn`, `TurnMarker`, `AgentToolStatus`, `AgentStep`, `EventVisibility`, `AgentTurnMetrics`, `AgentCapabilities`, `RunState`, `AgentRunInfo`, `AgentRunOutcome`, `AgentRuns`, `AllAgentRuns`, `ChatFolder`, `UserConfig`, `UserProfile`, `UserProfilesState`, `UpdateUserProfile`, `CustomChatParticipantKind`, `CustomChatParticipant`, `CustomChatAgentLink`, `CustomChatReplyRef`, `CustomChatMessage`, `CustomChatRoom`, `CustomChatSummary`, `CustomChatsState`, `CustomChatRoomView`, `CreateCustomChat`, `SendCustomChatMessage`, `EditCustomChatMessage`, `UpdateCustomChat`, `CustomChatRef`, `RunGroup`, `AgentRunResult`, `ReviewRun`, `AgentReviewStarted`, `AgentKeys`, `AgentPeek`, `AgentStepRef`, `AgentToolUse`, `AgentChatStats`, `AgentTokenSource`, `AgentRepeatShape`, `AgentTokenSite`, `AgentTokenSplit`, `AgentRepeat`, `AgentNearDup`, `AgentTokens`, `RunTraceRequest`, `SimulateAgent`, `AgentToken`, `AgentSimSection`, `AgentSimField`, `AgentSimFieldKind`, `AgentSimTool`, `AgentSimState`, `AgentSimBlock`, `SimulateTurn`, `AgentSimResult`, `AgentSimTurn`, `DetectedAccountDto`, `DetectedMigrationSourceDto`, `MetaState`, `TriggerKindOption`, `TriggerRuntimeOption`, `TriggerPresetField`, `TriggerPreset`, `HookSecretStatus`, `TriggerDto`, `TriggersState`, `EventTypeDto`, `SaveTrigger`, `EmitEvent`, `EmitAck`, `TriggerRef`, `TriggerFireResult`, `TriggerLog`, `RelayKey`, `HookAck`, `WorkflowsState`, `WorkflowDto`, `WorkflowRef`, `RunWorkflow`, `WorkflowStarted`, `RunsQuery`, `RunsState`, `RunDto`, `WorkflowRunRef`, `RunDetailDto`, `StepDto`, `RewindRun`, `FileEntry`, `FilesRef`, `DirListing`, `FileContent`, `WriteFile`, `FsRef`, `FsListing`, `FsContent`, `FsGitBaseRef`, `FsGitBaseContent`, `FsGitLogRef`, `FsGitCommit`, `FsGitLog`, `FsWrite`, `FsCreate`, `FsBinaryContent`, `FsWriteBinary`, `FsSqliteRef`, `FsSqliteTables`, `FsSqliteSchema`, `FsSqliteQuery`, `ProjectHookDto`, `WorkspaceDto`, `WorkspacesState`, `WorkspacesRef`, `NewWorkspace`, `WorkspaceRef`, `ProjectHookRef`, `NewProjectHook`, `WorkspaceCreateResult`, `ProjectHookRunResult`, `WorkspaceTermRef`, `WorkspaceTermKeys`, `WorkspaceTerm`, `ProjectHookLog`, `HiveService`, `HiveState`, `FrontDoorStatus`, `Dashboard`, `NewDashboard`, `DashboardsState`, `DashboardCreated`, `DashboardTemplate`, `DashboardTemplatesState`, `DashboardRef`, `SetDashboardProject`, `TransferMode`, `TransferDashboard`, `DashboardTransferred`, `MarketplaceState`, `MarketplaceSource`, `MarketplaceApp`, `MarketplaceQuestion`, `MarketplaceRelease`, `MarketplacePublisher`, `MarketplaceElementPreview`, `MarketplaceBundleStatus`, `MarketplaceBundleInstall`, `MarketplaceBundleElement`, `MarketplaceMedia`, `MarketplaceMediaKind`, `MarketplaceInstall`, `InstallMarketplaceApp`, `UninstallMarketplaceElement`, `StartMarketplaceApp`, `StartMarketplaceService`, `UpdateMarketplaceApp`, `UpdateMarketplaceBundle`, `AddMarketplaceSource`, `MarketplaceDone`, `FleetDashboards`, `NodeDashboards`, `NodeDashboard`, `UnlockNode`, `FleetNodes`, `FleetNodeAccess`, `FleetReach`, `NodeReach`, `Reach`, `NodeServiceRef`, `SecretDto`, `OAuthInfoDto`, `SetOAuthSecret`, `SecretsState`, `SetSecret`, `SecretRef`, `RevealedSecret`, `OAuthCallbackUrlRequest`, `OAuthCallbackUrlResponse`, `StartOAuthFlow`, `StartedOAuthFlow`, `OAuthFlowStatusDto`, `MySecretDto`, `MySecretsState`, `SetMySecret`, `WrapDto`, `RemoveMySecret`, `SetMySettings`, `SetSecretsPolicy`, `SecretsPolicyState`, `DbInfoDto`, `DbState`, `DbScope`, `DbColumnDto`, `DbTableDto`, `DbTablesState`, `DbSchema`, `DbQuery`, `DbQueryResult`, `DbExecResult`, `LimitRuleDto`, `ProbeDto`, `LlmBackendDto`, `HoldDto`, `LlmBackendsDto`, `ContextWarningDto`, `DanglingRowDto`, `LlmSettingsDto`, `SaveLlmBackend`, `LlmBackendRef`, `SaveLlmSettings`, `TestLlmBackend`, `TestResultDto`, `ListBackendModelsRequest`, `BackendModelOptionDto`, `BackendModelsDto`, `EmbeddingBackendDto`, `EmbeddingBackendsDto`, `ConsumerIndexStatusDto`, `ConsumerAssignmentDto`, `SaveEmbeddingBackend`, `EmbeddingBackendRef`, `SaveEmbeddingSettings`, `TestEmbeddingBackend`, `ReembedConsumerRequest`, `ReembedConsumerDto`, `LlmQuery`, `LlmCallRef`, `LlmTokens`, `LlmCallDto`, `LlmGroupDto`, `LlmSummary`, `LlmBucketDto`, `LlmCalls`, `LlmHeaderDto`, `LlmBlockDto`, `LlmCallDetail`, `LlmEventCountDto`, `ApiError`, `KnowledgeBaseDto`, `KnowledgeProviderDto`, `KnowledgeState`, `KnowledgeNoteDto`, `KnowledgeNotes`, `KnowledgeHitDto`, `KnowledgeResults`, `KnowledgeSearch`, `KnowledgeBaseRef`, `NewKnowledgeBase`, `NewKnowledgeNote`, `KnowledgeNoteRef`, `KnowledgeSaved`, `KnowledgeReembed`, `KnowledgeSimilarRequest`, `KnowledgeSimilarResponse`, `KnowledgeSimilarPairsRequest`, `KnowledgeSimilarPairDto`, `KnowledgeSimilarPairsResponse`, `KnowledgeSimilarityMapRequest`, `KnowledgeSimilarityPointDto`, `KnowledgeSimilarityEdgeDto`, `KnowledgeSimilarityMapResponse`, `VoiceEngineDto`, `VoiceState`, `VoiceAgentDto`, `Transcript`, `RealtimeSessionRequest`, `RealtimeSessionDto`, `ChannelTargetDto`, `ChannelAllowlistDto`, `ChannelConnectionDto`, `ChannelsState`, `ConnectChannel`, `ChannelConnected`, `ChannelRef`, `RouteChannel`, `PauseChannel`, `AllowChannel`, `ChannelReplyRequest`, `ChannelProviderStatus`, `SoftwareCategoryDto`, `SoftwareInstallDto`, `SoftwareStateDto`, `SaveSoftwareRequest`, `SoftwareRef`, `SetSoftwareDefaultRequest`, `ProbeSoftwareRequest`, `InstallSoftwareRequest`, `InstallSoftwareResponseDto`, `StartSoftwareAuthRequest`, `SubmitSoftwareAuthRequest`, `SoftwareAuthStatusDto`, `SoftwareProbeDto`, `NotificationRule`, `TaggedInChatsSettings`, `StartedByMeSettings`, `NotificationSettings`, `NotificationItem`, `NotificationsState`, `NotificationAckRequest`
+- [`src/types.rs`](#srctypesrs) — `Health`, `UpdateState`, `ChangelogEntry`, `ChangelogPage`, `SystemStatus`, `SystemService`, `SystemAction`, `SystemSetup`, `RunSystemAction`, `SetSystemPower`, `Accepted`, `DiagnosticReport`, `SharedAssetsMode`, `SharedAssetsState`, `SetSharedAssets`, `UsageEventsState`, `SetUsageEvents`, `SetAgentReports`, `Range`, `Lease`, `PortsState`, `ProcessUsage`, `UsedPort`, `UsedPorts`, `LeaseRef`, `ReserveResponse`, `ReleaseResponse`, `MeshState`, `MeshForward`, `MeshPortRef`, `MeshPeerRef`, `MeshForwardRef`, `MeshListenRef`, `FleetState`, `FleetNode`, `FleetRef`, `FleetRename`, `FleetGrantRef`, `FleetInstructions`, `FleetRoleUpdate`, `FleetAclUpdate`, `AclMe`, `FleetInvite`, `FleetJoinRef`, `FleetInviteRequest`, `FleetInvites`, `FleetPendingInvite`, `FleetInviteCancel`, `FleetJoined`, `Project`, `ProjectsState`, `NewProject`, `ProjectRef`, `RenameProject`, `ProjectRenamed`, `StartService`, `StartResult`, `StopResult`, `NewService`, `NewServiceDocker`, `ServiceState`, `ServicePort`, `ProjectService`, `ProjectDetail`, `TaskRow`, `TasksState`, `NewTask`, `UpdateTask`, `TaskConversationsState`, `TaskConversationDto`, `TaskActivityDto`, `TaskCommentDto`, `TaskCommentsState`, `AddTaskComment`, `DeleteTaskComment`, `TaskDetailState`, `TaskRef`, `CompleteTask`, `GiveUpTask`, `ToolDto`, `ToolsState`, `NewTool`, `LinkTool`, `ToolRef`, `ToolScript`, `WriteToolScript`, `ToolUi`, `WriteToolUi`, `RunTool`, `ToolRunResult`, `McpValueDto`, `McpTransportDto`, `McpOAuthStatusDto`, `McpOAuthStarted`, `McpServerDto`, `McpServersState`, `SaveMcpServer`, `McpServerRef`, `McpOAuthRef`, `McpAppToolsReq`, `McpAppToolDto`, `McpAppToolsResp`, `McpAppAgentCatalogReq`, `McpAppServerCatalogDto`, `McpAppAgentCatalogResp`, `McpAppResourceReq`, `McpAppCspDto`, `McpAppResourceResp`, `McpAppCallReq`, `McpAppRpcResp`, `AgentFormSpec`, `AgentSetupPreset`, `AgentSetupSecret`, `AgentBackendOption`, `AgentFormField`, `AgentFieldOwner`, `AgentFormOption`, `AgentFormFieldKind`, `AgentBackendRowDto`, `AgentDto`, `AgentsState`, `CanSpawnRuleDto`, `SpawnedByDto`, `SpawnRefusalDto`, `ProjectRunLimit`, `SetRunLimit`, `SetSpawnPolicy`, `SpawnRuleEdit`, `SetAutoTitle`, `SaveAgent`, `AgentRef`, `SetAgentAvatar`, `RunAgent`, `AgentRunOverrides`, `TranscriptView`, `RunRef`, `RunSteps`, `AgentSteps`, `HideRun`, `StarRun`, `RenameRun`, `ReplyToRun`, `QueueMode`, `AgentAttachment`, `AnswerRun`, `AgentQuestion`, `AgentChoice`, `AgentAsk`, `PendingAsk`, `PendingAsks`, `AgentGoal`, `PromptsOf`, `AgentPrompt`, `AgentPrompts`, `GoalsOf`, `SetGoal`, `CloseGoal`, `AgentGoals`, `AgentAwaitMcpAuth`, `AgentAwaitAdiReport`, `AgentAwait`, `ResolveAdiReport`, `IgnoreAwait`, `AgentAwaits`, `UnqueueFromRun`, `RewindConversation`, `AgentTurn`, `TurnMarker`, `AgentToolStatus`, `AgentStep`, `EventVisibility`, `AgentTurnMetrics`, `AgentCapabilities`, `RunState`, `AgentRunInfo`, `AgentRunOutcome`, `AgentRuns`, `AllAgentRuns`, `ChatFolder`, `UserConfig`, `UserProfile`, `UserProfilesState`, `UpdateUserProfile`, `CustomChatParticipantKind`, `CustomChatParticipant`, `CustomChatAgentLink`, `CustomChatReplyRef`, `CustomChatMessage`, `CustomChatRoom`, `CustomChatSummary`, `CustomChatsState`, `CustomChatRoomView`, `CreateCustomChat`, `SendCustomChatMessage`, `EditCustomChatMessage`, `UpdateCustomChat`, `CustomChatRef`, `RunGroup`, `AgentRunResult`, `ReviewRun`, `AgentReviewStarted`, `AgentKeys`, `AgentPeek`, `AgentStepRef`, `AgentToolUse`, `AgentChatStats`, `AgentTokenSource`, `AgentRepeatShape`, `AgentTokenSite`, `AgentTokenSplit`, `AgentRepeat`, `AgentNearDup`, `AgentTokens`, `RunTraceRequest`, `SimulateAgent`, `AgentToken`, `AgentSimSection`, `AgentSimField`, `AgentSimFieldKind`, `AgentSimTool`, `AgentSimState`, `AgentSimBlock`, `SimulateTurn`, `AgentSimResult`, `AgentSimTurn`, `DetectedAccountDto`, `DetectedMigrationSourceDto`, `MetaState`, `TriggerKindOption`, `TriggerRuntimeOption`, `TriggerPresetField`, `TriggerPreset`, `HookSecretStatus`, `TriggerDto`, `TriggersState`, `EventTypeDto`, `SaveTrigger`, `EmitEvent`, `EmitAck`, `TriggerRef`, `TriggerFireResult`, `TriggerLog`, `RelayKey`, `HookAck`, `WorkflowsState`, `WorkflowDto`, `WorkflowRef`, `RunWorkflow`, `WorkflowStarted`, `RunsQuery`, `RunsState`, `RunDto`, `WorkflowRunRef`, `RunDetailDto`, `StepDto`, `RewindRun`, `FileEntry`, `FilesRef`, `DirListing`, `FileContent`, `WriteFile`, `FsRef`, `FsListing`, `FsContent`, `FsGitBaseRef`, `FsGitBaseContent`, `FsGitLogRef`, `FsGitCommit`, `FsGitLog`, `FsWrite`, `FsCreate`, `FsBinaryContent`, `FsWriteBinary`, `FsSqliteRef`, `FsSqliteTables`, `FsSqliteSchema`, `FsSqliteQuery`, `ProjectHookDto`, `WorkspaceDto`, `WorkspacesState`, `WorkspacesRef`, `NewWorkspace`, `WorkspaceRef`, `ProjectHookRef`, `NewProjectHook`, `WorkspaceCreateResult`, `ProjectHookRunResult`, `WorkspaceTermRef`, `WorkspaceTermKeys`, `WorkspaceTerm`, `ProjectHookLog`, `HiveService`, `HiveState`, `FrontDoorStatus`, `Dashboard`, `NewDashboard`, `DashboardsState`, `DashboardCreated`, `DashboardTemplate`, `DashboardTemplatesState`, `DashboardRef`, `SetDashboardProject`, `TransferMode`, `TransferDashboard`, `DashboardTransferred`, `MarketplaceState`, `MarketplaceSource`, `MarketplaceApp`, `MarketplaceQuestion`, `MarketplaceRelease`, `MarketplacePublisher`, `MarketplaceElementPreview`, `MarketplaceBundleStatus`, `MarketplaceBundleInstall`, `MarketplaceBundleElement`, `MarketplaceMedia`, `MarketplaceMediaKind`, `MarketplaceInstall`, `InstallMarketplaceApp`, `UninstallMarketplaceElement`, `StartMarketplaceApp`, `StartMarketplaceService`, `UpdateMarketplaceApp`, `UpdateMarketplaceBundle`, `AddMarketplaceSource`, `MarketplaceDone`, `FleetDashboards`, `NodeDashboards`, `NodeDashboard`, `UnlockNode`, `FleetNodes`, `FleetNodeAccess`, `FleetReach`, `NodeReach`, `Reach`, `NodeServiceRef`, `SecretDto`, `OAuthInfoDto`, `SetOAuthSecret`, `SecretsState`, `SetSecret`, `SecretRef`, `RevealedSecret`, `OAuthCallbackUrlRequest`, `OAuthCallbackUrlResponse`, `StartOAuthFlow`, `StartedOAuthFlow`, `OAuthFlowStatusDto`, `MySecretDto`, `MySecretsState`, `SetMySecret`, `WrapDto`, `RemoveMySecret`, `SetMySettings`, `SetSecretsPolicy`, `SecretsPolicyState`, `DbInfoDto`, `DbState`, `DbScope`, `DbColumnDto`, `DbTableDto`, `DbTablesState`, `DbSchema`, `DbQuery`, `DbQueryResult`, `DbExecResult`, `LimitRuleDto`, `ProbeDto`, `LlmBackendDto`, `HoldDto`, `LlmBackendsDto`, `ContextWarningDto`, `DanglingRowDto`, `LlmSettingsDto`, `SaveLlmBackend`, `LlmBackendRef`, `SaveLlmSettings`, `TestLlmBackend`, `TestResultDto`, `ListBackendModelsRequest`, `BackendModelOptionDto`, `BackendModelsDto`, `EmbeddingBackendDto`, `EmbeddingBackendsDto`, `ConsumerIndexStatusDto`, `ConsumerAssignmentDto`, `SaveEmbeddingBackend`, `EmbeddingBackendRef`, `SaveEmbeddingSettings`, `TestEmbeddingBackend`, `ReembedConsumerRequest`, `ReembedConsumerDto`, `LlmQuery`, `LlmCallRef`, `LlmTokens`, `LlmCallDto`, `LlmGroupDto`, `LlmSummary`, `LlmBucketDto`, `LlmCalls`, `LlmHeaderDto`, `LlmBlockDto`, `LlmCallDetail`, `LlmEventCountDto`, `ApiError`, `KnowledgeBaseDto`, `KnowledgeProviderDto`, `KnowledgeState`, `KnowledgeNoteDto`, `KnowledgeNotes`, `KnowledgeHitDto`, `KnowledgeResults`, `KnowledgeSearch`, `KnowledgeBaseRef`, `NewKnowledgeBase`, `NewKnowledgeNote`, `KnowledgeNoteRef`, `KnowledgeSaved`, `KnowledgeReembed`, `KnowledgeSimilarRequest`, `KnowledgeSimilarResponse`, `KnowledgeSimilarPairsRequest`, `KnowledgeSimilarPairDto`, `KnowledgeSimilarPairsResponse`, `KnowledgeSimilarityMapRequest`, `KnowledgeSimilarityPointDto`, `KnowledgeSimilarityEdgeDto`, `KnowledgeSimilarityMapResponse`, `VoiceEngineDto`, `VoiceState`, `VoiceAgentDto`, `Transcript`, `RealtimeSessionRequest`, `RealtimeSessionDto`, `ChannelTargetDto`, `ChannelAllowlistDto`, `ChannelConnectionDto`, `ChannelsState`, `ConnectChannel`, `ChannelConnected`, `ChannelRef`, `RouteChannel`, `PauseChannel`, `AllowChannel`, `ChannelReplyRequest`, `ChannelProviderStatus`, `SoftwareCategoryDto`, `SoftwareInstallDto`, `SoftwareStateDto`, `SaveSoftwareRequest`, `SoftwareRef`, `SetSoftwareDefaultRequest`, `ProbeSoftwareRequest`, `InstallSoftwareRequest`, `InstallSoftwareResponseDto`, `StartSoftwareAuthRequest`, `SubmitSoftwareAuthRequest`, `SoftwareAuthStatusDto`, `SoftwareProbeDto`, `NotificationRule`, `TaggedInChatsSettings`, `StartedByMeSettings`, `NotificationSettings`, `NotificationItem`, `NotificationsState`, `NotificationAckRequest`, `ChatUnreadState`, `MarkChatReadRequest`, `MarkAllChatsReadRequest`
 
 ---
 
@@ -1024,6 +1025,46 @@ Every conversation with a wake registered, keyed by the pair that names one.
 
 ```rust
 struct Awaiting(std::collections::HashMap<(String, String), Vec<AgentAwait>>);
+```
+
+---
+
+## `src/handlers/chat_reads.rs`
+
+### struct `ChatReadCursor`
+
+Stored read position for one custom chat room or agent conversation.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatReadCursor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<usize>,
+    #[serde(default)]
+    pub read_at: u64,
+}
+```
+
+### struct `ChatReadState`
+
+Per-viewer persisted read state (`chat-reads/<viewer>.json`).
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatReadState {
+    #[serde(default)]
+    pub initialized: bool,
+    #[serde(default)]
+    pub conversations_read_before: u64,
+    #[serde(default)]
+    pub rooms_read_before: u64,
+    #[serde(default)]
+    pub rooms: BTreeMap<String, ChatReadCursor>,
+    #[serde(default)]
+    pub conversations: BTreeMap<String, ChatReadCursor>,
+}
 ```
 
 ---
@@ -4867,6 +4908,8 @@ pub struct CustomChatSummary {
     pub participants: Vec<CustomChatParticipant>,
     #[serde(default)]
     pub message_count: usize,
+    #[serde(default)]
+    pub unread_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_message: Option<CustomChatMessage>,
     #[serde(default)]
@@ -9421,6 +9464,60 @@ pub struct NotificationAckRequest {
     pub snooze_ms: Option<u64>,
     #[serde(default)]
     pub thread_key: Option<String>,
+}
+```
+
+### struct `ChatUnreadState`
+
+`GET /api/chats/unread` response — per-viewer unread message counts across custom chats and agent conversations on this server.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatUnreadState {
+    #[serde(default)]
+    pub initialized: bool,
+    #[serde(default)]
+    pub rooms: std::collections::BTreeMap<String, usize>,
+    #[serde(default)]
+    pub conversations: std::collections::BTreeMap<String, usize>,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub server_now: u64,
+}
+```
+
+### struct `MarkChatReadRequest`
+
+`POST /api/chats/read` request — marks a single custom chat room or agent conversation read.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkChatReadRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<u64>,
+}
+```
+
+### struct `MarkAllChatsReadRequest`
+
+`POST /api/chats/read-all` request — marks all chats read or initializes the baseline.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkAllChatsReadRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 ```
 

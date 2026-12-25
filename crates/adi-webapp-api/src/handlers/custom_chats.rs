@@ -1542,17 +1542,42 @@ pub fn custom_chat_summary_of(
     room: &CustomChatRoom,
     running_agents: Vec<String>,
 ) -> CustomChatSummary {
+    custom_chat_summary_with_unread(room, running_agents, 0)
+}
+
+#[must_use]
+pub fn custom_chat_summary_with_unread(
+    room: &CustomChatRoom,
+    running_agents: Vec<String>,
+    unread_count: usize,
+) -> CustomChatSummary {
     CustomChatSummary {
         id: room.id.clone(),
         title: room.title.clone(),
         participants: room.participants.clone(),
         message_count: room.messages.len(),
+        unread_count,
         last_message: room.messages.last().cloned(),
         running_agents,
         hidden: room.hidden,
         created_at: room.created_at,
         updated_at: room.updated_at,
     }
+}
+
+#[must_use]
+pub fn custom_chat_summary_for_viewer(
+    room: &CustomChatRoom,
+    running_agents: Vec<String>,
+    viewer_id: &str,
+    read_state: &super::chat_reads::ChatReadState,
+) -> CustomChatSummary {
+    let unread_count = if room.hidden {
+        0
+    } else {
+        super::chat_reads::unread_messages_in_room(room, viewer_id, read_state)
+    };
+    custom_chat_summary_with_unread(room, running_agents, unread_count)
 }
 
 /// `GET /api/custom-chats` — list all custom chat rooms ordered by most recently updated (local-only sync).
@@ -1562,13 +1587,20 @@ pub fn custom_chats_list(store: &Agents) -> Response {
         Ok(rooms) => rooms,
         Err(e) => return error(500, &e),
     };
+    let read_state =
+        super::chat_reads::load_chat_read_state(store.config(), "local").unwrap_or_default();
     let mut summaries = Vec::with_capacity(rooms.len());
     for room in &mut rooms {
         let (mutated, running_agents) = sync_local_room_agent_turns(store, room);
         if mutated {
             let _ = save_custom_chat_room(store.config(), room);
         }
-        summaries.push(custom_chat_summary_of(room, running_agents));
+        summaries.push(custom_chat_summary_for_viewer(
+            room,
+            running_agents,
+            "local",
+            &read_state,
+        ));
     }
     summaries.sort_by(|a, b| {
         b.updated_at
@@ -1732,6 +1764,17 @@ pub fn custom_chat_message(
         return error(500, &e);
     }
 
+    let viewer_id = custom_chat_viewer_id(sender);
+    if let Some(last) = room.messages.last() {
+        let _ = super::chat_reads::record_custom_chat_read(
+            store.config(),
+            &viewer_id,
+            &room.id,
+            Some(last.id.clone()),
+            last.at,
+        );
+    }
+
     ok_json(&CustomChatRoomViewEnvelope {
         view: CustomChatRoomView {
             room,
@@ -1740,7 +1783,7 @@ pub fn custom_chat_message(
         dispatch_errors,
         sync_errors: Vec::new(),
         pending_questions,
-        viewer_id: Some(custom_chat_viewer_id(sender)),
+        viewer_id: Some(viewer_id),
     })
 }
 

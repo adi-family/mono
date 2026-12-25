@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Copy, Eye, EyeOff, Pencil, Star } from "lucide-react";
+import { Check, Copy, Eye, EyeOff, Pencil, Star } from "lucide-react";
 import { useForm } from "react-hook-form";
 import { Button } from "@design-system/ui";
 import { copyAdiRef } from "../lib/adi-refs";
@@ -8,6 +8,7 @@ import type { Conversation } from "../lib/app-chat";
 import { copyText } from "../lib/copy-text";
 import { useChatList } from "../lib/app-chat-list";
 import { useChatSelection } from "../lib/app-chat-selection";
+import { useChatUnread } from "../lib/chat-unread";
 import { folderPinnedItemKey } from "../lib/chat-folders";
 import type { ChatFolderPickableItem } from "./chat-sidebar/ChatFoldersDialog";
 import { FolderMembershipMenuSection } from "./chat-sidebar/FolderMembershipMenuSection";
@@ -29,6 +30,12 @@ export function ChatContextMenu({
 }) {
   const { renameChat, starChat, hideChat } = useChatList();
   const { chatFolders, saveChatFolder } = useChatSelection();
+  const { conversationUnread, markConversationRead } = useChatUnread();
+  const unreadCount = conversationUnread(
+    target.conversation.agent,
+    target.conversation.runId,
+    target.conversation.source,
+  );
   const element = useRef<HTMLDivElement>(null);
   const [editing, setEditing] = useState(false);
   const { register, handleSubmit, reset } = useForm<{ name: string }>({
@@ -142,6 +149,27 @@ export function ChatContextMenu({
         </form>
       ) : (
         <>
+          {unreadCount > 0 && (
+            <>
+              <button
+                role="menuitem"
+                type="button"
+                className={itemClass}
+                onClick={() => {
+                  void markConversationRead(
+                    target.conversation.agent,
+                    target.conversation.runId,
+                    target.conversation.source,
+                  );
+                  close();
+                }}
+              >
+                <Check aria-hidden="true" className="size-3.5" />
+                Mark as read
+              </button>
+              <div className="bg-border my-1 h-px" role="separator" />
+            </>
+          )}
           <button
             role="menuitem"
             type="button"

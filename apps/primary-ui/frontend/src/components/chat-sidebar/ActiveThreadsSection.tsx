@@ -20,6 +20,7 @@ export interface ActiveThreadsSectionProps {
   activeHref: string | null;
   sourceCount: number;
   now: number;
+  conversationUnread?: (agent: string, runId: string, source?: string) => number;
   hasMore?: boolean;
   loadingMore?: boolean;
   onLoadMore?: () => void;
@@ -31,6 +32,7 @@ export const ActiveThreadsSection = memo(function ActiveThreadsSection({
   activeHref,
   sourceCount,
   now,
+  conversationUnread,
   hasMore,
   loadingMore,
   onLoadMore,
@@ -61,12 +63,15 @@ export const ActiveThreadsSection = memo(function ActiveThreadsSection({
           starred: Boolean(conversation.starred),
           pendingQuestion: Boolean(conversation.pendingQuestion),
           hidden: Boolean(conversation.hidden),
+          unreadCount: conversationUnread
+            ? conversationUnread(conversation.agent, conversation.runId, conversation.source)
+            : 0,
           source: conversation.source ?? "",
           agent: conversation.agent,
           runId: conversation.runId,
         };
       }),
-    [activeThreads, activeHref, sourceCount, now],
+    [activeThreads, activeHref, sourceCount, now, conversationUnread],
   );
   const items = useStableList(rawItems, (item) => item.key);
 

@@ -4052,6 +4052,9 @@ pub struct CustomChatSummary {
     pub participants: Vec<CustomChatParticipant>,
     #[serde(default)]
     pub message_count: usize,
+    /// Unread messages in this room for the requesting viewer.
+    #[serde(default)]
+    pub unread_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_message: Option<CustomChatMessage>,
     #[serde(default)]
@@ -8747,6 +8750,58 @@ pub struct NotificationAckRequest {
     /// Thread key `"<agent>:<run_id>"` for `"watch"` / `"unwatch"`.
     #[serde(default)]
     pub thread_key: Option<String>,
+}
+
+/// `GET /api/chats/unread` response — per-viewer unread message counts across custom chats and
+/// agent conversations on this server.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatUnreadState {
+    /// Whether this viewer has completed initial agent-conversation baseline seeding.
+    #[serde(default)]
+    pub initialized: bool,
+    /// Unread message counts per visible custom chat room id (non-zero entries only).
+    #[serde(default)]
+    pub rooms: std::collections::BTreeMap<String, usize>,
+    /// Unread message counts per visible agent conversation `"<agent>:<run_id>"` (non-zero entries only).
+    #[serde(default)]
+    pub conversations: std::collections::BTreeMap<String, usize>,
+    /// Sum of unread messages across all visible custom chats and agent conversations.
+    #[serde(default)]
+    pub total: usize,
+    /// Server wall clock in Unix milliseconds.
+    #[serde(default)]
+    pub server_now: u64,
+}
+
+/// `POST /api/chats/read` request — marks a single custom chat room or agent conversation read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkChatReadRequest {
+    /// Custom chat room id to mark read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<String>,
+    /// Agent name (paired with `run_id`) to mark an agent conversation read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Run / session id (paired with `agent`) to mark an agent conversation read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Last read message id for a custom chat (defaults to the room's latest message).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// Last read turn sequence number for an agent conversation (defaults to the latest turn).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<usize>,
+    /// Timestamp in Unix milliseconds (defaults to the target message/turn timestamp or server now).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<u64>,
+}
+
+/// `POST /api/chats/read-all` request — marks all chats read or initializes the baseline.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkAllChatsReadRequest {
+    /// `"all"` (default), `"rooms"`, `"conversations"`, or `"init_conversations"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 #[cfg(test)]

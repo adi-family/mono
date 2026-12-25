@@ -14,6 +14,7 @@ import { cn } from "@design-system/ui";
 
 import type { ChatFolder } from "../../lib/app-chat";
 import { ALL_FOLDER_ID, type ChatFolderBadge } from "../../lib/chat-folders";
+import { formatUnreadBadge, unreadMessagesAriaLabel } from "../../lib/chat-unread-model";
 import { ChatFolderIcon } from "./ChatFolderIcon";
 
 interface TabContextTarget {
@@ -85,6 +86,16 @@ export const ChatFolderTabs = memo(function ChatFolderTabs({
             )}
           >
             <span>All</span>
+            {allBadge && allBadge.unreadCount > 0 && (
+              <span
+                data-slot="chat-folder-unread-badge"
+                title={unreadMessagesAriaLabel(allBadge.unreadCount)}
+                aria-label={unreadMessagesAriaLabel(allBadge.unreadCount)}
+                className="bg-brand text-brand-foreground inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full px-1 text-[10px] font-semibold tabular-nums"
+              >
+                {formatUnreadBadge(allBadge.unreadCount)}
+              </span>
+            )}
             {allBadge && allBadge.attentionCount > 0 && (
               <span
                 aria-label={`${allBadge.attentionCount} needing answer`}
@@ -135,6 +146,16 @@ export const ChatFolderTabs = memo(function ChatFolderTabs({
                   <ChatFolderIcon icon={folder.icon} className="size-3 shrink-0 opacity-80" />
                 )}
                 <span className="truncate">{folder.name}</span>
+                {badge && badge.unreadCount > 0 && (
+                  <span
+                    data-slot="chat-folder-unread-badge"
+                    title={unreadMessagesAriaLabel(badge.unreadCount)}
+                    aria-label={unreadMessagesAriaLabel(badge.unreadCount)}
+                    className="bg-brand text-brand-foreground inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full px-1 text-[10px] font-semibold tabular-nums"
+                  >
+                    {formatUnreadBadge(badge.unreadCount)}
+                  </span>
+                )}
                 {badge && badge.attentionCount > 0 ? (
                   <span
                     aria-label={`${badge.attentionCount} needing answer`}

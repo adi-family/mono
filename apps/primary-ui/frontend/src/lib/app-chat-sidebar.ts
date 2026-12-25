@@ -64,6 +64,7 @@ export interface AgentSectionMeta {
   statusLabel: string;
   attentionCount: number;
   activeCount: number;
+  unreadCount?: number;
   record?: Agent;
 }
 
@@ -81,6 +82,8 @@ export interface ConversationSectionsOptions {
   agentOrder?: string[];
   /** Sidebar section keys (`JSON.stringify([sourceKey, agentName])`) to keep even under `filter: "starred"`. */
   includeAgentKeys?: ReadonlySet<string>;
+  /** Optional unread message counts keyed by sidebar agent key (`JSON.stringify([sourceKey, agentName])`). */
+  unreadByAgent?: ReadonlyMap<string, number>;
 }
 
 export type PageToken = number | "ellipsis-left" | "ellipsis-right";
@@ -419,6 +422,7 @@ export function conversationSections(
     const launchable = agentIsLaunchable(entry.record);
     const { status, statusLabel } = agentStatus(entry.record, ordered, attentionCount, launchable);
     const agentPage = agentGroupPages.get(entry.key);
+    const unreadCount = options.unreadByAgent?.get(entry.key) ?? 0;
     sections.push({
       key: entry.key,
       label: entry.displayName,
@@ -434,6 +438,7 @@ export function conversationSections(
         statusLabel,
         attentionCount,
         activeCount,
+        ...(unreadCount > 0 ? { unreadCount } : {}),
         record: entry.record,
       },
     });

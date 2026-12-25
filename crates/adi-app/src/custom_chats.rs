@@ -858,6 +858,9 @@ pub(crate) async fn list_for(app: &Arc<App>, sender: Option<FleetSender<'_>>) ->
     };
 
     let now_ms = handlers::custom_chat_now_ms();
+    let viewer_id = handlers::custom_chat_viewer_id(sender);
+    let read_state =
+        handlers::load_chat_read_state(app.agents.config(), &viewer_id).unwrap_or_default();
     let mut summaries = Vec::with_capacity(rooms.len());
 
     for room in rooms {
@@ -926,7 +929,12 @@ pub(crate) async fn list_for(app: &Arc<App>, sender: Option<FleetSender<'_>>) ->
             ensure_background_room_watcher(Arc::clone(app), current.id.clone());
         }
 
-        summaries.push(handlers::custom_chat_summary_of(&current, running_agents));
+        summaries.push(handlers::custom_chat_summary_for_viewer(
+            &current,
+            running_agents,
+            &viewer_id,
+            &read_state,
+        ));
     }
 
     summaries.sort_by(|a, b| {
@@ -1062,6 +1070,17 @@ pub(crate) async fn message(
         return error(500, &e);
     }
 
+    let viewer_id = handlers::custom_chat_viewer_id(sender);
+    if let Some(last) = room.messages.last() {
+        let _ = handlers::record_custom_chat_read(
+            app.agents.config(),
+            &viewer_id,
+            &room.id,
+            Some(last.id.clone()),
+            last.at,
+        );
+    }
+
     if dispatched_count > 0 || !sync.running_agents.is_empty() {
         ensure_background_room_watcher(Arc::clone(app), room.id.clone());
     }
@@ -1074,7 +1093,7 @@ pub(crate) async fn message(
         dispatch_errors,
         sync_errors: sync.sync_errors,
         pending_questions: sync.pending_questions,
-        viewer_id: Some(handlers::custom_chat_viewer_id(sender)),
+        viewer_id: Some(viewer_id),
     })
 }
 

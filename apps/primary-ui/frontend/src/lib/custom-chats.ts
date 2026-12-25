@@ -81,6 +81,7 @@ export interface CustomChatSummary {
   title: string;
   participants: CustomChatParticipant[];
   message_count: number;
+  unread_count?: number;
   last_message?: CustomChatMessage;
   running_agents: string[];
   hidden?: boolean;
@@ -354,11 +355,13 @@ function stringListOf(value: unknown): string[] {
 function summaryOf(value: unknown): CustomChatSummary {
   const item = object(value);
   const lastRaw = item.last_message;
+  const unreadCount = Math.max(0, Math.floor(number(item.unread_count)));
   return {
     id: requiredText(item.id),
     title: optionalText(item.title) ?? "Custom chat",
     participants: array(item.participants).map(participantOf),
     message_count: number(item.message_count),
+    ...(unreadCount > 0 ? { unread_count: unreadCount } : {}),
     ...(lastRaw && typeof lastRaw === "object" ? { last_message: messageOf(lastRaw) } : {}),
     running_agents: stringListOf(item.running_agents),
     ...(item.hidden === true ? { hidden: true } : {}),

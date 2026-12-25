@@ -61,6 +61,7 @@ pub(crate) fn watchable(method: &str, path: &str, body: &str) -> Option<Duration
             "/api/agents"
             | "/api/agents/runs/all"
             | "/api/calls"
+            | "/api/chats/unread"
             | "/api/custom-chats"
             | "/api/dashboards"
             | "/api/dashboards/templates"

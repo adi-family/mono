@@ -23,6 +23,7 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
   canDragAgent,
   sourceCount,
   now,
+  conversationUnread,
   actionsRef,
 }: {
   section: ConversationSection;
@@ -37,6 +38,7 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
   canDragAgent: boolean;
   sourceCount: number;
   now: number;
+  conversationUnread?: (agent: string, runId: string, source?: string) => number;
   actionsRef: RefObject<SidebarSectionActions>;
 }) {
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
@@ -177,6 +179,15 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
                 <ConversationRow
                   key={href}
                   conversation={conversation}
+                  unreadCount={
+                    conversationUnread
+                      ? conversationUnread(
+                          conversation.agent,
+                          conversation.runId,
+                          conversation.source,
+                        )
+                      : 0
+                  }
                   compact={false}
                   group={group}
                   isActive={activeHref !== null && href === activeHref}

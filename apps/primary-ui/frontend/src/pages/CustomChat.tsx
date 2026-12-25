@@ -55,6 +55,7 @@ import { sourceKey, sourceName } from "../lib/app-chat-sources";
 import { conversationHref } from "../lib/app-chat-transcript";
 import { callRoomKeyForCustomChat } from "../lib/call-protocol";
 import { copyText } from "../lib/copy-text";
+import { useChatUnread } from "../lib/chat-unread";
 import { useCustomChatComposer, useMessageMentions } from "../lib/custom-chat-composer";
 import {
   agentRunningKey,
@@ -148,6 +149,7 @@ export function CustomChat() {
   const queryClient = useQueryClient();
   const { newChatAgents, fleetNodes, sources } = useChatSelection();
   const { conversations } = useChatList();
+  const { roomUnread, markRoomRead } = useChatUnread();
 
   const {
     draft,
@@ -418,6 +420,43 @@ export function CustomChat() {
   useEffect(() => {
     if (room?.title) document.title = `${room.title} — ADI`;
   }, [room?.title]);
+
+  const latestRoomMessage = room?.messages[room.messages.length - 1];
+  const currentRoomUnread = room ? roomUnread(room.id, source) : 0;
+  const lastMarkedRoomRef = useRef<string>("");
+
+  useEffect(() => {
+    if (!room) return;
+    const latestId = latestRoomMessage?.id ?? "";
+    const latestAt = latestRoomMessage?.at ?? room.updated_at;
+    const marker = `${source ?? ""}:${room.id}:${latestId}`;
+
+    const tryMarkRead = () => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      if (currentRoomUnread === 0 && lastMarkedRoomRef.current === marker) return;
+      lastMarkedRoomRef.current = marker;
+      void markRoomRead(room.id, source, {
+        ...(latestId ? { messageId: latestId } : {}),
+        ...(latestAt ? { readAt: latestAt } : {}),
+      });
+    };
+
+    tryMarkRead();
+    document.addEventListener("visibilitychange", tryMarkRead);
+    window.addEventListener("focus", tryMarkRead);
+    return () => {
+      document.removeEventListener("visibilitychange", tryMarkRead);
+      window.removeEventListener("focus", tryMarkRead);
+    };
+  }, [
+    room?.id,
+    room?.updated_at,
+    latestRoomMessage?.id,
+    latestRoomMessage?.at,
+    source,
+    currentRoomUnread,
+    markRoomRead,
+  ]);
 
   const followsLatest = useLinkedMessageScroll({
     link: room?.messages.some((msg) => msg.id === highlightedMessageId)

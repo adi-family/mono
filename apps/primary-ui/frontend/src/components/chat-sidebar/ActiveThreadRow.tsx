@@ -3,6 +3,7 @@ import { Eye, EyeOff, Star } from "lucide-react";
 
 import { cn } from "@design-system/ui";
 
+import { formatUnreadBadge, unreadMessagesAriaLabel } from "../../lib/chat-unread-model";
 import { isContextMenuKey, isPlainPrimaryClick } from "./sidebar-utils";
 
 export interface ActiveThreadItem {
@@ -20,6 +21,7 @@ export interface ActiveThreadItem {
   starred: boolean;
   pendingQuestion: boolean;
   hidden: boolean;
+  unreadCount: number;
   source: string;
   agent: string;
   runId: string;
@@ -93,16 +95,31 @@ export const ActiveThreadRow = memo(function ActiveThreadRow({
             aria-hidden="true"
             className={cn("size-2 shrink-0 rounded-full", item.statusDotClass)}
           />
-          <span className="min-w-0 flex-1 truncate text-xs font-medium leading-5">
+          <span
+            className={cn(
+              "min-w-0 flex-1 truncate text-xs leading-5",
+              item.unreadCount > 0 ? "text-foreground font-semibold" : "font-medium",
+            )}
+          >
             {item.title}
           </span>
           {item.starred && (
             <Star aria-label="Starred chat" className="size-3 shrink-0 fill-current" />
           )}
+          {item.unreadCount > 0 && (
+            <span
+              data-slot="app-active-thread-unread-badge"
+              title={unreadMessagesAriaLabel(item.unreadCount)}
+              aria-label={unreadMessagesAriaLabel(item.unreadCount)}
+              className="bg-brand text-brand-foreground flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full px-1.5 font-mono text-[10px] font-semibold tabular-nums"
+            >
+              {formatUnreadBadge(item.unreadCount)}
+            </span>
+          )}
           {item.pendingQuestion && (
             <span
               aria-hidden="true"
-              className="bg-brand text-brand-foreground flex size-4.5 shrink-0 items-center justify-center rounded-full font-mono text-[10px] font-semibold"
+              className="flex size-4.5 shrink-0 items-center justify-center rounded-full bg-orange-500 font-mono text-[10px] font-semibold text-white"
             >
               1
             </span>

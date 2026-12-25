@@ -7,6 +7,7 @@ import { cn } from "@design-system/ui";
 import type { Agent } from "../../lib/app-chat";
 import { useCall } from "../../lib/call-context";
 import { callRoomKeyForCustomChat } from "../../lib/call-protocol";
+import { formatUnreadBadge, unreadMessagesAriaLabel } from "../../lib/chat-unread-model";
 import {
   agentRunningKey,
   formatAttachmentsPreview,
@@ -130,6 +131,7 @@ function RoomIcon({
 
 export function CustomChatSidebarRow({
   room,
+  unreadCount,
   agentsByKey,
   userProfiles,
   itemKey,
@@ -144,6 +146,7 @@ export function CustomChatSidebarRow({
   onContextMenu,
 }: {
   room: CustomChatSummary;
+  unreadCount?: number;
   agentsByKey?: ReadonlyMap<string, Agent>;
   userProfiles?: ReadonlyMap<string, UserProfile>;
   itemKey: string;
@@ -161,6 +164,7 @@ export function CustomChatSidebarRow({
   const callKey = callRoomKeyForCustomChat(room.id);
   const inActiveCall = isCallActiveFor(callKey, room.source);
   const isRunning = room.running_agents.length > 0;
+  const unread = unreadCount ?? room.unread_count ?? 0;
   const subtitle = roomSubtitle(room);
   const machineLabel = room.source ?? null;
   const lastAt = room.last_message?.at ?? room.updated_at;
@@ -234,7 +238,7 @@ export function CustomChatSidebarRow({
                 <span
                   className={cn(
                     "text-foreground min-w-0 flex-1 truncate text-[13px] leading-5",
-                    isRunning ? "font-semibold" : "font-normal",
+                    isRunning || unread > 0 ? "font-semibold" : "font-normal",
                   )}
                   title={room.title}
                 >
@@ -254,16 +258,38 @@ export function CustomChatSidebarRow({
                     {timestamp}
                   </span>
                 )}
+                {unread > 0 && !machineLabel && !subtitle && (
+                  <span
+                    data-slot="app-custom-chat-unread-badge"
+                    title={unreadMessagesAriaLabel(unread)}
+                    aria-label={unreadMessagesAriaLabel(unread)}
+                    className="bg-brand text-brand-foreground flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full px-1.5 text-[10px] font-semibold tabular-nums"
+                  >
+                    {formatUnreadBadge(unread)}
+                  </span>
+                )}
               </span>
               {(machineLabel || subtitle) && (
-                <span className="text-muted-foreground mt-0.5 block truncate text-[11px] leading-4">
-                  {machineLabel && (
-                    <span data-slot="app-custom-chat-machine">
-                      {machineLabel}
-                      {subtitle ? " · " : ""}
+                <span className="mt-0.5 flex items-center gap-1.5">
+                  <span className="text-muted-foreground min-w-0 flex-1 truncate text-[11px] leading-4">
+                    {machineLabel && (
+                      <span data-slot="app-custom-chat-machine">
+                        {machineLabel}
+                        {subtitle ? " · " : ""}
+                      </span>
+                    )}
+                    {subtitle}
+                  </span>
+                  {unread > 0 && (
+                    <span
+                      data-slot="app-custom-chat-unread-badge"
+                      title={unreadMessagesAriaLabel(unread)}
+                      aria-label={unreadMessagesAriaLabel(unread)}
+                      className="bg-brand text-brand-foreground flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full px-1.5 text-[10px] font-semibold tabular-nums"
+                    >
+                      {formatUnreadBadge(unread)}
                     </span>
                   )}
-                  {subtitle}
                 </span>
               )}
             </span>

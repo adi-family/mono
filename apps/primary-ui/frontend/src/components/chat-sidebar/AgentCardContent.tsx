@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { cn } from "@design-system/ui";
 
 import type { ConversationSection } from "../../lib/app-chat-sidebar";
+import { formatUnreadBadge, unreadMessagesAriaLabel } from "../../lib/chat-unread-model";
 import { AgentAvatar } from "../AgentAvatar";
 import { SidebarDragLines } from "./SidebarDragLines";
 import { agentStatusDotClass, type AgentDragState } from "./sidebar-utils";
@@ -16,6 +17,7 @@ export function AgentCardContent({
   agent: AgentSectionMeta;
   interactive?: boolean;
 }) {
+  const unreadCount = agent.unreadCount ?? 0;
   return (
     <>
       <AgentAvatar avatar={agent.record?.avatar} source={agent.source} size="xs" />
@@ -24,14 +26,26 @@ export function AgentCardContent({
           <span
             className={cn(
               "text-foreground min-w-0 flex-1 truncate text-[13px] leading-5",
-              agent.attentionCount > 0 || agent.activeCount > 0 ? "font-semibold" : "font-normal",
+              agent.attentionCount > 0 || agent.activeCount > 0 || unreadCount > 0
+                ? "font-semibold"
+                : "font-normal",
             )}
             title={interactive ? agent.displayName : undefined}
           >
             {agent.displayName}
           </span>
-          {(agent.attentionCount > 0 || agent.activeCount > 0) && (
+          {(agent.attentionCount > 0 || agent.activeCount > 0 || unreadCount > 0) && (
             <span className="flex shrink-0 items-center gap-1">
+              {unreadCount > 0 && (
+                <span
+                  data-slot={interactive ? "app-agent-unread-badge" : undefined}
+                  className="bg-brand text-brand-foreground flex h-4.5 min-w-4.5 items-center justify-center rounded-full px-1.5 text-[10px] font-semibold tabular-nums"
+                  title={interactive ? unreadMessagesAriaLabel(unreadCount) : undefined}
+                  aria-label={interactive ? unreadMessagesAriaLabel(unreadCount) : undefined}
+                >
+                  {formatUnreadBadge(unreadCount)}
+                </span>
+              )}
               {agent.attentionCount > 0 && (
                 <span
                   data-slot={interactive ? "app-agent-attention-badge" : undefined}

@@ -17,6 +17,7 @@ import { sameConversation } from "../lib/app-chat-sources";
 import { conversationHref } from "../lib/app-chat-transcript";
 import { useChatThread } from "../lib/app-chat-thread";
 import { callRoomKeyForConversation } from "../lib/call-protocol";
+import { useChatUnread } from "../lib/chat-unread";
 import { useExpertMode } from "../lib/expert-mode";
 import { isConversationStartedByMe } from "../lib/notifications-api";
 import { useChatPreferences } from "../lib/chat-preferences";
@@ -57,6 +58,7 @@ export function Interface() {
     isRewinding,
   } = useChatThread();
   const { conversations, isLoading, renameChat, starChat } = useChatList();
+  const { conversationUnread, markConversationRead } = useChatUnread();
   const [preferences] = useChatPreferences();
   const expertMode = useExpertMode();
   const {
@@ -187,6 +189,53 @@ export function Interface() {
   useEffect(() => {
     if (!openingRecent) document.title = `${title} — ADI`;
   }, [title, openingRecent]);
+
+  const latestCommittedTurn = (() => {
+    const turns = snapshot?.turns;
+    if (!turns || turns.length === 0) return undefined;
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      const turn = turns[i];
+      if (turn && !turn.pending && !turn.queued) return turn;
+    }
+    return undefined;
+  })();
+  const activeUnread = active ? conversationUnread(active.agent, active.runId, active.source) : 0;
+  const lastMarkedConvRef = useRef<string>("");
+
+  useEffect(() => {
+    if (!active || !snapshot) return;
+    const seq = latestCommittedTurn?.seq;
+    const readAt = latestCommittedTurn?.at;
+    const marker = `${active.source ?? ""}:${active.agent}:${active.runId}:${seq ?? ""}`;
+
+    const tryMarkRead = () => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      if (activeUnread === 0 && lastMarkedConvRef.current === marker) return;
+      if (activeUnread === 0 && seq === undefined) return;
+      lastMarkedConvRef.current = marker;
+      void markConversationRead(active.agent, active.runId, active.source, {
+        ...(typeof seq === "number" ? { seq } : {}),
+        ...(typeof readAt === "number" && readAt > 0 ? { readAt } : {}),
+      });
+    };
+
+    tryMarkRead();
+    document.addEventListener("visibilitychange", tryMarkRead);
+    window.addEventListener("focus", tryMarkRead);
+    return () => {
+      document.removeEventListener("visibilitychange", tryMarkRead);
+      window.removeEventListener("focus", tryMarkRead);
+    };
+  }, [
+    active?.agent,
+    active?.runId,
+    active?.source,
+    snapshot,
+    latestCommittedTurn?.seq,
+    latestCommittedTurn?.at,
+    activeUnread,
+    markConversationRead,
+  ]);
 
   const [toolsOpen, setToolsOpen] = useState(false);
   useEffect(() => {

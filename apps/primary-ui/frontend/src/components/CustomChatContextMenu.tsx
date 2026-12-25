@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  Check,
   Copy,
   ExternalLink,
   Eye,
@@ -15,6 +16,7 @@ import { Button } from "@design-system/ui";
 
 import { errorText } from "../lib/app-chat-errors";
 import { useChatSelection } from "../lib/app-chat-selection";
+import { useChatUnread } from "../lib/chat-unread";
 import { folderRoomItemKey, folderUserItemKey } from "../lib/chat-folders";
 import { copyText } from "../lib/copy-text";
 import { customChatHref, type CustomChatSummary } from "../lib/custom-chats";
@@ -62,6 +64,11 @@ export function CustomChatContextMenu({
   onCreateFolderWithItem?: (item: ChatFolderPickableItem) => void;
 }) {
   const { chatFolders, saveChatFolder } = useChatSelection();
+  const { roomUnread, markRoomRead } = useChatUnread();
+  const roomUnreadCount =
+    target.kind === "room"
+      ? roomUnread(target.room.id, target.room.source, target.room.unread_count)
+      : 0;
   const element = useRef<HTMLDivElement>(null);
   const [editing, setEditing] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -267,6 +274,27 @@ export function CustomChatContextMenu({
               <ExternalLink aria-hidden="true" className="size-3.5" />
               Open chat
             </button>
+            {roomUnreadCount > 0 && (
+              <button
+                role="menuitem"
+                type="button"
+                className={itemClass}
+                onClick={() => {
+                  void markRoomRead(target.room.id, target.room.source, {
+                    ...(target.room.last_message?.id
+                      ? { messageId: target.room.last_message.id }
+                      : {}),
+                    ...(target.room.last_message?.at
+                      ? { readAt: target.room.last_message.at }
+                      : {}),
+                  });
+                  close();
+                }}
+              >
+                <Check aria-hidden="true" className="size-3.5" />
+                Mark as read
+              </button>
+            )}
             <button
               role="menuitem"
               type="button"

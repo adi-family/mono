@@ -8,6 +8,7 @@ import type { Agent, Conversation } from "../../lib/app-chat";
 import { conversationHref } from "../../lib/app-chat-transcript";
 import { useCall } from "../../lib/call-context";
 import { callRoomKeyForConversation } from "../../lib/call-protocol";
+import { formatUnreadBadge, unreadMessagesAriaLabel } from "../../lib/chat-unread-model";
 import { agentRunningKey } from "../../lib/custom-chats";
 import { AgentAvatar } from "../AgentAvatar";
 import { SidebarDragLines } from "./SidebarDragLines";
@@ -33,6 +34,7 @@ function pinnedChatStatusLabel(conversation: Conversation): string | null {
 
 export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
   conversation,
+  unreadCount = 0,
   agentsByKey,
   itemKey,
   isActive,
@@ -48,6 +50,7 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
   onContextMenu,
 }: {
   conversation: Conversation;
+  unreadCount?: number;
   agentsByKey: ReadonlyMap<string, Agent>;
   itemKey: string;
   isActive: boolean;
@@ -72,7 +75,9 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
   const agentLabel = conversation.agentDisplayName ?? conversation.agent;
   const machineLabel = sourceCount > 1 ? (conversation.source ?? "This machine") : null;
   const statusLabel = pinnedChatStatusLabel(conversation);
-  const emphasized = Boolean(conversation.pendingQuestion || conversation.running);
+  const emphasized = Boolean(
+    conversation.pendingQuestion || conversation.running || unreadCount > 0,
+  );
 
   return (
     <section
@@ -170,6 +175,16 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
                     aria-label="Hidden chat"
                     className="text-muted-foreground size-3 shrink-0"
                   />
+                )}
+                {unreadCount > 0 && (
+                  <span
+                    data-slot="app-pinned-chat-unread-badge"
+                    title={unreadMessagesAriaLabel(unreadCount)}
+                    aria-label={unreadMessagesAriaLabel(unreadCount)}
+                    className="bg-brand text-brand-foreground flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full px-1.5 text-[10px] font-semibold tabular-nums"
+                  >
+                    {formatUnreadBadge(unreadCount)}
+                  </span>
                 )}
                 {conversation.pendingQuestion && (
                   <span

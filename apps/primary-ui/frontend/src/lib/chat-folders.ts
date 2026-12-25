@@ -60,11 +60,13 @@ export interface ChatFolderMatchCandidate {
   /** Live urgency signals for folder tab badges. */
   needsAnswer?: boolean;
   running?: boolean;
+  unreadCount?: number;
 }
 
 export interface ChatFolderBadge {
   attentionCount: number;
   runningCount: number;
+  unreadCount: number;
   totalCount: number;
 }
 
@@ -309,7 +311,7 @@ export function setItemInChatFolder(
   return { ...folder, include_items, exclude_items };
 }
 
-/** Compute live attention/running badge counts for a folder across all candidate sidebar items. */
+/** Compute live attention/running/unread badge counts for a folder across all candidate sidebar items. */
 export function computeFolderBadge(
   folder: ChatFolder,
   items: readonly ChatFolderMatchCandidate[],
@@ -323,10 +325,17 @@ export function computeFolderBadge(
   }
   let attentionCount = 0;
   let runningCount = 0;
+  let unreadCount = 0;
   let totalCount = 0;
   for (const item of matched) {
     totalCount += 1;
-    // Avoid double-counting a running/attention thread when its owning agent is already counted.
+    // Avoid double-counting a running/attention/unread thread when its owning agent is already counted.
+    const ownedByMatchedAgent =
+      (item.type === "threads" || item.type === "pinned") &&
+      Boolean(item.agentFolderKey && matchedAgentKeys.has(item.agentFolderKey));
+    if (!ownedByMatchedAgent) {
+      if (item.unreadCount && item.unreadCount > 0) unreadCount += item.unreadCount;
+    }
     if (
       item.type === "threads" &&
       item.agentFolderKey &&
@@ -337,7 +346,7 @@ export function computeFolderBadge(
     if (item.needsAnswer) attentionCount += 1;
     if (item.running) runningCount += 1;
   }
-  return { attentionCount, runningCount, totalCount };
+  return { attentionCount, runningCount, unreadCount, totalCount };
 }
 
 /** Generate a unique, backend-valid folder id derived from `name`. */

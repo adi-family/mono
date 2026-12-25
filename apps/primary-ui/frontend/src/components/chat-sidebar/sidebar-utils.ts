@@ -121,6 +121,7 @@ export function sameSection(prev: ConversationSection, next: ConversationSection
       pa.statusLabel !== na.statusLabel ||
       pa.attentionCount !== na.attentionCount ||
       pa.activeCount !== na.activeCount ||
+      (pa.unreadCount ?? 0) !== (na.unreadCount ?? 0) ||
       pa.record?.avatar !== na.record?.avatar
     )
       return false;

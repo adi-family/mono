@@ -1465,6 +1465,13 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
             &req.body,
             user_scope(projects, fleet_sender(req)).as_deref(),
         ),
+        ("GET", "/api/chats/unread") => handlers::chats_unread(agents, fleet_sender(req)),
+        ("POST", "/api/chats/read") => {
+            handlers::chats_mark_read(agents, &req.body, fleet_sender(req))
+        }
+        ("POST", "/api/chats/read-all") => {
+            handlers::chats_mark_all_read(agents, &req.body, fleet_sender(req))
+        }
         ("GET", "/api/notifications") => handlers::notifications_list(
             agents,
             events,

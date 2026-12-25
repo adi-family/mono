@@ -121,19 +121,36 @@ describe("chat-folders", () => {
     assert.equal(matchesChatFolder(removedRoom, groupRoom), false);
   });
 
-  test("computes live attention and running badge counts", () => {
-    const folder = blankFolder({ include_types: ["agents", "rooms", "pinned"] });
+  test("computes live attention, running, and unread badge counts without double-counting", () => {
+    const folder = blankFolder({ include_types: ["agents", "rooms", "pinned", "threads"] });
     const badge = computeFolderBadge(folder, [
-      localAgent,
+      { ...localAgent, unreadCount: 3 },
       remoteAgent,
-      groupRoom,
+      { ...groupRoom, unreadCount: 2 },
       userItem,
-      pinnedItem,
+      {
+        ...pinnedItem,
+        agentFolderKey: localAgent.folderKey,
+        unreadCount: 3,
+      },
+      {
+        folderKey: "thread::adi-agent:r-2",
+        agentFolderKey: localAgent.folderKey,
+        type: "threads",
+        unreadCount: 1,
+      },
+      {
+        folderKey: "thread::solo-agent:r-3",
+        agentFolderKey: folderAgentItemKey("solo-agent"),
+        type: "threads",
+        unreadCount: 4,
+      },
     ]);
     assert.deepEqual(badge, {
       attentionCount: 2,
       runningCount: 2,
-      totalCount: 4,
+      unreadCount: 9,
+      totalCount: 6,
     });
   });
 

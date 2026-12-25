@@ -8,6 +8,7 @@ import { conversationAge, type ConversationGroup } from "../../lib/app-chat-side
 import { conversationHref } from "../../lib/app-chat-transcript";
 import { useCall } from "../../lib/call-context";
 import { callRoomKeyForConversation } from "../../lib/call-protocol";
+import { formatUnreadBadge, unreadMessagesAriaLabel } from "../../lib/chat-unread-model";
 import {
   conversationStatusDotClass,
   isContextMenuKey,
@@ -17,6 +18,7 @@ import {
 
 export function ConversationRow({
   conversation,
+  unreadCount = 0,
   compact,
   group: _group,
   isActive,
@@ -25,6 +27,7 @@ export function ConversationRow({
   actionsRef,
 }: {
   conversation: Conversation;
+  unreadCount?: number;
   compact: boolean;
   group: ConversationGroup;
   isActive: boolean;
@@ -108,7 +111,12 @@ export function ConversationRow({
         {compact ? (
           <span className="flex min-w-0 items-center gap-2">
             <MessageCircle aria-hidden="true" className="size-3.5 shrink-0 opacity-75" />
-            <span className="min-w-0 flex-1 truncate text-xs font-medium leading-5">
+            <span
+              className={cn(
+                "min-w-0 flex-1 truncate text-xs leading-5",
+                unreadCount > 0 ? "text-foreground font-semibold" : "font-medium",
+              )}
+            >
               {conversation.title}
             </span>
             {inActiveCall && (
@@ -120,6 +128,16 @@ export function ConversationRow({
             {conversation.hidden && <EyeOff aria-label="Hidden chat" className="size-3 shrink-0" />}
             {conversation.starred && (
               <Star aria-label="Starred chat" className="size-3 shrink-0 fill-current" />
+            )}
+            {unreadCount > 0 && (
+              <span
+                data-slot="app-conversation-unread-badge"
+                title={unreadMessagesAriaLabel(unreadCount)}
+                aria-label={unreadMessagesAriaLabel(unreadCount)}
+                className="bg-brand text-brand-foreground flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full px-1.5 text-[10px] font-semibold tabular-nums"
+              >
+                {formatUnreadBadge(unreadCount)}
+              </span>
             )}
             {conversation.pendingQuestion ? (
               <span
@@ -153,7 +171,12 @@ export function ConversationRow({
         ) : (
           <>
             <span className="flex min-w-0 items-center gap-2">
-              <span className="min-w-0 flex-1 truncate text-xs font-medium leading-5">
+              <span
+                className={cn(
+                  "min-w-0 flex-1 truncate text-xs leading-5",
+                  unreadCount > 0 ? "text-foreground font-semibold" : "font-medium",
+                )}
+              >
                 {conversation.title}
               </span>
               {inActiveCall && (
@@ -167,6 +190,16 @@ export function ConversationRow({
               )}
               {conversation.starred && (
                 <Star aria-label="Starred chat" className="size-3 shrink-0 fill-current" />
+              )}
+              {unreadCount > 0 && (
+                <span
+                  data-slot="app-conversation-unread-badge"
+                  title={unreadMessagesAriaLabel(unreadCount)}
+                  aria-label={unreadMessagesAriaLabel(unreadCount)}
+                  className="bg-brand text-brand-foreground flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full px-1.5 text-[10px] font-semibold tabular-nums"
+                >
+                  {formatUnreadBadge(unreadCount)}
+                </span>
               )}
               {status && (
                 <span

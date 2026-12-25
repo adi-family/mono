@@ -1984,6 +1984,25 @@ impl SessionStore {
         self.read(|conn| transcript::count(conn, agent, id))
     }
 
+    /// Recorded assistant turns for non-hidden sessions strictly after `after_ms` (or all when
+    /// `after_ms == 0`), as `(agent, session, seq, at)`.
+    #[must_use]
+    pub fn assistant_turns_after(&self, after_ms: u64) -> Vec<(String, String, usize, u64)> {
+        self.read(|conn| transcript::assistant_turns_after(conn, after_ms))
+    }
+
+    /// Highest recorded `seq` of a `"user"` turn in `(agent, id)`, if any.
+    #[must_use]
+    pub fn last_user_seq(&self, agent: &str, id: &str) -> Option<usize> {
+        self.read(|conn| transcript::last_user_seq(conn, agent, id))
+    }
+
+    /// `(seq, at)` of the newest recorded turn in `(agent, id)`, without loading its JSON payload.
+    #[must_use]
+    pub fn latest_turn_cursor(&self, agent: &str, id: &str) -> Option<(usize, u64)> {
+        self.read(|conn| transcript::latest_turn_cursor(conn, agent, id))
+    }
+
     /// The newest recorded turn, or `None` for a conversation with nothing in it — one row, without
     /// reading the ones before it. See [`transcript::last`].
     #[must_use]

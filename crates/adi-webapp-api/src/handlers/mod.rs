@@ -22,6 +22,8 @@ macro_rules! require {
 mod acl;
 mod agents;
 mod channels;
+/// Per-viewer chat read cursors and unread message counts (`/api/chats/unread`, `/api/chats/read*`).
+mod chat_reads;
 mod custom_chats;
 mod dashboards;
 mod db;
@@ -78,6 +80,7 @@ mod workspaces;
 pub use acl::*;
 pub use agents::*;
 pub use channels::*;
+pub use chat_reads::*;
 pub use custom_chats::*;
 pub use dashboards::*;
 pub use db::*;

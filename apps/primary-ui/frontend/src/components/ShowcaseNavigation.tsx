@@ -15,6 +15,8 @@ import { Link } from "react-router-dom";
 
 import { cn } from "@design-system/ui";
 
+import { useChatUnread } from "../lib/chat-unread";
+import { formatUnreadBadge, unreadMessagesAriaLabel } from "../lib/chat-unread-model";
 import { AdiLogo } from "./AdiLogo";
 import { EventLogButton } from "./EventLog";
 
@@ -67,6 +69,7 @@ export const ShowcaseNavigation = memo(function ShowcaseNavigation({
 }: {
   pathname: string;
 }) {
+  const { totalUnread } = useChatUnread();
   const homeActive = isActiveRoute(pathname, "/", true);
   const eventsActive = isActiveRoute(pathname, "/events", false);
   const mcpActive =
@@ -95,16 +98,29 @@ export const ShowcaseNavigation = memo(function ShowcaseNavigation({
       <div className="contents md:flex md:flex-col md:items-center md:gap-1">
         {pages.map(({ to, label, icon, end = false }) => {
           const isActive = isActiveRoute(pathname, to, end);
+          const unread = to === "/chats" ? totalUnread : 0;
+          const fullLabel = unread > 0 ? `${label} (${unreadMessagesAriaLabel(unread)})` : label;
           return (
             <Link
               key={to}
               to={to}
-              aria-label={label}
-              title={label}
+              aria-label={fullLabel}
+              title={fullLabel}
               aria-current={isActive ? "page" : undefined}
               className={tabClass(isActive)}
             >
-              <TabIcon icon={icon} active={isActive} />
+              <span className="relative inline-flex items-center justify-center">
+                <TabIcon icon={icon} active={isActive} />
+                {unread > 0 && (
+                  <span
+                    data-slot="nav-chats-unread-badge"
+                    aria-hidden="true"
+                    className="bg-brand text-brand-foreground ring-background absolute -top-1.5 -right-2.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9px] leading-none font-semibold tabular-nums ring-2 md:-top-2 md:-right-2"
+                  >
+                    {formatUnreadBadge(unread)}
+                  </span>
+                )}
+              </span>
               <span className="md:sr-only">{label}</span>
             </Link>
           );

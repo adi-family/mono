@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useQueries, useQueryClient, type Query } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
-import { FolderKanban, MessageSquarePlus, Search, X } from "lucide-react";
+import { CheckCheck, FolderKanban, MessageSquarePlus, Search, X } from "lucide-react";
 
 import { Button, cn, useLocalStorageState } from "@design-system/ui";
 
@@ -17,6 +17,8 @@ import {
   queryOutcomes,
 } from "../lib/app-chat-queries";
 import { useChatSelection } from "../lib/app-chat-selection";
+import { useChatUnread } from "../lib/chat-unread";
+import { formatUnreadBadge, unreadMessagesAriaLabel } from "../lib/chat-unread-model";
 import { useLiveGraphqlMany } from "../lib/live-ws";
 import {
   agentRunningKey,
@@ -152,6 +154,14 @@ export function AppChatSidebar() {
     hideChat,
     starChat,
   } = useChatList();
+  const {
+    statesBySource: unreadStatesBySource,
+    totalUnread,
+    roomUnread,
+    conversationUnread,
+    agentUnread,
+    markAllRead,
+  } = useChatUnread();
 
   const [contextTarget, setContextTarget] = useState<ChatContextTarget | null>(null);
   const [agentContextTarget, setAgentContextTarget] = useState<AgentContextTarget | null>(null);
@@ -461,6 +471,21 @@ export function AppChatSidebar() {
     return set.size > 0 ? set : undefined;
   }, [activeFolder, newChatAgents]);
 
+  const unreadByAgent = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const [srcKey, state] of Object.entries(unreadStatesBySource)) {
+      for (const [convKey, count] of Object.entries(state.conversations)) {
+        if (count <= 0) continue;
+        const sep = convKey.indexOf(":");
+        if (sep <= 0) continue;
+        const agentName = convKey.slice(0, sep);
+        const sidebarKey = JSON.stringify([srcKey, agentName]);
+        map.set(sidebarKey, (map.get(sidebarKey) ?? 0) + count);
+      }
+    }
+    return map;
+  }, [unreadStatesBySource]);
+
   const dragPreviewOrder = agentDrag?.previewOrder;
   const stableSectionsRef = useRef(new Map<string, ConversationSection>());
   const sections = useMemo(() => {
@@ -471,6 +496,7 @@ export function AppChatSidebar() {
           filter,
           agentOrder: dragPreviewOrder ?? effectiveAgentOrder,
           includeAgentKeys: activeFolderIncludedAgentKeys,
+          unreadByAgent,
         });
     const nextMap = new Map<string, ConversationSection>();
     const stabilized = raw.map((section) => {
@@ -492,6 +518,7 @@ export function AppChatSidebar() {
     dragPreviewOrder,
     effectiveAgentOrder,
     activeFolderIncludedAgentKeys,
+    unreadByAgent,
   ]);
   const activeOrder = dragPreviewOrder ?? activeBaseOrder;
 
@@ -705,6 +732,7 @@ export function AppChatSidebar() {
         type: "rooms",
         source: room.source,
         running: room.running_agents.length > 0,
+        unreadCount: roomUnread(room.id, room.source, room.unread_count),
         label: room.title,
         subtitle: room.source ?? "Custom chat",
       });
@@ -712,12 +740,14 @@ export function AppChatSidebar() {
     for (const conv of allPinnedChats) {
       pushUnique({
         folderKey: folderPinnedItemKey(conv),
+        agentFolderKey: folderAgentItemKey(conv.agent, conv.source),
         type: "pinned",
         source: conv.source,
         project: conv.project,
         projectName: conv.projectName,
         needsAnswer: Boolean(conv.pendingQuestion),
         running: conv.running,
+        unreadCount: conversationUnread(conv.agent, conv.runId, conv.source),
         label: conv.title || "Pinned chat",
         subtitle: conv.agentDisplayName ?? conv.agent,
       });
@@ -732,6 +762,7 @@ export function AppChatSidebar() {
         project: meta.record?.project,
         needsAnswer: meta.attentionCount > 0,
         running: meta.status === "running",
+        unreadCount: meta.unreadCount ?? agentUnread(meta.name, meta.source),
         label: meta.displayName,
         subtitle: meta.source ?? "This machine",
       });
@@ -746,6 +777,7 @@ export function AppChatSidebar() {
         source: agent.source,
         project: agent.project,
         running: agent.running,
+        unreadCount: agentUnread(agent.name, agent.source),
         label: agent.displayName ?? agent.name,
         subtitle: agent.source ?? "This machine",
       });
@@ -769,6 +801,7 @@ export function AppChatSidebar() {
         projectName: conv.projectName,
         needsAnswer: Boolean(conv.pendingQuestion),
         running: conv.running,
+        unreadCount: conversationUnread(conv.agent, conv.runId, conv.source),
         label: conv.title || "Active thread",
         subtitle: conv.agentDisplayName ?? conv.agent,
       });
@@ -783,6 +816,9 @@ export function AppChatSidebar() {
     chatFolders,
     starredUsers,
     allActiveThreads,
+    roomUnread,
+    conversationUnread,
+    agentUnread,
   ]);
 
   // Complete pickable catalog for the Chat Folders modal (includes unstarred agents and all
@@ -846,8 +882,13 @@ export function AppChatSidebar() {
       if (item.needsAnswer) attentionCount += 1;
       if (item.running) runningCount += 1;
     }
-    return { attentionCount, runningCount, totalCount: allFolderItems.length };
-  }, [allFolderItems]);
+    return {
+      attentionCount,
+      runningCount,
+      unreadCount: totalUnread,
+      totalCount: allFolderItems.length,
+    };
+  }, [allFolderItems, totalUnread]);
 
   const availableRemoteNodes = useMemo(
     () => fleetNodes.filter((n) => !n.locked).map((n) => n.node),
@@ -1247,8 +1288,36 @@ export function AppChatSidebar() {
     <aside data-slot="app-chat-sidebar" className="flex h-full min-h-0 min-w-0 flex-col">
       <div id={navigationId} className="flex min-h-0 flex-1 flex-col">
         <div className="mb-2 flex shrink-0 items-center gap-1 px-1 pt-3 md:pt-0">
-          <h2 className="mr-auto pl-1 text-sm font-semibold">Chats</h2>
+          <div className="mr-auto flex min-w-0 items-center gap-1.5 pl-1">
+            <h2 className="text-sm font-semibold">Chats</h2>
+            {totalUnread > 0 && (
+              <span
+                data-slot="app-chats-total-unread-badge"
+                title={unreadMessagesAriaLabel(totalUnread)}
+                aria-label={unreadMessagesAriaLabel(totalUnread)}
+                className="bg-brand text-brand-foreground inline-flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full px-1.5 text-[10px] font-semibold tabular-nums"
+              >
+                {formatUnreadBadge(totalUnread)}
+              </span>
+            )}
+          </div>
           <NodeSelector mobileOnly />
+          {totalUnread > 0 && (
+            <Button
+              variant="ghost"
+              size="icon"
+              data-slot="app-chats-mark-all-read"
+              className="text-muted-foreground hover:text-foreground size-7 shrink-0"
+              aria-label="Mark all chats as read"
+              title="Mark all chats as read"
+              onClick={() => {
+                dismissMenus();
+                void markAllRead("all");
+              }}
+            >
+              <CheckCheck aria-hidden="true" className="size-3.5" />
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="icon"
@@ -1354,6 +1423,7 @@ export function AppChatSidebar() {
                 <CustomChatSidebarRow
                   key={item.key}
                   room={item.room}
+                  unreadCount={roomUnread(item.room.id, item.room.source, item.room.unread_count)}
                   agentsByKey={agentsByKey}
                   userProfiles={userProfilesBySource.get(sourceKey(item.room.source))}
                   itemKey={item.key}
@@ -1392,6 +1462,11 @@ export function AppChatSidebar() {
                 <PinnedChatSidebarRow
                   key={item.key}
                   conversation={item.conversation}
+                  unreadCount={conversationUnread(
+                    item.conversation.agent,
+                    item.conversation.runId,
+                    item.conversation.source,
+                  )}
                   agentsByKey={agentsByKey}
                   itemKey={item.key}
                   isActive={isPinnedActive}
@@ -1451,6 +1526,7 @@ export function AppChatSidebar() {
                 canDragAgent={canDragAgent}
                 sourceCount={sourceCount}
                 now={now}
+                conversationUnread={conversationUnread}
                 actionsRef={sectionActionsRef}
               />
             );
@@ -1478,6 +1554,7 @@ export function AppChatSidebar() {
             activeHref={activeThreadHref}
             sourceCount={sourceCount}
             now={now}
+            conversationUnread={conversationUnread}
             hasMore={activeThreadsHasMore}
             loadingMore={activeThreadsLoadingMore}
             onLoadMore={handleLoadMoreActiveThreads}
