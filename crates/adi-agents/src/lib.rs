@@ -2773,9 +2773,14 @@ impl Agents {
     /// Why [`check_deliverable`](Self::check_deliverable) refuses a conversation, for a caller that
     /// gives up on one that is refused. That check finds no conversation in a store that can't be
     /// read either. Here that is an error, because nothing has been refused.
+    ///
+    /// Neither has it when the agent can't be read, which one typo in the file of any backend does
+    /// to every agent that runs on a backend chain. The queue takes a message for it, and there it
+    /// waits until the file is mended.
     pub(crate) fn refusal(&self, name: &str, conv_id: &str) -> Result<Option<Error>> {
-        let Err(refused) = self.check_deliverable(name, conv_id) else {
-            return Ok(None);
+        let refused = match self.check_deliverable(name, conv_id) {
+            Ok(()) | Err(Error::Config(_) | Error::Io(_)) => return Ok(None),
+            Err(refused) => refused,
         };
         self.sessions().exists(name, conv_id)?;
         Ok(Some(refused))
@@ -13845,6 +13850,39 @@ mod tests {
             assert_eq!(bring(&store, way, &conv), Ok(false), "{way}");
             assert!(!still_waits(&store, &conv), "{way}");
             let _ = std::fs::remove_dir_all(store.config.root());
+        }
+    }
+
+    /// A definition that can't be read refuses nothing either: what a run has waited for is in the
+    /// queue by then, where the chat shows it, and it starts once the file is mended.
+    #[test]
+    fn what_comes_while_an_agent_cannot_be_read_waits_in_the_queue() {
+        for way in ["default", "wake"] {
+            for broken in ["agents/solver.toml", "llm/backends/spare.toml"] {
+                let store = scratch(&format!("{way}-unread-{}", broken.replace('/', "-")));
+                backend_named(&store, "glm", "harness:adi", "glm-5");
+                backend_named(&store, "spare", "harness:adi", "glm-5");
+                let mut manifest = spec("harness:adi");
+                manifest.backends = vec![llm::AgentBackendEntry::new("glm")];
+                store.save("solver", manifest).expect("save");
+                let sessions = store.sessions();
+                let conv = seated_chat(&store, "solver");
+                have_wait(&store, way, &conv);
+
+                let file = store.config.root().join(broken);
+                let whole = std::fs::read(&file).expect("read");
+                std::fs::write(&file, "half = [").expect("cut it short");
+                assert!(store.get("solver").is_err(), "{way}, {broken}");
+                assert_eq!(bring(&store, way, &conv), Ok(true), "{way}, {broken}");
+                assert!(!still_waits(&store, &conv), "{way}, {broken}");
+                assert_eq!(sessions.queue_len("solver", &conv), 1, "{way}, {broken}");
+
+                std::fs::write(&file, whole).expect("mend it");
+                let agent = store.get("solver").expect("read").expect("the agent");
+                assert!(store.runs(&agent)[0].running, "{way}, {broken}");
+                assert_eq!(sessions.queue_len("solver", &conv), 0, "{way}, {broken}");
+                let _ = std::fs::remove_dir_all(store.config.root());
+            }
         }
     }
 
