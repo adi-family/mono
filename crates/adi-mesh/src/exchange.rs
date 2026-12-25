@@ -6,10 +6,16 @@
 //! next request on the stream would reach that service with whatever identity its sender wrote. So
 //! a request is forwarded up to where it ends, and what the peer sends after it is read and dropped.
 //!
-//! Both ends are told `Connection: close` too, so that a client sends its next request on a stream
-//! of its own instead of losing it here. That is a courtesy and not the guard: a peer need not
-//! listen, and a service may not either. Bun's goes on answering on a connection it was told is
-//! closing.
+//! Both ends are told `Connection: close` too. To the peer that is a courtesy, so that it sends its
+//! next request on a stream of its own instead of losing it here. It does not keep that request
+//! out: a peer need not listen, and a service may not either. Bun's goes on answering on a
+//! connection it was told is closing.
+//!
+//! What it does keep from being served as a request is a body. A service that leaves one unread, as
+//! Python's `http.server` does with the body of a `GET`, reads its next request from where the body
+//! starts, unless it was told that there is none. The handshake of a [WebSocket](opens_websocket)
+//! cannot say `close`, so a request with a body is not taken for one. Nothing here protects a
+//! service that neither reads a body nor heeds a `close`.
 
 use std::io;
 
@@ -59,16 +65,25 @@ impl Body {
     }
 }
 
-/// Whether a request asks to go on as a WebSocket, and as nothing else.
+/// Whether a request opens a WebSocket: a `GET` over HTTP/1.1 (RFC 6455 §4.1) that has no body and
+/// asks to go on as nothing else.
+///
+/// It is the one request that does not tell the service to close, so nothing may stand behind its
+/// head until the service has answered. A body would, and a service that leaves it unread serves it
+/// as the next request.
 ///
 /// Any other protocol on offer may be HTTP again. After a switch to `h2c` the stream would carry
 /// request after request, and none of them would be read here.
 pub fn opens_websocket(head: &[u8]) -> bool {
-    let head = String::from_utf8_lossy(head);
-    let mut offered = header_values(&head, "upgrade")
+    let text = String::from_utf8_lossy(head);
+    let request_line = text.split("\r\n").next().unwrap_or_default();
+    let mut offered = header_values(&text, "upgrade")
         .flat_map(|value| value.split(','))
         .peekable();
-    offered.peek().is_some()
+    request_line.starts_with("GET ")
+        && request_line.ends_with(" HTTP/1.1")
+        && Body::of(head) == Some(Body::Length(0))
+        && offered.peek().is_some()
         && offered.all(|protocol| protocol.trim().eq_ignore_ascii_case("websocket"))
 }
 
@@ -464,9 +479,7 @@ mod tests {
             "HTTP/1.1 426 Upgrade Required\r\nContent-Length: 2\r\n",
             "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n",
         ] {
-            let sent = format!("body{FORGED}");
-            let (mut service, mut peer) = exchanging(Body::Length(4), &sent, true).await;
-            arrives(&mut service, "body").await;
+            let (mut service, mut peer) = exchanging(Body::Length(0), FORGED, true).await;
             service
                 .write_all(format!("{answer}\r\nok").as_bytes())
                 .await
@@ -570,13 +583,19 @@ mod tests {
 
     #[test]
     fn only_a_websocket_leaves_http() {
-        let opens = |headers: &str| {
+        let opens = |request_line: &str, headers: &str| {
             opens_websocket(
-                format!("GET / HTTP/1.1\r\n{headers}\r\nUpgrade: websocket\r\n").as_bytes(),
+                format!("{request_line}\r\n{headers}\r\nUpgrade: websocket\r\n").as_bytes(),
             )
         };
-        assert!(opens("Connection: Upgrade\r\nUpgrade: websocket\r\n"));
-        assert!(opens("upgrade:WebSocket\r\n"));
+        let get = "GET /ws?a=b HTTP/1.1";
+        for headers in [
+            "Connection: Upgrade\r\nUpgrade: websocket\r\n",
+            "upgrade:WebSocket\r\n",
+            "Upgrade: websocket\r\nContent-Length: 0\r\n",
+        ] {
+            assert!(opens(get, headers), "{headers:?}");
+        }
         for headers in [
             "",
             "Upgrade:\r\n",
@@ -586,8 +605,22 @@ mod tests {
             "Upgrade: h2c\r\nUpgrade: websocket\r\n",
             "Upgrade: TLS/1.2\r\n",
             "Upgrade-Insecure-Requests: 1\r\n",
+            "Upgrade: websocket\r\nContent-Length: 1\r\n",
+            "Upgrade: websocket\r\nTransfer-Encoding: chunked\r\n",
         ] {
-            assert!(!opens(headers), "{headers:?}");
+            assert!(!opens(get, headers), "{headers:?}");
+        }
+        for request_line in [
+            "POST /ws HTTP/1.1",
+            "HEAD /ws HTTP/1.1",
+            "get /ws HTTP/1.1",
+            "GET /ws HTTP/1.0",
+            "GET /ws",
+        ] {
+            assert!(
+                !opens(request_line, "Upgrade: websocket\r\n"),
+                "{request_line}"
+            );
         }
     }
 }

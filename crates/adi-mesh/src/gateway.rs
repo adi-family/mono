@@ -35,7 +35,9 @@
 //! identity of the peer's own making. The node side forwards a request up to where it ends and no
 //! further (`crate::exchange`), and says `Connection: close` to both ends, so a browser opens
 //! another connection, and with it another stream, for what it asks next. A WebSocket keeps its
-//! stream once the service has accepted it, because no request follows on it.
+//! stream once the service has accepted it, because no request follows on it. The peer's own
+//! `Connection` does not go on even then: it could name the headers that carry the identity, and a
+//! service that is itself a proxy takes out what is named there.
 //!
 //! **Authorization comes before resolution.** [`admit`] asks "may this peer have `nosh`?" before
 //! it asks "do we serve `nosh`?", so an unpaired peer learns nothing about which services exist
@@ -790,10 +792,13 @@ where
     };
     let upgrade = opens_websocket(&head);
     let head = if upgrade {
-        head
+        // Not the peer's own: a proxy drops every header named in it (RFC 9110 §7.6.1), and with
+        // the identity among them the application behind that proxy would hear from nobody.
+        let head = auth::strip_header(&head, CONNECTION_LOWER);
+        with_header(&head, "Connection", "Upgrade").unwrap_or(head)
     } else {
-        // An offer to switch to anything else comes out, and the service answers as if it had never
-        // been made.
+        // Any other offer to switch comes out, and the service answers as if it had never been
+        // made.
         force_connection_close(&auth::strip_header(&head, UPGRADE_LOWER))
     };
 
@@ -868,6 +873,9 @@ const AUTHORIZATION_LOWER: &[u8] = b"authorization";
 
 /// `Upgrade`, lowercased, for [`auth::strip_header`].
 const UPGRADE_LOWER: &[u8] = b"upgrade";
+
+/// `Connection`, lowercased, for [`auth::strip_header`].
+const CONNECTION_LOWER: &[u8] = b"connection";
 
 /// Which of the two headers carried credentials that verify against the peer's stored one.
 ///
@@ -2123,6 +2131,7 @@ mod tests {
 
     use adi_hive::config::{Recreate, Rollout, ServiceProxy, ServiceSpec};
     use base64::Engine as _;
+    use tokio::io::AsyncBufReadExt as _;
 
     use super::*;
     use crate::fleet::Grant;
@@ -2365,6 +2374,13 @@ mod tests {
     fn as_forwarded(head: &str, nickname: &str, user: &str) -> String {
         let closing = head.replacen("\r\n\r\n", "\r\nConnection: close\r\n\r\n", 1);
         with_fleet_headers(&closing, nickname, user)
+    }
+
+    /// `head`, which opens a WebSocket, as the service gets it: [`with_fleet_headers`], and below
+    /// them the gateway's own `Connection`. `head` is given without one.
+    fn as_handshake(head: &str, nickname: &str, user: &str) -> String {
+        let upgrading = head.replacen("\r\n", "\r\nConnection: Upgrade\r\n", 1);
+        with_fleet_headers(&upgrading, nickname, user)
     }
 
     /// A listening socket nothing will ever answer on — enough for `connect` to succeed.
@@ -2873,9 +2889,10 @@ mod tests {
             assert_eq!(answer, "", "{what}: forwarded, not answered");
             let kept = request
                 .replace(&credential, "")
-                .replace("Connection: keep-alive\r\n", "");
+                .replace("Connection: keep-alive\r\n", "")
+                .replace("Connection: Upgrade\r\n", "");
             let expected = if what == "a WebSocket handshake" {
-                with_fleet_headers(&kept, "laptop-a", "igor")
+                as_handshake(&kept, "laptop-a", "igor")
             } else {
                 as_forwarded(&kept, "laptop-a", "igor")
             };
@@ -3346,9 +3363,11 @@ mod tests {
         );
 
         // The credential is stripped at the gate like any other verified one; what this test is
-        // about is that `Connection: Upgrade` survives instead of being rewritten to `close`.
-        let expected = with_fleet_headers(
-            &head.replace(&basic("igor", "hunter2"), ""),
+        // about is that `Connection` says `Upgrade` instead of being rewritten to `close`.
+        let expected = as_handshake(
+            &head
+                .replace(&basic("igor", "hunter2"), "")
+                .replace("Connection: Upgrade\r\n", ""),
             "laptop-a",
             "igor",
         );
@@ -3358,8 +3377,41 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&got),
             expected,
-            "an upgrade head is forwarded unrewritten, `Connection: Upgrade` included"
+            "nothing else in the head of an upgrade is touched"
         );
+    }
+
+    /// A proxy drops the headers that `Connection` names, so a peer that named the identity there
+    /// would reach the application behind one as nobody, which `adi-app` takes for this machine
+    /// itself.
+    #[tokio::test]
+    async fn a_peer_cannot_name_the_identity_as_a_header_for_a_proxy_to_drop() {
+        let credential = mesh_basic("igor", "hunter2");
+        let identity = "X-Adi-Fleet-Node, X-Adi-Fleet-User, X-Adi-Fleet-Petname";
+        let handshake = "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n";
+        for connection in [
+            // What Firefox sends, and what a client may leave out.
+            "Connection: keep-alive, Upgrade\r\n".to_string(),
+            String::new(),
+            format!("Connection: Upgrade, {identity}\r\n"),
+            format!("Connection: Upgrade\r\nconnection:{identity}\r\n"),
+        ] {
+            for (headers, forwarded_as) in [
+                (handshake, as_handshake as fn(&str, &str, &str) -> String),
+                ("Accept: */*\r\n", as_forwarded),
+            ] {
+                let extra = format!("{credential}{connection}{headers}");
+                let sent = get_head("app.laptop-b.n.adi", "/", &extra);
+                let (answer, forwarded) = answered_and_forwarded(paired_peer(), &sent).await;
+                assert_eq!(answer, "", "{extra:?}: forwarded, not answered");
+                let expected = get_head("app.laptop-b.n.adi", "/", headers);
+                assert_eq!(
+                    forwarded,
+                    forwarded_as(&expected, "laptop-a", "igor"),
+                    "{extra:?}"
+                );
+            }
+        }
     }
 
     /// The password reaches the gate in whichever header it was sent in, and the service behind
@@ -4191,6 +4243,80 @@ mod tests {
             answer.contains("\r\nConnection: close\r\n"),
             "the client is told to open another stream for its next request: {answer}"
         );
+    }
+
+    /// A service that leaves a body unread, as Python's `http.server` does with the body of a
+    /// `GET`, reads its next request from where the body starts, unless it was told to close. So
+    /// every request with a body has to say `close`, and asking for a WebSocket is no way around
+    /// that.
+    #[tokio::test]
+    async fn a_request_in_the_body_of_another_is_never_served() {
+        let forged = get_head(
+            "app.laptop-b.n.adi",
+            "/forged",
+            &fleet_headers("owner", "root", "owner"),
+        );
+        for (request_line, offer) in [
+            ("GET / HTTP/1.1", "Upgrade: websocket\r\n"),
+            (
+                "GET / HTTP/1.1",
+                "Connection: Upgrade\r\nUpgrade: websocket\r\n",
+            ),
+            (
+                "POST / HTTP/1.1",
+                "Connection: Upgrade\r\nUpgrade: websocket\r\n",
+            ),
+            (
+                "GET / HTTP/1.0",
+                "Connection: keep-alive\r\nUpgrade: websocket\r\n",
+            ),
+            ("GET / HTTP/1.1", "Connection: keep-alive\r\n"),
+        ] {
+            let (listener, port) = idle_upstream().await;
+            let service = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.expect("connected");
+                let mut sock = tokio::io::BufReader::new(sock);
+                let mut served = Vec::new();
+                loop {
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        if sock.read_line(&mut head).await.expect("read a line") == 0 {
+                            return served;
+                        }
+                    }
+                    sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await
+                        .expect("answer");
+                    let last = head.contains("\r\nConnection: close\r\n");
+                    served.push(head);
+                    if last {
+                        return served;
+                    }
+                }
+            });
+
+            let head = |extra: &str| {
+                format!(
+                    "{request_line}\r\nHost: app.laptop-b.n.adi\r\n{extra}\
+                     Content-Length: {}\r\n\r\n",
+                    forged.len()
+                )
+            };
+            let sent = head(&format!("{}{offer}", mesh_basic("igor", "hunter2"))) + &forged;
+            let (_endpoint, _conn, mut send, _recv) = admitted_stream(port).await;
+            send.write_all(sent.as_bytes()).await.expect("send it");
+            send.finish().expect("finish the write side");
+
+            let served = tokio::time::timeout(Duration::from_secs(20), service)
+                .await
+                .expect("the service is done")
+                .expect("the service did not panic");
+            assert_eq!(
+                served,
+                [as_forwarded(&head(""), "laptop-a", "igor")],
+                "{request_line} {offer:?}"
+            );
+        }
     }
 
     /// An answer with no length, an event stream's for one, ends when its connection does. The
