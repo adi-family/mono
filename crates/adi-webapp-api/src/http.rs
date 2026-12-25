@@ -16,7 +16,7 @@ const MAX_BODY: usize = 32 << 20; // 32 MiB
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The headers that say which mesh peer sent a request. The gateway strips the peer's own copies,
-/// matching the exact name, and then writes each of them exactly once.
+/// also under names that differ only in their separators, and then writes each of them exactly once.
 const GATEWAY_IDENTITY: [&[u8]; 3] = [
     adi_mesh::auth::FLEET_NODE_HEADER_LOWER,
     adi_mesh::auth::FLEET_USER_HEADER_LOWER,
