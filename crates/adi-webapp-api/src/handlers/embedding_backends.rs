@@ -667,8 +667,9 @@ fn consumer_index_status(
                     models.insert(status.embedding_model.clone());
                 }
                 // The model alone would pass for a finished index: a rebuild puts it on record
-                // before the first file, and the version only once it has been through them all.
-                let built = status.pipeline_version == PIPELINE_VERSION;
+                // before the first file, and the version only once it has been through them all. A
+                // later run that could not store some files leaves the version and says incomplete.
+                let built = status.pipeline_version == PIPELINE_VERSION && !status.incomplete;
                 match expected_model {
                     Some(expected) if built && status.embedding_model == expected => {
                         up_to_date += 1;
@@ -900,14 +901,16 @@ mod tests {
             (shown.up_to_date, shown.stale)
         };
 
-        for (pipeline_version, expected) in [
-            (0, (0, 1)),
-            (PIPELINE_VERSION - 1, (0, 1)),
-            (PIPELINE_VERSION, (1, 0)),
+        for (pipeline_version, incomplete, expected) in [
+            (0, false, (0, 1)),
+            (PIPELINE_VERSION - 1, false, (0, 1)),
+            (PIPELINE_VERSION, true, (0, 1)),
+            (PIPELINE_VERSION, false, (1, 0)),
         ] {
             let status = Status {
                 embedding_model: "assigned".to_string(),
                 pipeline_version,
+                incomplete,
                 ..index.get_status().unwrap()
             };
             index.update_status(&status).unwrap();
@@ -915,7 +918,7 @@ mod tests {
                 assert_eq!(
                     counts(expected_model),
                     expected,
-                    "version {pipeline_version}, assigned {expected_model:?}"
+                    "version {pipeline_version}, incomplete {incomplete}, assigned {expected_model:?}"
                 );
             }
         }
