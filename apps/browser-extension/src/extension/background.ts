@@ -1,6 +1,7 @@
 import {
   deliverToChat,
-  fetchAdiTargets,
+  fetchAdiDestinations,
+  fetchAgentChats,
   normalizeBaseUrl,
   probeAdiHealth,
   resolveAdiBaseUrl,
@@ -19,7 +20,7 @@ import {
 } from "./webext";
 
 const CONFIG_URL_KEY = "adi.capture.baseUrl";
-const LAST_TARGET_KEY = "adi.capture.lastTargetKey";
+const LAST_DEST_KEY = "adi.capture.lastDestinationKey";
 const CONTEXT_MENU_ID = "adi-capture-element";
 
 type BgRequest =
@@ -28,11 +29,12 @@ type BgRequest =
   | { type: "check-health" }
   | { type: "get-config" }
   | { type: "set-config"; baseUrl: string }
-  | { type: "list-targets" }
+  | { type: "list-destinations" }
+  | { type: "list-agent-chats"; agent: string; source?: string }
   | { type: "send-to-chat"; request: SendToChatRequest }
   | { type: "open-chat"; url: string }
-  | { type: "get-last-target" }
-  | { type: "set-last-target"; key: string };
+  | { type: "get-last-destination" }
+  | { type: "set-last-destination"; key: string };
 
 async function getConfiguredBaseUrl(): Promise<string | null> {
   const stored = await storageGet<string>(CONFIG_URL_KEY);
@@ -113,9 +115,15 @@ async function handleMessage(
         }
       }
 
-      case "list-targets": {
+      case "list-destinations": {
         const baseUrl = await resolveActiveBaseUrl();
-        const data = await fetchAdiTargets(baseUrl);
+        const data = await fetchAdiDestinations(baseUrl);
+        return { ok: true, ...data };
+      }
+
+      case "list-agent-chats": {
+        const baseUrl = await resolveActiveBaseUrl();
+        const data = await fetchAgentChats(baseUrl, msg.agent, msg.source);
         return { ok: true, ...data };
       }
 
@@ -132,13 +140,13 @@ async function handleMessage(
         return { ok: true };
       }
 
-      case "get-last-target": {
-        const key = await storageGet<string>(LAST_TARGET_KEY);
+      case "get-last-destination": {
+        const key = await storageGet<string>(LAST_DEST_KEY);
         return { ok: true, key };
       }
 
-      case "set-last-target": {
-        await storageSet(LAST_TARGET_KEY, msg.key);
+      case "set-last-destination": {
+        await storageSet(LAST_DEST_KEY, msg.key);
         return { ok: true };
       }
 

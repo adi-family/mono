@@ -163,8 +163,9 @@ plutil -replace CFBundleURLTypes -json "[
 # the app registers them at launch; missing, the views fall back to the system face.
 cp -R "$SCRIPT_DIR/Resources/Fonts" "$APP/Contents/Resources/Fonts"
 cp "$SCRIPT_DIR/Resources/background-activity-guide.png" "$APP/Contents/Resources/background-activity-guide.png"
-if [ ! -f "$SCRIPT_DIR/Resources/capture-overlay.js" ] && command -v bun >/dev/null 2>&1; then
-    ( cd "$ROOT/apps/browser-extension" && bun scripts/build.ts )
+if [ -d "$ROOT/apps/browser-extension" ] && command -v bun >/dev/null 2>&1; then
+    echo "==> building ADI Capture overlay & Safari Web Extension resources"
+    ( cd "$ROOT/apps/browser-extension" && ADI_VERSION="$VERSION" bun scripts/build.ts )
 fi
 [ -f "$SCRIPT_DIR/Resources/capture-overlay.js" ] && cp "$SCRIPT_DIR/Resources/capture-overlay.js" "$APP/Contents/Resources/capture-overlay.js"
 plutil -replace CFBundleIconFile -string "$APP_NAME" "$APP/Contents/Info.plist"
@@ -253,6 +254,7 @@ if [ -n "${SIGN_ID:-}" ]; then
     codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP/Contents/Resources/adi-mono"
     codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP/Contents/MacOS/adi-helper"
     codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP"
+    codesign --verify --strict --verbose=2 "$APP/Contents/PlugIns/ADI Capture.appex"
     codesign --verify --strict --verbose=2 "$APP"
 else
     echo "==> ad-hoc codesign (set SIGN_ID=\"Developer ID Application: …\" for a distributable build)"

@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Build the pinned source snapshot, never a machine-local dashboard path.
 set -euo pipefail
-cd "$(dirname "$0")/../apps/primary-ui/packages/ui"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+if [ -d "$ROOT/apps/browser-extension" ]; then
+    ( cd "$ROOT/apps/browser-extension" && bun run build && bun test )
+fi
+
+cd "$ROOT/apps/primary-ui/packages/ui"
 bun install --frozen-lockfile
 bun run typecheck
 bun run build

@@ -1,21 +1,22 @@
 import { CaptureController } from "../shared/controller";
 import type {
+  AgentChatsResponse,
   CaptureHostBridge,
+  DestinationsResponse,
   SendToChatRequest,
   SendToChatResult,
-  TargetsResponse,
 } from "../shared/types";
 import { getExt, runtimeSendMessage } from "./webext";
 
-interface BgResponse<T = Record<string, unknown>> {
+interface BgResponse {
   ok: boolean;
   error?: string;
   dataUrl?: string;
   baseUrl?: string;
-  targets?: TargetsResponse["targets"];
+  destinations?: DestinationsResponse["destinations"];
+  chats?: AgentChatsResponse["chats"];
   result?: SendToChatResult;
   key?: string | null;
-  extra?: T;
 }
 
 function createWebExtensionBridge(): CaptureHostBridge {
@@ -28,12 +29,24 @@ function createWebExtensionBridge(): CaptureHostBridge {
       return { dataUrl: res.dataUrl, cropped: false };
     },
 
-    async listTargets() {
-      const res = await runtimeSendMessage<BgResponse>({ type: "list-targets" });
-      if (!res?.ok || !Array.isArray(res.targets)) {
-        throw new Error(res?.error || "Could not load ADI chats");
+    async listDestinations() {
+      const res = await runtimeSendMessage<BgResponse>({ type: "list-destinations" });
+      if (!res?.ok || !Array.isArray(res.destinations)) {
+        throw new Error(res?.error || "Could not load ADI agents");
       }
-      return { baseUrl: res.baseUrl ?? "https://app.adi", targets: res.targets };
+      return { baseUrl: res.baseUrl ?? "https://app.adi", destinations: res.destinations };
+    },
+
+    async listAgentChats(agent: string, source?: string) {
+      const res = await runtimeSendMessage<BgResponse>({
+        type: "list-agent-chats",
+        agent,
+        source,
+      });
+      if (!res?.ok || !Array.isArray(res.chats)) {
+        throw new Error(res?.error || "Could not load agent chats");
+      }
+      return { chats: res.chats };
     },
 
     async sendToChat(request: SendToChatRequest) {
@@ -48,13 +61,13 @@ function createWebExtensionBridge(): CaptureHostBridge {
       void runtimeSendMessage({ type: "open-chat", url: result.chatUrl });
     },
 
-    async getLastTargetKey() {
-      const res = await runtimeSendMessage<BgResponse>({ type: "get-last-target" });
+    async getLastDestinationKey() {
+      const res = await runtimeSendMessage<BgResponse>({ type: "get-last-destination" });
       return res?.ok ? (res.key ?? null) : null;
     },
 
-    async setLastTargetKey(key: string) {
-      await runtimeSendMessage({ type: "set-last-target", key });
+    async setLastDestinationKey(key: string) {
+      await runtimeSendMessage({ type: "set-last-destination", key });
     },
   };
 }

@@ -129,118 +129,230 @@
       return trimmed;
     return `https://${trimmed}`;
   }
+  function scopedApiUrl(baseUrl, apiPath, source) {
+    const clean = baseUrl ? normalizeBaseUrl(baseUrl) : "";
+    const normalizedPath = apiPath.startsWith("/") ? apiPath : `/${apiPath}`;
+    if (source?.trim()) {
+      return `${clean}/api/node/${encodeURIComponent(source.trim())}${normalizedPath}`;
+    }
+    return `${clean}${normalizedPath}`;
+  }
+  function parseFeaturedAgentId(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed)
+      return null;
+    const colon = trimmed.indexOf(":");
+    if (colon > 0) {
+      const source = trimmed.slice(0, colon).trim();
+      const name = trimmed.slice(colon + 1).trim();
+      if (!name)
+        return null;
+      return source && source !== "local" ? { source, name } : { name };
+    }
+    return { name: trimmed };
+  }
+  function agentDestinationKey(name, source) {
+    return source?.trim() ? `agent:${source.trim()}:${name}` : `agent::${name}`;
+  }
+  function customDestinationKey(roomId, source) {
+    return source?.trim() ? `custom:${source.trim()}:${roomId}` : `custom::${roomId}`;
+  }
   function asRecord(value) {
     return value && typeof value === "object" ? value : {};
   }
   function oneLine(text, max = 72) {
-    const cleaned = (text ?? "").trim().replace(/\s+/g, " ");
+    const cleaned = (text ?? "").replace(/\[\[adi:[^|\]]+\|([^\]]+)\]\]/g, "$1").trim().replace(/\s+/g, " ");
     if (cleaned.length <= max)
       return cleaned;
     return `${cleaned.slice(0, max - 1)}…`;
   }
-  async function fetchAdiTargets(baseUrl, fetchImpl = fetch) {
+  async function fetchJsonWithTimeout(url, init, fetchImpl, timeoutMs = 3000) {
+    const controller = typeof AbortController !== "undefined" ? new AbortController : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const res = await fetchImpl(url, { ...init, signal: controller?.signal });
+      if (!res.ok)
+        return null;
+      return asRecord(await res.json());
+    } catch {
+      return null;
+    } finally {
+      if (timer)
+        clearTimeout(timer);
+    }
+  }
+  async function fetchAdiDestinations(baseUrl, fetchImpl = fetch) {
     const clean = baseUrl ? normalizeBaseUrl(baseUrl) : "";
-    const api = (path) => `${clean}${path}`;
-    const [agentsRes, runsRes, customRes] = await Promise.allSettled([
-      fetchImpl(api("/api/agents"), { method: "GET" }),
-      fetchImpl(api("/api/agents/runs/all?hidden=false&limit=30"), { method: "GET" }),
-      fetchImpl(api("/api/custom-chats"), { method: "GET" })
+    const [configJson, localAgentsJson, localRoomsJson] = await Promise.all([
+      fetchJsonWithTimeout(scopedApiUrl(clean, "/api/user/me/config"), { method: "GET" }, fetchImpl),
+      fetchJsonWithTimeout(scopedApiUrl(clean, "/api/agents"), { method: "GET" }, fetchImpl),
+      fetchJsonWithTimeout(scopedApiUrl(clean, "/api/custom-chats"), { method: "GET" }, fetchImpl)
     ]);
-    const targets = [];
-    const agentDisplay = new Map;
-    const agentTargets = [];
-    if (agentsRes.status === "fulfilled" && agentsRes.value.ok) {
-      const json = asRecord(await agentsRes.value.json());
-      const agents = Array.isArray(json.agents) ? json.agents : [];
-      for (const agent of agents) {
-        const name = agent.name?.trim();
-        if (!name)
-          continue;
-        const label = (agent.display_name || agent.displayName || name).trim();
-        agentDisplay.set(name, label);
-        if (agent.runnable === false || agent.caps?.answerable === false)
-          continue;
-        agentTargets.push({
-          key: `agent:${name}`,
-          kind: "agent",
-          title: label,
-          subtitle: agent.backend ? `New chat · ${agent.backend}` : "New chat",
-          agent: name,
-          running: Boolean(agent.running),
-          lastActivity: agent.starred ? 2 : name === "adi-agent" ? 1 : 0
-        });
+    const rawFeatured = Array.isArray(configJson?.featured_agents) ? configJson.featured_agents : [];
+    const featuredOrder = new Map;
+    const remoteSources = new Set;
+    const parsedFeatured = [];
+    for (const raw of rawFeatured) {
+      const parsed = parseFeaturedAgentId(raw);
+      if (!parsed)
+        continue;
+      const key = agentDestinationKey(parsed.name, parsed.source);
+      if (featuredOrder.has(key))
+        continue;
+      const rank = featuredOrder.size;
+      featuredOrder.set(key, rank);
+      parsedFeatured.push({ ...parsed, rank });
+      if (parsed.source)
+        remoteSources.add(parsed.source);
+    }
+    const remoteMeta = new Map;
+    await Promise.all(Array.from(remoteSources).map(async (source) => {
+      const [agentsJson, roomsJson] = await Promise.all([
+        fetchJsonWithTimeout(scopedApiUrl(clean, "/api/agents", source), { method: "GET" }, fetchImpl, 2500),
+        fetchJsonWithTimeout(scopedApiUrl(clean, "/api/custom-chats", source), { method: "GET" }, fetchImpl, 2500)
+      ]);
+      const agentMap = new Map;
+      if (agentsJson && Array.isArray(agentsJson.agents)) {
+        for (const a of agentsJson.agents) {
+          if (a.name?.trim())
+            agentMap.set(a.name.trim(), a);
+        }
+      }
+      const rooms2 = roomsJson && Array.isArray(roomsJson.rooms) ? roomsJson.rooms : [];
+      remoteMeta.set(source, { agents: agentMap, rooms: rooms2 });
+    }));
+    const byKey = new Map;
+    const addAgent = (raw, source) => {
+      const name = raw.name?.trim();
+      if (!name)
+        return;
+      if (raw.runnable === false || raw.caps?.answerable === false)
+        return;
+      const key = agentDestinationKey(name, source);
+      const rank = featuredOrder.get(key);
+      const label = (raw.display_name || raw.displayName || name).trim();
+      const isStarred = rank !== undefined || Boolean(raw.starred);
+      byKey.set(key, {
+        key,
+        kind: "agent",
+        title: label,
+        subtitle: source ? source : raw.backend || "Local",
+        agent: name,
+        ...source ? { source } : {},
+        starred: isStarred,
+        ...rank !== undefined ? { featuredRank: rank } : {},
+        running: Boolean(raw.running)
+      });
+    };
+    if (localAgentsJson && Array.isArray(localAgentsJson.agents)) {
+      for (const agent of localAgentsJson.agents) {
+        addAgent(agent, undefined);
       }
     }
-    const recentChats = [];
-    if (runsRes.status === "fulfilled" && runsRes.value.ok) {
-      const json = asRecord(await runsRes.value.json());
-      const groups = Array.isArray(json.agents) ? json.agents : [];
-      for (const group of groups) {
-        const agentName = group.name?.trim();
-        if (!agentName || !Array.isArray(group.runs))
-          continue;
-        const agentLabel = (group.display_name || agentDisplay.get(agentName) || agentName).trim();
-        for (const run of group.runs) {
-          const runId = run.run_id?.trim();
-          if (!runId || run.hidden)
-            continue;
-          const title = oneLine(run.title) || oneLine(run.agent_title) || oneLine(run.message) || agentLabel;
-          recentChats.push({
-            key: `thread:${agentName}:${runId}`,
-            kind: "thread",
-            title,
-            subtitle: agentLabel,
-            agent: agentName,
-            runId,
-            running: Boolean(run.running),
-            lastActivity: run.last_activity ?? run.started_at ?? 0
-          });
+    for (const [source, bundle] of remoteMeta.entries()) {
+      for (const agent of bundle.agents.values()) {
+        const key = agentDestinationKey(agent.name.trim(), source);
+        if (featuredOrder.has(key) || agent.starred) {
+          addAgent(agent, source);
         }
       }
     }
-    if (customRes.status === "fulfilled" && customRes.value.ok) {
-      const json = asRecord(await customRes.value.json());
-      const rooms = Array.isArray(json.rooms) ? json.rooms : [];
-      for (const room of rooms) {
+    for (const entry of parsedFeatured) {
+      const key = agentDestinationKey(entry.name, entry.source);
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          key,
+          kind: "agent",
+          title: entry.name,
+          subtitle: entry.source ?? "Local",
+          agent: entry.name,
+          ...entry.source ? { source: entry.source } : {},
+          starred: true,
+          featuredRank: entry.rank,
+          running: false
+        });
+      }
+    }
+    const rooms = [];
+    const addRooms = (list, source) => {
+      for (const room of list) {
         const roomId = room.id?.trim();
         if (!roomId || room.hidden)
           continue;
-        const participantNames = (room.participants ?? []).map((p) => (p.label || p.id || "").trim()).filter(Boolean).slice(0, 3).join(", ");
-        recentChats.push({
-          key: `custom:${roomId}`,
+        const key = customDestinationKey(roomId, source);
+        const participants = (room.participants ?? []).map((p) => (p.label || p.id || "").trim()).filter(Boolean).slice(0, 3).join(", ");
+        rooms.push({
+          key,
           kind: "custom",
-          title: oneLine(room.title) || participantNames || "Custom chat",
-          subtitle: participantNames ? `Chat · ${participantNames}` : "Custom chat",
+          title: oneLine(room.title) || participants || "Custom chat",
+          subtitle: source ? `${source} · ${participants || "Chat room"}` : participants || "Chat room",
           roomId,
+          ...source ? { source } : {},
+          starred: true,
           running: Boolean(room.running_agents && room.running_agents.length > 0),
           lastActivity: room.updated_at ?? 0
         });
       }
+    };
+    if (localRoomsJson && Array.isArray(localRoomsJson.rooms)) {
+      addRooms(localRoomsJson.rooms, undefined);
     }
-    recentChats.sort((a, b) => (b.lastActivity ?? 0) - (a.lastActivity ?? 0));
-    agentTargets.sort((a, b) => (b.lastActivity ?? 0) - (a.lastActivity ?? 0) || a.title.localeCompare(b.title));
-    targets.push(...recentChats, ...agentTargets);
-    if (targets.length === 0) {
-      throw new Error("No ADI chats or agents found. Configure an agent in ADI first.");
+    for (const [source, bundle] of remoteMeta.entries()) {
+      addRooms(bundle.rooms, source);
     }
-    return { baseUrl: clean, targets };
+    rooms.sort((a, b) => Number(b.running) - Number(a.running) || (b.lastActivity ?? 0) - (a.lastActivity ?? 0));
+    const agents = Array.from(byKey.values());
+    const featured = agents.filter((a) => a.featuredRank !== undefined).sort((a, b) => (a.featuredRank ?? 0) - (b.featuredRank ?? 0));
+    const otherStarred = agents.filter((a) => a.featuredRank === undefined && a.starred).sort((a, b) => Number(b.running) - Number(a.running) || a.title.localeCompare(b.title));
+    const remaining = agents.filter((a) => !a.starred).sort((a, b) => Number(b.running) - Number(a.running) || a.title.localeCompare(b.title));
+    const destinations = [...featured, ...otherStarred, ...rooms, ...remaining];
+    if (destinations.length === 0) {
+      throw new Error("No ADI agents or chats found. Configure an agent in ADI first.");
+    }
+    return { baseUrl: clean, destinations };
   }
-  function buildChatMessage(note, includeContext, meta) {
+  async function fetchAgentChats(baseUrl, agent, source, fetchImpl = fetch) {
+    const clean = baseUrl ? normalizeBaseUrl(baseUrl) : "";
+    const res = await fetchImpl(scopedApiUrl(clean, "/api/agents/runs", source), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: agent, limit: 30 })
+    });
+    if (!res.ok) {
+      throw new Error(`Could not load chats for ${agent}: ${await readErrorMessage(res)}`);
+    }
+    const json = asRecord(await res.json());
+    const rawRuns = Array.isArray(json.runs) ? json.runs : [];
+    const chats = rawRuns.filter((run) => Boolean(run.run_id?.trim()) && !run.hidden).map((run) => {
+      const runId = run.run_id.trim();
+      const title = oneLine(run.title) || oneLine(run.agent_title) || oneLine(run.message) || "Untitled chat";
+      return {
+        key: `thread:${runId}`,
+        kind: "thread",
+        title,
+        runId,
+        running: Boolean(run.running),
+        starred: Boolean(run.starred),
+        lastActivity: run.last_activity ?? run.started_at ?? 0
+      };
+    }).sort((a, b) => Number(b.running) - Number(a.running) || Number(b.starred) - Number(a.starred) || b.lastActivity - a.lastActivity);
+    return { chats };
+  }
+  function buildChatMessage(note, meta) {
     const parts = [];
     const trimmedNote = note.trim();
     if (trimmedNote) {
       parts.push(trimmedNote);
     }
-    if (includeContext) {
-      const contextLines = [];
-      if (meta.url)
-        contextLines.push(`Page: ${meta.url}`);
-      if (meta.selector)
-        contextLines.push(`Element: \`${meta.selector}\` (${meta.width}×${meta.height})`);
-      if (contextLines.length > 0) {
-        parts.push(contextLines.join(`
+    const contextLines = [];
+    if (meta.url)
+      contextLines.push(`Page: ${meta.url}`);
+    if (meta.selector) {
+      contextLines.push(`Element: \`${meta.selector}\` (${meta.width}×${meta.height})`);
+    }
+    if (contextLines.length > 0) {
+      parts.push(contextLines.join(`
 `));
-      }
     }
     if (parts.length === 0) {
       return "Captured screenshot from page.";
@@ -264,12 +376,12 @@
       return `HTTP ${res.status}`;
     }
   }
-  async function uploadAttachment(baseUrl, imageDataUrl, filename, fetchImpl = fetch) {
+  async function uploadAttachment(baseUrl, imageDataUrl, filename, source, fetchImpl = fetch) {
     const clean = baseUrl ? normalizeBaseUrl(baseUrl) : "";
     const raw = dataUrlToBytes(imageDataUrl);
     const body = new Uint8Array(raw.byteLength);
     body.set(raw);
-    const res = await fetchImpl(`${clean}/api/agents/attachment`, {
+    const res = await fetchImpl(scopedApiUrl(clean, "/api/agents/attachment", source), {
       method: "POST",
       headers: {
         "Content-Type": "image/png",
@@ -286,13 +398,20 @@
     }
     return data.id;
   }
+  function appendNodeQuery(path, source) {
+    if (!source?.trim())
+      return path;
+    const sep = path.includes("?") ? "&" : "?";
+    return `${path}${sep}node=${encodeURIComponent(source.trim())}`;
+  }
   async function deliverToChat(baseUrl, request, fetchImpl = fetch) {
     const clean = baseUrl ? normalizeBaseUrl(baseUrl) : "";
-    const attachmentId = await uploadAttachment(clean, request.imageDataUrl, request.filename, fetchImpl);
-    const message = buildChatMessage(request.note, request.includeContext, request.meta);
     const { target } = request;
+    const source = target.source;
+    const attachmentId = await uploadAttachment(clean, request.imageDataUrl, request.filename, source, fetchImpl);
+    const message = buildChatMessage(request.note, request.meta);
     if (target.kind === "thread" && target.agent && target.runId) {
-      const res = await fetchImpl(`${clean}/api/agents/run/reply`, {
+      const res = await fetchImpl(scopedApiUrl(clean, "/api/agents/run/reply", source), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -305,7 +424,7 @@
       if (!res.ok) {
         throw new Error(`Could not reply to chat: ${await readErrorMessage(res)}`);
       }
-      const chatPath = `/chats/${encodeURIComponent(target.runId)}`;
+      const chatPath = appendNodeQuery(`/chats/${encodeURIComponent(target.runId)}`, source);
       return {
         chatPath,
         chatUrl: `${clean || window.location.origin}${chatPath}`,
@@ -314,7 +433,7 @@
       };
     }
     if (target.kind === "custom" && target.roomId) {
-      const res = await fetchImpl(`${clean}/api/custom-chats/message`, {
+      const res = await fetchImpl(scopedApiUrl(clean, "/api/custom-chats/message", source), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -326,7 +445,7 @@
       if (!res.ok) {
         throw new Error(`Could not send to chat room: ${await readErrorMessage(res)}`);
       }
-      const chatPath = `/chats/custom/${encodeURIComponent(target.roomId)}`;
+      const chatPath = appendNodeQuery(`/chats/custom/${encodeURIComponent(target.roomId)}`, source);
       return {
         chatPath,
         chatUrl: `${clean || window.location.origin}${chatPath}`,
@@ -335,7 +454,7 @@
       };
     }
     if (target.kind === "agent" && target.agent) {
-      const res = await fetchImpl(`${clean}/api/agents/run`, {
+      const res = await fetchImpl(scopedApiUrl(clean, "/api/agents/run", source), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -350,7 +469,8 @@
       }
       const data = await res.json();
       const runId = data.run_id?.trim();
-      const chatPath = runId ? `/chats/${encodeURIComponent(runId)}` : `/chats?agent=${encodeURIComponent(target.agent)}`;
+      const rawPath = runId ? `/chats/${encodeURIComponent(runId)}` : `/chats?agent=${encodeURIComponent(target.agent)}`;
+      const chatPath = appendNodeQuery(rawPath, source);
       return {
         chatPath,
         chatUrl: `${clean || window.location.origin}${chatPath}`,
@@ -372,8 +492,10 @@
     download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
     "external-link": '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
     "message-square": '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+    plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
     "refresh-cw": '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
     search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+    star: '<path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z"/>',
     users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
     x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>'
   };
@@ -382,6 +504,28 @@
   }
 
   // src/shared/modal.ts
+  var NEW_CHAT_KEY = "__new__";
+  function formatRelativeAge(timestampMs) {
+    if (!Number.isFinite(timestampMs) || timestampMs <= 0)
+      return "";
+    const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
+    if (diffSec < 60)
+      return "now";
+    const mins = Math.floor(diffSec / 60);
+    if (mins < 60)
+      return `${mins}m`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24)
+      return `${hours}h`;
+    const days = Math.floor(hours / 24);
+    if (days < 14)
+      return `${days}d`;
+    try {
+      return new Date(timestampMs).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    } catch {
+      return "";
+    }
+  }
   function openCaptureModal(shadow, image, bridge, callbacks) {
     const scrim = document.createElement("div");
     scrim.className = "scrim";
@@ -442,19 +586,19 @@
     quickActions.append(copyBtn, downloadBtn);
     previewFoot.append(selectorEl, quickActions);
     previewFrame.append(previewStage, previewFoot);
-    const targetGroup = document.createElement("div");
-    targetGroup.className = "field-group";
-    const targetHeader = document.createElement("div");
-    targetHeader.className = "section-label";
-    const targetLabel = document.createElement("span");
-    targetLabel.textContent = "Send to ADI chat";
-    const refreshTargetsBtn = document.createElement("button");
-    refreshTargetsBtn.type = "button";
-    refreshTargetsBtn.className = "btn quiet";
-    refreshTargetsBtn.style.padding = "2px 6px";
-    refreshTargetsBtn.style.fontSize = "12px";
-    refreshTargetsBtn.innerHTML = `${iconSvg("refresh-cw", 14)}<span>Refresh</span>`;
-    targetHeader.append(targetLabel, refreshTargetsBtn);
+    const destGroup = document.createElement("div");
+    destGroup.className = "field-group";
+    const destHeader = document.createElement("div");
+    destHeader.className = "section-label";
+    const destLabel = document.createElement("span");
+    destLabel.textContent = "Agent or chat";
+    const refreshBtn = document.createElement("button");
+    refreshBtn.type = "button";
+    refreshBtn.className = "btn quiet";
+    refreshBtn.style.padding = "2px 6px";
+    refreshBtn.style.fontSize = "12px";
+    refreshBtn.innerHTML = `${iconSvg("refresh-cw", 14)}<span>Refresh</span>`;
+    destHeader.append(destLabel, refreshBtn);
     const searchWrap = document.createElement("div");
     searchWrap.className = "search-wrap";
     const searchIcon = document.createElement("span");
@@ -463,14 +607,33 @@
     const searchInput = document.createElement("input");
     searchInput.type = "search";
     searchInput.className = "input";
-    searchInput.placeholder = "Filter chats and agents…";
-    searchInput.setAttribute("aria-label", "Filter chats and agents");
+    searchInput.placeholder = "Filter agents and chats…";
+    searchInput.setAttribute("aria-label", "Filter agents and chats");
     searchWrap.append(searchIcon, searchInput);
-    const targetList = document.createElement("div");
-    targetList.className = "target-list";
-    targetList.setAttribute("role", "listbox");
-    targetList.setAttribute("aria-label", "ADI chat destination");
-    targetGroup.append(targetHeader, searchWrap, targetList);
+    const destList = document.createElement("div");
+    destList.className = "target-list";
+    destList.setAttribute("role", "listbox");
+    destList.setAttribute("aria-label", "ADI agent or chat room");
+    destGroup.append(destHeader, searchWrap, destList);
+    const chatGroup = document.createElement("div");
+    chatGroup.className = "field-group";
+    chatGroup.style.display = "none";
+    const chatHeader = document.createElement("div");
+    chatHeader.className = "section-label";
+    const chatLabel = document.createElement("span");
+    chatLabel.textContent = "Chat";
+    const newChatQuickBtn = document.createElement("button");
+    newChatQuickBtn.type = "button";
+    newChatQuickBtn.className = "btn quiet";
+    newChatQuickBtn.style.padding = "2px 6px";
+    newChatQuickBtn.style.fontSize = "12px";
+    newChatQuickBtn.innerHTML = `${iconSvg("plus", 14)}<span>New chat</span>`;
+    chatHeader.append(chatLabel, newChatQuickBtn);
+    const chatList = document.createElement("div");
+    chatList.className = "chat-list";
+    chatList.setAttribute("role", "listbox");
+    chatList.setAttribute("aria-label", "Agent chat thread");
+    chatGroup.append(chatHeader, chatList);
     const noteGroup = document.createElement("div");
     noteGroup.className = "field-group";
     const noteLabel = document.createElement("label");
@@ -480,17 +643,9 @@
     noteInput.className = "textarea";
     noteInput.placeholder = "Add instructions or context for ADI…";
     noteGroup.append(noteLabel, noteInput);
-    const contextRow = document.createElement("label");
-    contextRow.className = "check-row";
-    const contextCheckbox = document.createElement("input");
-    contextCheckbox.type = "checkbox";
-    contextCheckbox.checked = true;
-    const contextText = document.createElement("span");
-    contextText.textContent = "Include page URL and element selector";
-    contextRow.append(contextCheckbox, contextText);
     const statusWrap = document.createElement("div");
     statusWrap.style.display = "none";
-    body.append(previewFrame, targetGroup, noteGroup, contextRow, statusWrap);
+    body.append(previewFrame, destGroup, chatGroup, noteGroup, statusWrap);
     const foot = document.createElement("div");
     foot.className = "dialog-foot";
     const cancelFootBtn = document.createElement("button");
@@ -507,14 +662,64 @@
     scrim.appendChild(dialog);
     shadow.appendChild(scrim);
     let closed = false;
-    let allTargets = [];
-    let selectedKey = null;
-    let loadingTargets = false;
+    let destinations = [];
+    let selectedDestKey = null;
+    let loadingDests = false;
+    let destError = null;
+    const chatsCache = new Map;
+    let loadingChatsForKey = null;
+    let chatError = null;
+    let selectedChatKey = NEW_CHAT_KEY;
     let sending = false;
     let sentResult = null;
-    let targetError = null;
-    function selectedTarget() {
-      return allTargets.find((t) => t.key === selectedKey);
+    function selectedDestination() {
+      return destinations.find((d) => d.key === selectedDestKey);
+    }
+    function currentAgentChats() {
+      const dest = selectedDestination();
+      if (!dest || dest.kind !== "agent")
+        return [];
+      return chatsCache.get(dest.key) ?? [];
+    }
+    function resolveSendTarget() {
+      const dest = selectedDestination();
+      if (!dest)
+        return null;
+      if (dest.kind === "custom" && dest.roomId) {
+        return {
+          key: dest.key,
+          kind: "custom",
+          title: dest.title,
+          subtitle: dest.subtitle,
+          roomId: dest.roomId,
+          source: dest.source
+        };
+      }
+      if (dest.kind === "agent" && dest.agent) {
+        if (selectedChatKey !== NEW_CHAT_KEY) {
+          const chosen = currentAgentChats().find((c) => c.key === selectedChatKey);
+          if (chosen?.runId) {
+            return {
+              key: `${dest.key}:${chosen.runId}`,
+              kind: "thread",
+              title: chosen.title,
+              subtitle: dest.title,
+              agent: dest.agent,
+              runId: chosen.runId,
+              source: dest.source
+            };
+          }
+        }
+        return {
+          key: `${dest.key}:new`,
+          kind: "agent",
+          title: dest.title,
+          subtitle: "New chat",
+          agent: dest.agent,
+          source: dest.source
+        };
+      }
+      return null;
     }
     function showStatus(kind, message, action) {
       statusWrap.style.display = "block";
@@ -540,73 +745,221 @@
       statusWrap.appendChild(line);
     }
     function updateSendButton() {
-      const target = selectedTarget();
-      sendBtn.disabled = sending || loadingTargets || !target;
+      const dest = selectedDestination();
+      const target = resolveSendTarget();
+      const waitingChats = dest?.kind === "agent" && loadingChatsForKey === dest.key;
+      sendBtn.disabled = sending || loadingDests || waitingChats || !target;
       if (sending) {
         sendBtn.innerHTML = `<span>Sending…</span>`;
       } else if (sentResult) {
         sendBtn.innerHTML = `${iconSvg("check", 16)}<span>Send again</span>`;
+      } else if (target?.kind === "agent") {
+        sendBtn.innerHTML = `${iconSvg("arrow-up", 16)}<span>Start new chat</span>`;
       } else {
         sendBtn.innerHTML = `${iconSvg("arrow-up", 16)}<span>Send to ADI chat</span>`;
       }
     }
-    function renderTargets() {
-      targetList.innerHTML = "";
-      if (loadingTargets) {
-        const empty = document.createElement("div");
-        empty.className = "target-empty";
-        empty.textContent = "Loading ADI chats…";
-        targetList.appendChild(empty);
+    function renderChatList() {
+      const dest = selectedDestination();
+      if (!dest || dest.kind !== "agent") {
+        chatGroup.style.display = "none";
         updateSendButton();
         return;
       }
-      if (targetError) {
+      chatGroup.style.display = "flex";
+      chatLabel.textContent = `Chat · ${dest.title}`;
+      chatList.innerHTML = "";
+      if (loadingChatsForKey === dest.key) {
+        const empty = document.createElement("div");
+        empty.className = "target-empty";
+        empty.textContent = "Loading chats…";
+        chatList.appendChild(empty);
+        updateSendButton();
+        return;
+      }
+      if (chatError) {
         const empty = document.createElement("div");
         empty.className = "target-empty";
         const msg = document.createElement("span");
-        msg.textContent = targetError;
+        msg.textContent = chatError;
         const retry = document.createElement("button");
         retry.type = "button";
         retry.className = "btn";
         retry.textContent = "Retry";
-        retry.addEventListener("click", () => void loadTargets());
+        retry.addEventListener("click", () => void loadAgentChats(dest, true));
         empty.append(msg, retry);
-        targetList.appendChild(empty);
+        chatList.appendChild(empty);
+        updateSendButton();
+        return;
+      }
+      const chats = chatsCache.get(dest.key) ?? [];
+      const newRow = document.createElement("button");
+      newRow.type = "button";
+      newRow.className = "target-item";
+      newRow.setAttribute("role", "option");
+      newRow.setAttribute("aria-selected", String(selectedChatKey === NEW_CHAT_KEY));
+      const newIco = document.createElement("span");
+      newIco.className = "ico";
+      newIco.innerHTML = iconSvg("plus", 14);
+      const newText = document.createElement("span");
+      newText.className = "target-text";
+      const newTitle = document.createElement("span");
+      newTitle.className = "target-title";
+      newTitle.textContent = `New chat with ${dest.title}`;
+      newText.appendChild(newTitle);
+      newRow.append(newIco, newText);
+      newRow.addEventListener("click", () => {
+        selectedChatKey = NEW_CHAT_KEY;
+        renderChatList();
+      });
+      chatList.appendChild(newRow);
+      for (const chat of chats) {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "target-item";
+        row.setAttribute("role", "option");
+        row.setAttribute("aria-selected", String(selectedChatKey === chat.key));
+        const ico = document.createElement("span");
+        ico.className = "ico";
+        ico.innerHTML = iconSvg("message-square", 14);
+        const textWrap = document.createElement("span");
+        textWrap.className = "target-text";
+        const titleRow = document.createElement("span");
+        titleRow.className = "target-title";
+        if (chat.running) {
+          const liveDot = document.createElement("span");
+          liveDot.className = "dot-live";
+          titleRow.appendChild(liveDot);
+        }
+        const titleSpan = document.createElement("span");
+        titleSpan.textContent = chat.title;
+        titleRow.appendChild(titleSpan);
+        textWrap.appendChild(titleRow);
+        const right = document.createElement("span");
+        right.className = "target-meta-right";
+        if (chat.starred) {
+          const star = document.createElement("span");
+          star.className = "star-ico";
+          star.innerHTML = iconSvg("star", 14);
+          right.appendChild(star);
+        }
+        const age = formatRelativeAge(chat.lastActivity);
+        if (age) {
+          const ageSpan = document.createElement("span");
+          ageSpan.textContent = age;
+          right.appendChild(ageSpan);
+        }
+        row.append(ico, textWrap, right);
+        row.addEventListener("click", () => {
+          selectedChatKey = chat.key;
+          renderChatList();
+        });
+        chatList.appendChild(row);
+      }
+      updateSendButton();
+    }
+    async function loadAgentChats(dest, force = false) {
+      if (dest.kind !== "agent" || !dest.agent) {
+        renderChatList();
+        return;
+      }
+      if (!force && chatsCache.has(dest.key)) {
+        const cached = chatsCache.get(dest.key) ?? [];
+        selectedChatKey = cached.length > 0 ? cached[0].key : NEW_CHAT_KEY;
+        chatError = null;
+        renderChatList();
+        return;
+      }
+      loadingChatsForKey = dest.key;
+      chatError = null;
+      renderChatList();
+      try {
+        const res = await bridge.listAgentChats(dest.agent, dest.source);
+        if (closed)
+          return;
+        chatsCache.set(dest.key, res.chats);
+        if (selectedDestKey === dest.key) {
+          loadingChatsForKey = null;
+          selectedChatKey = res.chats.length > 0 ? res.chats[0].key : NEW_CHAT_KEY;
+          renderChatList();
+        }
+      } catch (error) {
+        if (closed)
+          return;
+        if (selectedDestKey === dest.key) {
+          loadingChatsForKey = null;
+          chatError = error instanceof Error ? error.message : "Could not load chats";
+          selectedChatKey = NEW_CHAT_KEY;
+          renderChatList();
+        }
+      }
+    }
+    function selectDestination(dest) {
+      selectedDestKey = dest.key;
+      bridge.setLastDestinationKey?.(dest.key).catch(() => {});
+      renderDestinations();
+      if (dest.kind === "agent") {
+        loadAgentChats(dest);
+      } else {
+        chatError = null;
+        loadingChatsForKey = null;
+        renderChatList();
+      }
+    }
+    function renderDestinations() {
+      destList.innerHTML = "";
+      if (loadingDests) {
+        const empty = document.createElement("div");
+        empty.className = "target-empty";
+        empty.textContent = "Loading ADI agents and chats…";
+        destList.appendChild(empty);
+        updateSendButton();
+        return;
+      }
+      if (destError) {
+        const empty = document.createElement("div");
+        empty.className = "target-empty";
+        const msg = document.createElement("span");
+        msg.textContent = destError;
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "btn";
+        retry.textContent = "Retry";
+        retry.addEventListener("click", () => void loadDestinations(true));
+        empty.append(msg, retry);
+        destList.appendChild(empty);
         updateSendButton();
         return;
       }
       const query = searchInput.value.trim().toLowerCase();
-      const filtered = query ? allTargets.filter((t) => t.title.toLowerCase().includes(query) || t.subtitle.toLowerCase().includes(query) || (t.agent?.toLowerCase().includes(query) ?? false)) : allTargets;
+      const filtered = query ? destinations.filter((d) => d.title.toLowerCase().includes(query) || d.subtitle.toLowerCase().includes(query) || (d.agent?.toLowerCase().includes(query) ?? false) || (d.source?.toLowerCase().includes(query) ?? false)) : destinations;
       if (filtered.length === 0) {
         const empty = document.createElement("div");
         empty.className = "target-empty";
-        empty.textContent = query ? "No matching chats or agents." : "No chats or agents available.";
-        targetList.appendChild(empty);
+        empty.textContent = query ? "No matching agents or chats." : "No agents available.";
+        destList.appendChild(empty);
         updateSendButton();
         return;
       }
-      if (!selectedKey || !allTargets.some((t) => t.key === selectedKey)) {
-        selectedKey = filtered[0].key;
-      }
-      const recent = filtered.filter((t) => t.kind === "thread" || t.kind === "custom");
-      const agents = filtered.filter((t) => t.kind === "agent");
+      const starredAgents = filtered.filter((d) => d.kind === "agent" && d.starred);
+      const customChats = filtered.filter((d) => d.kind === "custom");
+      const otherAgents = filtered.filter((d) => d.kind === "agent" && !d.starred);
       const appendGroup = (heading, items) => {
         if (items.length === 0)
           return;
         const label = document.createElement("div");
         label.className = "target-group-label";
         label.textContent = heading;
-        targetList.appendChild(label);
+        destList.appendChild(label);
         for (const item of items) {
           const row = document.createElement("button");
           row.type = "button";
           row.className = "target-item";
           row.setAttribute("role", "option");
-          row.setAttribute("aria-selected", String(item.key === selectedKey));
-          const iconName = item.kind === "agent" ? "bot" : item.kind === "custom" ? "users" : "message-square";
+          row.setAttribute("aria-selected", String(item.key === selectedDestKey));
           const ico = document.createElement("span");
           ico.className = "ico";
-          ico.innerHTML = iconSvg(iconName, 14);
+          ico.innerHTML = iconSvg(item.kind === "custom" ? "users" : "bot", 14);
           const textWrap = document.createElement("span");
           textWrap.className = "target-text";
           const titleRow = document.createElement("span");
@@ -619,49 +972,70 @@
           const titleText = document.createElement("span");
           titleText.textContent = item.title;
           titleRow.appendChild(titleText);
-          const sub = document.createElement("span");
-          sub.className = "target-sub";
-          sub.textContent = item.subtitle;
-          textWrap.append(titleRow, sub);
-          row.append(ico, textWrap);
-          row.addEventListener("click", () => {
-            selectedKey = item.key;
-            bridge.setLastTargetKey?.(item.key).catch(() => {});
-            renderTargets();
-          });
-          targetList.appendChild(row);
+          textWrap.appendChild(titleRow);
+          if (item.kind === "custom" && item.subtitle) {
+            const sub = document.createElement("span");
+            sub.className = "target-sub";
+            sub.textContent = item.subtitle;
+            textWrap.appendChild(sub);
+          }
+          const right = document.createElement("span");
+          right.className = "target-meta-right";
+          if (item.source) {
+            const pill = document.createElement("span");
+            pill.className = "node-pill";
+            pill.textContent = item.source;
+            right.appendChild(pill);
+          }
+          if (item.kind === "agent" && item.starred) {
+            const star = document.createElement("span");
+            star.className = "star-ico";
+            star.innerHTML = iconSvg("star", 14);
+            right.appendChild(star);
+          }
+          row.append(ico, textWrap, right);
+          row.addEventListener("click", () => selectDestination(item));
+          destList.appendChild(row);
         }
       };
-      appendGroup("Recent chats", recent);
-      appendGroup("New chat with agent", agents);
+      appendGroup("Starred agents", starredAgents);
+      appendGroup("Custom chats", customChats);
+      appendGroup("All agents", otherAgents);
       updateSendButton();
     }
-    async function loadTargets() {
-      loadingTargets = true;
-      targetError = null;
-      renderTargets();
+    async function loadDestinations(forceRefresh = false) {
+      loadingDests = true;
+      destError = null;
+      if (forceRefresh)
+        chatsCache.clear();
+      renderDestinations();
       try {
         const [res, lastKey] = await Promise.all([
-          bridge.listTargets(),
-          bridge.getLastTargetKey?.().catch(() => null) ?? Promise.resolve(null)
+          bridge.listDestinations(),
+          bridge.getLastDestinationKey?.().catch(() => null) ?? Promise.resolve(null)
         ]);
         if (closed)
           return;
-        allTargets = res.targets;
-        if (lastKey && allTargets.some((t) => t.key === lastKey)) {
-          selectedKey = lastKey;
-        } else if (!selectedKey && allTargets.length > 0) {
-          selectedKey = allTargets[0].key;
+        destinations = res.destinations;
+        const initial = (lastKey && destinations.find((d) => d.key === lastKey)) ?? (selectedDestKey && destinations.find((d) => d.key === selectedDestKey)) ?? destinations[0];
+        loadingDests = false;
+        if (initial) {
+          selectedDestKey = initial.key;
+          renderDestinations();
+          if (initial.kind === "agent") {
+            loadAgentChats(initial, forceRefresh);
+          } else {
+            renderChatList();
+          }
+        } else {
+          renderDestinations();
         }
       } catch (error) {
         if (closed)
           return;
-        targetError = error instanceof Error ? error.message : "Could not load ADI chats";
-      } finally {
-        if (!closed) {
-          loadingTargets = false;
-          renderTargets();
-        }
+        loadingDests = false;
+        destError = error instanceof Error ? error.message : "Could not load ADI agents";
+        renderDestinations();
       }
     }
     async function handleCopy() {
@@ -697,7 +1071,7 @@
       showStatus("ok", `Saved ${image.filename}.`);
     }
     async function handleSend() {
-      const target = selectedTarget();
+      const target = resolveSendTarget();
       if (!target || sending)
         return;
       sending = true;
@@ -708,13 +1082,14 @@
           imageDataUrl: image.dataUrl,
           filename: image.filename,
           note: noteInput.value,
-          includeContext: contextCheckbox.checked,
           meta: image.meta
         });
         if (closed)
           return;
         sentResult = result;
-        bridge.setLastTargetKey?.(target.key).catch(() => {});
+        if (selectedDestKey) {
+          bridge.setLastDestinationKey?.(selectedDestKey).catch(() => {});
+        }
         showStatus("ok", `Sent to ${target.title}.`, {
           label: "Open chat",
           onClick: () => {
@@ -759,8 +1134,12 @@
     copyBtn.addEventListener("click", () => void handleCopy());
     downloadBtn.addEventListener("click", handleDownload);
     sendBtn.addEventListener("click", () => void handleSend());
-    refreshTargetsBtn.addEventListener("click", () => void loadTargets());
-    searchInput.addEventListener("input", renderTargets);
+    refreshBtn.addEventListener("click", () => void loadDestinations(true));
+    newChatQuickBtn.addEventListener("click", () => {
+      selectedChatKey = NEW_CHAT_KEY;
+      renderChatList();
+    });
+    searchInput.addEventListener("input", renderDestinations);
     closeBtn.addEventListener("click", close);
     cancelFootBtn.addEventListener("click", close);
     retakeBtn.addEventListener("click", () => {
@@ -776,7 +1155,7 @@
         close();
     });
     window.addEventListener("keydown", onKeyDown, true);
-    loadTargets();
+    loadDestinations();
     return { close };
   }
 
@@ -1098,8 +1477,8 @@
 }
 
 .target-list {
-  margin-top: 8px;
-  max-height: 168px;
+  margin-top: 6px;
+  max-height: 148px;
   overflow-y: auto;
   border: 1px solid var(--line);
   border-radius: var(--r);
@@ -1108,6 +1487,43 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.chat-list {
+  margin-top: 6px;
+  max-height: 132px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--bg-side);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.target-meta-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+
+.node-pill {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--code);
+  background: var(--chip);
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+}
+
+.star-ico {
+  color: var(--ink-2);
+  display: inline-flex;
+  flex-shrink: 0;
 }
 
 .target-group-label {
@@ -1207,23 +1623,6 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-}
-
-.check-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  color: var(--ink-2);
-  cursor: pointer;
-  user-select: none;
-}
-
-.check-row input {
-  accent-color: var(--ink);
-  width: 14px;
-  height: 14px;
-  margin: 0;
 }
 
 .status-line {
@@ -1510,7 +1909,7 @@
       layer.remove();
       bar.remove();
     }
-    function confirmCapture(rect, meta) {
+    function confirmCapture(rect, meta, element) {
       if (rect.width < 2 || rect.height < 2)
         return;
       cleanup();
@@ -1526,7 +1925,8 @@
               viewportHeight: window.innerHeight,
               devicePixelRatio: window.devicePixelRatio || 1
             },
-            meta
+            meta,
+            element
           });
         });
       });
@@ -1584,7 +1984,7 @@
           tagLabel: "area",
           width: Math.round(finalRect.width),
           height: Math.round(finalRect.height)
-        });
+        }, null);
       }
     }
     function onClick(event) {
@@ -1599,7 +1999,7 @@
         return;
       const clamped = clampToViewport(target.getBoundingClientRect());
       const meta = extractElementMeta(target, clamped.width, clamped.height);
-      confirmCapture(clamped, meta);
+      confirmCapture(clamped, meta, target);
     }
     function onKeyDown(event) {
       if (!active)
@@ -1633,7 +2033,7 @@
         event.stopPropagation();
         const clamped = clampToViewport(hoveredEl.getBoundingClientRect());
         const meta = extractElementMeta(hoveredEl, clamped.width, clamped.height);
-        confirmCapture(clamped, meta);
+        confirmCapture(clamped, meta, hoveredEl);
       }
     }
     function onViewportChange() {
@@ -1682,7 +2082,7 @@
       const { host, shadow } = this.ensureMount();
       this.picker = startElementPicker(shadow, host, (picked) => {
         this.picker = null;
-        this.captureAndOpenModal(picked.rect, picked.meta);
+        this.captureAndOpenModal(picked.rect, picked.meta, picked.element);
       }, () => {
         this.picker = null;
         this.unmount();
@@ -1741,10 +2141,10 @@
           this.unmount();
       }, 3500);
     }
-    async captureAndOpenModal(rect, meta) {
+    async captureAndOpenModal(rect, meta, element) {
       this.capturing = true;
       try {
-        const captured = await this.bridge.captureRegion(rect);
+        const captured = await this.bridge.captureRegion(rect, element);
         let image;
         const filename = buildCaptureFilename(meta);
         if (captured.cropped) {
@@ -1790,8 +2190,417 @@
     }
   }
 
+  // src/shared/dom-capture.ts
+  var INLINED_STYLE_PROPS = [
+    "display",
+    "position",
+    "top",
+    "right",
+    "bottom",
+    "left",
+    "width",
+    "height",
+    "min-width",
+    "min-height",
+    "max-width",
+    "max-height",
+    "margin",
+    "padding",
+    "box-sizing",
+    "overflow",
+    "overflow-x",
+    "overflow-y",
+    "flex",
+    "flex-direction",
+    "flex-wrap",
+    "align-items",
+    "align-content",
+    "align-self",
+    "justify-content",
+    "justify-items",
+    "justify-self",
+    "gap",
+    "row-gap",
+    "column-gap",
+    "grid-template-columns",
+    "grid-template-rows",
+    "grid-column",
+    "grid-row",
+    "color",
+    "background-color",
+    "background-image",
+    "background-size",
+    "background-position",
+    "background-repeat",
+    "border-top",
+    "border-right",
+    "border-bottom",
+    "border-left",
+    "border-radius",
+    "outline",
+    "box-shadow",
+    "opacity",
+    "visibility",
+    "font-family",
+    "font-size",
+    "font-weight",
+    "font-style",
+    "font-variant-numeric",
+    "line-height",
+    "letter-spacing",
+    "text-align",
+    "text-decoration",
+    "text-transform",
+    "text-overflow",
+    "white-space",
+    "word-break",
+    "vertical-align",
+    "list-style",
+    "fill",
+    "stroke",
+    "stroke-width",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "transform",
+    "object-fit"
+  ];
+  function parseCssColor(raw) {
+    if (!raw)
+      return false;
+    const trimmed = raw.trim().toLowerCase();
+    return trimmed !== "" && trimmed !== "transparent" && trimmed !== "rgba(0, 0, 0, 0)";
+  }
+  function resolveBackdropColor(el) {
+    let cur = el;
+    while (cur) {
+      const bg = getComputedStyle(cur).backgroundColor;
+      if (parseCssColor(bg))
+        return bg;
+      cur = cur.parentElement;
+    }
+    const htmlBg = getComputedStyle(document.documentElement).backgroundColor;
+    if (parseCssColor(htmlBg))
+      return htmlBg;
+    return "#161616";
+  }
+  function inlineImageToDataUrl(img) {
+    try {
+      if (!img.complete || img.naturalWidth === 0 || img.naturalHeight === 0)
+        return null;
+      if (img.src.startsWith("data:"))
+        return img.src;
+      const c = document.createElement("canvas");
+      c.width = img.naturalWidth;
+      c.height = img.naturalHeight;
+      const ctx = c.getContext("2d");
+      if (!ctx)
+        return null;
+      ctx.drawImage(img, 0, 0);
+      return c.toDataURL("image/png");
+    } catch {
+      return null;
+    }
+  }
+  function cloneWithInlineStyles(source) {
+    const clone = source.cloneNode(false);
+    const computed = getComputedStyle(source);
+    if (clone instanceof HTMLElement || clone instanceof SVGElement) {
+      const cssParts = [];
+      for (const prop of INLINED_STYLE_PROPS) {
+        let val = computed.getPropertyValue(prop);
+        if (!val)
+          continue;
+        if (prop === "background-image" && /url\(/i.test(val) && !/url\(["']?data:/i.test(val)) {
+          continue;
+        }
+        cssParts.push(`${prop}:${val}`);
+      }
+      clone.setAttribute("style", cssParts.join(";"));
+    }
+    if (source instanceof HTMLInputElement && clone instanceof HTMLInputElement) {
+      clone.setAttribute("value", source.value);
+      if (source.checked)
+        clone.setAttribute("checked", "checked");
+    } else if (source instanceof HTMLTextAreaElement && clone instanceof HTMLTextAreaElement) {
+      clone.textContent = source.value;
+    } else if (source instanceof HTMLImageElement && clone instanceof HTMLImageElement) {
+      const inlined = inlineImageToDataUrl(source);
+      if (inlined) {
+        clone.setAttribute("src", inlined);
+        clone.removeAttribute("srcset");
+      } else {
+        clone.removeAttribute("src");
+        clone.removeAttribute("srcset");
+      }
+    } else if (source instanceof HTMLCanvasElement) {
+      try {
+        const replacement = document.createElement("img");
+        replacement.src = source.toDataURL("image/png");
+        replacement.setAttribute("style", clone.getAttribute("style") ?? "");
+        return replacement;
+      } catch {}
+    }
+    for (const child of Array.from(source.childNodes)) {
+      if (child.nodeType === Node.ELEMENT_NODE) {
+        const el = child;
+        if (el.id === "adi-capture-overlay-host" || el.tagName === "SCRIPT")
+          continue;
+        clone.appendChild(cloneWithInlineStyles(el));
+      } else if (child.nodeType === Node.TEXT_NODE) {
+        clone.appendChild(document.createTextNode(child.textContent ?? ""));
+      }
+    }
+    return clone;
+  }
+  function loadSvgImage(svgMarkup) {
+    return new Promise((resolve, reject) => {
+      const img = new Image;
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("SVG foreignObject failed to load"));
+      img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`;
+    });
+  }
+  async function tryForeignObjectCapture(element, rect, backdrop) {
+    const width = Math.max(1, Math.round(rect.width));
+    const height = Math.max(1, Math.round(rect.height));
+    const dpr = Math.min(2, Math.max(1, rect.devicePixelRatio || window.devicePixelRatio || 1));
+    const elRect = element.getBoundingClientRect();
+    const offsetX = elRect.left - rect.x;
+    const offsetY = elRect.top - rect.y;
+    const cloned = cloneWithInlineStyles(element);
+    if (cloned instanceof HTMLElement) {
+      cloned.style.margin = "0";
+      cloned.style.position = "relative";
+      cloned.style.left = `${offsetX}px`;
+      cloned.style.top = `${offsetY}px`;
+      cloned.style.width = `${elRect.width}px`;
+      cloned.style.height = `${elRect.height}px`;
+    }
+    const wrapper = document.createElement("div");
+    wrapper.setAttribute("xmlns", "http://www.w3.org/1999/xhtml");
+    wrapper.setAttribute("style", `width:${width}px;height:${height}px;overflow:hidden;background:${backdrop};margin:0;padding:0;box-sizing:border-box;`);
+    wrapper.appendChild(cloned);
+    const serialized = new XMLSerializer().serializeToString(wrapper);
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">` + `<foreignObject x="0" y="0" width="100%" height="100%">${serialized}</foreignObject>` + `</svg>`;
+    const img = await loadSvgImage(svg);
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    const ctx = canvas.getContext("2d");
+    if (!ctx)
+      return null;
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = backdrop;
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(img, 0, 0, width, height);
+    return canvas.toDataURL("image/png");
+  }
+  function roundedRectPath(ctx, x, y, w, h, r) {
+    const radius = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + radius, y);
+    ctx.arcTo(x + w, y, x + w, y + h, radius);
+    ctx.arcTo(x + w, y + h, x, y + h, radius);
+    ctx.arcTo(x, y + h, x, y, radius);
+    ctx.arcTo(x, y, x + w, y, radius);
+    ctx.closePath();
+  }
+  function drawSvgElement(ctx, svgEl, x, y, w, h) {
+    return new Promise((resolve) => {
+      try {
+        const clone = svgEl.cloneNode(true);
+        const computed = getComputedStyle(svgEl);
+        clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+        clone.setAttribute("width", String(w));
+        clone.setAttribute("height", String(h));
+        clone.style.color = computed.color;
+        if (!clone.getAttribute("stroke") && computed.stroke && computed.stroke !== "none") {
+          clone.setAttribute("stroke", computed.stroke);
+        }
+        if (!clone.getAttribute("fill") && computed.fill) {
+          clone.setAttribute("fill", computed.fill);
+        }
+        const markup = new XMLSerializer().serializeToString(clone).replace(/currentColor/gi, computed.color || "#ECEAE6");
+        const img = new Image;
+        img.onload = () => {
+          try {
+            ctx.drawImage(img, x, y, w, h);
+          } catch {}
+          resolve();
+        };
+        img.onerror = () => resolve();
+        img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(markup)}`;
+      } catch {
+        resolve();
+      }
+    });
+  }
+  function paintTextNode(ctx, textNode, parentStyle, originX, originY) {
+    const raw = textNode.nodeValue ?? "";
+    if (!raw.trim())
+      return;
+    const fontSize = parseFloat(parentStyle.fontSize) || 14;
+    const fontWeight = parentStyle.fontWeight || "400";
+    const fontStyle = parentStyle.fontStyle === "italic" ? "italic " : "";
+    const fontFamily = parentStyle.fontFamily || "system-ui, sans-serif";
+    ctx.font = `${fontStyle}${fontWeight} ${fontSize}px ${fontFamily}`;
+    ctx.fillStyle = parentStyle.color || "#ECEAE6";
+    ctx.textBaseline = "top";
+    const range = document.createRange();
+    let start = 0;
+    while (start < raw.length) {
+      while (start < raw.length && /\s/.test(raw[start]) && parentStyle.whiteSpace === "normal") {
+        start++;
+      }
+      if (start >= raw.length)
+        break;
+      range.setStart(textNode, start);
+      range.setEnd(textNode, start + 1);
+      const firstRect = range.getBoundingClientRect();
+      if (firstRect.width === 0 && firstRect.height === 0) {
+        start++;
+        continue;
+      }
+      let end = start + 1;
+      let lineRect = firstRect;
+      while (end < raw.length) {
+        if (raw[end] === `
+`)
+          break;
+        range.setStart(textNode, end);
+        range.setEnd(textNode, end + 1);
+        const nextRect = range.getBoundingClientRect();
+        if (nextRect.height > 0 && Math.abs(nextRect.top - firstRect.top) > fontSize * 0.6) {
+          break;
+        }
+        if (nextRect.width > 0)
+          lineRect = nextRect;
+        end++;
+      }
+      const lineText = raw.slice(start, end).replace(/\s+/g, " ").trim();
+      if (lineText) {
+        const yOffset = Math.max(0, (lineRect.height - fontSize) * 0.35);
+        ctx.fillText(lineText, firstRect.left - originX, firstRect.top - originY + yOffset);
+      }
+      start = raw[end] === `
+` ? end + 1 : end;
+    }
+  }
+  async function paintDomToCanvas(root, rect, backdrop) {
+    const width = Math.max(1, Math.round(rect.width));
+    const height = Math.max(1, Math.round(rect.height));
+    const dpr = Math.min(2, Math.max(1, rect.devicePixelRatio || window.devicePixelRatio || 1));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    const rawCtx = canvas.getContext("2d");
+    if (!rawCtx) {
+      throw new Error("Could not create 2D canvas context");
+    }
+    const ctx = rawCtx;
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = backdrop;
+    ctx.fillRect(0, 0, width, height);
+    const originX = rect.x;
+    const originY = rect.y;
+    const clipRight = rect.x + rect.width;
+    const clipBottom = rect.y + rect.height;
+    const svgTasks = [];
+    function intersects(r) {
+      return r.width > 0 && r.height > 0 && r.right > originX && r.left < clipRight && r.bottom > originY && r.top < clipBottom;
+    }
+    function walk(el) {
+      if (el.id === "adi-capture-overlay-host" || el.tagName === "SCRIPT" || el.tagName === "STYLE") {
+        return;
+      }
+      const style = getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden")
+        return;
+      const opacity = parseFloat(style.opacity);
+      if (Number.isFinite(opacity) && opacity <= 0)
+        return;
+      const r = el.getBoundingClientRect();
+      if (!intersects(r)) {
+        if (style.overflow !== "visible")
+          return;
+      }
+      const x = r.left - originX;
+      const y = r.top - originY;
+      const w = r.width;
+      const h = r.height;
+      const radius = parseFloat(style.borderTopLeftRadius) || 0;
+      ctx.save();
+      if (Number.isFinite(opacity) && opacity < 1) {
+        ctx.globalAlpha *= opacity;
+      }
+      if (w > 0 && h > 0) {
+        if (parseCssColor(style.backgroundColor)) {
+          roundedRectPath(ctx, x, y, w, h, radius);
+          ctx.fillStyle = style.backgroundColor;
+          ctx.fill();
+        }
+        const bw = parseFloat(style.borderTopWidth) || 0;
+        if (bw > 0 && parseCssColor(style.borderTopColor)) {
+          roundedRectPath(ctx, x + bw / 2, y + bw / 2, Math.max(0, w - bw), Math.max(0, h - bw), radius);
+          ctx.strokeStyle = style.borderTopColor;
+          ctx.lineWidth = bw;
+          ctx.stroke();
+        }
+      }
+      if (el instanceof HTMLImageElement && el.complete && el.naturalWidth > 0 && w > 0 && h > 0) {
+        try {
+          ctx.drawImage(el, x, y, w, h);
+        } catch {}
+      } else if (el instanceof HTMLCanvasElement && w > 0 && h > 0) {
+        try {
+          ctx.drawImage(el, x, y, w, h);
+        } catch {}
+      } else if (el instanceof SVGSVGElement && w > 0 && h > 0) {
+        svgTasks.push(() => drawSvgElement(ctx, el, x, y, w, h));
+        ctx.restore();
+        return;
+      } else if ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && el.value.trim()) {
+        const padL = parseFloat(style.paddingLeft) || 8;
+        const padT = parseFloat(style.paddingTop) || 6;
+        const fontSize = parseFloat(style.fontSize) || 14;
+        ctx.font = `${style.fontWeight || "400"} ${fontSize}px ${style.fontFamily || "system-ui"}`;
+        ctx.fillStyle = style.color || "#ECEAE6";
+        ctx.textBaseline = "top";
+        ctx.fillText(el.value, x + padL, y + padT, Math.max(10, w - padL * 2));
+      }
+      if (style.overflow === "hidden" || style.overflow === "clip" || style.overflow === "auto" || style.overflow === "scroll") {
+        roundedRectPath(ctx, x, y, Math.max(0, w), Math.max(0, h), radius);
+        ctx.clip();
+      }
+      for (const child of Array.from(el.childNodes)) {
+        if (child.nodeType === Node.ELEMENT_NODE) {
+          walk(child);
+        } else if (child.nodeType === Node.TEXT_NODE) {
+          paintTextNode(ctx, child, style, originX, originY);
+        }
+      }
+      ctx.restore();
+    }
+    walk(root);
+    for (const task of svgTasks) {
+      await task();
+    }
+    return canvas.toDataURL("image/png");
+  }
+  async function captureElementInPage(element, rect) {
+    const root = element ?? document.body;
+    const backdrop = resolveBackdropColor(root);
+    try {
+      const dataUrl = await tryForeignObjectCapture(root, rect, backdrop);
+      if (dataUrl && dataUrl.startsWith("data:image/png;base64,") && dataUrl.length > 100) {
+        return dataUrl;
+      }
+    } catch {}
+    return paintDomToCanvas(root, rect, backdrop);
+  }
+
   // src/app/capture-overlay.ts
-  var LAST_TARGET_STORAGE_KEY = "adi.capture.lastTargetKey.v1";
+  var LAST_DEST_STORAGE_KEY = "adi.capture.lastDestinationKey.v1";
   var win = window;
   var pendingNative = new Map;
   var nextReqId = 1;
@@ -1834,54 +2643,23 @@
   function hasNativeBridge() {
     return Boolean(win.webkit?.messageHandlers?.adiCapture);
   }
-  async function captureViaDisplayMedia() {
-    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== "function") {
-      throw new Error("Install the ADI Capture browser extension or use ADI.app to capture screenshots here.");
-    }
-    const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: { displaySurface: "browser" },
-      audio: false,
-      preferCurrentTab: true
-    });
-    try {
-      const video = document.createElement("video");
-      video.srcObject = stream;
-      video.muted = true;
-      await video.play();
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      const width = video.videoWidth || window.innerWidth;
-      const height = video.videoHeight || window.innerHeight;
-      const canvas = document.createElement("canvas");
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext("2d");
-      if (!ctx)
-        throw new Error("Could not create canvas context");
-      ctx.drawImage(video, 0, 0, width, height);
-      return canvas.toDataURL("image/png");
-    } finally {
-      for (const track of stream.getTracks()) {
-        track.stop();
-      }
-    }
-  }
   function createAppBridge() {
     return {
-      async captureRegion(rect) {
+      async captureRegion(rect, element) {
         if (hasNativeBridge()) {
-          const dataUrl = await callNative("capture", {
+          const dataUrl2 = await callNative("capture", {
             x: rect.x,
             y: rect.y,
             width: rect.width,
             height: rect.height
           });
-          if (!dataUrl) {
+          if (!dataUrl2) {
             throw new Error("ADI.app returned an empty screenshot");
           }
-          return { dataUrl, cropped: true };
+          return { dataUrl: dataUrl2, cropped: true };
         }
-        const fullDataUrl = await captureViaDisplayMedia();
-        return { dataUrl: fullDataUrl, cropped: false };
+        const dataUrl = await captureElementInPage(element ?? null, rect);
+        return { dataUrl, cropped: true };
       },
       async copyImage(image) {
         if (hasNativeBridge()) {
@@ -1890,8 +2668,11 @@
         }
         return copyPngToClipboardOrDownload(image.dataUrl, image.filename);
       },
-      async listTargets() {
-        return fetchAdiTargets("");
+      async listDestinations() {
+        return fetchAdiDestinations("");
+      },
+      async listAgentChats(agent, source) {
+        return fetchAgentChats("", agent, source);
       },
       async sendToChat(request) {
         return deliverToChat("", request);
@@ -1906,16 +2687,16 @@
           window.location.assign(result.chatPath);
         }
       },
-      async getLastTargetKey() {
+      async getLastDestinationKey() {
         try {
-          return localStorage.getItem(LAST_TARGET_STORAGE_KEY);
+          return localStorage.getItem(LAST_DEST_STORAGE_KEY);
         } catch {
           return null;
         }
       },
-      async setLastTargetKey(key) {
+      async setLastDestinationKey(key) {
         try {
-          localStorage.setItem(LAST_TARGET_STORAGE_KEY, key);
+          localStorage.setItem(LAST_DEST_STORAGE_KEY, key);
         } catch {}
       }
     };

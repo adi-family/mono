@@ -1,5 +1,6 @@
-import { deliverToChat, fetchAdiTargets } from "../shared/api";
+import { deliverToChat, fetchAdiDestinations, fetchAgentChats } from "../shared/api";
 import { CaptureController } from "../shared/controller";
+import { captureElementInPage } from "../shared/dom-capture";
 import { copyPngToClipboardOrDownload } from "../shared/image";
 import type {
   CapturedImage,
@@ -10,7 +11,7 @@ import type {
   SendToChatResult,
 } from "../shared/types";
 
-const LAST_TARGET_STORAGE_KEY = "adi.capture.lastTargetKey.v1";
+const LAST_DEST_STORAGE_KEY = "adi.capture.lastDestinationKey.v1";
 
 interface NativeHandler {
   postMessage(payload: unknown): void;
@@ -86,48 +87,9 @@ function hasNativeBridge(): boolean {
   return Boolean(win.webkit?.messageHandlers?.adiCapture);
 }
 
-/**
- * Browser fallback when running inside `app.adi` in a regular browser tab without the native
- * macOS WKWebView bridge: captures a single frame via `getDisplayMedia` (`preferCurrentTab`).
- */
-async function captureViaDisplayMedia(): Promise<string> {
-  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== "function") {
-    throw new Error(
-      "Install the ADI Capture browser extension or use ADI.app to capture screenshots here.",
-    );
-  }
-  const stream = await navigator.mediaDevices.getDisplayMedia({
-    video: { displaySurface: "browser" } as MediaTrackConstraints,
-    audio: false,
-    preferCurrentTab: true,
-  } as DisplayMediaStreamOptions);
-
-  try {
-    const video = document.createElement("video");
-    video.srcObject = stream;
-    video.muted = true;
-    await video.play();
-    // Allow one decoded frame to land on the video element.
-    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-    const width = video.videoWidth || window.innerWidth;
-    const height = video.videoHeight || window.innerHeight;
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("Could not create canvas context");
-    ctx.drawImage(video, 0, 0, width, height);
-    return canvas.toDataURL("image/png");
-  } finally {
-    for (const track of stream.getTracks()) {
-      track.stop();
-    }
-  }
-}
-
 function createAppBridge(): CaptureHostBridge {
   return {
-    async captureRegion(rect: CaptureRect) {
+    async captureRegion(rect: CaptureRect, element?: Element | null) {
       if (hasNativeBridge()) {
         const dataUrl = await callNative("capture", {
           x: rect.x,
@@ -140,8 +102,11 @@ function createAppBridge(): CaptureHostBridge {
         }
         return { dataUrl, cropped: true };
       }
-      const fullDataUrl = await captureViaDisplayMedia();
-      return { dataUrl: fullDataUrl, cropped: false };
+
+      // Same-origin in-page DOM renderer works immediately inside ADI.app's WKWebView (even
+      // before rebuilding the macOS bundle) and in any browser without permission prompts.
+      const dataUrl = await captureElementInPage(element ?? null, rect);
+      return { dataUrl, cropped: true };
     },
 
     async copyImage(image: CapturedImage): Promise<CopyResult> {
@@ -152,8 +117,12 @@ function createAppBridge(): CaptureHostBridge {
       return copyPngToClipboardOrDownload(image.dataUrl, image.filename);
     },
 
-    async listTargets() {
-      return fetchAdiTargets("");
+    async listDestinations() {
+      return fetchAdiDestinations("");
+    },
+
+    async listAgentChats(agent: string, source?: string) {
+      return fetchAgentChats("", agent, source);
     },
 
     async sendToChat(request: SendToChatRequest) {
@@ -171,17 +140,17 @@ function createAppBridge(): CaptureHostBridge {
       }
     },
 
-    async getLastTargetKey() {
+    async getLastDestinationKey() {
       try {
-        return localStorage.getItem(LAST_TARGET_STORAGE_KEY);
+        return localStorage.getItem(LAST_DEST_STORAGE_KEY);
       } catch {
         return null;
       }
     },
 
-    async setLastTargetKey(key: string) {
+    async setLastDestinationKey(key: string) {
       try {
-        localStorage.setItem(LAST_TARGET_STORAGE_KEY, key);
+        localStorage.setItem(LAST_DEST_STORAGE_KEY, key);
       } catch {
         // Ignore private browsing / quota errors.
       }

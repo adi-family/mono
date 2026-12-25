@@ -24,11 +24,16 @@ const ICONS = {
   "128": "icons/icon-128.png",
 };
 
+const EXTENSION_VERSION = (() => {
+  const raw = (process.env.ADI_VERSION ?? "").trim().replace(/^v/, "");
+  return /^\d+\.\d+\.\d+$/.test(raw) ? raw : "1.0.0";
+})();
+
 function buildManifest(target: BrowserTarget): Record<string, unknown> {
   const base: Record<string, unknown> = {
     manifest_version: 3,
     name: "ADI Capture",
-    version: "1.0.0",
+    version: EXTENSION_VERSION,
     description:
       "Select any element on a page, take a crisp screenshot, and copy it or send it straight to ADI chat.",
     icons: ICONS,

@@ -53,9 +53,13 @@ done
 lipo -create "${SLICES[@]}" -output "$OUT_APPEX/Contents/MacOS/${MODULE_NAME}"
 
 if [ -n "${SIGN_ID:-}" ]; then
-    codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$OUT_APPEX"
+    codesign --force --options runtime --timestamp \
+        --entitlements "$SCRIPT_DIR/Entitlements.plist" \
+        --sign "$SIGN_ID" "$OUT_APPEX"
 else
-    codesign --force --sign - --timestamp=none "$OUT_APPEX"
+    codesign --force --sign - --timestamp=none \
+        --entitlements "$SCRIPT_DIR/Entitlements.plist" \
+        "$OUT_APPEX"
 fi
 
 echo "==> built Safari Web Extension: $OUT_APPEX"

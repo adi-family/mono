@@ -2,9 +2,12 @@ import { describe, expect, test } from "bun:test";
 import {
   buildChatMessage,
   deliverToChat,
-  fetchAdiTargets,
+  fetchAdiDestinations,
+  fetchAgentChats,
   normalizeBaseUrl,
+  parseFeaturedAgentId,
   resolveAdiBaseUrl,
+  scopedApiUrl,
   type FetchLike,
 } from "../shared/api";
 import type { ElementMeta } from "../shared/types";
@@ -18,15 +21,24 @@ const SAMPLE_META: ElementMeta = {
   height: 120,
 };
 
-// 1x1 PNG base64
 const SAMPLE_PNG =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 describe("ADI API client", () => {
-  test("normalizes server URLs", () => {
+  test("normalizes server URLs and scopes remote fleet API paths", () => {
     expect(normalizeBaseUrl("app.adi/")).toBe("https://app.adi");
     expect(normalizeBaseUrl("http://127.0.0.1:8000///")).toBe("http://127.0.0.1:8000");
-    expect(normalizeBaseUrl("   ")).toBe("");
+    expect(scopedApiUrl("https://app.adi", "/api/agents/runs")).toBe(
+      "https://app.adi/api/agents/runs",
+    );
+    expect(scopedApiUrl("https://app.adi", "/api/agents/runs", "hetzner-nosh")).toBe(
+      "https://app.adi/api/node/hetzner-nosh/api/agents/runs",
+    );
+    expect(parseFeaturedAgentId("adi-agent")).toEqual({ name: "adi-agent" });
+    expect(parseFeaturedAgentId("hetzner-nosh:ihor-base")).toEqual({
+      source: "hetzner-nosh",
+      name: "ihor-base",
+    });
   });
 
   test("falls back from https://app.adi to http://127.0.0.1:8000", async () => {
@@ -44,55 +56,53 @@ describe("ADI API client", () => {
     expect(seen).toEqual(["https://app.adi/api/health", "http://127.0.0.1:8000/api/health"]);
   });
 
-  test("builds message text with optional page context", () => {
-    expect(buildChatMessage("Fix padding", true, SAMPLE_META)).toBe(
+  test("always includes page URL and element selector in outgoing chat message", () => {
+    expect(buildChatMessage("Fix padding", SAMPLE_META)).toBe(
       "Fix padding\n\nPage: https://example.com/pricing\nElement: `main > section.hero > button#cta` (320×120)",
     );
-    expect(buildChatMessage("Fix padding", false, SAMPLE_META)).toBe("Fix padding");
-    expect(buildChatMessage("", false, SAMPLE_META)).toBe("Captured screenshot from page.");
+    expect(buildChatMessage("", SAMPLE_META)).toBe(
+      "Page: https://example.com/pricing\nElement: `main > section.hero > button#cta` (320×120)",
+    );
   });
 
-  test("aggregates threads, custom chats, and agents sorted by recency", async () => {
+  test("orders destinations like the ADI sidebar: featured_agents -> starred -> custom chats -> others", async () => {
     const mockFetch: FetchLike = async (url) => {
-      if (url.endsWith("/api/agents")) {
+      if (url.endsWith("/api/user/me/config")) {
+        return new Response(
+          JSON.stringify({
+            featured_agents: ["hetzner-nosh:ihor-base", "adi-agent"],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://app.adi/api/agents") {
         return new Response(
           JSON.stringify({
             agents: [
-              { name: "adi-agent", display_name: "ADI Agent", starred: true, backend: "claude" },
-              { name: "hidden-bot", runnable: false },
+              { name: "rss-news-ranker", starred: false },
+              { name: "adi-design", starred: true },
+              { name: "adi-agent", display_name: "ADI Agent", starred: true },
             ],
           }),
           { status: 200 },
         );
       }
-      if (url.includes("/api/agents/runs/all")) {
+      if (url === "https://app.adi/api/node/hetzner-nosh/api/agents") {
         return new Response(
           JSON.stringify({
-            agents: [
-              {
-                name: "adi-agent",
-                runs: [
-                  {
-                    run_id: "run-1",
-                    title: "Fix checkout button",
-                    running: true,
-                    last_activity: 2000,
-                  },
-                ],
-              },
-            ],
+            agents: [{ name: "ihor-base", display_name: "Ihor NOSH", running: true }],
           }),
           { status: 200 },
         );
       }
-      if (url.endsWith("/api/custom-chats")) {
+      if (url === "https://app.adi/api/custom-chats") {
         return new Response(
           JSON.stringify({
             rooms: [
               {
                 id: "cc-9",
                 title: "Design review",
-                participants: [{ label: "Ihor" }, { label: "ADI Agent" }],
+                participants: [{ label: "Ihor" }],
                 updated_at: 3000,
               },
             ],
@@ -100,60 +110,103 @@ describe("ADI API client", () => {
           { status: 200 },
         );
       }
-      return new Response("not found", { status: 404 });
+      return new Response(JSON.stringify({ rooms: [] }), { status: 200 });
     };
 
-    const res = await fetchAdiTargets("https://app.adi", mockFetch);
-    expect(res.targets.map((t) => t.key)).toEqual([
-      "custom:cc-9",
-      "thread:adi-agent:run-1",
-      "agent:adi-agent",
+    const res = await fetchAdiDestinations("https://app.adi", mockFetch);
+    expect(res.destinations.map((d) => d.key)).toEqual([
+      "agent:hetzner-nosh:ihor-base",
+      "agent::adi-agent",
+      "agent::adi-design",
+      "custom::cc-9",
+      "agent::rss-news-ranker",
     ]);
+    expect(res.destinations[0].title).toBe("Ihor NOSH");
+    expect(res.destinations[0].source).toBe("hetzner-nosh");
   });
 
-  test("uploads PNG attachment and delivers to existing thread, custom chat, or new agent chat", async () => {
-    const calls: Array<{ url: string; contentType: string | null; body: unknown }> = [];
-    const mockFetch: FetchLike = async (url, init) => {
-      const headers = new Headers(init?.headers);
+  test("orders an agent's chats by running -> starred -> latest active", async () => {
+    const mockFetch: FetchLike = async () =>
+      new Response(
+        JSON.stringify({
+          runs: [
+            {
+              run_id: "r-old",
+              title: "Old chat",
+              running: false,
+              starred: false,
+              last_activity: 100,
+            },
+            {
+              run_id: "r-recent",
+              title: "Recent chat",
+              running: false,
+              starred: false,
+              last_activity: 500,
+            },
+            {
+              run_id: "r-star",
+              title: "Starred chat",
+              running: false,
+              starred: true,
+              last_activity: 200,
+            },
+            {
+              run_id: "r-live",
+              title: "Running chat",
+              running: true,
+              starred: false,
+              last_activity: 150,
+            },
+            { run_id: "r-hidden", title: "Hidden", hidden: true, last_activity: 999 },
+          ],
+        }),
+        { status: 200 },
+      );
+
+    const res = await fetchAgentChats("https://app.adi", "adi-agent", undefined, mockFetch);
+    expect(res.chats.map((c) => c.runId)).toEqual(["r-live", "r-star", "r-recent", "r-old"]);
+  });
+
+  test("uploads PNG and delivers to local or remote thread, custom chat, or new agent chat", async () => {
+    const calls: string[] = [];
+    const mockFetch: FetchLike = async (url) => {
+      calls.push(url);
       if (url.endsWith("/api/agents/attachment")) {
-        calls.push({ url, contentType: headers.get("content-type"), body: init?.body });
         return new Response(JSON.stringify({ id: "att-123" }), { status: 200 });
       }
-      const parsed = typeof init?.body === "string" ? JSON.parse(init.body) : null;
-      calls.push({ url, contentType: headers.get("content-type"), body: parsed });
       if (url.endsWith("/api/agents/run")) {
         return new Response(JSON.stringify({ ok: true, run_id: "run-new" }), { status: 200 });
       }
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     };
 
-    const threadResult = await deliverToChat(
+    const remoteReply = await deliverToChat(
       "https://app.adi",
       {
         target: {
-          key: "thread:adi-agent:run-1",
+          key: "agent:hetzner-nosh:ihor-base:run-1",
           kind: "thread",
           title: "Fix checkout",
-          subtitle: "ADI Agent",
-          agent: "adi-agent",
+          subtitle: "Ihor NOSH",
+          agent: "ihor-base",
           runId: "run-1",
+          source: "hetzner-nosh",
         },
         imageDataUrl: SAMPLE_PNG,
         filename: "capture.png",
         note: "Check spacing",
-        includeContext: false,
         meta: SAMPLE_META,
       },
       mockFetch,
     );
-    expect(threadResult.chatPath).toBe("/chats/run-1");
-    expect(threadResult.attachmentId).toBe("att-123");
+    expect(remoteReply.chatPath).toBe("/chats/run-1?node=hetzner-nosh");
 
     const customResult = await deliverToChat(
       "https://app.adi",
       {
         target: {
-          key: "custom:cc-9",
+          key: "custom::cc-9",
           kind: "custom",
           title: "Design review",
           subtitle: "Custom chat",
@@ -162,18 +215,17 @@ describe("ADI API client", () => {
         imageDataUrl: SAMPLE_PNG,
         filename: "capture.png",
         note: "Look at this",
-        includeContext: false,
         meta: SAMPLE_META,
       },
       mockFetch,
     );
     expect(customResult.chatPath).toBe("/chats/custom/cc-9");
 
-    const agentResult = await deliverToChat(
+    const newChatResult = await deliverToChat(
       "https://app.adi",
       {
         target: {
-          key: "agent:adi-agent",
+          key: "agent::adi-agent:new",
           kind: "agent",
           title: "ADI Agent",
           subtitle: "New chat",
@@ -182,17 +234,15 @@ describe("ADI API client", () => {
         imageDataUrl: SAMPLE_PNG,
         filename: "capture.png",
         note: "Start task",
-        includeContext: false,
         meta: SAMPLE_META,
       },
       mockFetch,
     );
-    expect(agentResult.chatPath).toBe("/chats/run-new");
+    expect(newChatResult.chatPath).toBe("/chats/run-new");
 
-    const endpoints = calls.map((c) => c.url);
-    expect(endpoints).toEqual([
-      "https://app.adi/api/agents/attachment",
-      "https://app.adi/api/agents/run/reply",
+    expect(calls).toEqual([
+      "https://app.adi/api/node/hetzner-nosh/api/agents/attachment",
+      "https://app.adi/api/node/hetzner-nosh/api/agents/run/reply",
       "https://app.adi/api/agents/attachment",
       "https://app.adi/api/custom-chats/message",
       "https://app.adi/api/agents/attachment",

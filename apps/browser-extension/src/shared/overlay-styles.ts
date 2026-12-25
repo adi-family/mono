@@ -319,8 +319,8 @@ export const OVERLAY_CSS = `
 }
 
 .target-list {
-  margin-top: 8px;
-  max-height: 168px;
+  margin-top: 6px;
+  max-height: 148px;
   overflow-y: auto;
   border: 1px solid var(--line);
   border-radius: var(--r);
@@ -329,6 +329,43 @@ export const OVERLAY_CSS = `
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.chat-list {
+  margin-top: 6px;
+  max-height: 132px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--bg-side);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.target-meta-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+
+.node-pill {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--code);
+  background: var(--chip);
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+}
+
+.star-ico {
+  color: var(--ink-2);
+  display: inline-flex;
+  flex-shrink: 0;
 }
 
 .target-group-label {
@@ -428,23 +465,6 @@ export const OVERLAY_CSS = `
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-}
-
-.check-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  color: var(--ink-2);
-  cursor: pointer;
-  user-select: none;
-}
-
-.check-row input {
-  accent-color: var(--ink);
-  width: 14px;
-  height: 14px;
-  margin: 0;
 }
 
 .status-line {

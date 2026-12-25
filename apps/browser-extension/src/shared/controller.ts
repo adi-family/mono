@@ -29,7 +29,7 @@ export class CaptureController {
       host,
       (picked) => {
         this.picker = null;
-        void this.captureAndOpenModal(picked.rect, picked.meta);
+        void this.captureAndOpenModal(picked.rect, picked.meta, picked.element);
       },
       () => {
         this.picker = null;
@@ -99,10 +99,11 @@ export class CaptureController {
   private async captureAndOpenModal(
     rect: Parameters<CaptureHostBridge["captureRegion"]>[0],
     meta: CapturedImage["meta"],
+    element: Element | null,
   ): Promise<void> {
     this.capturing = true;
     try {
-      const captured = await this.bridge.captureRegion(rect);
+      const captured = await this.bridge.captureRegion(rect, element);
       let image: CapturedImage;
       const filename = buildCaptureFilename(meta);
 

@@ -4,6 +4,7 @@ import type { CaptureRect, ElementMeta } from "./types";
 export interface PickerResult {
   rect: CaptureRect;
   meta: ElementMeta;
+  element: Element | null;
 }
 
 export interface PickerSession {
@@ -158,6 +159,7 @@ export function startElementPicker(
   function confirmCapture(
     rect: { x: number; y: number; width: number; height: number },
     meta: ElementMeta,
+    element: Element | null,
   ) {
     if (rect.width < 2 || rect.height < 2) return;
     cleanup();
@@ -176,6 +178,7 @@ export function startElementPicker(
             devicePixelRatio: window.devicePixelRatio || 1,
           },
           meta,
+          element,
         });
       });
     });
@@ -224,14 +227,18 @@ export function startElementPicker(
     const finalRect = dragRect;
     dragRect = null;
     if (finalRect && finalRect.width >= 6 && finalRect.height >= 6) {
-      confirmCapture(finalRect, {
-        url: window.location.href,
-        pageTitle: document.title.trim(),
-        selector: "region",
-        tagLabel: "area",
-        width: Math.round(finalRect.width),
-        height: Math.round(finalRect.height),
-      });
+      confirmCapture(
+        finalRect,
+        {
+          url: window.location.href,
+          pageTitle: document.title.trim(),
+          selector: "region",
+          tagLabel: "area",
+          width: Math.round(finalRect.width),
+          height: Math.round(finalRect.height),
+        },
+        null,
+      );
     }
   }
 
@@ -244,7 +251,7 @@ export function startElementPicker(
     if (!target) return;
     const clamped = clampToViewport(target.getBoundingClientRect());
     const meta = extractElementMeta(target, clamped.width, clamped.height);
-    confirmCapture(clamped, meta);
+    confirmCapture(clamped, meta, target);
   }
 
   function onKeyDown(event: KeyboardEvent) {
@@ -277,7 +284,7 @@ export function startElementPicker(
       event.stopPropagation();
       const clamped = clampToViewport(hoveredEl.getBoundingClientRect());
       const meta = extractElementMeta(hoveredEl, clamped.width, clamped.height);
-      confirmCapture(clamped, meta);
+      confirmCapture(clamped, meta, hoveredEl);
     }
   }
 

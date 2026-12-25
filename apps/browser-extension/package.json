@@ -8,6 +8,7 @@
     "build": "bun scripts/build.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
-    "build:safari-appex": "bash safari/build-appex.sh"
+    "build:safari-appex": "bash safari/build-appex.sh",
+    "build:safari-app": "bash safari/build-safari-app.sh"
   }
 }

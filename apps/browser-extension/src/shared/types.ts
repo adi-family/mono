@@ -27,24 +27,52 @@ export interface CapturedImage {
   meta: ElementMeta;
 }
 
+export type DestinationKind = "agent" | "custom";
+
+/** Step 1 choice: an agent (local or fleet) or a custom chat room, ordered like the ADI sidebar. */
+export interface DestinationOption {
+  /** Stable key persisted as the user's last-used destination. */
+  key: string;
+  kind: DestinationKind;
+  title: string;
+  subtitle: string;
+  /** Agent name (for `agent` destinations). */
+  agent?: string;
+  /** Custom chat room id (for `custom` destinations). */
+  roomId?: string;
+  /** Paired remote fleet node petname; omitted for this machine. */
+  source?: string;
+  /** Whether the agent appears in the user's sidebar (`featured_agents` or `starred`). */
+  starred: boolean;
+  /** Position in `userConfig.featured_agents` when pinned in the sidebar. */
+  featuredRank?: number;
+  running: boolean;
+  lastActivity?: number;
+}
+
+/** Step 2 choice for a selected agent: an existing chat thread or starting a new chat. */
+export interface AgentChatOption {
+  key: string;
+  kind: "thread" | "new";
+  title: string;
+  runId?: string;
+  running: boolean;
+  starred: boolean;
+  lastActivity: number;
+}
+
 export type ChatTargetKind = "thread" | "custom" | "agent";
 
 export interface ChatTarget {
-  /** Stable selection key persisted as the user's last-used destination. */
   key: string;
   kind: ChatTargetKind;
   title: string;
   subtitle: string;
-  /** Agent name (for `thread` and `agent` targets). */
   agent?: string;
-  /** Existing run id (for `thread` targets). */
   runId?: string;
-  /** Custom chat room id (for `custom` targets). */
   roomId?: string;
-  /** Whether the target currently has a live running turn. */
-  running?: boolean;
-  /** Millisecond timestamp for sorting recent conversations first. */
-  lastActivity?: number;
+  /** Paired remote fleet node petname; omitted for this machine. */
+  source?: string;
 }
 
 export interface SendToChatRequest {
@@ -52,7 +80,6 @@ export interface SendToChatRequest {
   imageDataUrl: string;
   filename: string;
   note: string;
-  includeContext: boolean;
   meta: ElementMeta;
 }
 
@@ -64,9 +91,13 @@ export interface SendToChatResult {
   roomId?: string;
 }
 
-export interface TargetsResponse {
+export interface DestinationsResponse {
   baseUrl: string;
-  targets: ChatTarget[];
+  destinations: DestinationOption[];
+}
+
+export interface AgentChatsResponse {
+  chats: AgentChatOption[];
 }
 
 export interface CopyResult {
@@ -75,22 +106,27 @@ export interface CopyResult {
 
 /**
  * Platform adapter supplied by the WebExtension content script, the macOS ADI.app WKWebView
- * bridge, or the primary-ui web app. Keeps the picker and action sheet identical across every
- * target while delegating privileged screenshot, clipboard, storage, and API calls.
+ * bridge, or the primary-ui web app.
  */
 export interface CaptureHostBridge {
   /**
    * Capture a PNG of the selected viewport region. Implementations either return a pre-cropped
-   * PNG data URL (native WKWebView.takeSnapshot) or a full-viewport PNG data URL that the shared
-   * overlay crops cleanly to `rect`.
+   * PNG data URL (native WKWebView.takeSnapshot or in-page DOM capture) or a full-viewport PNG
+   * data URL that the shared overlay crops cleanly to `rect`.
    */
-  captureRegion(rect: CaptureRect): Promise<{ dataUrl: string; cropped: boolean }>;
+  captureRegion(
+    rect: CaptureRect,
+    element?: Element | null,
+  ): Promise<{ dataUrl: string; cropped: boolean }>;
 
   /** Copy the PNG image to the system clipboard (or fall back to download). */
   copyImage?(image: CapturedImage): Promise<CopyResult>;
 
-  /** Load available ADI chat targets (recent threads, custom chats, and agents). */
-  listTargets(): Promise<TargetsResponse>;
+  /** Load sidebar-ordered agents (including featured fleet agents) and custom chat rooms. */
+  listDestinations(): Promise<DestinationsResponse>;
+
+  /** Load active/starred/recent chats for a specific agent (local or remote fleet node). */
+  listAgentChats(agent: string, source?: string): Promise<AgentChatsResponse>;
 
   /** Upload the screenshot and deliver it straight to the chosen ADI chat. */
   sendToChat(request: SendToChatRequest): Promise<SendToChatResult>;
@@ -98,7 +134,7 @@ export interface CaptureHostBridge {
   /** Open the destination chat after sending (new tab in browser, or SPA navigate in ADI.app). */
   openChat(result: SendToChatResult): void;
 
-  /** Read/write the last selected chat target key for 1-click repeat captures. */
-  getLastTargetKey?(): Promise<string | null>;
-  setLastTargetKey?(key: string): Promise<void>;
+  /** Read/write the last selected destination key for 1-click repeat captures. */
+  getLastDestinationKey?(): Promise<string | null>;
+  setLastDestinationKey?(key: string): Promise<void>;
 }

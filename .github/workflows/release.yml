@@ -95,12 +95,27 @@ jobs:
           bun-version: '1.3.5'
 
       - name: Build and check the React control panel UI
+        env:
+          ADI_VERSION: ${{ needs.version.outputs.version }}
         run: scripts/primary-ui.sh
+
+      - name: Package Chrome and Firefox capture extensions
+        run: |
+          mkdir -p apps/browser-extension/dist/packages
+          ( cd apps/browser-extension/dist/chrome && zip -qr ../packages/adi-capture-chrome.zip . )
+          ( cd apps/browser-extension/dist/firefox && zip -qr ../packages/adi-capture-firefox.zip . )
 
       - uses: actions/upload-artifact@v4
         with:
           name: primary-ui-dist
           path: apps/primary-ui/frontend/dist-primary
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-extensions
+          path: apps/browser-extension/dist/packages/*.zip
           if-no-files-found: error
           retention-days: 1
 
@@ -137,6 +152,10 @@ jobs:
           [ -z "$missing" ] || { echo "::error::missing repository secrets:$missing"; exit 1; }
 
       - uses: Swatinem/rust-cache@v2
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.3.5'
 
       - name: Toolchain versions
         run: |
@@ -370,7 +389,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-          pattern: '{macos,linux-x86_64,windows-x86_64}'
+          pattern: '{macos,linux-x86_64,windows-x86_64,browser-extensions}'
 
       - name: Assemble manifest.json
         id: manifest
@@ -400,6 +419,9 @@ jobs:
           # the updater would try to unzip an installer and fail every check from then on.
           SETUP=artifacts/windows-x86_64/ADI-Setup-x64.exe
           if [ -f "$SETUP" ]; then ASSETS+=("$SETUP"); fi
+          for ext in artifacts/browser-extensions/adi-capture-chrome.zip artifacts/browser-extensions/adi-capture-firefox.zip; do
+            if [ -f "$ext" ]; then ASSETS+=("$ext"); fi
+          done
 
           if [ ${#MISSING[@]} -gt 0 ]; then
             echo "::warning::no artifact built for: ${MISSING[*]} — those platforms will not see this release"
