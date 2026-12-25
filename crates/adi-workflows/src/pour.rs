@@ -1,8 +1,9 @@
 //! Turning a due slot or a matched event into a real run: the row, its root task, and the
 //! `adi.workflows.run.started` event — spec section E, "Each run is a root task in the tree …
-//! Emit `adi.workflows.run.started`." Shared by both starters ([`adi_schedules::RunPourer`] for
-//! schedules, [`crate::starters`] for events) through [`WorkflowRunPourer::pour_run`], so "what a
-//! pour actually does" has exactly one implementation.
+//! Emit `adi.workflows.run.started`." Shared by every starter ([`adi_schedules::RunPourer`] for
+//! schedules, [`crate::starters`] for events, a parent run, and a person) through
+//! [`WorkflowRunPourer::pour_version`], so "what a pour actually does" has exactly one
+//! implementation.
 
 use std::path::Path;
 
@@ -10,6 +11,7 @@ use adi_config::Config;
 use adi_events::Events;
 use adi_tasks::{NewTask, Tasks};
 
+use crate::describe::Failure;
 use crate::discover::{self, WorkflowFile};
 use crate::error::{Error, Result};
 use crate::pin::Version;
@@ -67,12 +69,11 @@ impl WorkflowRunPourer {
         self.pour_run(run_key, &file, input, cause, caused_by_run);
     }
 
-    /// The actual pour, once the workflow file is in hand: pin this run to the file's current
-    /// version (into a content-addressed copy, so a later edit of the live file can never change
-    /// what an attempt reads — see [`crate::pin`]), claim the run key, and
-    /// [finish](Self::finish_pour) from there. Every failure is logged and returns — never panics,
-    /// and is never retried by this call. One that comes after the run key is claimed leaves a row
-    /// that [`Engine::run_tick`](crate::Engine::run_tick) finishes; an earlier one leaves nothing.
+    /// The actual pour, once the workflow file is in hand, for a starter that has nobody to answer
+    /// to: every failure is logged and returns — never panics, and is never retried by this call.
+    ///
+    /// One failure still makes a run, and that run fails with it: that the file can't be built with
+    /// what it imports. Whoever waits for the run, or looks for it in the list, learns it there.
     pub(crate) fn pour_run(
         &self,
         run_key: &str,
@@ -81,18 +82,34 @@ impl WorkflowRunPourer {
         cause: &serde_json::Value,
         caused_by_run: Option<&str>,
     ) {
-        let pinned = Version::of(&file.path)
-            .map_err(Error::from)
-            .and_then(|version| version.pin(&self.config));
-        let (hash, pinned) = match pinned {
-            Ok(pinned) => pinned,
-            Err(e) => {
-                tracing::warn!(%run_key, path = %file.path.display(), error = %e, "couldn't pin a workflow file's version; nothing poured");
-                return;
-            }
-        };
+        let poured = version_to_run(Version::of(&file.path)).and_then(|version| {
+            self.pour_version(run_key, file, &version, input, cause, caused_by_run)
+        });
+        if let Err(e) = poured {
+            tracing::warn!(%run_key, path = %file.path.display(), error = %e, "couldn't start a workflow run; nothing poured");
+        }
+    }
+
+    /// Pin a new run to `version`, which `file` is at (into a content-addressed copy, so a later
+    /// edit of the live file can never change what an attempt reads — see [`crate::pin`]), claim
+    /// the run key, and [finish](Self::finish_pour) from there.
+    ///
+    /// # Errors
+    /// [`Error::DuplicateRunKey`] if there is such a run already, and [`Error::Store`] if the copy
+    /// or the row can't be written. Nothing is poured then. A failure after that is only logged: it
+    /// leaves a row that [`Engine::run_tick`](crate::Engine::run_tick) finishes.
+    pub(crate) fn pour_version(
+        &self,
+        run_key: &str,
+        file: &WorkflowFile,
+        version: &Version,
+        input: &serde_json::Value,
+        cause: &serde_json::Value,
+        caused_by_run: Option<&str>,
+    ) -> Result<()> {
+        let (hash, pinned) = version.pin(&self.config)?;
         let output_schema = self.output_schema(run_key, &pinned);
-        let run = match self.store.create_run(
+        let run = self.store.create_run(
             run_key,
             &file.id,
             &file.path.display().to_string(),
@@ -100,16 +117,11 @@ impl WorkflowRunPourer {
             input,
             cause,
             caused_by_run,
-        ) {
-            Ok(run) => run,
-            Err(e) => {
-                tracing::warn!(%run_key, error = %e, "couldn't claim the run row");
-                return;
-            }
-        };
+        )?;
         if let Err(e) = self.finish_pour(&run, output_schema) {
             tracing::warn!(%run_key, error = %e, "couldn't give a run its root task; the next sweep tries again");
         }
+        Ok(())
     }
 
     /// Finish a pour that stopped once `run`'s row was there, from what that row says and the
@@ -191,6 +203,15 @@ impl WorkflowRunPourer {
                 None
             }
         }
+    }
+}
+
+/// What a run executes that has to be there even if its file can't be built. If that was not the
+/// file's fault, or may not have been, there is still no run.
+fn version_to_run(built: std::result::Result<Version, Failure>) -> Result<Version> {
+    match built {
+        Err(Failure::File(why)) => Ok(Version::that_throws(&why)),
+        built => Ok(built?),
     }
 }
 
@@ -365,6 +386,14 @@ mod tests {
             .expect("run.started");
         let payload: serde_json::Value = serde_json::from_str(&started.record.payload).unwrap();
         assert_eq!(payload["caused_by_run"], "parent@1");
+    }
+
+    #[test]
+    fn only_a_verdict_on_the_file_makes_a_run_that_fails() {
+        assert!(version_to_run(Err(Failure::File("Unexpected ;".into()))).is_ok());
+        assert!(version_to_run(Err(Failure::Unfinished("too slow".into()))).is_err());
+        let gone = Error::Describe("couldn't read it".into());
+        assert!(version_to_run(Err(Failure::Host(gone))).is_err());
     }
 
     fn claimed(pourer: &WorkflowRunPourer) -> RunRow {

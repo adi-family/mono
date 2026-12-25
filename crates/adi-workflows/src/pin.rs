@@ -13,7 +13,8 @@
 //! An import by a relative path would break, and the file it names is as much a part of the
 //! version as the workflow's own. So a workflow file with such an import is pinned as the one
 //! module that `bun build` makes of it and of the files it imports. Any other file is pinned byte
-//! for byte.
+//! for byte. If the build fails, a run that has to be there all the same is pinned to a module that
+//! throws the reason ([`Version::that_throws`]).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -37,14 +38,25 @@ impl Version {
     /// The version that `file` is at, together with the files it imports by a relative path.
     ///
     /// # Errors
-    /// [`Failure::Host`] if `file` can't be read, and [`Failure::File`] if it can't be built into
-    /// one module with what it imports.
+    /// [`Failure::Host`] if `file` can't be read, and otherwise whatever kept it from being built
+    /// into one module with what it imports.
     pub(crate) fn of(file: &Path) -> std::result::Result<Self, Failure> {
         let content = std::fs::read(file)
             .map_err(|e| Error::Describe(format!("couldn't read {}: {e}", file.display())))?;
         let is_bundle = imports_by_relative_path(&String::from_utf8_lossy(&content));
         let content = if is_bundle { bundle(file)? } else { content };
         Ok(Self { content, is_bundle })
+    }
+
+    /// One whose runs end with `why`, as those of a file with a syntax error of its own end with
+    /// what `bun` says about that.
+    pub(crate) fn that_throws(why: &str) -> Self {
+        // A string in JSON is one in JavaScript as well.
+        let why = serde_json::Value::from(why);
+        Self {
+            content: format!("throw {why};\n").into_bytes(),
+            is_bundle: false,
+        }
     }
 
     /// Whether this holds more than the file itself, so that an edit of another file makes a new

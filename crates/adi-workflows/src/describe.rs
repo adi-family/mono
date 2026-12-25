@@ -197,6 +197,9 @@ pub struct WorkflowShape {
 pub(crate) enum Failure {
     /// `bun` has run on it, and this is what came of that. It would again, until something changes.
     File(String),
+    /// `bun` took too long over it, or was killed. That can be the file's doing, or that of a
+    /// machine which is busy or out of memory.
+    Unfinished(String),
     /// Anything else, which the next try may not meet.
     Host(Error),
 }
@@ -210,7 +213,7 @@ impl From<Error> for Failure {
 impl From<Failure> for Error {
     fn from(failure: Failure) -> Self {
         match failure {
-            Failure::File(why) => Self::Describe(why),
+            Failure::File(why) | Failure::Unfinished(why) => Self::Describe(why),
             Failure::Host(error) => error,
         }
     }
@@ -219,7 +222,7 @@ impl From<Failure> for Error {
 struct CacheEntry {
     mtime: SystemTime,
     len: u64,
-    /// The file's shape, or the text of its [`Failure::File`].
+    /// The file's shape, or the text of a [`Failure`] that is not the host's.
     found: std::result::Result<WorkflowShape, String>,
     /// When this was found out, if it only stands for [`RECHECK_AFTER`].
     provisional_since: Option<Instant>,
@@ -310,7 +313,7 @@ fn remembered(
 
     let (found, is_provisional) = match find_out() {
         Ok((shape, is_provisional)) => (Ok(shape), is_provisional),
-        Err(Failure::File(why)) => (Err(why), true),
+        Err(Failure::File(why) | Failure::Unfinished(why)) => (Err(why), true),
         Err(host) => return Err(host),
     };
     let mut guard = cache()
@@ -349,9 +352,18 @@ fn run_describe(config: &Config, path: &Path) -> std::result::Result<WorkflowSha
 /// what it was for: "describing …".
 ///
 /// # Errors
-/// [`Failure::Host`] if it can't be spawned, and [`Failure::File`] if it takes longer than
-/// [`BUN_TIMEOUT`], exits non-zero, or prints more than [`MAX_OUTPUT_BYTES`].
+/// [`Failure::Host`] if it can't be spawned, [`Failure::Unfinished`] if it takes longer than
+/// [`BUN_TIMEOUT`] or is killed, and [`Failure::File`] if it exits non-zero, or prints more than
+/// [`MAX_OUTPUT_BYTES`].
 pub(crate) fn run_bun(command: &mut Command, doing: &str) -> std::result::Result<Vec<u8>, Failure> {
+    run_within(BUN_TIMEOUT, command, doing)
+}
+
+fn run_within(
+    limit: Duration,
+    command: &mut Command,
+    doing: &str,
+) -> std::result::Result<Vec<u8>, Failure> {
     let mut child = command
         .env("PATH", adi_config::augmented_path())
         .stdin(Stdio::null())
@@ -363,7 +375,7 @@ pub(crate) fn run_bun(command: &mut Command, doing: &str) -> std::result::Result
     let stdout = read_aside(child.stdout.take().expect("piped stdout"));
     let stderr = read_aside(child.stderr.take().expect("piped stderr"));
 
-    let deadline = Instant::now() + BUN_TIMEOUT;
+    let deadline = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -371,8 +383,8 @@ pub(crate) fn run_bun(command: &mut Command, doing: &str) -> std::result::Result
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(Failure::File(format!(
-                        "{doing} took longer than {BUN_TIMEOUT:?}"
+                    return Err(Failure::Unfinished(format!(
+                        "{doing} took longer than {limit:?}"
                     )));
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -385,10 +397,12 @@ pub(crate) fn run_bun(command: &mut Command, doing: &str) -> std::result::Result
 
     if !status.success() {
         let stderr = stderr.join().unwrap_or_default();
-        return Err(Failure::File(format!(
-            "bun exited with {status} {doing}: {}",
-            excerpt(&stderr)
-        )));
+        let why = format!("bun exited with {status} {doing}: {}", excerpt(&stderr));
+        // It has no code if a signal ended it.
+        return Err(match status.code() {
+            Some(_) => Failure::File(why),
+            None => Failure::Unfinished(why),
+        });
     }
     let stdout = stdout.join().unwrap_or_default();
     if stdout.len() as u64 >= MAX_OUTPUT_BYTES {
@@ -663,6 +677,27 @@ mod tests {
         let found = remembered(&file, RECHECK_AFTER, || Ok((shape.clone(), false)));
         assert_eq!(found.expect("the next time"), shape);
         std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_was_stopped_has_not_judged_the_file() {
+        let run = |script: &str, limit| {
+            let mut shell = Command::new("sh");
+            shell.args(["-c", script]);
+            run_within(limit, &mut shell, "testing")
+        };
+        let judged = run("exit 1", BUN_TIMEOUT);
+        assert!(matches!(judged, Err(Failure::File(_))), "{judged:?}");
+        for stopped in [
+            run("kill -9 $$", BUN_TIMEOUT),
+            run("exec sleep 60", Duration::from_millis(50)),
+        ] {
+            assert!(
+                matches!(stopped, Err(Failure::Unfinished(_))),
+                "{stopped:?}"
+            );
+        }
     }
 
     /// A second describe of an unchanged file never spawns `bun` again — proven by editing the

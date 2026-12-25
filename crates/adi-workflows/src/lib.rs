@@ -336,14 +336,17 @@ impl Engine {
     /// One workflow's file and declared shape, by id — `adi-mono workflows show` (WF-6).
     ///
     /// # Errors
-    /// [`Error::Store`] if no discovered file has this id.
+    /// [`Error::UnknownWorkflow`] if no discovered file has this id.
     pub fn describe_workflow(&self, id: &str) -> Result<WorkflowListing> {
+        Ok(self.listing_of(self.file_of(id)?))
+    }
+
+    fn file_of(&self, id: &str) -> Result<WorkflowFile> {
         let files = discover::workflow_files(&self.config);
-        let file = files
+        files
             .into_iter()
             .find(|f| f.id == id)
-            .ok_or_else(|| Error::UnknownWorkflow(id.to_string()))?;
-        Ok(self.listing_of(file))
+            .ok_or_else(|| Error::UnknownWorkflow(id.to_string()))
     }
 
     fn listing_of(&self, file: WorkflowFile) -> WorkflowListing {
@@ -552,7 +555,9 @@ impl Engine {
     /// `run` command is always safe.
     ///
     /// # Errors
-    /// [`Error::Store`] if `workflow` names no file this engine currently discovers.
+    /// [`Error::UnknownWorkflow`] if `workflow` names no file this engine currently discovers,
+    /// [`Error::Describe`] with what `bun` says if the file can't be built with those it imports,
+    /// and [`Error::Store`] if a store can't be read or written. There is no run then.
     pub fn start_manual(
         &self,
         workflow: &str,
@@ -566,24 +571,20 @@ impl Engine {
                 workflow: existing.workflow,
             });
         }
-        let files = discover::workflow_files(&self.config);
-        if !files.iter().any(|f| f.id == workflow) {
-            return Err(Error::UnknownWorkflow(workflow.to_string()));
+        let file = self.file_of(workflow)?;
+        let version = pin::Version::of(&file.path)?;
+        let cause = serde_json::json!({"kind": "manual", "request_id": request_id});
+        let poured = self
+            .pourer()
+            .pour_version(&run_key, &file, &version, input, &cause, None);
+        match poured {
+            // Another call with the same request id was quicker.
+            Ok(()) | Err(Error::DuplicateRunKey(_)) => Ok(StartedRun {
+                run_key,
+                workflow: file.id,
+            }),
+            Err(e) => Err(e),
         }
-        self.pourer().pour_for_workflow(
-            &run_key,
-            workflow,
-            input,
-            &serde_json::json!({"kind": "manual", "request_id": request_id}),
-            None,
-        );
-        let row = self.runs.get_run(&run_key)?.ok_or_else(|| {
-            Error::Store(anyhow::anyhow!("manual pour of {workflow:?} didn't land"))
-        })?;
-        Ok(StartedRun {
-            run_key: row.run_key,
-            workflow: row.workflow,
-        })
     }
 
     /// Discard `run_key`'s journal entries after the first `keep`, deleting whatever task or
@@ -888,20 +889,117 @@ mod tests {
     fn a_workflow_whose_helper_is_broken_is_listed_with_the_reason_and_does_not_start() {
         let config = scratch("broken-helper");
         let engine = Engine::with_config(config.clone());
-        write_workflow(&config, "lib.ts", "export const word = (;\n");
-        write_workflow(
-            &config,
-            "report.ts",
-            "export { word as on } from \"./lib\";\n",
-        );
+        write_workflow(&config, "lib.ts", BROKEN_LIB);
+        write_workflow(&config, "report.ts", IMPORTS_LIB);
 
         let listing = engine.describe_workflow("report").expect("listed");
         let error = listing.describe_error.expect("an error");
         assert!(error.contains("Unexpected ;"), "{error}");
         let started = engine.start_manual("report", &serde_json::json!({}), "r1");
-        assert!(started.is_err(), "{started:?}");
+        let error = started.expect_err("nothing to run").to_string();
+        assert!(error.contains("Unexpected ;"), "{error}");
         let run = engine.runs.get_run("report@manual:r1").expect("read");
         assert_eq!(run, None);
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    const BROKEN_LIB: &str = "export const when = (;\n";
+    const IMPORTS_LIB: &str = "import { event, schedule } from \"@adi/workflows\";\n\
+                               import { when } from \"./lib\";\n\
+                               export const on = [schedule(when, \"UTC\"), event(\"a.b\")];\n";
+
+    /// Why the run failed, as its root task has it.
+    fn failure_of(engine: &Engine, run_key: &str) -> String {
+        let root = root_task_of(engine, run_key);
+        root.give_up_reason.expect("the run has failed")
+    }
+
+    /// Unlike when it is started by hand, there is nobody to be told that it cannot be built.
+    #[test]
+    fn a_run_whose_parent_waits_for_it_fails_if_its_helper_is_broken_and_the_parent_learns_why() {
+        let config = scratch("broken-child");
+        let engine = Engine::with_config(config.clone());
+        engine.bootstrap().expect("bootstrap");
+        write_workflow(&config, "lib.ts", BROKEN_LIB);
+        write_workflow(&config, "child.ts", IMPORTS_LIB);
+        write_workflow(
+            &config,
+            "parent.ts",
+            "import { manual, workflow } from \"@adi/workflows\";\n\
+             export const on = manual();\n\
+             export default workflow(async (ctx) =>\n\
+             \x20 ctx.run({ key: \"step\", workflow: \"child\" }));\n",
+        );
+        let parent = engine
+            .start_manual("parent", &serde_json::json!({}), "r1")
+            .expect("start")
+            .run_key;
+
+        for _ in 0..3 {
+            let _ = engine.run_tick();
+        }
+        for run_key in [&format!("child@{parent}/step"), &parent] {
+            let why = failure_of(&engine, run_key);
+            assert!(why.contains("Unexpected ;"), "{run_key}: {why}");
+        }
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// Its triggers are still those that it had with the helper intact, for a minute.
+    #[test]
+    fn a_run_that_is_due_right_after_a_helper_broke_fails_with_the_reason() {
+        let config = scratch("just-broken");
+        let engine = Engine::with_config(config.clone());
+        engine.bootstrap().expect("bootstrap");
+        write_workflow(&config, "lib.ts", "export const when = \"0 9 * * *\";\n");
+        write_workflow(&config, "report.ts", IMPORTS_LIB);
+        engine.set_enabled("report", true).expect("enable");
+        assert!(sweep(&engine, "2026-01-01T08:00:00Z").is_empty());
+
+        write_workflow(&config, "lib.ts", BROKEN_LIB);
+        engine.events.emit("a.b", "{}").expect("emit");
+        let mut runs = sweep(&engine, "2026-01-01T09:00:00Z");
+        runs.extend(engine.event_tick().into_iter().map(|run| run.run_key));
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        let _ = engine.run_tick();
+        for run_key in &runs {
+            let why = failure_of(&engine, run_key);
+            assert!(why.contains("Unexpected ;"), "{run_key}: {why}");
+        }
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    #[test]
+    fn a_manual_start_says_what_kept_it_from_starting_and_can_be_repeated() {
+        let config = scratch("manual-start");
+        let engine = Engine::with_config(config.clone());
+        engine.bootstrap().expect("bootstrap");
+        write_workflow(&config, "small.ts", SMALL);
+        let start = || engine.start_manual("small", &serde_json::json!({}), "r1");
+
+        let versions = config.root().join("workflows-versions");
+        std::fs::write(&versions, "").expect("a file where the versions go");
+        let error = start().expect_err("nowhere to pin it").to_string();
+        assert!(error.contains("couldn't pin"), "{error}");
+
+        // The same request, from somebody who does not know whether it got through.
+        std::fs::remove_file(&versions).expect("the file");
+        let together = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let started: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        together.wait();
+                        start().expect("start").run_key
+                    })
+                })
+                .collect();
+            for started in started {
+                let run_key = started.join().expect("no panic");
+                assert_eq!(run_key, "small@manual:r1");
+            }
+        });
+        assert_eq!(engine.runs.list_runs(10).expect("list").len(), 1);
         std::fs::remove_dir_all(config.root()).ok();
     }
 
