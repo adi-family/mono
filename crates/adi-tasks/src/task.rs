@@ -5,6 +5,7 @@
 
 pub(crate) use adi_config::clean;
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -468,6 +469,43 @@ pub(crate) fn would_cycle(tasks: &[Task], task_id: &str, new_parent: &str) -> bo
             .and_then(|t| t.parent.clone());
     }
     false
+}
+
+/// Where `dir` is once the directory `from` has become `to`, spelled the way it was, or `None` if
+/// it does not lie in `from`.
+///
+/// For a directory that somebody wrote down for a run to start in, such as a task's
+/// [`cwd`](Task::cwd). A run takes `~`, `$HOME` and `${HOME}` at the start of one for the home
+/// directory, so one spelled like that has to be found as well.
+#[must_use]
+pub fn moved_dir(dir: &str, from: &Path, to: &Path) -> Option<String> {
+    moved_dir_at(&adi_config::home(), dir, from, to)
+}
+
+/// [`moved_dir`] where `home` is the home directory.
+pub(crate) fn moved_dir_at(home: &Path, dir: &str, from: &Path, to: &Path) -> Option<String> {
+    let below_home = |name: &str| {
+        let spelled = |path: &Path| Some(Path::new(name).join(path.strip_prefix(home).ok()?));
+        Some((spelled(from)?, spelled(to)?))
+    };
+    [
+        Some((from.to_path_buf(), to.to_path_buf())),
+        below_home("~"),
+        below_home("$HOME"),
+        below_home("${HOME}"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|(from, to)| {
+        let rest = Path::new(dir.trim()).strip_prefix(from).ok()?;
+        // Joining an empty rest would leave a separator at the end.
+        let moved = if rest.as_os_str().is_empty() {
+            to
+        } else {
+            to.join(rest)
+        };
+        Some(moved.display().to_string())
+    })
 }
 
 /// The Jira-style key for a project id: its uppercase form (`my-app` → `MY-APP`). A project's

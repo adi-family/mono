@@ -1,20 +1,22 @@
 //! Renaming a project — the one project operation no single store can finish on its own.
 //!
 //! A project's id is its directory name under `projects/`, and it is *also* the word half the
-//! store writes down about it: a tool, an agent, a task or an MCP server filed under it, a trigger's
-//! allowlist, its encrypted secrets, its database, its knowledge bases. [`adi_projects`] owns the
-//! registry and nothing else, so a rename that stopped there would leave every one of those pointing
-//! at an id nothing answers to — and each of them fails *quietly*: a run starts in the wrong
-//! directory, an attached secret injects nothing, a base drops out of an agent's wish list, a task
-//! out of the project's.
+//! store writes down about it: a tool, an agent, a task, a dashboard or an MCP server filed under
+//! it, a trigger's allowlist, its encrypted secrets, its database, its knowledge bases.
+//! [`adi_projects`] owns the registry and nothing else, so a rename that stopped there would leave
+//! every one of those pointing at an id nothing answers to — and each of them fails *quietly*: a run
+//! starts in the wrong directory, an attached secret injects nothing, a base drops out of an agent's
+//! wish list, a task out of the project's.
 //!
 //! So the rename lives here, where every store is in reach, and each store owns the part of it
 //! only that store can do (re-encrypting a secret under its new scope, moving a database with its
 //! sidecars). This is the single place that list of followers exists — the CLI and the control
 //! panel both come through here rather than each remembering it.
 //!
-//! Dashboards are still missing from it. `adi_dashboards::rename_project` does their part, but this
-//! crate does not depend on that one, so nothing calls it and a dashboard goes on naming the old id.
+//! What has no follower yet is looked for and named in the receipt: workflows that were enabled,
+//! facts bases, `can_spawn` rules, and the agents, linked tools and workspaces with a path into the
+//! project's directory, which moves with the id. A conversation started in that directory is not
+//! looked for. It is tied to the old one for good, so it cannot be continued.
 //!
 //! **The registry moves first.** Everything downstream is a reference to the project, so a
 //! reference is never re-pointed at an id the move then failed to produce. What follows is
@@ -41,8 +43,11 @@ pub struct ProjectRenamed {
     pub agents: usize,
     /// Triggers re-pointed at it (their project and `trigger_on` allowlists).
     pub triggers: usize,
-    /// Tasks re-filed under it, finished ones too. Their ids keep the old project's key.
+    /// Tasks re-filed under it, finished ones too, or whose `cwd` was in the directory that moved.
+    /// Their ids keep the old project's key.
     pub tasks: usize,
+    /// Dashboards re-filed under it, archived ones too.
+    pub dashboards: usize,
     /// MCP servers re-filed under it. Outside an agent's run a server is given the secrets of its own
     /// project, so one left behind would come up without them.
     pub mcp_servers: usize,
@@ -52,13 +57,13 @@ pub struct ProjectRenamed {
     pub knowledge: usize,
     /// Whether the project had a database, and it moved.
     pub database: bool,
-    /// Stores that could not be carried across, each said in a sentence. Empty on a clean rename;
-    /// anything here names a reference still pointing at the old id.
+    /// What could not be carried across, each kind said in a sentence. Empty on a clean rename;
+    /// anything here names a reference still pointing at the old id, or at the directory it had.
     pub warnings: Vec<String>,
 }
 
 impl ProjectRenamed {
-    /// Whether every store followed the rename.
+    /// Whether nothing was left at the old id, or at the directory it had.
     #[must_use]
     pub fn is_clean(&self) -> bool {
         self.warnings.is_empty()
@@ -85,6 +90,7 @@ pub fn rename_project(config: &Config, from: &str, to: &str) -> Result<ProjectRe
         agents: 0,
         triggers: 0,
         tasks: 0,
+        dashboards: 0,
         mcp_servers: 0,
         secrets: 0,
         knowledge: 0,
@@ -115,6 +121,9 @@ pub fn rename_project(config: &Config, from: &str, to: &str) -> Result<ProjectRe
         "tasks",
         adi_tasks::Tasks::with_config(config.clone()).rename_project(from, to),
     );
+    let (dashboards, warnings) = adi_dashboards::rename_project(config, from, to);
+    report.dashboards = dashboards;
+    report.warnings.extend(warnings);
     report.mcp_servers = follow(
         &mut report.warnings,
         "MCP servers",
@@ -135,7 +144,84 @@ pub fn rename_project(config: &Config, from: &str, to: &str) -> Result<ProjectRe
         "the database",
         adi_db::Db::with_config(config.clone()).rename_project(from, to),
     );
+    left_behind(config, from, to, &mut report.warnings);
     Ok(report)
+}
+
+/// Name what no store carries across yet, one by one, for somebody to put right by hand. Each of
+/// these would fail as quietly as what does follow.
+fn left_behind(config: &Config, from: &str, to: &str, warnings: &mut Vec<String>) {
+    let projects = config.projects_dir();
+    let (old_dir, new_dir) = (projects.join(from), projects.join(to));
+    let in_old_dir = |path: &str| adi_tasks::moved_dir(path, &old_dir, &new_dir).is_some();
+    let old_scope = format!("project:{from}");
+    let (mut by_dir, mut by_id) = (Vec::new(), Vec::new());
+
+    // Agents or tools that cannot be listed are in the receipt already: their own part of the
+    // rename lists them first.
+    let agents = adi_agents::Agents::with_config(config.clone());
+    for agent in agents.list().unwrap_or_default() {
+        let manifest = &agent.manifest;
+        let arguments = manifest.arguments.values();
+        let mut dirs = arguments
+            .filter_map(serde_json::Value::as_str)
+            .chain(manifest.path.iter().map(String::as_str));
+        if dirs.any(in_old_dir) {
+            by_dir.push(format!("agent {}", agent.name));
+        }
+        if manifest.can_spawn.contains(&old_scope) {
+            by_id.push(format!("agent {}", agent.name));
+        }
+    }
+    let tools = adi_tools::Tools::with_config(config.clone());
+    for tool in tools.list().unwrap_or_default() {
+        if tool.manifest.linked_path.as_deref().is_some_and(in_old_dir) {
+            by_dir.push(format!("tool {}", tool.id));
+        }
+    }
+    let workspaces = adi_hooks::Workspaces::new(&new_dir).list();
+    for workspace in follow(warnings, "workspaces", workspaces) {
+        if workspace.path.starts_with(&old_dir) {
+            by_dir.push(format!("workspace {}", workspace.name));
+        }
+    }
+    // The facts have their bases in a module of their own, laid out like the knowledge bases.
+    for base in adi_knowledge::BaseRegistry::new(config.clone(), "facts").scan() {
+        if base.scope.to_string() == old_scope {
+            by_id.push(format!("facts base {base}"));
+        }
+    }
+    let workflows = follow(warnings, "workflows", switched_off(config, from, to));
+
+    for (what, names) in [
+        ("these still name the project's old directory", by_dir),
+        ("these still name the old id", by_id),
+        (
+            "these workflows are off until they are enabled under their new id",
+            workflows,
+        ),
+    ] {
+        if !names.is_empty() {
+            warnings.push(format!("{what}: {}", names.join(", ")));
+        }
+    }
+}
+
+/// The project's workflows whose triggers could start them under the old id, and cannot under the
+/// new one.
+fn switched_off(config: &Config, from: &str, to: &str) -> adi_workflows::Result<Vec<String>> {
+    let store = adi_workflows::WorkflowStore::with_config(config.clone());
+    let new_scope = format!("{to}/");
+    let mut off = Vec::new();
+    for file in adi_workflows::workflow_files(config) {
+        let Some(name) = file.id.strip_prefix(&new_scope) else {
+            continue;
+        };
+        if store.is_enabled(&format!("{from}/{name}"))? && !store.is_enabled(&file.id)? {
+            off.push(file.id);
+        }
+    }
+    Ok(off)
 }
 
 /// Take one store's answer: its result on success, or its default with a sentence naming what was
@@ -203,6 +289,16 @@ mod tests {
                 adi_mcp::Manifest::new(id, transport).with_project(project),
             )
             .expect("MCP server");
+    }
+
+    fn dashboard_dir(config: &Config, id: &str) -> std::path::PathBuf {
+        config.module("dashboards").dir().join(id)
+    }
+
+    fn file_dashboard(config: &Config, id: &str, manifest: &str) {
+        let dir = dashboard_dir(config, id);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("config.toml"), manifest).expect("dashboard");
     }
 
     fn project_of_server(servers: &adi_mcp::McpServers, id: &str) -> Option<String> {
@@ -274,6 +370,8 @@ mod tests {
         file_server(&servers, "tracker", "old");
         let their_task = file_task(&tasks, "other", None);
         file_server(&servers, "their-tracker", "other");
+        file_dashboard(&config, "crm", "name = \"CRM\"\nproject = \"old\"\n");
+        file_dashboard(&config, "theirs", "project = \"other\"\n");
 
         let report = rename_project(&config, "old", "new").expect("rename");
         assert!(report.is_clean(), "{:?}", report.warnings);
@@ -284,6 +382,7 @@ mod tests {
         assert_eq!(report.agents, 1);
         assert_eq!(report.triggers, 1);
         assert_eq!(report.tasks, 2);
+        assert_eq!(report.dashboards, 1);
         assert_eq!(report.mcp_servers, 1);
         assert_eq!(report.secrets, 1);
         assert_eq!(report.knowledge, 1);
@@ -357,6 +456,10 @@ mod tests {
             project_of_server(&servers, "their-tracker").as_deref(),
             Some("other")
         );
+        for (id, project) in [("crm", "new"), ("theirs", "other")] {
+            let manifest = adi_dashboards::read_manifest(&dashboard_dir(&config, id));
+            assert_eq!(manifest.project.as_deref(), Some(project), "{id}");
+        }
         let _ = std::fs::remove_dir_all(config.root());
     }
 
@@ -398,16 +501,99 @@ mod tests {
         file_server(&servers, "tracker", "old");
         // A regular file where the task store keeps its directory fails it on every OS.
         std::fs::write(config.root().join("tasks"), "not a directory").expect("block the tasks");
+        file_dashboard(&config, "broken", "name = [oh no\nproject = \"old\"\n");
+        file_dashboard(&config, "crm", "project = \"old\"\n");
 
         let report = rename_project(&config, "old", "new").expect("rename");
         assert_eq!(report.project.id, "new");
         assert_eq!((report.tasks, report.mcp_servers), (0, 1));
-        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert_eq!(report.dashboards, 1);
+        assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
         assert!(
-            report.warnings[0].starts_with("tasks still point at the old id"),
+            report.warnings[0].starts_with("tasks still point at the old id")
+                && report.warnings[1].starts_with("the dashboard broken"),
             "{:?}",
             report.warnings
         );
+        let _ = std::fs::remove_dir_all(config.root());
+    }
+
+    /// The fixture has one of each kind beside its neighbours that a rename does not concern: what
+    /// is somewhere else, what is another project's, and a workflow that was off all along.
+    #[test]
+    fn what_no_store_carries_is_named_in_the_receipt() {
+        // The real path, because that is how a linked tool has its script down.
+        let root = scratch("left-behind").root().to_path_buf();
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let config = Config::with_root(root.canonicalize().expect("real path"));
+        Projects::with_config(config.clone())
+            .create_with_id("old", None, None, None)
+            .expect("project");
+        let old_dir = config.projects_dir().join("old");
+        for file in [
+            "app/deploy.sh",
+            "workflows/nightly.ts",
+            "workflows/draft.ts",
+        ] {
+            let file = old_dir.join(file);
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+            std::fs::write(file, "").expect("file");
+        }
+
+        let agents = adi_agents::Agents::with_config(config.clone());
+        let in_old_dir = |rest: &str| old_dir.join(rest).display().to_string();
+        let sibling = config.projects_dir().join("older").display().to_string();
+        for (name, working_dir, path, can_spawn) in [
+            ("roamer", in_old_dir("app"), "/opt/bin".into(), "*"),
+            ("builder", "/srv/app".into(), in_old_dir("bin"), "*"),
+            ("lead", "/srv/app".into(), "/opt/bin".into(), "project:old"),
+            ("elsewhere", sibling.clone(), sibling, "project:other"),
+        ] {
+            let manifest = adi_agents::StoredAgentManifest {
+                backend: Some("process:claude".into()),
+                arguments: [("working_dir".to_string(), working_dir.into())].into(),
+                path: vec!["/usr/local/bin".into(), path],
+                can_spawn: vec![can_spawn.into()],
+                ..Default::default()
+            };
+            agents.save(name, manifest).expect("agent");
+        }
+        let script = old_dir.join("app/deploy.sh");
+        adi_tools::Tools::with_config(config.clone())
+            .link(&script.display().to_string(), None, None, None, None)
+            .expect("tool");
+        let workspaces = adi_hooks::Workspaces::new(&old_dir);
+        for (name, dir) in [
+            ("main", old_dir.join("app")),
+            ("linked", config.projects_dir()),
+        ] {
+            workspaces
+                .create(name, Some(&dir), true, &[])
+                .expect("workspace");
+        }
+        let facts = adi_knowledge::BaseRegistry::new(config.clone(), "facts");
+        for base in ["project:old/default", "project:other/default", "global"] {
+            facts
+                .save(&base.parse().expect("base id"), &Default::default())
+                .expect("facts base");
+        }
+        let workflows = adi_workflows::WorkflowStore::with_config(config.clone());
+        workflows.set_enabled("old/nightly", true).expect("enable");
+
+        let report = rename_project(&config, "old", "new").expect("rename");
+        assert_eq!(
+            report.warnings,
+            [
+                "these still name the project's old directory: agent builder, agent roamer, \
+                 tool deploy, workspace main",
+                "these still name the old id: agent lead, facts base project:old/default",
+                "these workflows are off until they are enabled under their new id: new/nightly",
+            ]
+        );
+
+        workflows.set_enabled("new/nightly", true).expect("enable");
+        let again = rename_project(&config, "old", "new").expect("again");
+        assert_eq!(again.warnings, report.warnings[..2]);
         let _ = std::fs::remove_dir_all(config.root());
     }
 

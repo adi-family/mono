@@ -184,6 +184,7 @@ dependencies = [
  "adi-agents",
  "adi-channels",
  "adi-config",
+ "adi-dashboards",
  "adi-db",
  "adi-embeddings",
  "adi-events",

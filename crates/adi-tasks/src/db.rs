@@ -464,16 +464,6 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
     })
 }
 
-/// File every task of the project `from` under `to`, returning how many there were. One statement,
-/// so it is all of them or none, and it finds them by the `tasks_project` index.
-pub(crate) fn rename_project(conn: &Connection, from: &str, to: &str) -> Result<usize, Error> {
-    conn.execute(
-        "UPDATE tasks SET project = ?2 WHERE project = ?1",
-        [from, to],
-    )
-    .map_err(|e| sql_err("rename a project in", e))
-}
-
 pub(crate) fn task_exists(tx: &Connection, id: &str) -> Result<bool, Error> {
     let found: Option<i64> = tx
         .query_row("SELECT 1 FROM tasks WHERE id = ?1", [id], |row| row.get(0))

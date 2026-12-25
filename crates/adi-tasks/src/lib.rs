@@ -70,7 +70,7 @@ pub use events::{
 };
 pub use task::{
     EffectiveStatus, NewTask, Task, TaskComment, TaskCommentDeleted, TaskDeleted, TaskPatch,
-    TaskStatus, TaskView,
+    TaskStatus, TaskView, moved_dir,
 };
 
 use task::{
@@ -832,7 +832,11 @@ impl Tasks {
     }
 
     /// Follow a project rename into this store: every task filed under `from`, finished ones too, is
-    /// re-filed under `to`. Returns how many tasks changed.
+    /// re-filed under `to`, and every [`cwd`](Task::cwd) in the project's directory names the new
+    /// one, whichever project its task is filed under. Returns how many tasks changed.
+    ///
+    /// The `cwd` matters because the directory has moved with the id by now: a run that is to start
+    /// in the old one does not start at all.
     ///
     /// Their ids stay as they are. `<KEY>-<n>` is a name people have written down, in commits and in
     /// other tasks, so `OLD-7` goes on being `OLD-7`; only a task created from now on takes its key
@@ -847,9 +851,34 @@ impl Tasks {
         if from == to {
             return Ok(0);
         }
+        let projects = self.config.projects_dir();
+        let (old_dir, new_dir) = (projects.join(from), projects.join(to));
         let conn = self.conn()?;
         self.migrate(&conn)?;
-        db::rename_project(&conn, from, to)
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| db::sql_err("begin a transaction in", e))?;
+        let before = db::load(&tx)?;
+        let mut doc = before.clone();
+        let mut changed = 0;
+        for task in &mut doc.tasks {
+            let filed = task.project.as_deref() == Some(from);
+            if filed {
+                task.project = Some(to.to_string());
+            }
+            let cwd = task
+                .cwd
+                .as_deref()
+                .and_then(|cwd| moved_dir(cwd, &old_dir, &new_dir));
+            changed += usize::from(filed || cwd.is_some());
+            if cwd.is_some() {
+                task.cwd = cwd;
+            }
+        }
+        db::save_changes(&tx, &before, &doc)?;
+        tx.commit()
+            .map_err(|e| db::sql_err("commit a transaction in", e))?;
+        Ok(changed)
     }
 
     /// Append a comment to a task and emit `adi.tasks.commented`.
@@ -2438,6 +2467,99 @@ mod tests {
 
         assert_eq!(store.rename_project("old", "new").expect("again"), 0);
         discard(&[&store]);
+    }
+
+    /// The rename has moved the project's directory, and a run cannot start in one that is gone.
+    /// Whose task it is does not matter: anybody's may work in there.
+    #[test]
+    fn rename_project_repoints_every_cwd_in_the_projects_directory() {
+        let store = scratch("rename-project-cwd");
+        let projects = store.config().projects_dir();
+        let dir = |path: &str| projects.join(path).display().to_string();
+        let task = |id: &str, project: &str, cwd: String| Task {
+            id: id.into(),
+            project: Some(project.into()),
+            cwd: Some(cwd),
+            ..TaskView::example().task
+        };
+        let doc = TasksDoc {
+            tasks: vec![
+                task("OLD-1", "old", dir("old/app")),
+                task("OLD-2", "old", "/srv/app".into()),
+                task("OTHER-1", "other", dir("old")),
+                task("OTHER-2", "other", dir("older/app")),
+            ],
+            ..TasksDoc::default()
+        };
+        save_in_full(&store, &doc).expect("write the fixture");
+
+        assert_eq!(store.rename_project("old", "new").expect("rename"), 3);
+
+        let mut followed = doc.tasks;
+        followed[0].project = Some("new".into());
+        followed[0].cwd = Some(dir("new/app"));
+        followed[1].project = Some("new".into());
+        followed[2].cwd = Some(dir("new"));
+        let stored: Vec<Task> = store
+            .list(None, None, None, None)
+            .expect("list")
+            .into_iter()
+            .map(|view| view.task)
+            .collect();
+        assert_eq!(stored, followed);
+        assert_eq!(store.rename_project("old", "new").expect("again"), 0);
+        discard(&[&store]);
+    }
+
+    #[test]
+    fn moved_dir_finds_a_directory_however_a_run_may_have_it_spelled() {
+        let home = Path::new("/home/me");
+        let (from, to) = (
+            Path::new("/home/me/.adi/mono/projects/old"),
+            Path::new("/home/me/.adi/mono/projects/new"),
+        );
+        let moved = |dir: &str| task::moved_dir_at(home, dir, from, to);
+
+        for start in ["/home/me", "~", "$HOME", "${HOME}"] {
+            for rest in ["", "/app", "/app/web"] {
+                let at = |id: &str| format!("{start}/.adi/mono/projects/{id}{rest}");
+                // As paths, since a joined one has the separators of the platform.
+                assert_eq!(
+                    moved(&at("old")).map(PathBuf::from),
+                    Some(PathBuf::from(at("new"))),
+                );
+                assert_eq!(moved(&at("older")), None);
+            }
+        }
+        assert_eq!(
+            moved(" ~/.adi/mono/projects/old/ ").map(PathBuf::from),
+            Some(PathBuf::from("~/.adi/mono/projects/new"))
+        );
+        for elsewhere in [
+            "",
+            "~",
+            "/home/me/.adi/mono/projects",
+            "~somebody/.adi/mono/projects/old",
+            "projects/old",
+            "/srv/.adi/mono/projects/old",
+        ] {
+            assert_eq!(moved(elsewhere), None, "{elsewhere:?}");
+        }
+    }
+
+    /// A store does not have to be in the home directory, and then it has one spelling only.
+    #[test]
+    fn moved_dir_works_for_a_store_outside_the_home_directory() {
+        let (from, to) = (
+            Path::new("/srv/projects/old"),
+            Path::new("/srv/projects/new"),
+        );
+        let moved = |dir: &str| task::moved_dir_at(Path::new("/home/me"), dir, from, to);
+        assert_eq!(
+            moved("/srv/projects/old/app").map(PathBuf::from),
+            Some(PathBuf::from("/srv/projects/new/app"))
+        );
+        assert_eq!(moved("~/projects/old/app"), None);
     }
 
     /// Left waiting, a pre-SQLite task file would be imported after the rename, old id and all.
