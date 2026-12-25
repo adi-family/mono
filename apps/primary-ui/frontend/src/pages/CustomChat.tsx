@@ -660,9 +660,10 @@ export function CustomChat() {
       await deleteCustomChat(room.id, source);
       removeSavedCustomChat(room.id, source);
       discardComposer();
-      queryClient.removeQueries({ queryKey: chatQueryKeys.customChat(room.id, source) });
       await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
       navigate("/chats", { replace: true });
+      // Dropped any earlier, the chat would be asked for again by this page, which still shows it.
+      queryClient.removeQueries({ queryKey: chatQueryKeys.customChat(room.id, source) });
     } catch (error) {
       setSendError(errorText(error));
       setSavingMeta(false);

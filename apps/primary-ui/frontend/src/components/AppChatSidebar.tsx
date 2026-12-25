@@ -897,7 +897,6 @@ export function AppChatSidebar() {
     try {
       await deleteCustomChat(roomId, source);
       removeSavedCustomChat(roomId, source);
-      queryClient.removeQueries({ queryKey: chatQueryKeys.customChat(roomId, source) });
       const key = customChatItemKey(roomId, source);
       if (agentOrder.includes(key)) {
         setAgentOrder(agentOrder.filter((entry) => entry !== key));
@@ -906,6 +905,8 @@ export function AppChatSidebar() {
       if (activeCustomChatId === roomId && activeCustomChatSource === source) {
         navigate("/chats", { replace: true });
       }
+      // Dropped any earlier, the chat would be asked for again by its page, if that is open.
+      queryClient.removeQueries({ queryKey: chatQueryKeys.customChat(roomId, source) });
     } catch (error) {
       setCustomActionError(errorText(error));
       throw error;
