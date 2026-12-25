@@ -233,6 +233,8 @@ async function openHome(context: TestContext, columns: number) {
   return home;
 }
 
+type Desktop = Awaited<ReturnType<typeof openHome>>;
+
 test("the wide arrangement is back after icons and folders were moved in a narrow window", async (context) => {
   const home = await openHome(context, 10);
   await home.addFolder("4,3");
@@ -254,20 +256,54 @@ test("the wide arrangement is back after icons and folders were moved in a narro
   assert.deepEqual(home.shown(), narrow);
 });
 
-test("a folder made of two icons in a narrow window moves no other icon in any window", async (context) => {
-  const home = await openHome(context, 10);
-  await home.drag("App 3", "9,2");
-  const { "App 5": target, "App 8": _dragged, ...wide } = home.shown();
-  await home.resize(4);
-  const { "App 5": narrowTarget, "App 8": _narrowDragged, ...narrow } = home.shown();
+for (const [state, arrange] of [
+  ["in its default order", async () => {}],
+  ["with a place for a folder only", (home: Desktop) => home.addFolder("2,3")],
+] as const) {
+  test(`a wide window ${state} stays as it is when an icon is moved in a narrow one`, async (context) => {
+    const home = await openHome(context, 4);
+    await home.resize(10);
+    await arrange(home);
+    const wide = home.shown();
+    await home.resize(4);
+    await home.drag("App 7", "2,6");
+    const narrow = home.shown();
+    assert.equal(narrow["App 7"], "2,6");
 
-  await home.drag("App 8", narrowTarget, true);
-  assert.deepEqual(home.shown(), { ...narrow, "New folder": narrowTarget });
+    await home.resize(10);
+    assert.deepEqual(home.shown(), wide);
+    await home.resize(4);
+    assert.deepEqual(home.shown(), narrow);
+  });
+}
+
+test("what was arranged before any wider window was open is in the first one as well", async (context) => {
+  const home = await openHome(context, 9);
+  await home.drag("App 7", "2,6");
+  const arranged = home.shown();
   await home.resize(10);
-  assert.deepEqual(home.shown(), { ...wide, "New folder": target });
-  // Out of the folder again, both go to free places, whatever the width of the window.
-  assert.doesNotMatch(home.storage.getItem(HOME_LAYOUT_KEY) ?? "", /App [58]\b/);
+  assert.deepEqual(home.shown(), arranged);
 });
+
+for (const [state, arrange] of [
+  ["in its default order", async () => {}],
+  ["arranged", (home: Desktop) => home.drag("App 3", "9,2")],
+] as const) {
+  test(`a folder made of two icons in a narrow window moves no other, with the wide one ${state}`, async (context) => {
+    const home = await openHome(context, 10);
+    await arrange(home);
+    const { "App 5": target, "App 8": _dragged, ...wide } = home.shown();
+    await home.resize(4);
+    const { "App 5": narrowTarget, "App 8": _narrowDragged, ...narrow } = home.shown();
+
+    await home.drag("App 8", narrowTarget, true);
+    assert.deepEqual(home.shown(), { ...narrow, "New folder": narrowTarget });
+    await home.resize(10);
+    assert.deepEqual(home.shown(), { ...wide, "New folder": target });
+    // Out of the folder again, both go to free places, whatever the width of the window.
+    assert.doesNotMatch(home.storage.getItem(HOME_LAYOUT_KEY) ?? "", /App [58]\b/);
+  });
+}
 
 test("a folder added in a narrow window takes no place that is taken in a wide one", async (context) => {
   const home = await openHome(context, 10);
@@ -284,7 +320,26 @@ test("a folder added in a narrow window takes no place that is taken in a wide o
   await home.resize(10);
   assert.deepEqual(home.shown(), { ...wide, "New folder": "3,0" });
 
+  // It stays there when an app goes into it and leaves an earlier cell free.
+  await home.drag("App 0", "3,0");
+  const { "App 0": _inFolder, ...others } = wide;
+  assert.deepEqual(home.shown(), { ...others, "New folder": "3,0" });
+
   await home.deleteOpenFolder();
   assert.deepEqual(home.shown(), wide);
   assert.equal(home.storage.getItem(HOME_LAYOUT_KEY), stored);
+});
+
+test("a folder added in a narrow window has the same cell in wider ones where that is free", async (context) => {
+  const home = await openHome(context, 10);
+  const wide = home.shown();
+  await home.resize(7);
+  const between = home.shown();
+  await home.resize(4);
+  await home.addFolder("2,6");
+
+  await home.resize(7);
+  assert.deepEqual(home.shown(), { ...between, "New folder": "2,6" });
+  await home.resize(10);
+  assert.deepEqual(home.shown(), { ...wide, "New folder": "2,6" });
 });

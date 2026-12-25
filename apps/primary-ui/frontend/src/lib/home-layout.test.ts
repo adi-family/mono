@@ -4,6 +4,7 @@ import { test } from "node:test";
 
 import {
   addAppToFolder,
+  addItem,
   applyFreeformOrder,
   autoShortcutIconUrls,
   CANVAS_PADDING,
@@ -22,6 +23,7 @@ import {
   gridOffsetX,
   hideAppKey,
   HOME_BG_IMAGE_KEY,
+  HOME_COLUMNS_KEY,
   HOME_CUSTOM_NAMES_KEY,
   HOME_CUSTOM_SHORTCUTS_KEY,
   HOME_FOLDERS_KEY,
@@ -31,8 +33,10 @@ import {
   HOME_ORDER_KEY,
   isFolderItemKey,
   isShortcutItemKey,
+  mergeItems,
   moveAppToCell,
   normalizeShortcutUrl,
+  noteSeenColumns,
   pixelToCell,
   readBackgroundImage,
   readCustomNames,
@@ -207,6 +211,85 @@ test("windows with room for every icon share one arrangement", () => {
   const saved = { a: { col: 0, row: 0 }, b: { col: 3, row: 1 } };
   const moved = moveAppToCell(resolvePositions(["a", "b"], saved, 5), saved, "a", 4, 2, 5);
   assert.deepEqual(moved, { a: { col: 4, row: 2 }, b: { col: 3, row: 1 } });
+
+  // With large text there is room for more columns than ten.
+  const large = moveAppToCell(resolvePositions(icons, {}, 12), {}, "app0", 11, 4, 12);
+  assert.deepEqual(Object.keys(large).sort(), [...icons].sort());
+
+  // The widest window sets it even if another tab has moved an icon that is still shown here.
+  const elsewhere = { ...spread, app1: { col: 0, row: 9 } };
+  const wide = moveAppToCell(resolvePositions(icons, spread, 10), elsewhere, "app0", 1, 8, 10);
+  assert.deepEqual(wide, { ...spread, app0: { col: 1, row: 8 } });
+});
+
+test("a window without an arrangement of its own follows the next wider one that has one", () => {
+  const eight = moveAppToCell(resolvePositions(icons, spread, 8), spread, "app0", 3, 9, 8);
+  assert.deepEqual(resolvePositions(icons, eight, 7).app0, { col: 3, row: 9 });
+  assert.deepEqual(resolvePositions(icons, eight, 9), resolvePositions(icons, spread, 9));
+
+  // Seven columns show these icons just as eight do, so what is moved there is moved in both.
+  const near = ["app0", "app1", "app2"];
+  const both = moveAppToCell(resolvePositions(near, eight, 7), eight, "app0", 2, 8, 7);
+  assert.deepEqual(resolvePositions(near, both, 8).app0, { col: 2, row: 8 });
+  assert.deepEqual(resolvePositions(icons, both, 10), spread);
+});
+
+for (const [state, wide] of [
+  ["arranged", spread],
+  ["in its default order", {}],
+] as const) {
+  // Cells for windows of four and of seven columns that are older than two of the apps.
+  const four = moveAppToCell(resolvePositions(icons, wide, 4), wide, "app0", 0, 8, 4);
+  const saved = moveAppToCell(resolvePositions(icons, four, 7), four, "app9", 5, 7, 7);
+  const items = ["new0", ...icons, "new1"];
+  const widths = [4, 7, 10];
+
+  test(`a new item moves no icon in any arrangement, with the wide one ${state}`, () => {
+    for (const columns of widths) {
+      const shown = resolvePositions(items, saved, columns);
+      const taken = Object.values(shown).map((cell) => cell.row * columns + cell.col);
+      for (let index = 0; index < 10 * columns; index += 1) {
+        if (taken.includes(index)) continue;
+        const cell = { col: index % columns, row: Math.floor(index / columns) };
+        const added = addItem(shown, saved, "folder:f", cell);
+        for (const width of widths) {
+          const all = resolvePositions(["folder:f", ...items], added, width);
+          const { "folder:f": place, ...others } = all;
+          assert.deepEqual(others, resolvePositions(items, saved, width));
+          if (width === columns) assert.deepEqual(place, cell);
+          // It stays there whatever leaves the desktop.
+          assert.deepEqual(resolvePositions(["folder:f"], added, width), { "folder:f": place });
+        }
+      }
+    }
+  });
+
+  test(`a folder made of two icons moves no other in any arrangement, with the wide one ${state}`, () => {
+    const left = ["folder:f", ...items.filter((item) => item !== "app5" && item !== "app8")];
+    for (const columns of widths) {
+      const shown = resolvePositions(items, saved, columns);
+      const merged = mergeItems(shown, saved, "folder:f", shown.app5, "app5", "app8");
+      for (const width of widths) {
+        const { app5, app8: _app8, ...others } = resolvePositions(items, saved, width);
+        assert.deepEqual(resolvePositions(left, merged, width), { ...others, "folder:f": app5 });
+      }
+    }
+  });
+}
+
+test("the most columns that Home was shown with are noted", () => {
+  const storage = memoryStorage();
+  for (const [columns, noted] of [
+    [7, "7"],
+    [9, "9"],
+    [4, "9"],
+  ] as const) {
+    noteSeenColumns(columns, storage);
+    assert.equal(storage.getItem(HOME_COLUMNS_KEY), noted);
+  }
+  storage.setItem(HOME_COLUMNS_KEY, "a lot");
+  noteSeenColumns(5, storage);
+  assert.equal(storage.getItem(HOME_COLUMNS_KEY), "5");
 });
 
 test("an icon that is new to a window gets a free place there and moves no other", () => {

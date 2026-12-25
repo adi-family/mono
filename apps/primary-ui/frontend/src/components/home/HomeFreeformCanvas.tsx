@@ -1,4 +1,9 @@
-import type { PointerEvent as ReactPointerEvent, ReactNode, RefObject } from "react";
+import {
+  useEffect,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { EyeOff } from "lucide-react";
 
 import { Button, cn } from "@design-system/ui";
@@ -8,7 +13,9 @@ import {
   CELL_HEIGHT,
   CELL_WIDTH,
   cellToPixel,
+  columnsForWidth,
   folderItemKey,
+  noteSeenColumns,
   type FreeformPositions,
   type HomeFolder,
 } from "../../lib/home-layout";
@@ -63,6 +70,13 @@ export function HomeFreeformCanvas({
   onAppContextMenu: (event: React.MouseEvent, app: HomeApp) => void;
   statusNotice: ReactNode;
 }) {
+  // Measured, because Home first draws with a guess at its width that can be a column too wide.
+  // There are new positions whenever the number of columns changes.
+  useEffect(() => {
+    const width = canvasRef.current?.clientWidth;
+    if (width) noteSeenColumns(columnsForWidth(width));
+  }, [canvasRef, displayPositions]);
+
   return (
     <section aria-label="Desktop workspace" className="relative z-10 flex flex-1 flex-col">
       {showHidden && hiddenCount > 0 && (

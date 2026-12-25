@@ -8,6 +8,7 @@ import { createRoot } from "react-dom/client";
 import { saveLocalApps } from "../../lib/home-apps";
 import {
   folderItemKey,
+  noteSeenColumns,
   readCustomNames,
   readCustomShortcuts,
   readFreeformFolders,
@@ -181,11 +182,18 @@ test("a layout action keeps what another tab has changed since Home was opened",
 
 test("a custom icon added in a narrow window leaves the wide arrangement alone", async (context) => {
   const cells = { mail: { col: 0, row: 0 }, notes: { col: 9, row: 0 } };
-  const home = await openHome(context, (storage) => writeFreeformPositions(cells, storage));
-  const shown = (columns: number) => {
+  const home = await openHome(context, (storage) => {
+    writeFreeformPositions(cells, storage);
+    // The wide window was last open before Home noted how many columns it is shown with.
+    noteSeenColumns(4, storage);
+  });
+  // Nobody has placed the clock yet.
+  const shown = (columns: number, items = [...Object.keys(cells), "clock"]) => {
     const added = home.layout.customShortcuts.map((shortcut) => shortcutItemKey(shortcut.id));
-    return resolvePositions([...added, ...Object.keys(cells)], home.layout.savedPositions, columns);
+    return resolvePositions([...added, ...items], home.layout.savedPositions, columns);
   };
+  const wide = { ...cells, clock: { col: 1, row: 0 } };
+  assert.deepEqual(shown(10), wide);
   await home.act((layout) => layout.handleMoveItemToCell("mail", 0, 5, shown(4), 4));
   const narrow = shown(4);
   const stored = readFreeformPositions(home.storage);
@@ -198,7 +206,9 @@ test("a custom icon added in a narrow window leaves the wide arrangement alone",
   );
   const [{ id }] = home.layout.customShortcuts;
   assert.deepEqual(shown(4), { ...narrow, [shortcutItemKey(id)]: at });
-  assert.deepEqual(shown(10), { ...cells, [shortcutItemKey(id)]: { col: 1, row: 0 } });
+  const place = { [shortcutItemKey(id)]: { col: 2, row: 0 } };
+  assert.deepEqual(shown(10), { ...wide, ...place });
+  assert.deepEqual(shown(10, ["notes"]), { notes: cells.notes, ...place });
 
   await home.act((layout) => layout.handleDeleteShortcut(id));
   assert.deepEqual(readFreeformPositions(home.storage), stored);

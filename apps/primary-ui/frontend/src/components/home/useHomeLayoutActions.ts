@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 
 import {
   addAppToFolder,
+  addItem,
   createCustomShortcut,
   createFolder,
   deleteCustomShortcut,
@@ -16,8 +17,8 @@ import {
   HOME_HIDDEN_APPS_KEY,
   HOME_LAYOUT_KEY,
   HOME_ORDER_KEY,
+  mergeItems,
   moveAppToCell,
-  placeItems,
   readBackgroundImage,
   readCustomNames,
   readCustomShortcuts,
@@ -142,9 +143,7 @@ export function useHomeLayoutActions() {
       const occupied = Object.values(resolvedPositions).some(
         (pos) => pos.col === cell.col && pos.row === cell.row,
       );
-      const updated = occupied
-        ? { ...current }
-        : placeItems(resolvedPositions, current, { [key]: cell });
+      const updated = occupied ? { ...current } : addItem(resolvedPositions, current, key, cell);
       writeFreeformPositions(updated);
       return updated;
     });
@@ -168,7 +167,7 @@ export function useHomeLayoutActions() {
         (pos) => pos.col === cell.col && pos.row === cell.row,
       );
       if (occupied) return current;
-      const updated = placeItems(resolvedPositions, current, { [key]: cell });
+      const updated = addItem(resolvedPositions, current, key, cell);
       writeFreeformPositions(updated);
       return updated;
     });
@@ -279,10 +278,7 @@ export function useHomeLayoutActions() {
     writeFreeformFolders(nextFolders);
     setSavedPositions((current) => {
       const key = folderItemKey(folder.id);
-      const shown = { ...resolvedPositions, [key]: cell };
-      const placed = placeItems(resolvedPositions, current, shown);
-      // In windows of other widths the folder takes the place of the app that was dropped on.
-      const next = forgetItem(forgetItem(placed, draggedAppKey), targetAppKey, key);
+      const next = mergeItems(resolvedPositions, current, key, cell, targetAppKey, draggedAppKey);
       writeFreeformPositions(next);
       return next;
     });
