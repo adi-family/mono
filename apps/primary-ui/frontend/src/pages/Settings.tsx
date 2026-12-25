@@ -1,6 +1,7 @@
 import { useEffect, type ReactNode } from "react";
 import {
   Activity,
+  Bell,
   Bot,
   Brain,
   Database,
@@ -36,6 +37,7 @@ import { HomeSettings } from "../components/settings/HomeSettings";
 import { LlmBackendsSettings } from "../components/settings/LlmBackendsSettings";
 import { McpAccessSettings } from "../components/settings/McpAccessSettings";
 import { MeshSettings } from "../components/settings/MeshSettings";
+import { NotificationsSettings } from "../components/settings/NotificationsSettings";
 import { PortsSettings } from "../components/settings/PortsSettings";
 import { PreferencesSettings } from "../components/settings/PreferencesSettings";
 import { ProfileSettings } from "../components/settings/ProfileSettings";
@@ -172,6 +174,13 @@ const sections: Section[] = [
     icon: Plug,
     element: <McpAccessSettings />,
     anyPermission: ["mcp_bridge:read", "mcp_bridge:manage"],
+  },
+  {
+    id: "notifications",
+    label: "Notifications",
+    icon: Bell,
+    element: <NotificationsSettings />,
+    anyPermission: ["user:self", "settings:read"],
   },
   {
     id: "preferences",

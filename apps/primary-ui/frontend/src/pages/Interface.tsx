@@ -18,7 +18,7 @@ import { conversationHref } from "../lib/app-chat-transcript";
 import { useChatThread } from "../lib/app-chat-thread";
 import { callRoomKeyForConversation } from "../lib/call-protocol";
 import { useExpertMode } from "../lib/expert-mode";
-import { notifyAgentStopped } from "../lib/notifications";
+import { isConversationStartedByMe } from "../lib/notifications-api";
 import { useChatPreferences } from "../lib/chat-preferences";
 import {
   loadMcpAppAgentCatalog,
@@ -192,19 +192,6 @@ export function Interface() {
   useEffect(() => {
     if (!expertMode.enabled) setToolsOpen(false);
   }, [expertMode.enabled]);
-  const prevRunStateRef = useRef<{ key: string; running: boolean }>({ key: "", running: false });
-  useEffect(() => {
-    const key = active ? `${active.source ?? ""}:${active.agent}:${active.runId}` : "";
-    const prev = prevRunStateRef.current;
-    if (active && prev.key === key && prev.running && !running) {
-      notifyAgentStopped({
-        agent: active.agent,
-        questionHeadline: ask ? ask.headline : null,
-        waiting: Boolean(snapshot?.awaits?.length),
-      });
-    }
-    prevRunStateRef.current = { key, running };
-  }, [active, running, ask, snapshot?.awaits?.length]);
 
   function retry() {
     void refresh().catch(() => {});
@@ -264,6 +251,7 @@ export function Interface() {
         selected={selected}
         activeAgent={activeAgent}
         starred={conversation?.starred === true}
+        startedByMe={isConversationStartedByMe(conversation)}
         running={running}
         isStopping={isStopping}
         onRename={renameChat}

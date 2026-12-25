@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import {
   Activity,
   BarChart3,
+  Bell,
   BookOpen,
   Bot,
   Brain,
@@ -358,10 +359,19 @@ export function CommandPalette() {
         run: () => go("/settings/mcp-access"),
       },
       {
+        id: "settings:notifications",
+        group: "Settings",
+        label: "Notifications",
+        hint: "Tagged in chats, started by me alerts, desktop & chime",
+        icon: Bell,
+        keywords: "alerts inbox mentions chime desktop dnd mute",
+        run: () => go("/settings/notifications"),
+      },
+      {
         id: "settings:preferences",
         group: "Settings",
         label: "Preferences",
-        hint: "Theme, notifications, and chat timeline compaction",
+        hint: "Theme and chat timeline compaction",
         icon: SlidersHorizontal,
         run: () => go("/settings/preferences"),
       },

@@ -1859,7 +1859,7 @@ fn agent_groups(
 /// ([`FleetSender::user`]), when the gateway attached one, or `None` for a request that never
 /// left this machine. The same identity [`sender_marker`] tags a message with, read instead for
 /// what a human launch is named with and what `?filter=me` narrows by.
-fn asking_user<'a>(sender: Option<FleetSender<'a>>) -> Option<&'a str> {
+pub(super) fn asking_user<'a>(sender: Option<FleetSender<'a>>) -> Option<&'a str> {
     sender
         .filter(|s| !s.nickname.is_empty() && !s.user.is_empty())
         .map(|s| s.user)
@@ -2174,7 +2174,7 @@ const TITLE_MAX: usize = 300;
 /// `[from: igors-macbook-pro]` says nothing and costs the width that would have. New sessions store
 /// the sender as data and never had it in these words; the strip is for every one recorded before
 /// that (see `adi_agents::marker`).
-fn title_of(message: &str) -> String {
+pub(super) fn title_of(message: &str) -> String {
     let message = adi_agents::marker::split(message).1;
     if message.chars().count() <= TITLE_MAX {
         return message.to_string();
@@ -2243,7 +2243,7 @@ fn agent_run_outcome(outcome: adi_agents::store::RunOutcome) -> AgentRunOutcome 
 }
 
 /// Map a stored [`Ask`](adi_agents::store::Ask) onto the wire shape the card draws itself from.
-fn agent_ask(ask: &adi_agents::store::Ask) -> AgentAsk {
+pub(super) fn agent_ask(ask: &adi_agents::store::Ask) -> AgentAsk {
     AgentAsk {
         id: ask.id.clone(),
         asked_at: ask.asked_at,

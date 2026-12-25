@@ -1425,6 +1425,32 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
             &req.body,
             user_scope(projects, fleet_sender(req)).as_deref(),
         ),
+        ("GET", "/api/notifications") => handlers::notifications_list(
+            agents,
+            events,
+            fleet_sender(req),
+            user_scope(projects, fleet_sender(req)).as_deref(),
+        ),
+        ("PUT" | "POST", "/api/notifications/settings") => handlers::notifications_save_settings(
+            agents,
+            events,
+            &req.body,
+            fleet_sender(req),
+            user_scope(projects, fleet_sender(req)).as_deref(),
+        ),
+        ("POST", "/api/notifications/ack") => handlers::notifications_ack(
+            agents,
+            events,
+            &req.body,
+            fleet_sender(req),
+            user_scope(projects, fleet_sender(req)).as_deref(),
+        ),
+        ("POST", "/api/notifications/read-all") => handlers::notifications_read_all(
+            agents,
+            events,
+            fleet_sender(req),
+            user_scope(projects, fleet_sender(req)).as_deref(),
+        ),
         ("GET", "/api/user/profile") => {
             handlers::user_profile_get(agents.config(), fleet_sender(req))
         }

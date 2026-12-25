@@ -283,9 +283,16 @@ pub fn http_route_requirement(
             | "/api/usage-events/forget",
         ) => RouteRequirement::require(perm::SETTINGS_MANAGE),
 
-        // User self-service config & profiles
+        // User self-service config, profiles & notifications
         ("GET" | "PUT" | "POST", "/api/user/me/config" | "/api/user/profile")
-        | ("POST", "/api/user/avatar") => RouteRequirement::require(perm::USER_SELF),
+        | ("POST", "/api/user/avatar")
+        | ("GET", "/api/notifications")
+        | (
+            "PUT" | "POST",
+            "/api/notifications/settings"
+            | "/api/notifications/ack"
+            | "/api/notifications/read-all",
+        ) => RouteRequirement::require(perm::USER_SELF),
         ("GET", "/api/user/profiles") => {
             RouteRequirement::require_any(&[perm::SETTINGS_READ, perm::USER_SELF], None)
         }

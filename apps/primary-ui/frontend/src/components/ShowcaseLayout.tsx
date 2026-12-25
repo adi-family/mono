@@ -21,6 +21,7 @@ import { ComponentSidebar } from "./ComponentSidebar";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { ExpertModeToggle } from "./ExpertModeToggle";
 import { FilesSidebar } from "./FilesSidebar";
+import { NotificationsInbox } from "./NotificationsInbox";
 import { PageLoader } from "./PageLoader";
 import { ShowcaseNavigation } from "./ShowcaseNavigation";
 import { AppChatSidebar } from "./AppChatSidebar";
@@ -353,6 +354,7 @@ const ShowcaseLayoutFrame = memo(function ShowcaseLayoutFrame({
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             <ExpertModeToggle />
+            <NotificationsInbox />
             <Button
               type="button"
               variant="ghost"

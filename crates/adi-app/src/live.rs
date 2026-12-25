@@ -72,6 +72,7 @@ pub(crate) fn watchable(method: &str, path: &str, body: &str) -> Option<Duration
             | "/api/mcp"
             | "/api/mesh"
             | "/api/meta"
+            | "/api/notifications"
             | "/api/ports"
             | "/api/ports/used"
             | "/api/projects"

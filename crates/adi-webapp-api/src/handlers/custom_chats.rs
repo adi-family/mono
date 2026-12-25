@@ -458,7 +458,7 @@ fn mask_inline_line(line: &str, out: &mut String) {
 /// Extract `@handle` mentions from message text (supporting `@agent`, `@local:agent`, and
 /// `@node:agent`, while ignoring fenced code blocks, inline code, `[[adi:...]]` spans, emails,
 /// and npm scoped packages like `@scope/pkg`).
-fn extract_mentions(text: &str) -> Vec<String> {
+pub(super) fn extract_mentions(text: &str) -> Vec<String> {
     let masked = mask_non_mention_spans(text);
     let chars: Vec<char> = masked.chars().collect();
     let mut mentions = Vec::new();

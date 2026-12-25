@@ -42,6 +42,8 @@ mod marketplace;
 mod mcp;
 mod mesh;
 mod meta;
+/// Per-user notifications inbox, settings, and read/dismiss/watch state (`/api/notifications*`).
+mod notifications;
 mod oauth;
 mod ports;
 mod projects;
@@ -92,6 +94,7 @@ pub use marketplace::*;
 pub use mcp::*;
 pub use mesh::*;
 pub use meta::*;
+pub use notifications::*;
 pub use oauth::*;
 pub use ports::*;
 pub use projects::*;
