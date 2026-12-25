@@ -71,8 +71,8 @@ const HOST_ATTEMPT_DEADLINE: Duration = Duration::from_secs(330);
 const WAIT_BATCH: usize = 1000;
 
 /// How much is kept of the reason a run failed for, which goes on its root task and into the event
-/// log. What a reason quotes has no limit of its own: an error's message is up to the body, and a
-/// shape that does not match lists every wrong item.
+/// log. What a reason quotes has no limit of its own: an error's message is up to the body, a shape
+/// that does not match lists every wrong item, and a crash is explained by what the body printed.
 const MAX_REASON_BYTES: usize = 4 * 1024;
 
 /// How this attempt ended.
@@ -93,9 +93,9 @@ pub enum Outcome {
     /// The `bun` process ended without ever sending a terminal message — an OOM, a segfault, a
     /// bare `kill -9` of `bun` alone while `adi-app` stays up, or this crate's own
     /// [`ATTEMPT_TIMEOUT`] watchdog — never something the workflow body itself threw
-    /// (ADI-MONO-151). The payload is whatever was left in the process's `stderr`, if anything.
-    /// [`Attempt::finalize`] retries this with backoff rather than failing the run outright,
-    /// up to [`MAX_CRASH_STREAK`] consecutive times.
+    /// (ADI-MONO-151). The payload is the end of whatever was left in the process's `stderr`, if
+    /// anything. [`Attempt::finalize`] retries this with backoff rather than failing the run
+    /// outright, up to [`MAX_CRASH_STREAK`] consecutive times.
     Crashed(String),
 }
 
@@ -914,6 +914,16 @@ fn shortened(reason: &str) -> String {
     format!("{kept}… ({} KB in all)", reason.len().div_ceil(1024))
 }
 
+/// The end of `output`, as much of it as [`MAX_REASON_BYTES`] allows. What a process printed last
+/// is what explains its crash.
+fn shortened_to_its_end(output: &str) -> String {
+    if output.len() <= MAX_REASON_BYTES {
+        return output.to_string();
+    }
+    let kept = &output[output.ceil_char_boundary(output.len() - MAX_REASON_BYTES)..];
+    format!("({} KB in all) …{kept}", output.len().div_ceil(1024))
+}
+
 /// The journaled resolution of a `ctx.task`/`ctx.run`/`ctx.ask`/`ctx.waitFor` step, replayed as
 /// the exact reply shape [`crate::rpc`] documents — a cache hit never needs to touch the task or
 /// event stores at all.
@@ -981,15 +991,17 @@ fn watch(child: &Arc<Mutex<Child>>, timeout: Duration) -> (mpsc::Sender<()>, Joi
     (under_way, watchdog)
 }
 
-/// Drain whatever's left in `stderr`, trimmed — the only diagnostic a crashed `bun` process
-/// (killed by the OS, or by [`ATTEMPT_TIMEOUT`]'s own watchdog) leaves behind, since it never got
-/// the chance to write a terminal message of its own. Does not return while anything has the other
-/// end open.
+/// Drain whatever's left in `stderr`, and return the end of it, trimmed — the only diagnostic a
+/// crashed `bun` process (killed by the OS, or by [`ATTEMPT_TIMEOUT`]'s own watchdog) leaves
+/// behind, since it never got the chance to write a terminal message of its own. Does not return
+/// while anything has the other end open.
 fn stderr_tail(stderr: &mut std::process::ChildStderr) -> String {
     use std::io::Read as _;
-    let mut text = String::new();
-    let _ = stderr.read_to_string(&mut text);
-    text.trim().to_string()
+    // Bytes, because `read_to_string` gives nothing at all of an output that ends in the middle of
+    // a character, and that is how it can end where the pipe was full.
+    let mut output = Vec::new();
+    let _ = stderr.read_to_end(&mut output);
+    shortened_to_its_end(String::from_utf8_lossy(&output).trim())
 }
 
 /// The give-up reason a task is closed with when its step's `timeout` elapses.
@@ -2270,6 +2282,47 @@ mod tests {
             &reason[..reason.floor_char_boundary(200)]
         );
         std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// Its stderr has all that the body printed, and the cause of a crash is at the end of that.
+    /// The second body prints more than the pipe takes, which is full in the middle of a character.
+    #[test]
+    fn a_crash_is_explained_by_the_last_that_the_attempt_printed() {
+        let printing = |tag: &str, prints: &str| {
+            let config = scratch(tag);
+            let body = format!(
+                "import {{ manual, workflow }} from \"@adi/workflows\";\n\
+                 export const on = manual();\n\
+                 export default workflow(async () => {{\n\
+                 \x20 console.log({prints});\n\
+                 \x20 console.log(\"the real cause\");\n\
+                 \x20 process.kill(process.pid, \"SIGKILL\");\n\
+                 }});\n"
+            );
+            let (attempt, run) = started(&config, &body, &json!({}));
+            for _ in 0..MAX_CRASH_STREAK {
+                attempt.run(&run).expect("no store failed");
+            }
+            let root = attempt.tasks.get(run.root_task.as_deref().unwrap());
+            std::fs::remove_dir_all(config.root()).ok();
+            root.unwrap().task.give_up_reason.expect("given up")
+        };
+
+        let reason = printing("long-crash", "\"x\".repeat(10_000)");
+        assert!(
+            reason.starts_with("bun attempt crashed 3 times: (10 KB in all) …xxx")
+                && reason.ends_with("xxx\nthe real cause")
+                && reason.len() < 5_000,
+            "{} bytes: {}…",
+            reason.len(),
+            &reason[..reason.floor_char_boundary(200)]
+        );
+        let reason = printing("cut-crash", "\"€\".repeat(30_000)");
+        assert!(
+            reason.contains(" KB in all) …€€€"),
+            "{}…",
+            &reason[..reason.floor_char_boundary(200)]
+        );
     }
 
     /// The other way the relay loop ends without a reply: a request the host cannot read, here
