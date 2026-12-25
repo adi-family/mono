@@ -64,9 +64,13 @@ struct PairView: View {
             defer { joining = false }
             do {
                 try await model.spend(invite: token)
+                EventLog.shared.succeeded("New machine", "Pairing")
                 dismiss()
             } catch {
                 problem = error.localizedDescription
+                // A machine that does not answer is given up on after most of a minute, and this
+                // sheet can be closed by then.
+                EventLog.shared.failed("New machine", "Pairing", error.localizedDescription)
             }
         }
     }
