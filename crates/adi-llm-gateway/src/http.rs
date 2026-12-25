@@ -64,8 +64,9 @@ impl<'a> Reader<'a> {
     ///
     /// # Errors
     /// Fails on a socket error or timeout, an oversized head or body, a body that ends early, a
-    /// malformed chunked encoding, or a head that does not say where the body ends. Such a head is
-    /// answered here, with a `400`: a caller has no response left to write.
+    /// malformed chunked encoding, or a head that does not say where the body ends or names a coding
+    /// other than chunked. Such a head is answered here, with a `400`: a caller has no response left
+    /// to write.
     pub async fn request(&mut self) -> anyhow::Result<Option<Request>> {
         let Some(head) = self.head().await? else {
             return Ok(None);
@@ -187,30 +188,27 @@ enum Framing {
 /// A length that cannot be told is never taken for zero: the provider would get the request without
 /// its body, and blame the client for leaving out what it did send. Nor is one of two lengths, or of
 /// a length and chunks, picked over the other (RFC 9112 §6.3): the wrong one cuts the body short or
-/// loses it whole.
+/// loses it whole. And `chunked` has to be the only coding, because no other is undone here and the
+/// header is not forwarded: the provider would get compressed bytes with nothing to say so.
 ///
 /// # Errors
 /// The reason to refuse the request with.
 fn framing(headers: &[(String, String)]) -> Result<Framing, &'static str> {
-    let mut lengths = headers
-        .iter()
-        .filter(|(field, _)| field.eq_ignore_ascii_case("content-length"))
-        .map(|(_, value)| value.as_str());
+    let mut lengths = values(headers, "content-length");
     let length = lengths.next();
     if lengths.any(|other| Some(other) != length) {
         return Err("the request has two Content-Length headers that disagree");
     }
-    match (header(headers, "transfer-encoding"), length) {
-        (None, None) => Ok(Framing::Length(0)),
-        (None, Some(length)) => length
+    let codings: Vec<_> = values(headers, "transfer-encoding").collect();
+    match (codings.as_slice(), length) {
+        ([], None) => Ok(Framing::Length(0)),
+        ([], Some(length)) => length
             .parse()
             .map(Framing::Length)
             .map_err(|_| "the request's Content-Length is not a number of bytes"),
-        (Some(_), Some(_)) => Err("the request has both a Content-Length and a Transfer-Encoding"),
-        (Some(coding), None) if coding.to_ascii_lowercase().contains("chunked") => {
-            Ok(Framing::Chunked)
-        }
-        (Some(_), None) => Err("the request has a Transfer-Encoding other than chunked"),
+        (_, Some(_)) => Err("the request has both a Content-Length and a Transfer-Encoding"),
+        ([coding], None) if coding.eq_ignore_ascii_case("chunked") => Ok(Framing::Chunked),
+        (_, None) => Err("the request has a Transfer-Encoding other than chunked"),
     }
 }
 
@@ -230,12 +228,11 @@ fn parse_head(head: &[u8]) -> (String, String, Vec<(String, String)>) {
     (method, target, headers)
 }
 
-/// One header's value out of a list, case-insensitively.
-#[must_use]
-pub fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+/// Every value of one header, a line each and in order, its name matched case-insensitively.
+fn values<'a>(headers: &'a [(String, String)], name: &str) -> impl Iterator<Item = &'a str> {
     headers
         .iter()
-        .find(|(field, _)| field.eq_ignore_ascii_case(name))
+        .filter(move |(field, _)| field.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.as_str())
 }
 
@@ -299,12 +296,11 @@ mod tests {
 
     #[tokio::test]
     async fn decodes_a_chunked_body_into_the_same_buffer() {
-        let req = read_one(
-            b"POST /openai/v1/chat HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
-              4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n",
-        )
-        .await;
-        assert_eq!(req.body, b"{\"a\":1}");
+        let chunks = "4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n";
+        for coding in ["chunked", "Chunked"] {
+            let (read, _) = send(&format!("Transfer-Encoding: {coding}\r\n"), chunks).await;
+            assert_eq!(read.unwrap().unwrap().body, b"{\"a\":1}", "{coding}");
+        }
     }
 
     /// How a request with `framing` for its headers and `body` behind them is read, and what its
@@ -346,6 +342,19 @@ mod tests {
                 chunks,
             ),
             ("Transfer-Encoding: gzip\r\n", plain),
+            ("Transfer-Encoding: gzip, chunked\r\n", chunks),
+            ("Transfer-Encoding: chunked, gzip\r\n", chunks),
+            ("Transfer-Encoding: chunked, chunked\r\n", chunks),
+            (
+                "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n",
+                chunks,
+            ),
+            (
+                "Transfer-Encoding: chunked\r\ntransfer-encoding: gzip\r\n",
+                chunks,
+            ),
+            ("Transfer-Encoding: x-chunked\r\n", chunks),
+            ("Transfer-Encoding:\r\n", chunks),
         ] {
             let (read, answer) = send(framing, body).await;
             let answer = answer.lines().next().unwrap_or("no answer").to_string();
