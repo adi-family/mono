@@ -4,7 +4,7 @@
 
 > The code indexer: tree-sitter parsing into a per-project SQLite index of files, symbols, and the call graph, searchable by name (FTS5), by path, or by meaning (jina code embeddings over a usearch vector index). Pure library — `adi-mono indexer` is its CLI.
 
-84 structs · 12 enums · 3 type aliases across 42 files.
+86 structs · 12 enums · 4 type aliases across 42 files.
 
 ## Index
 
@@ -38,12 +38,12 @@
 - [`src/lang/typescript.rs`](#srclangtypescriptrs) — `TypeScriptAnalyzer`
 - [`src/lib.rs`](#srclibrs) — `Indexer`
 - [`src/migrations/runner.rs`](#srcmigrationsrunnerrs) — `SqlMigration`
-- [`src/open_tests.rs`](#srcopen_testsrs) — `SmallEmbedder`, `Model`, `Reopened`
+- [`src/open_tests.rs`](#srcopen_testsrs) — `SmallEmbedder`, `Model`, `Reopened`, `Overtaken`
 - [`src/parser/treesitter/analyzers/base.rs`](#srcparsertreesitteranalyzersbasers) — `AnalyzerBase`
 - [`src/parser/treesitter/analyzers/generic.rs`](#srcparsertreesitteranalyzersgenericrs) — `GenericAnalyzer`
 - [`src/parser/treesitter/mod.rs`](#srcparsertreesittermodrs) — `TreeSitterParser`
 - [`src/search/mod.rs`](#srcsearchmodrs) — `SearchOptions`
-- [`src/search/usearch.rs`](#srcsearchusearchrs) — `UsearchIndex`
+- [`src/search/usearch.rs`](#srcsearchusearchrs) — `UsearchIndex`, `Loaded`, `FileVersion`
 - [`src/storage/mmap.rs`](#srcstoragemmaprs) — `Header`, `EmbeddingStore`, `EmbeddingIterator`
 - [`src/storage/mod.rs`](#srcstoragemodrs) — `PendingRef`, `VectorUpdate`, `StructureRow`
 - [`src/storage/sqlite.rs`](#srcstoragesqliters) — `SqliteStorage`
@@ -879,6 +879,18 @@ struct Reopened {
 }
 ```
 
+### struct `Overtaken`
+
+An index that has a whole run go by when a search asks whether the vectors are still current.
+
+```rust
+#[derive(Debug)]
+struct Overtaken {
+    index: Arc<dyn VectorIndex>,
+    by: std::sync::Mutex<Option<Indexer>>,
+}
+```
+
 ---
 
 ## `src/parser/treesitter/analyzers/base.rs`
@@ -943,10 +955,29 @@ pub struct SearchOptions {
 
 ```rust
 pub struct UsearchIndex {
-    index: Mutex<Index>,
+    index: Mutex<Loaded>,
     path: PathBuf,
     options: IndexOptions,
 }
+```
+
+### struct `Loaded`
+
+An index, and the file it was last loaded from or saved to.
+
+```rust
+struct Loaded {
+    index: Index,
+    file: Option<FileVersion>,
+}
+```
+
+### type `FileVersion`
+
+When a file was written and how long it is. Every save makes a new file, so this tells it from the one before.
+
+```rust
+type FileVersion = (SystemTime, u64);
 ```
 
 ---

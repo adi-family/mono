@@ -4,16 +4,36 @@
 
 use crate::error::{Error, Result};
 use crate::search::VectorIndex;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
+use std::time::SystemTime;
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
 pub struct UsearchIndex {
-    index: Mutex<Index>,
+    index: Mutex<Loaded>,
     path: PathBuf,
     /// What an empty index is made from. The width in force is the loaded index's own.
     options: IndexOptions,
 }
+
+/// An index, and the file it was last loaded from or saved to.
+struct Loaded {
+    index: Index,
+    file: Option<FileVersion>,
+}
+
+impl Deref for Loaded {
+    type Target = Index;
+
+    fn deref(&self) -> &Index {
+        &self.index
+    }
+}
+
+/// When a file was written and how long it is. Every save makes a new file, so this tells it from
+/// the one before.
+type FileVersion = (SystemTime, u64);
 
 /// `usearch::Index` is not `Debug`; report what identifies this one instead of its contents.
 impl std::fmt::Debug for UsearchIndex {
@@ -72,8 +92,6 @@ impl UsearchIndex {
         ef_construction: usize,
         ef_search: usize,
     ) -> Result<Self> {
-        let index_path = embeddings_dir.join("symbols.idx");
-
         let options = IndexOptions {
             dimensions,
             metric: MetricKind::Cos,
@@ -84,30 +102,50 @@ impl UsearchIndex {
             multi: false,
         };
 
-        let index = Self::empty(&options)?;
-        if index_path.exists() {
-            index
-                .load(index_path.to_str().unwrap_or(""))
-                .map_err(|e| Error::Index(format!("Failed to load index: {e}")))?;
-        }
-
-        Ok(Self {
-            index: Mutex::new(index),
-            path: index_path,
+        let index = Self {
+            index: Mutex::new(Self::empty(&options)?),
+            path: embeddings_dir.join("symbols.idx"),
             options,
-        })
+        };
+        index.reload()?;
+        Ok(index)
     }
 
-    fn empty(options: &IndexOptions) -> Result<Index> {
+    fn empty(options: &IndexOptions) -> Result<Loaded> {
         let index = Index::new(options)
             .map_err(|e| Error::Index(format!("Failed to create index: {e}")))?;
         index
             .reserve(10000)
             .map_err(|e| Error::Index(format!("Failed to reserve index capacity: {e}")))?;
-        Ok(index)
+        Ok(Loaded { index, file: None })
     }
 
-    fn write(&self, index: &Index) -> Result<()> {
+    fn lock(&self) -> Result<MutexGuard<'_, Loaded>> {
+        self.index.lock().map_err(|e| Error::Index(e.to_string()))
+    }
+
+    fn file_version(&self) -> Option<FileVersion> {
+        let file = std::fs::metadata(&self.path).ok()?;
+        Some((file.modified().ok()?, file.len()))
+    }
+
+    fn load(&self, index: &mut Loaded) -> Result<()> {
+        // Before the file is read: if it is replaced in between, the next look at it has to find a
+        // difference.
+        index.file = self.file_version();
+        if self.path.exists() {
+            let path = self
+                .path
+                .to_str()
+                .ok_or_else(|| Error::InvalidPath(self.path.display().to_string()))?;
+            index
+                .load(path)
+                .map_err(|e| Error::Index(format!("Failed to load index: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn write(&self, index: &mut Loaded) -> Result<()> {
         // A torn in-place save would corrupt the previously durable vectors, which the
         // pending-update journal cannot reconstruct. Replace only after writing a full file.
         static NEXT_SAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -125,6 +163,7 @@ impl UsearchIndex {
                 .map_err(|error| Error::Index(format!("Failed to save index: {error}")))?;
             std::fs::File::open(&temporary)?.sync_all()?;
             std::fs::rename(&temporary, &self.path)?;
+            index.file = self.file_version();
             if let Some(parent) = self.path.parent() {
                 std::fs::File::open(parent)?.sync_all()?;
             }
@@ -139,39 +178,37 @@ impl UsearchIndex {
 
 impl VectorIndex for UsearchIndex {
     fn reload(&self) -> Result<()> {
-        if self.path.exists() {
-            let index = self
-                .index
-                .lock()
-                .map_err(|error| Error::Index(error.to_string()))?;
-            let path = self
-                .path
-                .to_str()
-                .ok_or_else(|| Error::InvalidPath(self.path.display().to_string()))?;
-            index
-                .load(path)
-                .map_err(|error| Error::Index(format!("Failed to reload index: {error}")))?;
+        let mut index = self.lock()?;
+        self.load(&mut index)
+    }
+
+    fn refresh(&self) -> Result<bool> {
+        let mut index = self.lock()?;
+        let file = self.file_version();
+        if file.is_none() || file == index.file {
+            return Ok(false);
         }
-        Ok(())
+        self.load(&mut index)?;
+        Ok(true)
     }
 
     fn dimensions(&self) -> usize {
-        self.index.lock().map(|idx| idx.dimensions()).unwrap_or(0)
+        self.lock().map(|idx| idx.dimensions()).unwrap_or(0)
     }
 
     fn reset(&self, dimensions: usize) -> Result<()> {
-        let empty = Self::empty(&IndexOptions {
+        let mut empty = Self::empty(&IndexOptions {
             dimensions,
             ..self.options.clone()
         })?;
-        let mut index = self.index.lock().map_err(|e| Error::Index(e.to_string()))?;
-        self.write(&empty)?;
+        let mut index = self.lock()?;
+        self.write(&mut empty)?;
         *index = empty;
         Ok(())
     }
 
     fn add(&self, id: i64, vector: &[f32]) -> Result<()> {
-        let index = self.index.lock().map_err(|e| Error::Index(e.to_string()))?;
+        let index = self.lock()?;
 
         if vector.len() != index.dimensions() {
             return Err(Error::Index(format!(
@@ -199,7 +236,7 @@ impl VectorIndex for UsearchIndex {
     }
 
     fn remove(&self, id: i64) -> Result<()> {
-        let index = self.index.lock().map_err(|e| Error::Index(e.to_string()))?;
+        let index = self.lock()?;
 
         index
             .remove(id as u64)
@@ -209,7 +246,7 @@ impl VectorIndex for UsearchIndex {
     }
 
     fn search(&self, query: &[f32], limit: usize) -> Result<Vec<(i64, f32)>> {
-        let index = self.index.lock().map_err(|e| Error::Index(e.to_string()))?;
+        let index = self.lock()?;
 
         if query.len() != index.dimensions() {
             return Err(Error::Index(format!(
@@ -232,7 +269,7 @@ impl VectorIndex for UsearchIndex {
     }
 
     fn get_vector(&self, id: i64) -> Result<Option<Vec<f32>>> {
-        let index = self.index.lock().map_err(|e| Error::Index(e.to_string()))?;
+        let index = self.lock()?;
 
         let mut vector = vec![0f32; index.dimensions()];
         let found = index
@@ -244,11 +281,11 @@ impl VectorIndex for UsearchIndex {
     }
 
     fn save(&self) -> Result<()> {
-        let index = self.index.lock().map_err(|e| Error::Index(e.to_string()))?;
-        self.write(&index)
+        let mut index = self.lock()?;
+        self.write(&mut index)
     }
 
     fn count(&self) -> usize {
-        self.index.lock().map(|idx| idx.size()).unwrap_or(0)
+        self.lock().map(|idx| idx.size()).unwrap_or(0)
     }
 }

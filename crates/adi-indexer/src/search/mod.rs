@@ -44,6 +44,12 @@ impl Default for SearchOptions {
 pub trait VectorIndex: std::fmt::Debug + Send + Sync {
     /// Refresh the last durable snapshot while the caller holds the project writer lock.
     fn reload(&self) -> Result<()>;
+    /// Load the file again if another handle has replaced it since this one last loaded or saved
+    /// it, and say whether it had been.
+    ///
+    /// This needs no lock, and vectors that were added here and not saved yet are safe from it:
+    /// only the holder of the project writer lock adds any, and only the holder replaces the file.
+    fn refresh(&self) -> Result<bool>;
     /// Width of the vectors held here, which is not the current embedder's once that has changed.
     fn dimensions(&self) -> usize;
     /// Replace the index with an empty one of this width.
@@ -156,9 +162,9 @@ pub async fn search(
 
 /// Rank the indexed symbols by how close their vectors are to `query`'s.
 ///
-/// An index another model built is refused with an [`Error::Index`] that names both models. One
-/// that was never indexed has no model on record, and an embedder of width 0 reports for itself
-/// that it cannot embed.
+/// An index another model built is refused with an [`Error::Index`] that names both models, also
+/// when it has become one since it was opened. One that was never indexed has no model on record,
+/// and an embedder of width 0 reports for itself that it cannot embed.
 pub async fn search_with_options(
     query: &str,
     options: SearchOptions,
@@ -171,7 +177,13 @@ pub async fn search_with_options(
     }
 
     if embedder.dimensions() != 0 {
-        let status = storage.get_status()?;
+        let mut status = storage.get_status()?;
+        // A run for a new model first replaces the file and then puts the model on record. So the
+        // record speaks for the vectors in memory only if it was read while their file was still
+        // the current one.
+        while index.refresh()? {
+            status = storage.get_status()?;
+        }
         if status.last_indexed.is_some() && !same_model(&status, index.as_ref(), embedder.as_ref())
         {
             return Err(Error::Index(format!(

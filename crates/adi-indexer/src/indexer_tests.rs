@@ -76,6 +76,10 @@ mod tests {
             Ok(())
         }
 
+        fn refresh(&self) -> Result<bool> {
+            Ok(false)
+        }
+
         fn dimensions(&self) -> usize {
             self.dimensions.load(Ordering::SeqCst)
         }

@@ -472,6 +472,101 @@ fn a_project_can_be_read_but_not_indexed_while_it_is_being_indexed() {
     assert!(!project.open(SmallEmbedder).opened_during_run());
 }
 
+/// The vectors are loaded when the reader opens, and the model on record is read when it searches. In
+/// between, a run can have put the reader's own model on record without having got to a file, so that
+/// the symbols the old vectors belong to are still there.
+#[test]
+fn a_reader_from_before_a_change_of_model_does_not_rank_the_old_vectors() {
+    for width in [4, 8] {
+        let project = Reopened::new();
+        project.index(&project.open(Model::new("model-a", 4)));
+        let run = project.open(Model::dying_after(1, "model-b", width));
+
+        let before = project.open(Model::new("model-b", width));
+        let lock = project.lock();
+        let during = project.open(Model::new("model-b", width));
+        drop(lock);
+        project.index_and_die(&run);
+        for reader in [&before, &during] {
+            assert_eq!(reader.status().unwrap().embedding_model, "model-b");
+            assert_eq!(reader.find_symbols_by_name("example").unwrap().len(), 1);
+            assert!(project.search(reader).unwrap().is_empty());
+        }
+
+        project.index(&project.open(Model::new("model-b", width)));
+        for reader in [&before, &during] {
+            assert_eq!(project.search(reader).unwrap(), ["example"]);
+        }
+    }
+}
+
+/// An index that has a whole run go by when a search asks whether the vectors are still current.
+#[derive(Debug)]
+struct Overtaken {
+    index: Arc<dyn VectorIndex>,
+    by: std::sync::Mutex<Option<Indexer>>,
+}
+
+impl VectorIndex for Overtaken {
+    fn refresh(&self) -> Result<bool> {
+        if let Some(run) = self.by.lock().unwrap().take() {
+            let run = || tokio::runtime::Runtime::new()?.block_on(run.index());
+            std::thread::scope(|scope| scope.spawn(run).join().unwrap())?;
+        }
+        self.index.refresh()
+    }
+
+    fn dimensions(&self) -> usize {
+        self.index.dimensions()
+    }
+
+    fn search(&self, query: &[f32], limit: usize) -> Result<Vec<(i64, f32)>> {
+        self.index.search(query, limit)
+    }
+
+    fn reload(&self) -> Result<()> {
+        unimplemented!()
+    }
+
+    fn reset(&self, _: usize) -> Result<()> {
+        unimplemented!()
+    }
+
+    fn add(&self, _: i64, _: &[f32]) -> Result<()> {
+        unimplemented!()
+    }
+
+    fn remove(&self, _: i64) -> Result<()> {
+        unimplemented!()
+    }
+
+    fn get_vector(&self, _: i64) -> Result<Option<Vec<f32>>> {
+        unimplemented!()
+    }
+
+    fn save(&self) -> Result<()> {
+        unimplemented!()
+    }
+
+    fn count(&self) -> usize {
+        unimplemented!()
+    }
+}
+
+/// The other way round: here it is the new vectors that must not be ranked for the old model.
+#[test]
+fn a_run_that_overtakes_a_search_is_noticed() {
+    let project = Reopened::new();
+    project.index(&project.open(Model::new("model-a", 4)));
+    let mut reader = project.open(Model::new("model-a", 4));
+    let run = project.open(Model::new("model-b", 4));
+    reader.index = Arc::new(Overtaken {
+        index: reader.index.clone(),
+        by: Some(run).into(),
+    });
+    assert_refused(project.search(&reader), "model-b", "model-a");
+}
+
 #[test]
 fn an_open_during_a_run_leaves_the_repairs_to_the_run() {
     let project = Reopened::new();

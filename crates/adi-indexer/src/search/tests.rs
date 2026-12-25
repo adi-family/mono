@@ -161,6 +161,32 @@ mod tests {
     }
 
     #[test]
+    fn refresh_loads_what_another_handle_saved_and_drops_nothing_of_its_own() {
+        let dir = tempdir().unwrap();
+        let open = || UsearchIndex::with_config(dir.path(), 4, 16, 200, 100).unwrap();
+        let (writer, reader) = (open(), open());
+        assert!(!reader.refresh().unwrap(), "there is no file yet");
+
+        writer.add(1, &[1.0; 4]).unwrap();
+        writer.save().unwrap();
+        assert!(reader.refresh().unwrap());
+        assert_eq!(reader.count(), 1);
+        assert!(!reader.refresh().unwrap(), "the file is the same");
+
+        // To the writer its own file is never news: it would lose what it has not saved yet.
+        writer.add(2, &[1.0; 4]).unwrap();
+        assert!(!writer.refresh().unwrap());
+        assert_eq!(writer.count(), 2);
+        writer.reset(8).unwrap();
+        writer.add(3, &[1.0; 8]).unwrap();
+        assert!(!writer.refresh().unwrap());
+        assert_eq!(writer.count(), 1);
+
+        assert!(reader.refresh().unwrap());
+        assert_eq!((reader.dimensions(), reader.count()), (8, 0));
+    }
+
+    #[test]
     fn vectors_can_be_added_beyond_initial_capacity_and_after_reload() {
         let dir = tempdir().unwrap();
         let index = UsearchIndex::with_config(dir.path(), 4, 16, 200, 100).unwrap();

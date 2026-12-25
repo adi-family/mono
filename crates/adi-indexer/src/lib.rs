@@ -238,7 +238,8 @@ impl Indexer {
         //
         // A run keeps the lock for minutes, though, and what it has committed can be read all that
         // time: SQLite shows a reader the last commit, and the vector file is replaced by a rename.
-        // So an open that does not get the lock goes on without it, and repairs nothing.
+        // So an open that does not get the lock goes on without it, and repairs nothing. The two can
+        // be from different moments then, see `search_with_options`.
         let project_lock = match indexer::lock_project_within(project_path, indexer::OPEN_WAIT) {
             Err(Error::Locked) => None,
             lock => Some(lock?),
