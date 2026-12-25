@@ -494,13 +494,15 @@ impl Pending {
                 .filter(|a| a.agent == agent)
                 .map(|a| a.conv)
                 .collect(),
-            queued: store.sessions_with_queue(agent),
+            // Before the queue, because that is where a commit of another process moves an answer:
+            // read the other way round, one given in between would be seen in neither.
             asked: store
                 .all_pending_questions()
                 .into_iter()
                 .filter(|a| a.agent == agent)
                 .map(|a| a.conv)
                 .collect(),
+            queued: store.sessions_with_queue(agent),
         }
     }
 
@@ -4838,8 +4840,9 @@ impl Agents {
         let blocked = !awaits::Awaits::with_config(self.config.clone())
             .for_conversation(agent, run_id)
             .is_empty()
-            || store.queue_len(agent, run_id) > 0
-            || store.pending_question(agent, run_id).is_some();
+            // In the order of `Pending::of`, for the reason given there.
+            || store.pending_question(agent, run_id).is_some()
+            || store.queue_len(agent, run_id) > 0;
         if blocked {
             RunLifecycle::Waiting
         } else {
