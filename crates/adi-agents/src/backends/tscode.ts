@@ -50,8 +50,22 @@ import { pathToFileURL } from "node:url";
 
 const HERE = import.meta.path;
 
-/** Never carried between calls: the shell maintains these itself. The same four `shell.rs` filters. */
-const UNCARRIED = new Set(["PWD", "OLDPWD", "SHLVL", "_"]);
+/**
+ * Never carried between calls: the shell maintains these itself, and bash lets nothing assign the
+ * later ones, so that the next Bash call would end as it starts. The same names `shell.rs` leaves out.
+ */
+const UNCARRIED = new Set([
+  "PWD",
+  "OLDPWD",
+  "SHLVL",
+  "_",
+  "SHELLOPTS",
+  "BASHOPTS",
+  "BASH_VERSINFO",
+  "UID",
+  "EUID",
+  "PPID",
+]);
 
 /** How much of one stream `sh()` keeps — far above what a call may print; output here is data. */
 const MAX_CAPTURE = 64 << 20;

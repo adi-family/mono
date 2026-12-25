@@ -227,8 +227,9 @@ impl Shell {
 /// short when a kill reaches the shell writing it before it reaches this, and next to half a
 /// baseline the other half of the launch environment looks like something the command exported.
 ///
-/// The names it leaves out are the shell's own. `SHELLOPTS` is one because bash changes it with
-/// every option and lets nothing assign it: carried, it would end each later call as it starts.
+/// The names it leaves out are the shell's own. From `SHELLOPTS` on they are those that bash lets
+/// nothing assign: carried, one of them would end each later call as it starts. All it takes is an
+/// `export UID` for `docker compose`.
 ///
 /// Run in the C locale, where any bytes are text. In a UTF-8 one the `awk` of macOS gives up at the
 /// first value that is not, and the conversation would lose every variable it exported.
@@ -236,7 +237,7 @@ impl Shell {
 const CARRIED: &str = r#"
 $0 == "__adi_end" { ends++; next }
 !ends { baseline[$0]; next }
-$0 in baseline || /^(export|declare -x) (PWD|OLDPWD|SHLVL|SHELLOPTS|_)=/ { next }
+$0 in baseline || /^(export|declare -x) (-a )?(PWD|OLDPWD|SHLVL|_|SHELLOPTS|BASHOPTS|BASH_VERSINFO|UID|EUID|PPID)=/ { next }
 { carried = carried $0 "\n" }
 END { if (ends != 2) exit 1; printf "%s", carried }"#;
 
@@ -618,17 +619,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// Bash lists its options in `SHELLOPTS`, which it will not let anything assign: carried, it
-    /// would end every later call before its command ran.
+    /// Carried, one of these would end every later call before its command ran.
     #[test]
     #[cfg(unix)]
-    fn exported_shell_options_are_not_carried() {
-        let home = scratch("shellopts");
-        let shell = Shell::new(&home, "conv");
-        call(&shell, &home, "set -x; export SHELLOPTS");
-        assert_eq!(call(&shell, &home, "echo still here"), "still here\n");
-
-        let _ = std::fs::remove_dir_all(&home);
+    fn what_bash_lets_nothing_assign_is_not_carried() {
+        for name in [
+            "SHELLOPTS",
+            "BASHOPTS",
+            "BASH_VERSINFO",
+            "UID",
+            "EUID",
+            "PPID",
+        ] {
+            let home = scratch("readonly");
+            let shell = Shell::new(&home, "conv");
+            call(&shell, &home, &format!("export {name} FE=/somewhere"));
+            let out = call(&shell, &home, "echo \"still in $FE\"");
+            assert_eq!(out, "still in /somewhere\n", "{name}");
+            let _ = std::fs::remove_dir_all(&home);
+        }
     }
 
     /// One variable that is not text in the caller's locale is no reason to lose the others, be it

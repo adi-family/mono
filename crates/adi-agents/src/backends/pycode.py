@@ -40,8 +40,12 @@ import time
 import types
 
 # Never carried between calls: the shell maintains these itself, and a copy frozen from an earlier
-# call would only ever be wrong. The same four `shell.rs` filters out of what Bash carries.
-UNCARRIED = ("PWD", "OLDPWD", "SHLVL", "_")
+# call would be wrong or, where bash lets nothing assign the variable, end the next Bash call as it
+# starts. The same names `shell.rs` leaves out of what Bash carries.
+UNCARRIED = (
+    "PWD", "OLDPWD", "SHLVL", "_",
+    "SHELLOPTS", "BASHOPTS", "BASH_VERSINFO", "UID", "EUID", "PPID",
+)
 
 # How much of one stream `sh()` keeps. Output is data here — it gets parsed, not just read — so
 # the cap is far above what a call may print; it exists to keep a runaway command from taking the

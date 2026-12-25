@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-209 structs · 64 enums · 8 type aliases across 74 files.
+211 structs · 64 enums · 9 type aliases across 74 files.
 
 ## Index
 
@@ -42,7 +42,7 @@
 - [`src/lease.rs`](#srcleasers) — `LeaseRef`, `LeaseCapability`, `Readiness`
 - [`src/lib.rs`](#srclibrs) — `TurnGuard`, `Started`, `Advanced`, `Agents`, `AgentsStatusSnapshot`, `Pending`, `TaskSessionSummary`, `SimBlock`, `SimResult`, `SimTurn`
 - [`src/limits.rs`](#srclimitsrs) — `RunLimits`, `SpawnPolicy`, `RunLoad`
-- [`src/llm/backend.rs`](#srcllmbackendrs) — `LimitClass`, `HoldScope`, `Resume`, `LimitRule`, `Probe`, `BackendKind`, `LlmBackendManifest`, `LlmBackend`, `LlmBackends`
+- [`src/llm/backend.rs`](#srcllmbackendrs) — `LimitClass`, `HoldScope`, `Resume`, `LimitRule`, `Probe`, `BackendKind`, `LlmBackendManifest`, `LlmBackend`, `Renamed`, `LlmBackends`, `Find`, `Users`
 - [`src/llm/chain.rs`](#srcllmchainrs) — `AgentBackendEntry`, `StartAt`, `ResolvedBackend`, `ResolvedChain`, `PinnedChain`
 - [`src/llm/classify.rs`](#srcllmclassifyrs) — `Classification`
 - [`src/llm/failover.rs`](#srcllmfailoverrs) — `Decision`, `Failure`
@@ -2540,6 +2540,19 @@ pub struct LlmBackend {
 }
 ```
 
+### struct `Renamed`
+
+What a rename did.
+
+```rust
+#[derive(Debug, Clone, PartialEq)]
+pub struct Renamed {
+    pub backend: LlmBackend,
+    pub agents: usize,
+    pub groups: usize,
+}
+```
+
 ### struct `LlmBackends`
 
 The on-disk store of backend definitions: `llm/backends/<id>.toml`.
@@ -2548,6 +2561,24 @@ The on-disk store of backend definitions: `llm/backends/<id>.toml`.
 #[derive(Debug, Clone)]
 pub struct LlmBackends {
     config: Config,
+}
+```
+
+### type `Find`
+
+```rust
+type Find<'a> = dyn Fn(&str) -> Result<Option<LlmBackendManifest>> + 'a;
+```
+
+### struct `Users`
+
+The agents and the groups that name a backend. Only their names, so that each is read again when it is its turn to be written.
+
+```rust
+#[derive(Debug, Default)]
+struct Users {
+    agents: Vec<String>,
+    groups: Vec<String>,
 }
 ```
 
