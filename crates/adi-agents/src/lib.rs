@@ -2818,17 +2818,19 @@ impl Agents {
         images: &[store::Attachment],
         mode: QueueMode,
     ) -> Result<Sent> {
-        let agent = self
-            .get(name)?
-            .ok_or_else(|| Error::NotFound(name.to_string()))?;
         let store = self.sessions();
-        Self::answerable_conversation(&store, &agent, conv_id)?;
-        let may_start = !self.at_capacity_for(&agent);
+        let find = || -> Result<_> {
+            let agent = self
+                .get(name)?
+                .ok_or_else(|| Error::NotFound(name.to_string()))?;
+            let (record, runner) = Self::answerable_conversation(&store, &agent, conv_id)?;
+            Ok((agent, record, runner))
+        };
+        find()?;
 
         let gate = turn_gate(&self.config)?;
-        let (record, runner) = Self::answerable_conversation(&store, &agent, conv_id)?;
-        if !may_start
-            || Self::session_is_alive(&store, &record)
+        let (agent, record, runner) = find()?;
+        if !self.turn_may_start(&gate, &store, &agent, &record)
             || !self.lease_lets_start(&agent, &record)
         {
             let place = store.enqueue(name, conv_id, message, images, markers, mode)?;
@@ -2961,8 +2963,7 @@ impl Agents {
         let Ok((record, runner)) = Self::answerable_conversation(&store, &agent, conv_id) else {
             return Ok(Sent::Queued { place });
         };
-        if Self::session_is_alive(&store, &record)
-            || self.at_capacity_for(&agent)
+        if !self.turn_may_start(gate, &store, &agent, &record)
             || !self.lease_lets_start(&agent, &record)
         {
             return Ok(Sent::Queued { place });
@@ -2975,6 +2976,23 @@ impl Agents {
             Started::Nothing => Ok(Sent::Queued { place }),
             Started::Failed(error) => Err(error),
         }
+    }
+
+    /// Whether a turn of this conversation may start now: none is in flight, and there is room for
+    /// one under the [run cap](RunLimits).
+    ///
+    /// Asked under the turn gate, because the place that is free ahead of the wait for it is free to
+    /// everybody who waits. Whoever had the gate last has [marked](SessionStore::begin_turn) the
+    /// conversation it started, so here the count includes it. What it can still miss is a first
+    /// launch, which doesn't take the gate.
+    fn turn_may_start(
+        &self,
+        _gate: &TurnGuard,
+        store: &SessionStore,
+        agent: &StoredAgent,
+        record: &SessionRecord,
+    ) -> bool {
+        !Self::session_is_alive(store, record) && !self.at_capacity_for(agent)
     }
 
     /// Whether a turn of this conversation may start here as far as its lease goes, asked ahead of
@@ -3506,7 +3524,7 @@ impl Agents {
         let Ok((record, runner)) = Self::answerable_conversation(&store, agent, conv_id) else {
             return Advanced::Nothing;
         };
-        if Self::session_is_alive(&store, &record) {
+        if !self.turn_may_start(&gate, &store, agent, &record) {
             return Advanced::Nothing;
         }
         // Stronger than the unlock check just below, and asked first: a leased session never
@@ -6072,6 +6090,8 @@ mod tests {
             .env("ADI_TEST_TURN_GATE_ROOT", root)
             .env("ADI_TEST_TURN_GATE_RUN", run)
             .env("ADI_TEST_TURN_GATE_CALL", call)
+            // For its engine stand-ins, which nobody would clear away otherwise.
+            .env("TMPDIR", root)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .spawn()
@@ -6163,6 +6183,23 @@ mod tests {
             sent.starts_with("Ok(Started(") && sent.contains("command: \"harness:claude-sdk\""),
             "{sent}"
         );
+        std::fs::remove_dir_all(store.config.root()).unwrap();
+    }
+
+    /// A deleted agent leaves its transcripts behind, so the conversation is still there to be found.
+    #[test]
+    fn a_reply_that_waited_for_the_gate_starts_nothing_for_an_agent_that_is_gone() {
+        let store = scratch("gate-deleted");
+        store.save("solver", spec("harness:adi")).unwrap();
+        let conv = seated_chat(&store, "solver");
+
+        let sent = called_across_the_gate(&store, &conv, "reply", || {
+            assert!(store.delete("solver").unwrap());
+        });
+
+        assert_eq!(sent, "Err(NotFound(\"solver\"))");
+        assert_eq!(store.sessions().turn_count("solver", &conv), 0);
+        assert_eq!(store.sessions().queue_len("solver", &conv), 0);
         std::fs::remove_dir_all(store.config.root()).unwrap();
     }
 
@@ -13449,6 +13486,98 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(store.config.root());
         }
+    }
+
+    /// Everybody who waits for the gate has seen the same places under the cap, and whoever they wait
+    /// for may be taking the last one.
+    #[test]
+    fn what_waited_for_the_gate_goes_by_the_places_there_are_after_the_wait() {
+        let ways = std::iter::once("reply").chain(BROUGHT.map(|(way, _)| way));
+        for (way, taken) in ways.flat_map(|way| [(way, true), (way, false)]) {
+            let case = format!("{}-{taken}", way.replace(' ', "-"));
+            let store = scratch(&format!("places-{case}"));
+            store.save("solver", spec("harness:adi")).unwrap();
+            store
+                .set_limits(RunLimits {
+                    max_concurrent_runs: 1,
+                    ..RunLimits::default()
+                })
+                .unwrap();
+            let sessions = store.sessions();
+            let (conv, other) = (seated_chat(&store, "solver"), seated_chat(&store, "solver"));
+            if way != "reply" {
+                have_wait(&store, way, &conv);
+            }
+            let start_the_other = || {
+                let typed = store::QueuedMessage::text("typed elsewhere");
+                sessions
+                    .begin_turn("solver", &other, Opening::Own(&typed))
+                    .unwrap();
+            };
+            if !taken {
+                start_the_other();
+            }
+
+            let came_back_with = called_across_the_gate(&store, &conv, way, || {
+                if taken {
+                    start_the_other();
+                } else {
+                    sessions.clear_launching("solver", &other).unwrap();
+                }
+            });
+
+            let says = match (way, taken) {
+                ("reply", true) => "Ok(Queued",
+                ("reply", false) => "Ok(Started",
+                (_, true) => "Ok(true)",
+                (_, false) => "Ok(false)",
+            };
+            assert!(came_back_with.starts_with(says), "{case}: {came_back_with}");
+            let (waiting, started) = (usize::from(taken), usize::from(!taken));
+            assert_eq!(sessions.queue_len("solver", &conv), waiting, "{case}");
+            assert_eq!(sessions.turn_count("solver", &conv), started, "{case}");
+            assert_eq!(store.running_count(), 1, "{case}");
+            std::fs::remove_dir_all(store.config.root()).unwrap();
+        }
+    }
+
+    /// A look counts before it tries for the gate, and a start can come and go between the two.
+    #[test]
+    fn a_look_counts_the_runs_again_once_it_has_the_gate() {
+        let store = scratch("cap-between");
+        store.save("solver", spec("harness:adi")).expect("save");
+        store
+            .set_limits(RunLimits {
+                max_concurrent_runs: 1,
+                ..RunLimits::default()
+            })
+            .expect("set the limit");
+        let agent = store.get("solver").expect("get").expect("present");
+        let sessions = store.sessions();
+        let (conv, other) = (seated_chat(&store, "solver"), seated_chat(&store, "solver"));
+        typed_ahead(&store, "solver", &conv, &["next"]);
+        // The first count finds this one dead and strikes it off, and that is the moment the other
+        // conversation starts in.
+        let dead = seed_conversation(&store, "solver", "harness:claude-sdk", "/tmp");
+        sessions
+            .set_runner_state("solver", &dead, serde_json::json!({ "pid": dead_pid() }))
+            .expect("a pid naming nothing");
+        rusqlite::Connection::open(sessions.db_path())
+            .and_then(|sql| {
+                sql.execute_batch(&format!(
+                    "CREATE TRIGGER elsewhere AFTER UPDATE OF runner_state ON sessions
+                     WHEN NEW.id = '{dead}' BEGIN
+                         UPDATE sessions SET launching = 1 WHERE id = '{other}';
+                     END;"
+                ))
+            })
+            .expect("start it there");
+
+        assert_eq!(store.advance_queue(&agent, &conv), Advanced::Nothing);
+        assert!(sessions.get("solver", &other).expect("record").launching);
+        assert_eq!(texts(sessions.queued("solver", &conv)), ["next"]);
+        assert_eq!(sessions.turn_count("solver", &conv), 0);
+        let _ = std::fs::remove_dir_all(store.config.root());
     }
 
     /// Keep anything more from being queued, as a full disk or a database that somebody else keeps
