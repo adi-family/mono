@@ -13,15 +13,18 @@ const WORKER = source("sw.js");
 // Run as a classic script, one context for each tab, because a module would be shared by them all.
 const BRIDGE = source("js/bridge.js").replace(/^export /gm, "");
 
-/** What a machine has, by path: the type and the chunks. For any other path it says who answers. */
+const HTML = { "content-type": "text/html; charset=utf-8" };
+/** What a machine has, by path: headers and the chunks. For any other path it says who answers. */
 const FILES = {
-  "/page": ["text/html; charset=utf-8", "<html><head>", "<title>a page</title>"],
-  "/page-without-type": [undefined, "<html><head>", "<title>a page</title>"],
+  "/page": [HTML, "<html><head>", "<title>a page</title>"],
+  "/page-without-type": [{}, "<html><head>", "<title>a page</title>"],
   // Not text in any encoding, so that reading it as such would show.
-  "/picture": ["image/png", Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0x00])],
+  "/picture": [{ "content-type": "image/png" }, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0x00])],
+  "/download": [{ ...HTML, "content-disposition": 'attachment; filename="a.html"' }, "<head>"],
+  "/utf-16": [HTML, Buffer.from("\ufeff<html><head>", "utf16le")],
 };
-const SHIMMED =
-  '<html><head><script src="/__adi/panel-shim.js" data-node="box"></script><title>a page</title>';
+const SHIM = '<script src="/__adi/panel-shim.js" data-node="box"></script>';
+const SHIMMED = `<html><head>${SHIM}<title>a page</title>`;
 
 const settled = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -156,10 +159,10 @@ class Browser {
       fetch(node, method, path, headers, body, sink) {
         tab.requests.push({ path, sink });
         const said = `${id}: ${method} ${node} ${path}`;
-        const [type, ...parts] = FILES[path] ?? ["text/plain", said];
+        const [its, ...parts] = FILES[path] ?? [{ "content-type": "text/plain" }, said];
         const chunks = parts.map((part) => Uint8Array.from(Buffer.from(part)));
         const length = String(Buffer.concat(chunks).length);
-        sink.head(200, "OK", JSON.stringify({ "content-type": type, "content-length": length }));
+        sink.head(200, "OK", JSON.stringify({ ...its, "content-length": length }));
         for (const chunk of chunks) sink.chunk(chunk);
         if (!path.startsWith("/open")) sink.end();
       },
@@ -369,7 +372,9 @@ test("this client's address leads out of a panel, and the panel's own link home 
   const open = async (request) =>
     (await browser.fetch("/", panel, { mode: "navigate", resulting: "next", ...request })).text();
 
-  assert.equal(await open({ destination: "document", referrer: "" }), "the client's own page");
+  const typed = { destination: "document", referrer: "" };
+  assert.equal(await open(typed), "the client's own page");
+  assert.equal(await open({ ...typed, isReloadNavigation: true }), "tab: GET box /");
   const home = { destination: "document", referrer: `${ORIGIN}/files` };
   assert.equal(await open(home), "tab: GET box /");
   assert.equal(await open({ destination: "iframe", referrer: "" }), "tab: GET box /");
@@ -391,7 +396,42 @@ test("a page gets the shim, and a file that a panel opens arrives as it is", asy
   const picture = await open("/picture");
   assert.equal(picture.headers.get("content-length"), "6");
   assert.deepEqual(Buffer.from(await picture.arrayBuffer()), FILES["/picture"][1]);
+
+  // The browser saves this one, with whatever is in it.
+  const download = await open("/download");
+  assert.equal(download.headers.get("content-length"), "6");
+  assert.equal(await download.text(), "<head>");
+  // A tag in ASCII is no tag here, and what follows it no text.
+  const wide = await open("/utf-16");
+  assert.deepEqual(Buffer.from(await wide.arrayBuffer()), FILES["/utf-16"][1]);
 });
+
+// What comes before the shim, and what after it. The rest is in chunks of its own.
+for (const [what, before, after, ...rest] of [
+  ["in another encoding", "<html><head>", Buffer.from([0xcf, 0xf0, 0xe8, 0xe2])],
+  ["cut inside a letter", "<html><head>", Buffer.from([0xc3]), Buffer.from([0xa9])],
+  ["that starts with a byte order mark", "\ufeff<!doctype html><html><head>", "<title>"],
+  // Ahead of the doctype it would change how the page is laid out.
+  ["without a head", "<!-- a > b -->\n<!--><!doctype html>\n", "<title>"],
+  ["cut before its head", "<!doctype html>\n", "<html", ' lang="en"><head>'],
+  ["with a header and no head", "<!DOCTYPE html><html>", "<header><script></script>"],
+  ["with a head in its script", "<!doctype html>", "<script>'<head>'</script>"],
+  ["with attributes", `<html title="a > b" lang='>'><head id=a>`, "<title>"],
+])
+  test(`a page ${what} gets the shim ahead of its scripts, and nothing else changes`, async (t) => {
+    t.after(() => delete FILES["/it"]);
+    const [head, start, ...chunks] = [before, after, ...rest].map((part) => Buffer.from(part));
+    FILES["/it"] = [HTML, Buffer.concat([head, start]), ...chunks];
+    const browser = new Browser();
+    browser.openTab("tab");
+    const panel = await browser.openPanel("box");
+
+    const page = await browser.fetch("/it", panel, { mode: "navigate", resulting: "it" });
+
+    const arrived = Buffer.from(await page.arrayBuffer());
+    const expected = Buffer.concat([head, Buffer.from(SHIM), start, ...chunks]);
+    assert.equal(arrived.toString("latin1"), expected.toString("latin1"));
+  });
 
 test("a file in a tab of its own arrives as it is", async () => {
   const browser = new Browser();

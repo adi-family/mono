@@ -14,6 +14,8 @@ const SHIM = source("js/panel-shim.js");
 const [HEAD] = source("index.html").split("</head>");
 const FRAME_CHECK = /<script>(.*?)<\/script>/s.exec(HEAD)?.[1] ?? "";
 
+const settled = () => new Promise((resolve) => setImmediate(resolve));
+
 class Anchor {
   constructor(attributes) {
     this.attributes = attributes;
@@ -31,7 +33,8 @@ class Anchor {
 
 /** A page at `path` that runs `script`. In a frame, that one was opened at the path `frame`. */
 function load(script, path, { frame, state = null } = {}) {
-  const page = { path, state, reloads: 0, listeners: {}, handlers: [], timers: [], opened: [] };
+  const page = { path, state, reloads: 0, handlers: [], timers: [], opened: [] };
+  const ready = new Promise((resolve) => (page.startWorker = resolve));
   const { href, pathname, search, hash } = new URL(path, ORIGIN);
   const context = vm.createContext({
     addEventListener: (type, run, capture = false) => page.handlers.push({ type, run, capture }),
@@ -42,7 +45,10 @@ function load(script, path, { frame, state = null } = {}) {
       },
     },
     frameElement: frame ? { src: ORIGIN + frame } : null,
-    history: { replaceState: (state, _, path) => Object.assign(page, { path, state }) },
+    history: {
+      state,
+      replaceState: (state, _, path = page.path) => Object.assign(page, { path, state }),
+    },
     location: {
       href,
       origin: ORIGIN,
@@ -52,9 +58,7 @@ function load(script, path, { frame, state = null } = {}) {
       replace: (path) => Object.assign(page, { path }),
       reload: () => (page.reloads += 1),
     },
-    navigator: {
-      serviceWorker: { addEventListener: (type, listener) => (page.listeners[type] = listener) },
-    },
+    navigator: { serviceWorker: { ready } },
     open: (...args) => page.opened.push(args),
     setTimeout: (run) => page.timers.push(run),
     EventTarget,
@@ -62,6 +66,7 @@ function load(script, path, { frame, state = null } = {}) {
     URL,
   });
   context.window = context;
+  context.parent = frame ? {} : context;
   vm.runInContext(script, context);
   page.window = context;
   return page;
@@ -91,6 +96,8 @@ function follow(page, link, { type = "click", button = 0, handle = () => {}, ...
 test("a panel is given its own address, whichever page of it is loaded", () => {
   assert.equal(load(SHIM, "/n/box/").path, "/");
   assert.equal(load(SHIM, "/n/box/chats/x?y=1#z").path, "/chats/x?y=1#z");
+  assert.equal(load(SHIM, "/n/box?y=1#z").path, "/?y=1#z");
+  assert.equal(load(SHIM, "/n/boxer/").path, "/n/boxer/");
 });
 
 test("a panel that is loaded again finds the state its router left", () => {
@@ -103,11 +110,19 @@ test("a panel's frame that was given the client goes back to the page it asked f
   assert.equal(path, "/n/box/chats/x?y=1#z");
 });
 
-test("a panel's frame that was opened before there is a worker waits for it", () => {
-  const page = load(FRAME_CHECK, "/n/box/", { frame: "/n/box/" });
-  assert.deepEqual([page.path, page.reloads], ["/n/box/", 0]);
-  page.listeners.controllerchange();
-  assert.equal(page.reloads, 1);
+test("a panel's frame that was opened before there is a worker asks again, once", async () => {
+  const first = load(FRAME_CHECK, "/n/box/", { frame: "/n/box/" });
+  await settled();
+  assert.deepEqual([first.path, first.reloads], ["/n/box/", 0]);
+  first.startWorker();
+  await settled();
+  assert.deepEqual([first.path, first.reloads], ["/n/box/", 1]);
+
+  // The browser passes the worker by, so that this page is here again.
+  const second = load(FRAME_CHECK, "/n/box/", { frame: "/n/box/", state: first.state });
+  second.startWorker();
+  await settled();
+  assert.equal(second.reloads, 0);
 });
 
 test("the client stays where it is in a tab, and in a frame that is not a panel's", () => {
@@ -183,6 +198,18 @@ test("a link that the panel follows itself, or that leads elsewhere, stays as it
   const link = new Anchor({ href: "/files", target });
   assert.equal(follow(panel, link, { type: "auxclick", button: 2 }), `${ORIGIN}/files`);
   assert.equal(follow(panel, new Anchor({}), { metaKey: true }), "");
+});
+
+test("a link home says whose it is where this client has the same address", () => {
+  const home = { href: "/?chat=1" };
+  const own = load(SHIM, "/n/box/files");
+  assert.equal(follow(own, new Anchor({ ...home })), `${ORIGIN}/n/box/?chat=1`);
+  assert.equal(follow(own, new Anchor({ href: "https://example.com/" })), "https://example.com/");
+  const framed = load(SHIM, "/n/box/files", { frame: "/n/box/" });
+  assert.equal(follow(framed, new Anchor({ ...home })), `${ORIGIN}/?chat=1`);
+
+  // This one leads to a part of the page, which would be loaded again.
+  assert.equal(follow(load(SHIM, "/"), new Anchor({ href: "#part" })), `${ORIGIN}/#part`);
 });
 
 test("a window that a panel opens says whose it is", () => {

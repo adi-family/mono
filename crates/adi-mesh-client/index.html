@@ -12,11 +12,17 @@
   if (!panel) return;
   if (!location.pathname.startsWith("/n/")) {
     location.replace(panel[0] + location.pathname + location.search + location.hash);
-  } else if (navigator.serviceWorker) {
-    // The right address, answered by the static host, as there was no worker yet. Asking again
-    // before there is one would only bring this page back.
-    navigator.serviceWorker.addEventListener("controllerchange", () => location.reload());
+    return;
   }
+  // The right address, answered by the static host, as there was no worker yet. Once there is one,
+  // which may be the case by now, the page is asked for again. But only once, because a browser can
+  // be told to pass the worker by.
+  const ASKED = "adi-mesh-client: asked again";
+  if (!navigator.serviceWorker || history.state === ASKED) return;
+  navigator.serviceWorker.ready.then(() => {
+    history.replaceState(ASKED, "");
+    location.reload();
+  });
 })();
 </script>
 <!-- `viewport-fit=cover` plus the safe-area insets in the stylesheet: installed on an iPhone this

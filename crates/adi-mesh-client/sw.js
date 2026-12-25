@@ -273,10 +273,13 @@ async function fromNode(request, node, path, inject) {
     pending.set(id, {
       port,
       head(message) {
-        // A panel can open a picture the way it opens a page, and the tag would break that one. An
-        // answer without a type counts as a page: the browser looks inside, and may well find one.
-        const type = (message.headers && message.headers["content-type"]) || "text/html";
-        inject = inject && /^text\/html/i.test(type);
+        // A panel can open a picture the way it opens a page, and the tag would break that one, and
+        // change a page that is sent to be saved. An answer without a type counts as a page: the
+        // browser looks inside, and may well find one.
+        const headers = message.headers || {};
+        const type = headers["content-type"] || "text/html";
+        const saved = /^\s*attachment/i.test(headers["content-disposition"]);
+        inject = inject && /^text\/html/i.test(type) && !saved;
         resolve(
           new Response(body, {
             status: message.status,
@@ -401,22 +404,35 @@ function responseHeaders(headers, inject) {
 }
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+// One character for each byte, so that a place in the text is the place in the bytes. These go to
+// the panel as they are: a page can be in any encoding, and a chunk can end inside a letter.
+const decoder = new TextDecoder("latin1");
+
+// What can stand before the first script of a page: a byte order mark, comments, the doctype, and
+// the tags of `<html>` and `<head>`, any of which a page may leave out.
+const COMMENT = /<!--(?:-?>|[^]*?--!?>)/.source;
+const DOCTYPE = /<(?!!--)[!?][^>]*>/.source;
+const HTML_OR_HEAD = /<(?:html|head)(?:\s(?:"[^"]*"|'[^']*'|[^"'>])*)?>/.source;
+const TOP = new RegExp(`^(?:\xef\xbb\xbf)?(?:\\s|${COMMENT}|${DOCTYPE}|${HTML_OR_HEAD})*`, "i");
 
 /**
  * Put the panel shim into the first chunk of a panel's HTML.
  *
- * First thing inside `<head>`, so it runs before any of the panel's own scripts: it rewrites the
- * iframe's URL out from under them, and a script that had already read `location.pathname` would
- * have read the wrong one.
+ * Ahead of the panel's own scripts: it rewrites the iframe's URL out from under them, and a script
+ * that had already read `location.pathname` would have read the wrong one. But not ahead of the
+ * doctype, because the browser would then lay the page out as if it had none.
  */
 function injectShim(bytes, node) {
-  const text = decoder.decode(bytes, { stream: false });
-  const tag = `<script src="/__adi/panel-shim.js" data-node="${node}"></script>`;
-  const at = text.search(/<head[^>]*>/i);
-  if (at < 0) return encoder.encode(tag + text);
-  const end = text.indexOf(">", at) + 1;
-  return encoder.encode(text.slice(0, end) + tag + text.slice(end));
+  const text = decoder.decode(bytes);
+  // A page in UTF-16, where the tag would be no tag. That is a file somebody saved, and no app.
+  if (/^(?:\xff\xfe|\xfe\xff)/.test(text)) return bytes;
+  const at = TOP.exec(text)[0].length;
+  const tag = encoder.encode(`<script src="/__adi/panel-shim.js" data-node="${node}"></script>`);
+  const page = new Uint8Array(bytes.length + tag.length);
+  page.set(bytes.subarray(0, at));
+  page.set(tag, at);
+  page.set(bytes.subarray(at), at + tag.length);
+  return page;
 }
 
 function offline(message) {
@@ -485,9 +501,11 @@ self.addEventListener("fetch", (event) => {
       const node = nodeFor.get(event.clientId);
       const navigates = event.request.mode === "navigate";
       // The address of this client, opened in a tab that shows a panel or the error one left there:
-      // the way back to the list of machines. A link home in the panel comes with a referrer.
-      const { destination, referrer } = event.request;
-      const typed = destination === "document" && url.pathname === "/" && !referrer;
+      // the way back to the list of machines. A link home in the panel comes with a referrer, or
+      // with the name of the node, and a panel that reloads there says so.
+      const { destination, referrer, isReloadNavigation } = event.request;
+      const typed =
+        destination === "document" && url.pathname === "/" && !referrer && !isReloadNavigation;
       // `/__adi/` is this origin's own, even inside a panel — it holds the shim, and the shim is
       // requested *by* the panel, whose client id is mapped to a node. Without this exception the
       // worker would faithfully forward the request for the shim to the node, get a 404, and the

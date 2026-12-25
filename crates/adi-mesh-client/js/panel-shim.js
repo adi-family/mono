@@ -34,9 +34,9 @@
     // Only the prefix, because the rest names the page that the panel is to open. A URL without one
     // is left alone: it is a reload, and `history.state` is what the panel's router put there.
     const prefix = `/n/${node}`;
-    if (location.pathname.startsWith(`${prefix}/`)) {
-      const { pathname, search, hash } = location;
-      history.replaceState(null, "", pathname.slice(prefix.length) + search + hash);
+    const { pathname, search, hash } = location;
+    if (pathname === prefix || pathname.startsWith(`${prefix}/`)) {
+      history.replaceState(null, "", (pathname.slice(prefix.length) || "/") + search + hash);
     }
   } catch {
     // A browser that refuses the rewrite leaves the panel on `/n/<node>/`, where its router lands
@@ -64,10 +64,19 @@
   const opensAnother = ({ button, metaKey, ctrlKey, shiftKey }, { target }) =>
     button === 1 || metaKey || ctrlKey || shiftKey || !/^(_self|_parent|_top)?$/i.test(target);
 
+  // In a tab of the panel's own, a link home has the same address as this client. Typing it there
+  // leads out of the panel. Only the referrer tells the two apart, and a page can keep that back.
+  const leadsHome = ({ href }) => {
+    const [page, fragment] = href.split("#");
+    const stays = fragment !== undefined && page === location.href.split("#")[0];
+    return parent === window && new URL(href).pathname === "/" && !stays;
+  };
+
   const follow = (event) => {
     if (event.defaultPrevented || event.button > 1) return;
     const link = event.composedPath().find((element) => element instanceof HTMLAnchorElement);
-    if (!link || !link.href || link.hasAttribute("download") || !opensAnother(event, link)) return;
+    if (!link || !link.href || link.hasAttribute("download")) return;
+    if (!opensAnother(event, link) && !leadsHome(link)) return;
     const address = link.getAttribute("href");
     const leaving = named(link.href);
     if (leaving === link.href) return;
