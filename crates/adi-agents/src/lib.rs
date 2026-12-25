@@ -12909,36 +12909,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(store.config.root());
     }
 
-    /// The caller of `launch_async` hears of nothing its thread does, so a thread that never was has
-    /// to be said to the caller, and in the run.
+    /// Whichever thread it is that can't be had: the one for a title, the one that a background launch
+    /// goes on in, or one that an engine needs beside it. A panic there leaves a run that reads as
+    /// starting until its grace is over, and an engine that is up by then can't be stopped, because
+    /// nobody has its pid.
     #[test]
     #[cfg(unix)]
     fn a_launch_that_gets_no_thread_fails_and_says_so() {
-        let store = scratch("no-thread");
-        store.save("solver", spec("process:claude")).expect("save");
-        let child = std::process::Command::new(std::env::current_exe().expect("this program"))
-            .args([
-                "--exact",
-                "tests::launch_without_threads_child",
-                "--nocapture",
-            ])
-            .env("ADI_TEST_NO_THREADS_ROOT", store.config.root())
-            // The stack every new thread asks for, and more than there are addresses.
-            .env("RUST_MIN_STACK", (1_u64 << 60).to_string())
-            .output()
-            .expect("run the child");
-        assert!(child.status.success(), "{child:?}");
+        // A one-shot run is given no title, and its engine nothing to read.
+        for backend in ["process:claude", "harness:claude-sdk"] {
+            let store = scratch("no-thread");
+            store.save("solver", spec(backend)).expect("save");
+            let child = std::process::Command::new(std::env::current_exe().expect("this program"))
+                .args([
+                    "--exact",
+                    "tests::launch_without_threads_child",
+                    "--nocapture",
+                ])
+                .env("ADI_TEST_NO_THREADS_ROOT", store.config.root())
+                // For its engine stand-ins, which nobody would clear away otherwise.
+                .env("TMPDIR", store.config.root())
+                // The stack every new thread asks for, and more than there are addresses.
+                .env("RUST_MIN_STACK", (1_u64 << 60).to_string())
+                .output()
+                .expect("run the child");
+            assert!(child.status.success(), "{backend}: {child:?}");
 
-        let agent = store.get("solver").expect("get").expect("present");
-        let run = store.runs(&agent).remove(0);
-        assert!(!run.running);
-        let outcome = run.outcome.expect("an ending");
-        assert_eq!(outcome.terminal_reason.as_deref(), Some(LAUNCH_FAILED));
-        let turns = store.sessions().turns("solver", &run.run_id);
-        assert_eq!(turns.len(), 2, "{turns:?}");
-        assert_eq!(turns[0].text, "go");
-        assert!(turns[1].text.contains("could not start"), "{turns:?}");
-        let _ = std::fs::remove_dir_all(store.config.root());
+            let agent = store.get("solver").expect("get").expect("present");
+            let runs = store.runs(&agent);
+            assert_eq!(runs.len(), 2, "{backend}");
+            for run in runs {
+                assert!(!run.running, "{backend}");
+                let outcome = run.outcome.expect("an ending");
+                assert_eq!(outcome.terminal_reason.as_deref(), Some(LAUNCH_FAILED));
+                let said = said_in_chat(&store, "solver", &run.run_id);
+                assert_eq!(said.len(), 2, "{backend}: {said:?}");
+                assert_eq!(said[0].1, "go");
+                assert!(said[1].1.contains("could not start"), "{said:?}");
+            }
+            let _ = std::fs::remove_dir_all(store.config.root());
+        }
     }
 
     #[test]
@@ -12948,8 +12958,17 @@ mod tests {
             return;
         };
         let store = Agents::with_config(Config::with_root(root));
-        let launch = store.launch_async("solver", "go", &LaunchOptions::default());
-        assert!(matches!(launch, Err(Error::Launch(_))), "{launch:?}");
+        let options = LaunchOptions::default();
+        for launch in [
+            store.launch_async("solver", "go", &options),
+            store.launch("solver", "go", &options),
+        ] {
+            assert!(matches!(launch, Err(Error::Launch(_))), "{launch:?}");
+        }
+        // SAFETY: the status pointer may be null, and nothing is written then.
+        #[allow(unsafe_code)]
+        let child = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(child, -1, "an engine was started");
     }
 
     /// ADI-MONO-129 (1): the launcher's blind spot `adi.agents.run.idle` exists to close. Published

@@ -3,9 +3,10 @@
 //! [`spawn`] is the whole of it: fired once, right after a conversation opens, from a thread of its
 //! own. Naming a chat is a nicety and never load-bearing, so nothing here is allowed to cost a
 //! launch anything — not latency (the model is asked off the calling thread, never on it) and not
-//! correctness (a model that cannot be reached, isn't pulled, or answers nonsense just leaves the
-//! conversation titled the way [`SessionRecord::message`](crate::store::SessionRecord::message)
-//! would have titled it anyway, exactly as if this module did not exist).
+//! correctness (no thread to ask it on, or a model that cannot be reached, isn't pulled, or answers
+//! nonsense, just leaves the conversation titled the way
+//! [`SessionRecord::message`](crate::store::SessionRecord::message) would have titled it anyway,
+//! exactly as if this module did not exist).
 //!
 //! # Why a local model, and why this one
 //!
@@ -177,7 +178,9 @@ pub(crate) fn spawn(config: adi_config::Config, agent: String, run_id: String, m
     if !AutoTitleSettings::load(&config.module(crate::SESSIONS_MODULE)).enabled {
         return;
     }
-    std::thread::spawn(move || {
+    // `std::thread::spawn` panics where no thread can be had, and that would be the end of a launch
+    // whose session is already filed.
+    let _ = std::thread::Builder::new().spawn(move || {
         let Some(title) = ask(&message) else {
             return;
         };

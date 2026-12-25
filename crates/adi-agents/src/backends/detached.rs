@@ -15,7 +15,8 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 
 use adi_config::now_unix;
 
@@ -171,18 +172,36 @@ pub(crate) fn spawn_child_with_stdin(
     adi_osext::detach_process_group(&mut command);
     command.current_dir(base_dir);
 
+    // Write on a dedicated thread so a multi-megabyte inline image payload never deadlocks against
+    // the OS pipe buffer before the child starts reading; dropping `stdin` closes the write end and
+    // signals EOF.
+    let feeder = stdin_bytes
+        .map(|bytes| {
+            standby(move |mut stdin: ChildStdin| {
+                let _ = stdin.write_all(&bytes);
+            })
+        })
+        .transpose()?;
+    // Long-lived app servers must reap completed children, so this thread exists whether or not
+    // anybody wants the ending. The PID file goes, and `on_exit` lets the layer that owns the run
+    // strike its own record of the child at the same moment; the log and metadata stay as history.
+    let pid_file = pid_path_in(dir, run_id);
+    let reaper_pid_file = pid_file.clone();
+    let reaper_log = log.to_path_buf();
+    let reaper = standby(move |(mut child, spawned): (Child, Spawned)| {
+        let status = child.wait();
+        if read_pid(&reaper_pid_file) == Some(spawned.pid) {
+            let _ = std::fs::remove_file(reaper_pid_file);
+        }
+        stamp_turn_ended(&reaper_log, status.as_ref().ok());
+        on_exit(spawned);
+    })?;
+
     let mut child = command
         .spawn()
         .map_err(|e| Error::Launch(format!("couldn't spawn {program}: {e}")))?;
-    if let Some(bytes) = stdin_bytes {
-        if let Some(mut stdin) = child.stdin.take() {
-            // Write on a dedicated thread so a multi-megabyte inline image payload never deadlocks
-            // against the OS pipe buffer before the child starts reading; dropping `stdin` closes
-            // the write end and signals EOF.
-            std::thread::spawn(move || {
-                let _ = stdin.write_all(&bytes);
-            });
-        }
+    if let (Some(feeder), Some(stdin)) = (feeder, child.stdin.take()) {
+        let _ = feeder.send(stdin);
     }
     let pid = child.id();
     // Asked immediately, and of the child rather than the clock: this is the number that makes the
@@ -193,27 +212,31 @@ pub(crate) fn spawn_child_with_stdin(
         pid,
         started: adi_osext::process_start_millis(pid),
     };
-    let pid_file = pid_path_in(dir, run_id);
     if let Err(e) = std::fs::write(&pid_file, format!("{pid}\n")) {
         let _ = child.kill();
         return Err(Error::Io(e));
     }
-
-    // Long-lived app servers must reap completed children, so this thread exists whether or not
-    // anybody wants the ending. The PID file goes, and `on_exit` lets the layer that owns the run
-    // strike its own record of the child at the same moment; the log and metadata stay as history.
-    let reaper_pid_file = pid_file.clone();
-    let reaper_log = log.to_path_buf();
-    std::thread::spawn(move || {
-        let status = child.wait();
-        if read_pid(&reaper_pid_file) == Some(pid) {
-            let _ = std::fs::remove_file(reaper_pid_file);
-        }
-        stamp_turn_ended(&reaper_log, status.as_ref().ok());
-        on_exit(spawned);
-    });
+    let _ = reaper.send((child, spawned));
 
     Ok(spawned)
+}
+
+/// A thread that waits for what it is to do `work` with, and ends without it once the sender is
+/// dropped.
+///
+/// Whatever goes on beside a child gets its thread this way, before there is a child. A machine
+/// that has no thread to spare then fails the launch with nothing started. Noticed after the spawn,
+/// it would leave an engine at work that nobody has the pid of.
+fn standby<T: Send + 'static>(work: impl FnOnce(T) + Send + 'static) -> Result<mpsc::Sender<T>> {
+    let (hand_over, handed) = mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            if let Ok(given) = handed.recv() {
+                work(given);
+            }
+        })
+        .map_err(|e| Error::Launch(format!("couldn't start a thread for it: {e}")))?;
+    Ok(hand_over)
 }
 
 /// Move a slot's existing log aside before [`spawn_child`] truncates it for a fresh turn
@@ -375,7 +398,8 @@ mod tests {
     /// mutate the real process environment (there is no per-child view to fake it with), and
     /// `cargo test` runs this file's tests concurrently in the same process. Deliberately not
     /// `ADI_`-prefixed — most of these tests are about a name that is *not* `ADI_*`, and an
-    /// accidental prefix match would strip it for the wrong reason.
+    /// accidental prefix match would strip it for the wrong reason. No hyphen in `tag`: the child's
+    /// shell would end the name there, and never show a value that did leak.
     fn unique_probe_name(tag: &str) -> String {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -389,8 +413,8 @@ mod tests {
     }
 
     /// A command that writes `$VAR`/`%VAR%` to `file` — empty (unix) or the literal `%VAR%` token
-    /// back (Windows) when the child never had it. Read with [`contains_marker`] rather than
-    /// parsed exactly, since the two platforms spell "unset" differently.
+    /// back (Windows) when the child never had it. Look for a value in the [line](line_written_to)
+    /// rather than compare the whole of it, since the two platforms spell "unset" differently.
     fn write_env_probe_argv(file: &str, var: &str) -> Vec<String> {
         #[cfg(unix)]
         {
@@ -406,10 +430,15 @@ mod tests {
         }
     }
 
-    /// Whether a probe file written by [`write_env_probe_argv`] shows `marker` — the one check
-    /// that reads the same on every platform `write_env_probe_argv` targets.
-    fn contains_marker(file: &Path, marker: &str) -> bool {
-        std::fs::read_to_string(file).is_ok_and(|s| s.contains(marker))
+    /// The line that a child writes to `file`. The shell makes the file before it has the line, so
+    /// one that is there may still be empty.
+    fn line_written_to(file: &Path) -> String {
+        let mut line = String::new();
+        wait_for(|| {
+            line = std::fs::read_to_string(file).unwrap_or_default();
+            line.ends_with('\n')
+        });
+        line
     }
 
     /// A command that writes its working directory to `file`. `sh -c 'pwd > file'` on Unix;
@@ -448,14 +477,7 @@ mod tests {
         .expect("spawn");
         assert!(child.pid > 0);
 
-        let probe = base.join("cwd.txt");
-        for _ in 0..100 {
-            if probe.is_file() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let got = std::fs::read_to_string(&probe).expect("child wrote its cwd");
+        let got = line_written_to(&base.join("cwd.txt"));
         // macOS temp dirs are symlinks (/var → /private/var), so compare canonical paths.
         let got = std::fs::canonicalize(got.trim()).unwrap();
         let want = std::fs::canonicalize(&base).unwrap();
@@ -816,15 +838,9 @@ mod tests {
         }
         child.expect("spawn");
 
-        let out = dir.join("probe.txt");
-        for _ in 0..100 {
-            if out.is_file() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let line = line_written_to(&dir.join("probe.txt"));
         assert!(
-            !contains_marker(&out, "leaked-parent-secret"),
+            !line.contains("leaked-parent-secret"),
             "a name in inherited_strip must not reach the child"
         );
 
@@ -861,15 +877,9 @@ mod tests {
         }
         child.expect("spawn");
 
-        let out = dir.join("probe.txt");
-        for _ in 0..100 {
-            if out.is_file() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let line = line_written_to(&dir.join("probe.txt"));
         assert!(
-            contains_marker(&out, "ordinary-inherited-value"),
+            line.contains("ordinary-inherited-value"),
             "a name nobody asked to strip is still inherited"
         );
 
@@ -882,7 +892,7 @@ mod tests {
     #[test]
     fn an_ambient_adi_star_variable_never_reaches_the_spawned_child() {
         let dir = scratch_dir("adi-star-kept-out");
-        let probe = unique_adi_probe_name("adi-star");
+        let probe = unique_adi_probe_name("adi_star");
         assert!(probe.starts_with("ADI_"), "the case under test: {probe}");
         // SAFETY: `probe` is unique to this call, so no other test's env read or write can race it.
         #[allow(unsafe_code)]
@@ -907,15 +917,9 @@ mod tests {
         }
         child.expect("spawn");
 
-        let out = dir.join("probe.txt");
-        for _ in 0..100 {
-            if out.is_file() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let line = line_written_to(&dir.join("probe.txt"));
         assert!(
-            !contains_marker(&out, "leaked-identity"),
+            !line.contains("leaked-identity"),
             "ADI_* is stripped unconditionally, with no strip entry needed"
         );
 
@@ -971,20 +975,14 @@ mod tests {
         child_flavor.expect("spawn");
         child_dir.expect("spawn");
 
-        let flavor_out = dir.join("flavor.txt");
-        let dir_out = dir.join("dir.txt");
-        for _ in 0..100 {
-            if flavor_out.is_file() && dir_out.is_file() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let flavor_line = line_written_to(&dir.join("flavor.txt"));
+        let dir_line = line_written_to(&dir.join("dir.txt"));
         assert!(
-            contains_marker(&flavor_out, "dev"),
+            flavor_line.contains("dev"),
             "the launching install's flavor survives the scrub"
         );
         assert!(
-            contains_marker(&dir_out, ".adi-dev"),
+            dir_line.contains(".adi-dev"),
             "the launching install's store directory survives the scrub"
         );
 
@@ -1022,19 +1020,13 @@ mod tests {
         }
         child.expect("spawn");
 
-        let out = dir.join("probe.txt");
-        for _ in 0..100 {
-            if out.is_file() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let line = line_written_to(&dir.join("probe.txt"));
         assert!(
-            contains_marker(&out, "childs-own-value"),
+            line.contains("childs-own-value"),
             "the run's own explicit value for a stripped name still wins"
         );
         assert!(
-            !contains_marker(&out, "parents-value"),
+            !line.contains("parents-value"),
             "the parent's ambient value for that name is gone"
         );
 
