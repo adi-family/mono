@@ -43,7 +43,7 @@ struct PanelWindow: View {
         .navigationTitle(panel.label)
         .frame(minWidth: 720, minHeight: 480)
         .background(ADI.bg)
-        .background(WindowChrome(preferTab: preferTab))
+        .background(WindowChrome(panel: panel, preferTab: preferTab))
         .preferredColorScheme(.dark)
         // What ⌘R, ⌘W, ⌘F, zoom, etc. act on, and when (`PanelCommands`). The window tells the
         // menu bar it is here rather than the menu bar going looking: `controlActiveState` is
@@ -56,6 +56,10 @@ struct PanelWindow: View {
                 openWindow(id: PanelWindow.childSceneID, value: url)
             }
             FrontPanel.shared.opened(panel, front: active == .key)
+            // The main panel window comes back with the page it was closed with, edits included, and
+            // its guard went when it closed. A window opened for the first time gets its own from
+            // `WindowChrome`: the page is not in it yet.
+            if let window = panel.webView.window { CloseGuard.post(at: window, for: panel) }
         }
         .onDisappear { FrontPanel.shared.closed(panel) }
         .onChange(of: active) { FrontPanel.shared.front(panel, isFront: $0 == .key) }
@@ -299,9 +303,11 @@ private struct BarButton: View {
 private struct WindowChrome: NSViewRepresentable {
     static let tabbingIdentifier = "family.adi.panel"
 
+    let panel: WebPanel
     let preferTab: Bool
 
     final class ObserverView: NSView {
+        weak var panel: WebPanel?
         var preferTab = false
         private var observer: NSObjectProtocol?
         private var attachedWindowID: ObjectIdentifier?
@@ -314,10 +320,16 @@ private struct WindowChrome: NSViewRepresentable {
             }
             guard let window else { return }
             WindowChrome.apply(to: window)
+            if let panel { CloseGuard.post(at: window, for: panel) }
             observer = NotificationCenter.default.addObserver(
                 forName: NSWindow.didUpdateNotification, object: window, queue: .main
-            ) { note in
-                WindowChrome.apply(to: note.object as? NSWindow)
+            ) { [weak self] note in
+                guard let window = note.object as? NSWindow else { return }
+                WindowChrome.apply(to: window)
+                // Again, in case SwiftUI sets the window's delegate later than its views. Not on a
+                // closed window, though: the main one stays around with its page, and ⌘Q would ask
+                // about a window nobody sees.
+                if window.isVisible, let panel = self?.panel { CloseGuard.post(at: window, for: panel) }
             }
             let id = ObjectIdentifier(window)
             if preferTab, attachedWindowID != id {
@@ -339,11 +351,13 @@ private struct WindowChrome: NSViewRepresentable {
 
     func makeNSView(context: Context) -> ObserverView {
         let view = ObserverView()
+        view.panel = panel
         view.preferTab = preferTab
         return view
     }
 
     func updateNSView(_ view: ObserverView, context: Context) {
+        view.panel = panel
         view.preferTab = preferTab
         if let window = view.window {
             Self.apply(to: window)

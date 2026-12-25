@@ -110,6 +110,86 @@ final class WebPanel: NSObject, ObservableObject, Identifiable {
         NSWorkspace.shared.open(webView.url ?? home)
     }
 
+    // MARK: leaving a page with unsaved edits
+
+    /// Everyone waiting to hear whether the page may go. One question serves them all, so a second
+    /// ⌘W while the first is being asked does not put up a second sheet.
+    private var leaving: [(Bool) -> Void] = []
+
+    /// Whether the page may go, because its window closes, it is reloaded or the app quits: yes at
+    /// once when it holds nothing unsaved, and otherwise whatever the person says.
+    ///
+    /// A browser asks this itself. A `WKWebView` does so only through a private method of its
+    /// delegate, and without that it drops the page, and the edits in it, without a word.
+    func askToLeave(then answer: @escaping (Bool) -> Void) {
+        leaving.append(answer)
+        guard leaving.count == 1 else { return }
+        holdsEdits { [self] edits in
+            guard edits, let window = webView.window else { return settleLeaving(true) }
+            // The page can be in a tab behind another one, and the app behind another app (*Quit* in
+            // the Dock's menu): the question has to come up where it is seen.
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            let alert = sheet("Leave without saving?")
+            alert.informativeText = "Your changes on this page will be lost."
+            // No key says Leave: an alert gives its first button Return, and one meant for the page
+            // but typed a moment too late would throw the page away.
+            let leave = alert.addButton(withTitle: "Leave")
+            leave.keyEquivalent = ""
+            leave.hasDestructiveAction = true
+            alert.addButton(withTitle: "Stay").keyEquivalent = "\u{1b}"
+            present(alert) { [self] response in
+                // Still attached at this point, and the answer may close the window under it.
+                alert.window.orderOut(nil)
+                settleLeaving(response == .alertFirstButtonReturn)
+            }
+        }
+    }
+
+    private func settleLeaving(_ leave: Bool) {
+        let waiting = leaving
+        leaving = []
+        waiting.forEach { $0(leave) }
+    }
+
+    /// Whether the page would object to being unloaded, asked the way a browser asks: a page with
+    /// unsaved edits has a `beforeunload` handler that cancels the event.
+    ///
+    /// A page that has not answered within a second counts as one with nothing to lose. It hangs or
+    /// has crashed, and must not keep its window from closing.
+    private func holdsEdits(_ answer: @escaping (Bool) -> Void) {
+        let first = FirstAnswer(for: answer)
+        // A timer, not the main queue: `InstallLocation.relaunch` quits from inside a block of that
+        // queue, which then runs nothing else until the quit has its answer.
+        let limit = Timer(timeInterval: 1, repeats: false) { _ in first.give(false) }
+        RunLoop.main.add(limit, forMode: .common)
+        webView.evaluateJavaScript("""
+            (() => {
+              const event = new Event("beforeunload", { cancelable: true });
+              window.dispatchEvent(event);
+              return event.defaultPrevented;
+            })()
+            """) { result, _ in
+            limit.invalidate()
+            first.give(result as? Bool ?? false)
+        }
+    }
+
+    /// Passes on the first answer and lets go of whoever waited for it. WebKit keeps the block that
+    /// takes the page's answer for as long as the page hangs, and that block must not keep the page:
+    /// it would hang on for good behind a window that has closed.
+    private final class FirstAnswer {
+        private var waiting: ((Bool) -> Void)?
+
+        init(for waiting: @escaping (Bool) -> Void) { self.waiting = waiting }
+
+        func give(_ answer: Bool) {
+            let waiting = self.waiting
+            self.waiting = nil
+            waiting?(answer)
+        }
+    }
+
     // MARK: zoom
 
     /// How far this page is blown up. Not remembered across launches: a page zoomed in to read
@@ -258,6 +338,13 @@ extension WebPanel: WKNavigationDelegate {
         if !mainFrame, isLinkClick, Self.isWebURL(url), !isAppHost(url) {
             NSWorkspace.shared.open(url)
             decisionHandler(.cancel)
+            return
+        }
+
+        // Asked here rather than in `reload()`, because the page's own menu and its scripts reload
+        // it too.
+        if mainFrame, navigationAction.navigationType == .reload {
+            askToLeave { decisionHandler($0 ? .allow : .cancel) }
             return
         }
 

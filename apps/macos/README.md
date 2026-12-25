@@ -200,7 +200,13 @@ ignoring the cache; ⌘W close the window; ⌘[ and ⌘] back and forward; ⌘+,
 ⌘F to find in page, ⌘G and ⇧⌘G for next and previous match. `FrontPanel` bridges the active panel
 window to the menu bar.
 
-Four things about it are load-bearing and easy to undo by accident:
+**Unsaved edits are asked about** before a tab or window closes, before a reload and before ⌘Q
+(`WebPanel.askToLeave`). A `WKWebView` drops a page without the question a browser asks, so the app
+sends the page the same `beforeunload` event and, if the page cancels it, shows a sheet with *Leave*
+and *Stay*. A page that does not answer within a second goes without a question: it hangs or has
+crashed, and would otherwise keep its window from closing.
+
+Five things about it are load-bearing and easy to undo by accident:
 
 - **App Transport Security has to be told about the zone.** `Info.plist`'s
   `NSAppTransportSecurity` excepts `<domain>` (plus `NSAllowsLocalNetworking`), and `build.sh`
@@ -212,6 +218,9 @@ Four things about it are load-bearing and easy to undo by accident:
 - **The web view is owned by `WebPanel`, not built by the representable.** A representable that
   made its own would hand SwiftUI a fresh, blank page on every body rebuild, losing the history,
   the scroll position and anything half-typed.
+- **A panel window's delegate is `CloseGuard`**, in front of SwiftUI's own, because SwiftUI has no
+  hook for "should this window close" before macOS 15. Every call it does not answer itself has to
+  reach SwiftUI's delegate, which runs the window from them.
 
 Right-click → *Inspect Element* works (macOS 13.3+): this is a window onto your own machine, and
 whoever opens it is likely the person changing what it shows.
@@ -326,6 +335,7 @@ apps/macos/Sources/
   ContentView.swift    the window: header, the step the install is on, the footer
   PanelWindow.swift    the panel's window: find bar and the single control panel page
   WebPanel.swift       the WKWebView: locked to app.<domain>, opens anything else in browser, JS panels
+  CloseGuard.swift     asks before a panel window closes, or the app quits, over unsaved edits
   StatusLine.swift     the status dot + word, and the services switch
   DashboardButton.swift  the one filled button: Open control panel
   Maintenance.swift    the footer: the update row and the report-a-problem row

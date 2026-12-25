@@ -38,6 +38,10 @@ final class ADIAppDelegate: NSObject, NSApplicationDelegate {
             DeepLinkRouter.shared.handle(urls)
         }
     }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        CloseGuard.shouldQuit()
+    }
 }
 
 /// A standard single-window macOS app: a small dark panel that controls the local ADI services
