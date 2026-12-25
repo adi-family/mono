@@ -211,8 +211,9 @@ impl SessionStore {
     /// in its own tiny transaction, which is still strictly more durable than the direct publish
     /// to the shared log this replaced — the event is a committed local row before this returns,
     /// so a process that crashes right after can only delay it reaching the shared log, never lose
-    /// it. The commit is synced as well, so losing power does not undo what `f` wrote. It can still
-    /// cost the event, if that was relayed and the shared log did not have it on disk yet.
+    /// it. The commit is synced as well, so losing power does not undo what `f` wrote. Nor
+    /// does it cost the event, because the shared log has synced that by the time the relay deletes
+    /// its row here.
     ///
     /// # Errors
     /// Whatever `f` returns, plus any transaction or store I/O failure.
