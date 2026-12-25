@@ -3527,6 +3527,12 @@ impl Agents {
         let Some(gate) = try_turn_gate(&self.config) else {
             return Advanced::Busy;
         };
+        // Since the caller read the agent it can have started other conversations or waited for one
+        // to start, seconds each. The agent can be another one by now, or gone.
+        let Ok(Some(agent)) = self.get(&agent.name) else {
+            return Advanced::Nothing;
+        };
+        let agent = &agent;
         // Re-decided here, where only one poller can be holding the gate.
         let Ok((record, runner)) = Self::answerable_conversation(&store, agent, conv_id) else {
             return Advanced::Nothing;
@@ -13851,6 +13857,28 @@ mod tests {
             assert!(!still_waits(&store, &conv), "{way}");
             let _ = std::fs::remove_dir_all(store.config.root());
         }
+    }
+
+    /// A look is handed the agent as somebody read it before other conversations were started, which
+    /// takes seconds each.
+    #[test]
+    fn a_look_starts_no_turn_for_an_agent_that_is_gone() {
+        let store = scratch("look-at-a-deleted-agent");
+        store.save("solver", spec("harness:adi")).expect("save");
+        let read_earlier = store.get("solver").expect("read").expect("the agent");
+        let conv = seated_chat(&store, "solver");
+        typed_ahead(&store, "solver", &conv, &["and the tests?"]);
+        store.delete("solver").expect("delete");
+
+        assert_eq!(store.advance_queue(&read_earlier, &conv), Advanced::Nothing);
+        assert_eq!(store.sessions().queue_len("solver", &conv), 1);
+
+        store
+            .save("solver", spec("harness:adi"))
+            .expect("save it again");
+        assert_eq!(store.advance_queue(&read_earlier, &conv), Advanced::Started);
+        assert_eq!(store.sessions().queue_len("solver", &conv), 0);
+        let _ = std::fs::remove_dir_all(store.config.root());
     }
 
     /// A definition that can't be read refuses nothing either: what a run has waited for is in the
