@@ -20,6 +20,8 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.69.0 — 2026-12-25
+
 ### Added
 
 - **More names for `knowledge get`**: `adi-mono knowledge show` and `adi-mono knowledge read` now work too.
