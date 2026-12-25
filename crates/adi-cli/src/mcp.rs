@@ -961,7 +961,10 @@ mod tests {
         let person = std::thread::spawn({
             let out = out.clone();
             move || {
-                registered.recv().expect("the command registers");
+                // Not for ever: a login that ends before it registers has to fail the test.
+                registered
+                    .recv_timeout(std::time::Duration::from_secs(20))
+                    .expect("the command registers");
                 let registration = provider.body_of("POST /register");
                 let callback = registration["redirect_uris"][0].as_str().expect("a URI");
                 let address = callback
