@@ -193,6 +193,7 @@ fn historical_hashes(file: &str) -> &'static [&'static str] {
             "c2c2624ae3947eb51dd78a71afb15ebe5c486a4544fab9a67ac03d80be155ab8",
             "1fa4959ab389f44b51ff621c5ad1f53ffd13530217463ee0e772f35533fe27ff",
             "723bb7a2b1b13f8fd8ad60da1bb884eb1a6feba0f621fbdf85d139f16b3208f9",
+            "8ec8ea76196f57af0277328616bbea6c325d3c8e83fe0c07ecd553a3a9a987f0",
         ],
         "projects.md" => &[
             "11916996dec6a910283358e5c2196b0727add0614ea6f90129ee188270c80ae3",
@@ -202,10 +203,12 @@ fn historical_hashes(file: &str) -> &'static [&'static str] {
         "dashboards.md" => &[
             "2174c121c61687716c9d6f7d37b2cb8e8527d0d07ca067d30bc00b6b37f42e7c",
             "7420a02bb7d93b5b99b2592424eb203209ab4aa97faf0af61ff6a363de5e5f7d",
+            "24bf5e32972b4fa1ff4d27d8f20645e1988f4b8321257285bd98e45e0e92d0a5",
         ],
         "tasks.md" => &[
             "e6eaa25fac721f1c28609e203f861b4d860a3b4f3aeeef55d397b1bb8942ec1f",
             "68a4cfd180d6c2e5d9e9736c563eb4a470f874ea0dade5124129e120c83942ce",
+            "14aaebecc363a3fdacb91887a5e232f8c47a65dd0a90098db4220b291a7d8164",
         ],
         "services.md" => &["bd53402f305c2aad143bef38687dbcfee8f079701acc3c97ae14126cb43a793b"],
         "triggers.md" => &[
@@ -239,6 +242,7 @@ fn historical_hashes(file: &str) -> &'static [&'static str] {
             "19106afa5820cdb8ebddc28d53993c6d599e85dfa5dad0ac65e6dd69ee09c2fa",
             "aee29ac6bfe09c87276782d8c8173eeb38290b8b6df3ca3698579567968fdad9",
             "721aa2393a2db05b51375819f0ba77c1a7591de24b2c41a381804e688c845001",
+            "00383f90adf797151bf391083386f1f4476957df93cf5170454c0391b9a70180",
         ],
         "secrets.md" => &[
             "da686585808b0e057219af84b046b56a9dd8457494f5345f847b479c215de697",
@@ -258,6 +262,7 @@ fn historical_hashes(file: &str) -> &'static [&'static str] {
             "a6bd61ce07616a355a8293324925db6a84e17fa072a48849f712c2bec316ab7d",
             "1091511cc73c37858033e875bef9ac5b4e694f176817c53d6ec48d4caf4680d2",
             "27d5d3b19de7fedc76de45ee6f01e16198c692df9e2c3737bc669df4cc2cf2f3",
+            "8e2a0aca39200783d791d7002f2ac9eb8908aabd41bbe5346bb2f5db2d3cdfab",
         ],
         _ => &[],
     }
