@@ -20,6 +20,19 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.72.0 — 2026-12-25
+
+### Added
+
+- **Unread message counts in chats**: track unread messages across custom chat rooms, agent conversations, pinned chats, folder tabs, and the navigation sidebar, with per-chat read state synced over `/api/ws` and context-menu **Mark as read** actions.
+- **ADI Capture element screenshot overlay & browser extensions**: press `⇧⌘E` (or **View → Capture Element…** / Command Palette `⌘K`) in `ADI.app` or the Control Panel to highlight any DOM element (or `Shift+Drag` a region), take a Retina screenshot, and copy it or send it straight to an existing chat or a new agent conversation. Also ships Chrome and Firefox extension packages (`adi-capture-chrome.zip`, `adi-capture-firefox.zip`) and a notarized Safari Web Extension (`ADI Capture.appex`) bundled inside `ADI.app`, with local/extension CORS support.
+- **File attachments in messenger & embedded chats**: upload, drag-and-drop, and send file attachments in custom chats and embedded messenger views, including ACL routing, remote hub forwarding, and automatic attachment cleanup.
+- **Multi-hub user discovery**: discover paired users and profiles across all unlocked fleet hubs in **Find agent or user**, the Members drawer, and the sidebar, routing DMs and custom chats to the participants' hub.
+
+### Changed
+
+- **Streamlined Chats sidebar & lazy-loaded threads**: simplified the Chats sidebar by removing duplicate `+` buttons and redundant filter menus, and switched Active Threads to an infinite lazy-loading list (loading 10 initially and 20 more on scroll) with folder filters applied directly to thread queries.
+
 ## 1.71.0 — 2026-12-25
 
 ### Added
