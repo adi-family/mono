@@ -102,7 +102,9 @@ try {
     }
     output = parsed.data;
   }
-  await done({ type: "result", value: output ?? null });
+  // JSON has no form for `undefined`, a function or a symbol, and the host takes no line without a
+  // `value` for a result.
+  await done({ type: "result", value: JSON.stringify(output) === undefined ? null : output });
 } catch (err) {
   if (err instanceof Suspend) {
     // From a client that an older build has seeded, which knows no `suspend`.

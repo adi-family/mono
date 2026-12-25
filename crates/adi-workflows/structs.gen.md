@@ -4,7 +4,7 @@
 
 > The WORKFLOWS engine (ADI-MONO-141 §E): discovers the TypeScript workflow files under `workflows/` and `projects/<id>/workflows/`, starts a run when their `on: schedule(cron, tz) | event(pattern, where?) | manual()` fires, pours its row + root task + `adi.workflows.run.started` event, and drives it — a fresh `bun` process per attempt, relaying each `ctx` checkpoint (step/task/run/waitFor/sleep/ask) over a line-delimited JSON pipe, journaling every resolution so replay is instant and an unresolved checkpoint just suspends the attempt cleanly — through to `adi.workflows.run.completed/failed`. See the crate docs.
 
-29 structs · 10 enums · 2 type aliases across 14 files.
+27 structs · 10 enums · 2 type aliases across 14 files.
 
 ## Index
 
@@ -17,7 +17,7 @@
 - [`src/pin.rs`](#srcpinrs) — `Version`
 - [`src/pour.rs`](#srcpourrs) — `WorkflowRunPourer`
 - [`src/readiness.rs`](#srcreadinessrs) — `Entry`, `Memory`, `Readiness`, `Signal`
-- [`src/rpc.rs`](#srcrpcrs) — `Request`, `HarnessLines`, `Announcement`
+- [`src/rpc.rs`](#srcrpcrs) — `Request`
 - [`src/source.rs`](#srcsourcers) — `WorkflowScheduleSource`
 - [`src/starters.rs`](#srcstartersrs) — `Started`, `EventPattern`
 - [`src/status.rs`](#srcstatusrs) — `WaitingOn`
@@ -488,30 +488,6 @@ pub enum Request {
     #[serde(rename = "suspend")]
     Suspend {
     },
-}
-```
-
-### struct `HarnessLines`
-
-Finds the harness's requests among whatever else is on an attempt's stdout.
-
-```rust
-#[derive(Debug, Default)]
-pub struct HarnessLines {
-    mark: Option<String>,
-}
-```
-
-### struct `Announcement`
-
-The first line of a harness that marks its requests.
-
-```rust
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Announcement {
-    #[serde(rename = "requestMark")]
-    mark: String,
 }
 ```
 

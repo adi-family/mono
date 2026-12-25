@@ -2149,6 +2149,19 @@ mod tests {
         }
     }
 
+    /// The harness has to send it. A line without a value ends no run, since other programs print
+    /// lines of the type `result` too.
+    #[test]
+    fn a_workflow_that_returns_what_json_cannot_hold_has_a_null_for_a_result() {
+        let body = "import { manual, workflow } from \"@adi/workflows\";\n\
+                    export const on = manual();\n\
+                    export default workflow(async () => () => 1);\n";
+        assert_eq!(
+            outcome_of_one_attempt("returns-a-function", body),
+            Outcome::Completed(Value::Null)
+        );
+    }
+
     /// A result longer than the 64 KB a pipe takes at once, and then one longer than a run keeps.
     #[test]
     fn a_large_result_arrives_whole_unless_it_is_too_large_to_keep() {

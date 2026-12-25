@@ -5,8 +5,8 @@
 //!
 //! `JSON.stringify` leaves out a key whose value is `undefined`, a function or a symbol, and a
 //! request that does not parse here fails the run. So everything a workflow may leave out has a
-//! default, and so has the `value` that a step or a whole workflow returned: one that only acts
-//! returns nothing. The fields without a default are those a request means nothing without.
+//! default, and so has the `value` of a step: one that only acts returns nothing. The fields
+//! without a default are those a request means nothing without.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -75,10 +75,7 @@ pub enum Request {
     },
     /// Terminal: the workflow body returned.
     #[serde(rename = "result")]
-    Result {
-        #[serde(default)]
-        value: Value,
-    },
+    Result { value: Value },
     /// Terminal: an uncaught error (a bad `input`/`output`, a reused key, a plain exception).
     #[serde(rename = "error")]
     Error { message: String },
@@ -160,16 +157,16 @@ mod tests {
         assert!(error.to_string().contains("title"), "{error}");
     }
 
-    /// What reaches the host of `{type, key, value: undefined}`.
+    /// The first is what reaches the host of `{type, key, value: undefined}`. The harness never
+    /// sends the second, but `claude --output-format stream-json` prints one like it.
     #[test]
-    fn a_line_that_lost_its_value_is_one_with_a_null() {
-        for line in [r#"{"type":"step_save","key":"a"}"#, r#"{"type":"result"}"#] {
-            match serde_json::from_str(line) {
-                Ok(Request::StepSave { value, .. } | Request::Result { value }) => {
-                    assert_eq!(value, Value::Null, "{line}");
-                }
-                other => panic!("{line}: {other:?}"),
-            }
-        }
+    fn a_line_without_a_value_can_save_a_step_but_not_end_a_run() {
+        let step = serde_json::from_str(r#"{"type":"step_save","key":"a"}"#);
+        assert!(
+            matches!(&step, Ok(Request::StepSave { value, .. }) if value.is_null()),
+            "{step:?}"
+        );
+        let result = serde_json::from_str::<Request>(r#"{"type":"result","result":"the report"}"#);
+        assert!(result.is_err(), "{result:?}");
     }
 }
