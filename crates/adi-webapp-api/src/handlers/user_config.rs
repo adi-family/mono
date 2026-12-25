@@ -126,7 +126,8 @@ fn normalize(mut cfg: UserConfig) -> UserConfig {
 /// such file.
 ///
 /// One that is there but does not parse is an error. Taken for a missing file, it would be answered
-/// as the settings of somebody new, and the page would save those over what is left of it.
+/// as the settings of somebody new, and the page would save those over what is left of it. An empty
+/// one, which is what losing power can leave, has nothing left to save over and counts as missing.
 pub(super) fn read_user_file<T: DeserializeOwned>(
     config: &Config,
     module: &str,
@@ -137,7 +138,8 @@ pub(super) fn read_user_file<T: DeserializeOwned>(
     let raw = module
         .read_raw(name)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    raw.map(|raw| serde_json::from_slice(&raw))
+    raw.filter(|raw| !raw.is_empty())
+        .map(|raw| serde_json::from_slice(&raw))
         .transpose()
         .map_err(|e| {
             format!(
@@ -240,11 +242,19 @@ fn first_config(agents: &Agents, name: &str) -> UserConfig {
         chat_folders: Vec::new(),
     };
     // Best-effort persist so later unstarring or adding agents keeps the user's state. Created
-    // rather than written: the user may have saved one since the caller found none.
-    if let Ok(json) = serde_json::to_vec_pretty(&initial) {
-        let _ = agents.config().module(MODULE_NAME).create_raw(name, &json);
+    // rather than written: the user may have saved one since the caller found none. An empty file is
+    // left alone, because creating would wait for somebody to fill it.
+    let module = agents.config().module(MODULE_NAME);
+    if !module.raw_path(name).exists()
+        && let Ok(json) = serde_json::to_vec_pretty(&initial)
+    {
+        let _ = module.create_raw(name, &json);
     }
-    initial
+    // The page builds its next save on this answer, so it has to be what is on disk by now.
+    match read_user_file(agents.config(), MODULE_NAME, name) {
+        Ok(Some(saved)) => normalize(saved),
+        _ => initial,
+    }
 }
 
 /// `PUT|POST /api/user/me/config` — replaces this user's saved config and returns the stored copy.
@@ -520,7 +530,9 @@ mod tests {
         save(br#"{"featured_agents":["reviewer"]}"#);
         save(br#"{"featured_agents":["editor"]}"#);
         std::fs::write(&path, b"").expect("empty it");
-        assert_eq!(user_config(&agents, None).status, 500);
+        let read: UserConfig =
+            serde_json::from_str(&user_config(&agents, None).body).expect("json");
+        assert_eq!(read, UserConfig::default());
         save(br#"{"featured_agents":["writer"]}"#);
         let read: UserConfig =
             serde_json::from_str(&user_config(&agents, None).body).expect("json");
@@ -544,6 +556,7 @@ mod tests {
     }
 
     /// The read has found no file, and the save lands before it stores what a new user starts with.
+    /// Told those defaults, the page would build its next save on them.
     #[test]
     fn a_first_read_does_not_undo_a_save_that_overtakes_it() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -555,7 +568,7 @@ mod tests {
         let saved = save_user_config(agents.config(), body, None);
         assert_eq!(saved.status, 200, "{}", saved.body);
         let first = first_config(&agents, "local.json");
-        assert_eq!(first.featured_agents, [ADI_AGENT_NAME]);
+        assert_eq!(first.featured_agents, ["designer"]);
         let read: UserConfig =
             serde_json::from_str(&user_config(&agents, None).body).expect("json");
         assert_eq!(read.featured_agents, ["designer"]);
