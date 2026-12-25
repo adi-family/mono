@@ -393,6 +393,24 @@ fn derives_runtime<Args>(manifest: &AgentManifest<Args>) -> bool {
     manifest.version >= agent::RUNTIME_FROM_CHAIN && !manifest.backends.is_empty()
 }
 
+/// The definition as its file is to have it, or why no save can write it.
+///
+/// A definition whose runtime is derived does not store it, so whatever the caller is holding —
+/// almost always the value [`Agents::get`] derived on the way out — is dropped rather than written
+/// back. Saving a *derived* field would put a second answer in the file, and the stale copy is the
+/// one that wins the day somebody edits the chain.
+fn storable<Args: serde::Serialize>(
+    manifest: &mut AgentManifest<Args>,
+) -> Result<StoredAgentManifest> {
+    if derives_runtime(manifest) {
+        manifest.backend = None;
+    }
+    let stored = manifest.to_stored()?;
+    arguments::validate_builtin(&stored)?;
+    llm::validate_rows(&stored.backends)?;
+    Ok(stored)
+}
+
 /// Give a definition the runtime of the backend at the head of its chain.
 ///
 /// The head, and not the row a run ends up on: this is the agent's runtime *as a definition* — what
@@ -949,16 +967,7 @@ impl Agents {
                 |existing: StoredAgentManifest| existing.can_spawn,
             );
         }
-        // A definition whose runtime is derived does not store it, so whatever the caller is
-        // holding — almost always the value `get` derived on the way out — is dropped rather than
-        // written back. Saving a *derived* field would put a second answer in the file, and the
-        // stale copy is the one that wins the day somebody edits the chain.
-        if derives_runtime(&manifest) {
-            manifest.backend = None;
-        }
-        let stored = manifest.to_stored()?;
-        arguments::validate_builtin(&stored)?;
-        llm::validate_rows(&stored.backends)?;
+        let stored = storable(&mut manifest)?;
         file.save(&stored)?;
         // Hand back what a *read* would give, not what went to disk. Everything that prints or
         // returns this — the CLI's confirmation line, the panel's save response — asks the manifest
@@ -1002,16 +1011,7 @@ impl Agents {
         manifest.created_at = file.carried_created_at(now);
         manifest.updated_at = now;
         manifest.version = version;
-        // The same rule [`save`](Self::save) follows, for the same reason, and it has to be here
-        // too: a step that only stamps re-writes a manifest it read through [`Self::get`], which
-        // fills the runtime in. Without this the stamp would put the derived value into the file it
-        // was just taken out of.
-        if derives_runtime(&manifest) {
-            manifest.backend = None;
-        }
-        arguments::validate_builtin(&manifest)?;
-        llm::validate_rows(&manifest.backends)?;
-        file.save(&manifest)?;
+        file.save(&storable(&mut manifest)?)?;
         self.with_event(|| {
             Ok((
                 (),

@@ -41,6 +41,7 @@ use adi_config::{Config, ConfigFile, Module};
 use crate::backend::Backend;
 use crate::error::{Error, Result};
 use crate::llm::{BACKENDS_DIR, LLM_MODULE};
+use crate::{Agents, StoredAgentManifest};
 
 /// The argument keys that name *who is paying*. An agent row's overrides may not contain these:
 /// changing one would point a row at a different subscription while still calling it the same
@@ -291,6 +292,17 @@ pub struct LlmBackend {
     pub manifest: LlmBackendManifest,
 }
 
+/// What a [rename](LlmBackends::rename) did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Renamed {
+    /// The backend under its new id.
+    pub backend: LlmBackend,
+    /// How many agents were moved to that id.
+    pub agents: usize,
+    /// How many groups were.
+    pub groups: usize,
+}
+
 impl LlmBackendManifest {
     /// Whether this is a [`BackendKind::Group`] — an ordered list of other backends rather than a
     /// login of its own.
@@ -465,12 +477,9 @@ impl LlmBackends {
     /// Whether a backend goes by exactly this id, which is what an agent's row and a group's
     /// member have to match.
     ///
-    /// [`get`](Self::get) and [`delete`](Self::delete) go by the file instead, and the disks of
-    /// macOS and Windows ignore letter case: to those two, `glm` is `GLM` there.
-    ///
-    /// # Errors
-    /// [`Error::Io`] on a directory read failure.
-    pub fn has(&self, id: &str) -> Result<bool> {
+    /// Finding its file is not enough. The disks of macOS and Windows ignore letter case, so there
+    /// the file of `GLM` is found as `glm` too, and [`get`](Self::get) answers to both.
+    fn has(&self, id: &str) -> Result<bool> {
         Ok(self.ids()?.iter().any(|known| known == id))
     }
 
@@ -512,9 +521,9 @@ impl LlmBackends {
     ///
     /// # Errors
     /// [`Error::InvalidName`] for an id that cannot be a filename, [`Error::Exists`] when the file
-    /// it would be saved in is another backend's (see [`has`](Self::has)), [`Error::Arguments`]
-    /// when the definition is self-contradictory — including a group whose members are missing or
-    /// cyclic — or [`Error::Config`] when it cannot be written.
+    /// it would be saved in is another backend's (`glm` and `GLM` share one where the disk ignores
+    /// letter case), [`Error::Arguments`] when the definition is self-contradictory — including a
+    /// group whose members are missing or cyclic — or [`Error::Config`] when it cannot be written.
     pub fn save(&self, id: &str, manifest: LlmBackendManifest) -> Result<LlmBackend> {
         crate::agent::validate_name(id)?;
         match self.holder(id)? {
@@ -523,48 +532,195 @@ impl LlmBackends {
         }
     }
 
-    /// Give the backend `from` the id `to`, and `manifest` as its definition.
+    /// Give the backend `from` the id `to`, and `manifest` as its definition. Every agent and every
+    /// group that names `from` is moved to `to` by an ordinary save, and then `from` is deleted.
     ///
-    /// The caller carries the rest over: it re-points the agents that name `from`, calls
-    /// [`rename_members`](Self::rename_members) for the groups, and then deletes `from` if there
-    /// still [is one](Self::has). `from` stays that long so that nothing names an id that is gone.
-    /// It cannot stay when only the letter case changes on a disk that ignores it: both ids are
-    /// one file there, which has its new name when this returns.
+    /// All of them are checked before the first write, so an agent that no save would take refuses
+    /// the rename instead of cutting it short. After that only a write can fail. The others are
+    /// still moved then, because `from` can be gone already: where the disk ignores letter case,
+    /// `glm` and `GLM` are one file. The same rename made again does what is left.
     ///
     /// # Errors
     /// [`Error::NotFound`] when no backend is called `from`, [`Error::Exists`] when another one is
-    /// in the way of `to`, whatever [`list`](Self::list) returns, and whatever
-    /// [`save`](Self::save) does. The definitions are as they were then, except after an
-    /// [`Error::Io`] from giving the file its new name: `from` has `manifest` by that time.
-    pub fn rename(&self, from: &str, to: &str, manifest: LlmBackendManifest) -> Result<LlmBackend> {
+    /// in the way of `to`, [`Error::Arguments`] when the definition is refused or an agent or a
+    /// group cannot be saved with the new id, and whatever listing the backends or the agents
+    /// returns: nothing has changed then. [`Error::Io`] or [`Error::Config`] when a write failed.
+    pub fn rename(
+        &self,
+        agents: &Agents,
+        from: &str,
+        to: &str,
+        mut manifest: LlmBackendManifest,
+    ) -> Result<Renamed> {
         crate::agent::validate_name(from)?;
         crate::agent::validate_name(to)?;
-        // All of them are read, not just their names: the steps that follow need that, and one that
-        // does not parse has to stop the rename before `from` is gone.
-        if !self.list()?.iter().any(|backend| backend.id == from) {
-            return Err(Error::NotFound(from.to_string()));
+        // Not just a shortcut: the last step of a rename would delete the backend.
+        if from == to {
+            return Ok(Renamed {
+                backend: self.save(to, manifest)?,
+                agents: 0,
+                groups: 0,
+            });
         }
-        match self.holder(to)? {
-            Some(other) if other != from => return Err(Error::Exists(other)),
-            _ => {}
+        // A group that names its old id names itself, which has to be refused like any cycle.
+        repoint(manifest.members.iter_mut(), from, to);
+
+        let backends = self.list()?;
+        let begun = Self::begun(&backends, from, to, &manifest);
+        if begun.is_none() {
+            if !backends.iter().any(|backend| backend.id == from) {
+                return Err(Error::NotFound(from.to_string()));
+            }
+            if let Some(other) = self.holder(to)?.filter(|other| other != from) {
+                return Err(Error::Exists(other));
+            }
         }
-        let renamed = self.write(to, manifest)?;
+        let users = self.users(agents, backends, from, to, &manifest)?;
+        let backend = match begun {
+            Some(backend) => backend,
+            None => self.write_as(from, to, manifest)?,
+        };
+        let renamed = self.move_users(agents, &users, from, backend)?;
+        self.delete(from)?;
+        Ok(renamed)
+    }
+
+    /// The backend `to`, when it is what a rename that was cut short has left: it already has the
+    /// definition that is being saved, and `from` is still there, unless the two are one file.
+    fn begun(
+        backends: &[LlmBackend],
+        from: &str,
+        to: &str,
+        manifest: &LlmBackendManifest,
+    ) -> Option<LlmBackend> {
+        let find = |id: &str| backends.iter().find(|backend| backend.id == id);
+        let written = find(to)?;
+        let expected = LlmBackendManifest {
+            created_at: written.manifest.created_at,
+            updated_at: written.manifest.updated_at,
+            ..manifest.clone()
+        };
+        let cut_short =
+            written.manifest == expected && (find(from).is_some() || from.eq_ignore_ascii_case(to));
+        cut_short.then(|| written.clone())
+    }
+
+    /// Who names `from`, once it is certain that a save takes each of them with `to` instead.
+    fn users(
+        &self,
+        agents: &Agents,
+        backends: Vec<LlmBackend>,
+        from: &str,
+        to: &str,
+        manifest: &LlmBackendManifest,
+    ) -> Result<Users> {
+        // The groups are checked against the registry as it is going to be.
+        let find = |id: &str| {
+            if id == to {
+                Ok(Some(manifest.clone()))
+            } else {
+                self.definition(id)
+            }
+        };
+        Self::validate(to, manifest, &find)?;
+
+        let refusal = |who: String, e: Error| {
+            let why = match e {
+                Error::Arguments(why) => why,
+                e => e.to_string(),
+            };
+            Error::Arguments(format!(
+                "{who} names `{from}` and cannot be saved with `{to}` instead: {why}"
+            ))
+        };
+        let mut users = Users::default();
+        for mut agent in agents.list()? {
+            if repoint(row_ids(&mut agent.manifest), from, to) {
+                crate::storable(&mut agent.manifest)
+                    .map_err(|e| refusal(format!("agent `{}`", agent.name), e))?;
+                users.agents.push(agent.name);
+            }
+        }
+        for mut group in backends.into_iter().filter(|b| b.manifest.is_group()) {
+            if repoint(group.manifest.members.iter_mut(), from, to) {
+                Self::validate(&group.id, &group.manifest, &find)
+                    .map_err(|e| refusal(format!("group `{}`", group.id), e))?;
+                users.groups.push(group.id);
+            }
+        }
+        Ok(users)
+    }
+
+    /// Write `manifest` as the definition of `to`. That goes to the file of `from` when only the
+    /// letter case tells the two ids apart and the disk ignores it, and the file is renamed then.
+    fn write_as(&self, from: &str, to: &str, manifest: LlmBackendManifest) -> Result<LlmBackend> {
+        let written = self.write(to, manifest)?;
         if !self.has(to)? {
             std::fs::rename(self.file(from).path(), self.file(to).path())?;
-            // POSIX has a rename between two names of one file succeed and do nothing. The caller
-            // would find `from` still there and delete the only definition.
+            // POSIX has a rename between two names of one file succeed and do nothing. `from` would
+            // still be there, and the last step of the rename would delete the only definition.
             if !self.has(to)? {
                 return Err(Error::Io(std::io::Error::other(format!(
                     "this disk does not let `{from}` be spelled `{to}`"
                 ))));
             }
         }
-        Ok(renamed)
+        Ok(written)
+    }
+
+    /// Move `users` from `from` to `backend`, going on past the ones that cannot be written.
+    fn move_users(
+        &self,
+        agents: &Agents,
+        users: &Users,
+        from: &str,
+        backend: LlmBackend,
+    ) -> Result<Renamed> {
+        let to = backend.id.clone();
+        let mut renamed = Renamed {
+            backend,
+            agents: 0,
+            groups: 0,
+        };
+        let mut failed = Vec::new();
+        for name in &users.agents {
+            match move_agent(agents, name, from, &to) {
+                Ok(moved) => renamed.agents += usize::from(moved),
+                Err(e) => failed.push((format!("agent `{name}`"), e)),
+            }
+        }
+        for id in &users.groups {
+            match self.move_group(id, from, &to) {
+                Ok(moved) => renamed.groups += usize::from(moved),
+                Err(e) => failed.push((format!("group `{id}`"), e)),
+            }
+        }
+        let Some((_, why)) = failed.first() else {
+            return Ok(renamed);
+        };
+        let who: Vec<&str> = failed.iter().map(|(who, _)| who.as_str()).collect();
+        Err(Error::Io(std::io::Error::other(format!(
+            "`{to}` is saved, but {} could not be moved to it from `{from}`: {why}. \
+             The same rename made again finishes it",
+            who.join(", ")
+        ))))
+    }
+
+    /// Move the members of one group from `from` to `to`, and say whether there were any.
+    fn move_group(&self, id: &str, from: &str, to: &str) -> Result<bool> {
+        let Some(mut manifest) = self.definition(id)? else {
+            return Ok(false);
+        };
+        let named = repoint(manifest.members.iter_mut(), from, to);
+        if named {
+            self.save(id, manifest)?;
+        }
+        Ok(named)
     }
 
     /// Validate a definition, stamp it and write it to the file of `id`, whoever has that now.
     fn write(&self, id: &str, mut manifest: LlmBackendManifest) -> Result<LlmBackend> {
-        self.validate(id, &manifest)?;
+        Self::validate(id, &manifest, &|id| self.definition(id))?;
         let now = adi_config::now_unix();
         let existing = self.get(id)?;
         manifest.created_at = existing
@@ -582,15 +738,21 @@ impl LlmBackends {
     ///
     /// Refused while a group still names this one as a member — a group that silently lost a
     /// member would not be the ordered list its operator wrote down. The caller is still expected
-    /// to have checked which *agents* name it first: this store knows nothing about agents,
+    /// to have checked which *agents* name it first: this store keeps no record of them,
     /// deliberately, because a backend that knew its users outside its own store would be a login
     /// record and the design has none.
+    ///
+    /// Only the exact id counts, as it does in those checks. On a disk that ignores letter case
+    /// they find nobody using `glm`, and the file it leads to is the one of `GLM`.
     ///
     /// # Errors
     /// [`Error::Arguments`] when a group still lists it. [`Error::Config`] on a removal failure
     /// other than not-found.
     pub fn delete(&self, id: &str) -> Result<bool> {
         crate::agent::validate_name(id)?;
+        if !self.has(id)? {
+            return Ok(false);
+        }
         let groups = self.groups_naming(id)?;
         if !groups.is_empty() {
             return Err(Error::Arguments(format!(
@@ -621,40 +783,19 @@ impl LlmBackends {
             .collect())
     }
 
-    /// Re-point every group's member list naming `from` at `to` — the group-level counterpart of
-    /// an agent row's rename. Written back through the ordinary [`save`](Self::save), so a renamed
-    /// member list is re-validated exactly as a hand-edit of it would be.
-    ///
-    /// Returns how many groups were changed.
-    ///
-    /// # Errors
-    /// Whatever [`list`](Self::list) or [`save`](Self::save) returns.
-    pub fn rename_members(&self, from: &str, to: &str) -> Result<usize> {
-        let mut moved = 0;
-        for backend in self.list()? {
-            if !backend.manifest.is_group() || !backend.manifest.members.iter().any(|m| m == from) {
-                continue;
-            }
-            let mut manifest = backend.manifest;
-            for member in &mut manifest.members {
-                if member == from {
-                    *member = to.to_string();
-                }
-            }
-            self.save(&backend.id, manifest)?;
-            moved += 1;
-        }
-        Ok(moved)
+    fn definition(&self, id: &str) -> Result<Option<LlmBackendManifest>> {
+        Ok(self.get(id)?.map(|backend| backend.manifest))
     }
 
     /// Reject a definition that cannot mean what it says. Kept small for a single backend: this is
     /// configuration, and a store that argues with the operator about their own dials is worse than
     /// one that lets an odd setting through. A group gets one more check a single backend has no
     /// need of: every member must exist, and none of them, however deep, may lead back to `id`.
+    /// `find` is where they are looked up.
     ///
     /// # Errors
     /// [`Error::Arguments`] on any of the above.
-    fn validate(&self, id: &str, manifest: &LlmBackendManifest) -> Result<()> {
+    fn validate(id: &str, manifest: &LlmBackendManifest, find: &Find) -> Result<()> {
         match manifest.kind {
             BackendKind::Single => {
                 if manifest.runtime.to_string().is_empty() {
@@ -683,7 +824,7 @@ impl LlmBackends {
                         "a group needs at least one member to try".into(),
                     ));
                 }
-                self.walk_group(manifest, &mut vec![id.to_string()])?;
+                Self::walk_group(manifest, &mut vec![id.to_string()], find)?;
             }
         }
         for rule in &manifest.limit_rules {
@@ -711,7 +852,11 @@ impl LlmBackends {
     ///
     /// # Errors
     /// [`Error::Arguments`] naming a missing member, or the full chain of a cycle.
-    fn walk_group(&self, manifest: &LlmBackendManifest, path: &mut Vec<String>) -> Result<()> {
+    fn walk_group(
+        manifest: &LlmBackendManifest,
+        path: &mut Vec<String>,
+        find: &Find,
+    ) -> Result<()> {
         for member_id in &manifest.members {
             if path.contains(member_id) {
                 let mut cycle = path.clone();
@@ -721,14 +866,14 @@ impl LlmBackends {
                     cycle.join(" -> ")
                 )));
             }
-            let Some(member) = self.get(member_id)? else {
+            let Some(member) = find(member_id)? else {
                 return Err(Error::Arguments(format!(
                     "member `{member_id}` names no such backend"
                 )));
             };
-            if member.manifest.is_group() {
+            if member.is_group() {
                 path.push(member_id.clone());
-                self.walk_group(&member.manifest, path)?;
+                Self::walk_group(&member, path, find)?;
                 path.pop();
             }
         }
@@ -736,9 +881,50 @@ impl LlmBackends {
     }
 }
 
+type Find<'a> = dyn Fn(&str) -> Result<Option<LlmBackendManifest>> + 'a;
+
+/// The agents and the groups that name a backend. Only their names, so that each is read again
+/// when it is its turn to be written.
+#[derive(Debug, Default)]
+struct Users {
+    agents: Vec<String>,
+    groups: Vec<String>,
+}
+
+fn row_ids(manifest: &mut StoredAgentManifest) -> impl Iterator<Item = &mut String> {
+    manifest.backends.iter_mut().map(|row| &mut row.backend)
+}
+
+/// Put `to` in the place of `from`, and say whether `from` was among the ids.
+fn repoint<'a>(ids: impl Iterator<Item = &'a mut String>, from: &str, to: &str) -> bool {
+    let mut found = false;
+    for id in ids.filter(|id| *id == from) {
+        to.clone_into(id);
+        found = true;
+    }
+    found
+}
+
+/// Move the rows of one agent from `from` to `to`, and say whether there were any. The ordinary
+/// save validates them, and `adi.agents.saved` fires: a rename is an edit of the agent.
+///
+/// The agent is read here and not taken from the listing the rename began with. Moving a lot of
+/// agents takes a while, and whatever somebody has saved in that time would be undone.
+fn move_agent(agents: &Agents, name: &str, from: &str, to: &str) -> Result<bool> {
+    let Some(mut manifest) = agents.raw_manifest(name)? else {
+        return Ok(false);
+    };
+    let named = repoint(row_ids(&mut manifest), from, to);
+    if named {
+        agents.save(name, manifest)?;
+    }
+    Ok(named)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::AgentBackendEntry;
 
     fn scratch(tag: &str) -> LlmBackends {
         let root = std::env::temp_dir().join(format!(
@@ -832,6 +1018,19 @@ mod tests {
         assert!(store.delete("anthropic").expect("delete"));
         assert!(!store.delete("anthropic").expect("delete again"));
         assert!(store.get("anthropic").expect("get").is_none());
+    }
+
+    /// Whoever deletes a backend looks for its users by exact id first, and finds none for `glm`.
+    /// Where the disk ignores letter case, the file under that name is the one of `GLM`.
+    #[test]
+    fn an_id_in_another_letter_case_deletes_nothing() {
+        let store = scratch("delete-case");
+        store.save("GLM", on_model("glm-5")).expect("save");
+
+        assert!(!store.delete("glm").expect("delete"));
+        assert_eq!(ids(&store), ["GLM"]);
+
+        let _ = std::fs::remove_dir_all(store.config.root());
     }
 
     /// Two backends naming the same settings file are one subscription, and must share a hold —
@@ -1139,33 +1338,6 @@ mod tests {
         assert!(store.groups_naming("nobody").expect("query").is_empty());
     }
 
-    #[test]
-    fn renaming_members_repoints_every_group_that_names_the_old_id() {
-        let store = scratch("rename-members");
-        store.save("anthropic", anthropic()).expect("save base");
-        store
-            .save("team", group(&["anthropic"]))
-            .expect("save team");
-        store
-            .save("solo", group(&["anthropic"]))
-            .expect("save solo");
-
-        // A rename is carried out by the caller as: save the new id, repoint everything naming the
-        // old one, then delete the old one — so by the time members are repointed the new id
-        // already exists, exactly as it would by the time this is called for real.
-        store
-            .save("anthropic-opus", anthropic())
-            .expect("save renamed");
-        let moved = store
-            .rename_members("anthropic", "anthropic-opus")
-            .expect("rename");
-        assert_eq!(moved, 2);
-        let team = store.get("team").expect("get").expect("present");
-        assert_eq!(team.manifest.members, vec!["anthropic-opus".to_string()]);
-        let solo = store.get("solo").expect("get").expect("present");
-        assert_eq!(solo.manifest.members, vec!["anthropic-opus".to_string()]);
-    }
-
     fn on_model(model: &str) -> LlmBackendManifest {
         LlmBackendManifest {
             model: model.into(),
@@ -1188,30 +1360,77 @@ mod tests {
         store.dir().join("GLM.toml").exists()
     }
 
-    /// Where the disk ignores letter case, the last step of a rename used to delete the file that
-    /// the first one had written.
+    fn agents_of(store: &LlmBackends) -> Agents {
+        Agents::with_config(store.config.clone())
+    }
+
+    fn save_agent(store: &LlmBackends, name: &str, rows: &[&str]) {
+        let manifest = StoredAgentManifest {
+            backends: rows.iter().map(|id| AgentBackendEntry::new(*id)).collect(),
+            ..Default::default()
+        };
+        let saved = agents_of(store).save(name, manifest);
+        saved.expect("save an agent");
+    }
+
+    fn rows(store: &LlmBackends, agent: &str) -> Vec<String> {
+        let agent = agents_of(store).get(agent).expect("get").expect("present");
+        let rows = agent.manifest.backends.into_iter();
+        rows.map(|row| row.backend).collect()
+    }
+
+    fn members(store: &LlmBackends, group: &str) -> Vec<String> {
+        let group = store.get(group).expect("get").expect("present");
+        group.manifest.members
+    }
+
+    #[test]
+    fn a_rename_moves_every_agent_and_group_that_names_the_old_id() {
+        let store = scratch("rename");
+        store.save("glm", on_model("glm-4.6")).expect("save glm");
+        store.save("opus", anthropic()).expect("save opus");
+        for (id, members) in [
+            ("solo", &["glm"][..]),
+            ("team", &["opus", "glm"]),
+            ("other", &["opus"]),
+        ] {
+            store.save(id, group(members)).expect("save a group");
+        }
+        save_agent(&store, "reviewer", &["glm", "opus"]);
+        save_agent(&store, "scout", &["opus"]);
+
+        let renamed = store
+            .rename(&agents_of(&store), "glm", "zai", on_model("glm-5"))
+            .expect("rename");
+        assert_eq!((renamed.agents, renamed.groups), (1, 2));
+        assert_eq!(renamed.backend.id, "zai");
+        assert_eq!(renamed.backend.manifest.model, "glm-5");
+        assert_eq!(ids(&store), ["opus", "other", "solo", "team", "zai"]);
+        assert_eq!(rows(&store, "reviewer"), ["zai", "opus"]);
+        assert_eq!(members(&store, "solo"), ["zai"]);
+        assert_eq!(members(&store, "team"), ["opus", "zai"]);
+
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// Where the disk ignores letter case, the last step of a rename can delete the file that the
+    /// first one has written.
     #[test]
     fn a_rename_that_changes_only_the_letter_case_keeps_the_definition() {
         let store = scratch("rename-case");
         store.save("glm", on_model("glm-4.6")).expect("save");
         store.save("team", group(&["glm"])).expect("save a group");
-        let one_file = is_one_file(&store);
+        save_agent(&store, "reviewer", &["glm"]);
 
-        let renamed = store.rename("glm", "GLM", on_model("glm-5"));
-        assert_eq!(renamed.expect("rename").id, "GLM");
-        assert!(store.has("GLM").expect("look"));
-        assert_eq!(store.has("glm").expect("look"), !one_file);
-
-        let moved = store.rename_members("glm", "GLM").expect("re-point");
-        assert_eq!(moved, 1);
-        if store.has("glm").expect("look") {
-            store.delete("glm").expect("delete");
-        }
+        let renamed = store
+            .rename(&agents_of(&store), "glm", "GLM", on_model("glm-5"))
+            .expect("rename");
+        assert_eq!(renamed.backend.id, "GLM");
         assert_eq!(ids(&store), ["GLM", "team"]);
         let glm = store.get("GLM").expect("get").expect("present");
         assert_eq!(glm.manifest.model, "glm-5");
-        let team = store.get("team").expect("get").expect("present");
-        assert_eq!(team.manifest.members, ["GLM"]);
+        assert_eq!(members(&store, "team"), ["GLM"]);
+        assert_eq!(rows(&store, "reviewer"), ["GLM"]);
 
         let _ = std::fs::remove_dir_all(store.config.root());
     }
@@ -1222,16 +1441,172 @@ mod tests {
         let store = scratch("rename-refused");
         store.save("a", on_model("one")).expect("save a");
         store.save("b", on_model("two")).expect("save b");
+        store.save("team", group(&["b"])).expect("save a group");
         let before = store.list().expect("list");
+        let agents = agents_of(&store);
 
-        let onto_another = store.rename("a", "b", on_model("three"));
+        let onto_another = store.rename(&agents, "a", "b", on_model("three"));
         assert!(matches!(onto_another, Err(Error::Exists(id)) if id == "b"));
         // Only its name in another case is there, and the agents do not go by that.
-        let of_no_backend = store.rename("A", "c", on_model("three"));
+        let of_no_backend = store.rename(&agents, "A", "c", on_model("three"));
         assert!(matches!(of_no_backend, Err(Error::NotFound(id)) if id == "A"));
-        let to_nonsense = store.rename("a", "A", LlmBackendManifest::default());
+        let to_nonsense = store.rename(&agents, "a", "A", LlmBackendManifest::default());
         assert!(matches!(to_nonsense, Err(Error::Arguments(_))));
+        let into_itself = store.rename(&agents, "team", "squad", group(&["team"]));
+        assert!(matches!(into_itself, Err(Error::Arguments(why)) if why.contains("cycle")));
         assert_eq!(store.list().expect("list"), before);
+
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// Some definitions can be read but not saved: an agent with an argument that no runtime has
+    /// any more, a group with a member that was deleted by hand. The rename has to name the one to
+    /// mend, and that before anything is on two ids.
+    #[test]
+    fn a_rename_that_somebody_cannot_follow_is_refused() {
+        let store = scratch("rename-unfollowed");
+        for id in ["glm", "spare"] {
+            store.save(id, on_model(id)).expect("save");
+        }
+        store.save("alpha", group(&["glm", "spare"])).expect("save");
+        store.save("beta", group(&["glm"])).expect("save");
+        save_agent(&store, "archivist", &["glm"]);
+        save_agent(&store, "reviewer", &["glm"]);
+        let agents = agents_of(&store);
+        let refused_for = |who: &str, why: &str| {
+            let state = || (store.list().expect("list"), agents.list().expect("list"));
+            let before = state();
+            for to in ["GLM", "zai"] {
+                let refused = store.rename(&agents, "glm", to, on_model("glm-5"));
+                let text = refused.expect_err("refused").to_string();
+                assert!(text.contains(who) && text.contains(why), "{text}");
+            }
+            assert_eq!(state(), before);
+        };
+
+        let archivist = agents.dir().join("archivist.toml");
+        let definition = std::fs::read_to_string(&archivist).expect("read");
+        let retired = definition.replace("[arguments]", "[arguments]\nretired = true");
+        std::fs::write(&archivist, retired).expect("write");
+        refused_for("agent `archivist`", "`retired`");
+        std::fs::write(&archivist, definition).expect("mend");
+
+        std::fs::remove_file(store.file("spare").path()).expect("remove");
+        refused_for("group `alpha`", "`spare`");
+        store.save("spare", on_model("spare")).expect("mend");
+
+        let renamed = store.rename(&agents, "glm", "zai", on_model("glm-5"));
+        let renamed = renamed.expect("everybody can follow");
+        assert_eq!((renamed.agents, renamed.groups), (2, 2));
+
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// After the checks a write can still fail. `from` can be gone by then, so the same rename has
+    /// to be accepted once more, although by now `to` is taken: by what it has written itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_that_was_cut_short_is_finished_by_the_next_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for to in ["GLM", "zai"] {
+            let store = scratch(&format!("rename-cut-short-{to}"));
+            store.save("glm", on_model("glm-4.6")).expect("save");
+            store.save("team", group(&["glm"])).expect("save a group");
+            save_agent(&store, "archivist", &["glm"]);
+            save_agent(&store, "reviewer", &["glm"]);
+            let agents = agents_of(&store);
+            let rename = |model| store.rename(&agents, "glm", to, on_model(model));
+            let chmod = |mode| {
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(agents.dir(), mode).expect("chmod");
+            };
+
+            chmod(0o500);
+            let root_writes_anyway = std::fs::write(agents.dir().join("probe"), "").is_ok();
+            let cut_short = rename("glm-5");
+            chmod(0o700);
+            if root_writes_anyway {
+                let _ = std::fs::remove_dir_all(store.config.root());
+                return;
+            }
+            let text = cut_short.expect_err("cut short").to_string();
+            assert!(text.contains(&format!("`{to}` is saved")), "{text}");
+            assert!(text.contains("`archivist`, agent `reviewer`"), "{text}");
+            assert_eq!(members(&store, "team"), [to]);
+            assert_eq!(rows(&store, "archivist"), ["glm"]);
+
+            let another = rename("glm-6").expect_err("not what was written");
+            assert!(
+                matches!(&another, Error::Exists(_) | Error::NotFound(_)),
+                "{another}"
+            );
+            let finished = rename("glm-5").expect("finish");
+            assert_eq!((finished.agents, finished.groups), (2, 0));
+            assert_eq!(finished.backend.manifest.model, "glm-5");
+            assert_eq!(rows(&store, "archivist"), [to]);
+            assert_eq!(rows(&store, "reviewer"), [to]);
+            let mut left = [to, "team"];
+            left.sort_unstable();
+            assert_eq!(ids(&store), left);
+
+            let _ = std::fs::remove_dir_all(store.config.root());
+        }
+    }
+
+    /// Moving many agents takes a while, and nobody has to stop working for it.
+    #[test]
+    fn a_rename_undoes_nothing_that_is_saved_while_it_runs() {
+        let store = scratch("rename-meanwhile");
+        store.save("glm", on_model("glm-4.6")).expect("save");
+        save_agent(&store, "retiree", &["glm"]);
+        save_agent(&store, "reviewer", &["glm"]);
+        let agents = agents_of(&store);
+        let backends = store.list().expect("list");
+        let users = store.users(&agents, backends, "glm", "zai", &on_model("glm-5"));
+        let users = users.expect("everybody can follow");
+        let zai = store.save("zai", on_model("glm-5")).expect("save");
+
+        let mut edited = agents.get("reviewer").expect("get").expect("present");
+        let prompt = serde_json::json!("be brief");
+        let arguments = &mut edited.manifest.arguments;
+        arguments.insert("system_prompt".into(), prompt.clone());
+        agents.save("reviewer", edited.manifest).expect("an edit");
+        assert!(agents.delete("retiree").expect("delete"));
+
+        let renamed = store.move_users(&agents, &users, "glm", zai);
+        assert_eq!(renamed.expect("move").agents, 1);
+        assert_eq!(rows(&store, "reviewer"), ["zai"]);
+        let reviewer = agents.get("reviewer").expect("get").expect("present");
+        assert_eq!(reviewer.manifest.arguments["system_prompt"], prompt);
+        assert!(agents.get("retiree").expect("get").is_none());
+
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    #[test]
+    fn a_group_that_cannot_be_saved_does_not_stop_a_rename_for_the_others() {
+        let store = scratch("rename-group-fails");
+        for id in ["glm", "spare"] {
+            store.save(id, on_model(id)).expect("save");
+        }
+        store.save("alpha", group(&["glm", "spare"])).expect("save");
+        store.save("beta", group(&["glm"])).expect("save");
+        let agents = agents_of(&store);
+        let backends = store.list().expect("list");
+        let users = store.users(&agents, backends, "glm", "zai", &on_model("glm-5"));
+        let users = users.expect("everybody can follow");
+        let zai = store.save("zai", on_model("glm-5")).expect("save");
+        std::fs::remove_file(store.file("spare").path()).expect("remove");
+
+        let cut_short = store.move_users(&agents, &users, "glm", zai);
+        let text = cut_short.expect_err("cut short").to_string();
+        assert!(
+            text.contains("group `alpha`") && !text.contains("beta"),
+            "{text}"
+        );
+        assert_eq!(members(&store, "alpha"), ["glm", "spare"]);
+        assert_eq!(members(&store, "beta"), ["zai"]);
 
         let _ = std::fs::remove_dir_all(store.config.root());
     }
@@ -1246,17 +1621,16 @@ mod tests {
         let before = store.list().expect("list");
         let one_file = is_one_file(&store);
 
-        let renamed = store.rename("zai", "GLM", on_model("glm-5"));
+        let renamed = store.rename(&agents_of(&store), "zai", "GLM", on_model("glm-5"));
+        let created = store.save("GLM", on_model("glm-5"));
         if one_file {
-            let created = store.save("GLM", on_model("glm-5"));
-            for refused in [renamed, created] {
-                assert!(matches!(refused, Err(Error::Exists(id)) if id == "glm"));
-            }
+            assert!(matches!(renamed, Err(Error::Exists(id)) if id == "glm"));
+            assert!(matches!(created, Err(Error::Exists(id)) if id == "glm"));
             assert_eq!(store.list().expect("list"), before);
         } else {
             renamed.expect("there is no such file yet");
-            store.save("GLM", on_model("glm-5")).expect("its own file");
-            assert_eq!(ids(&store), ["GLM", "glm", "zai"]);
+            created.expect("its own file");
+            assert_eq!(ids(&store), ["GLM", "glm"]);
         }
 
         let _ = std::fs::remove_dir_all(store.config.root());
