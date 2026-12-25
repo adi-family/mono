@@ -5,6 +5,7 @@ import { readLocalStorage, writeLocalStorage } from "@design-system/ui";
 
 import { decodeDocxBase64ToHtml, encodeHtmlToDocxBase64 } from "../../lib/docx-codec";
 import {
+  ancestorDirs,
   fileNameOf,
   fsBinaryKey,
   fsFileKey,
@@ -12,7 +13,6 @@ import {
   FsRequestError,
   fsSqliteTablesKey,
   isMissingFileError,
-  parentFilePath,
   readStoreFile,
   readStoreFileBinary,
   writeStoreFile,
@@ -37,7 +37,7 @@ import { useUndoState } from "../../lib/undo-history";
 
 /**
  * The last save of each office file from this browser, the latest first. By its size and time a
- * later visit knows that what is on disk came from this page, so that a save has nothing to lose.
+ * later visit knows that what is on disk came from this page, so the editors can read all of it.
  */
 const officeSavesKey = "adi.files.office-saves.v1";
 type OfficeSave = Pick<FsBinaryContent, "size" | "modified"> & { file: string };
@@ -413,7 +413,7 @@ export function useFileBuffers(params: {
       ? checkReplaced(await orMissing(readStoreFile(source, activePath)), base)
       : base.version;
     setUnconfirmed({ from: held, stored: buffer });
-    const saved = await writeStoreFile(source, activePath, buffer, version);
+    const saved = await writeStoreFile(source, activePath, buffer, version).finally(refreshTree);
     setUnconfirmed(null);
     setBaseline((current) =>
       current === baseline
@@ -426,7 +426,9 @@ export function useFileBuffers(params: {
   async function saveOffice(base64: string, content: string, base: Replaceable) {
     const { copy, version } = await keepReplaced(base);
     setUnconfirmed({ from: held, stored: base64 });
-    const saved = await writeStoreFileBinary(source, activePath, base64, version);
+    const saved = await writeStoreFileBinary(source, activePath, base64, version).finally(() =>
+      refreshTree(copy),
+    );
     setUnconfirmed(null);
     lastOfficeSaveRef.current = saved.base64;
     rememberOfficeSave(fileIdentity, saved);
@@ -469,18 +471,31 @@ export function useFileBuffers(params: {
       // A file that was deleted or emptied since is kept as it was opened.
       const replaced = onDisk?.base64 || officeBaseline?.base64;
       // One that was empty when it was opened has nothing to keep.
-      if (!replaced || replaced === lastOfficeSaveRef.current) return { copy: null, version };
-      if (onDisk && (isOwnSave(onDisk) || isOfficeSave(fileIdentity, onDisk))) {
-        return { copy: null, version };
-      }
-      const copy = await keepCopy(source, activePath, replaced);
-      const folder = parentFilePath(activePath) ?? "";
-      void queryClient.invalidateQueries({ queryKey: fsListKey(source, folder) });
-      return { copy, version };
+      if (!replaced) return { copy: null, version };
+      // Nor has what this page saved, as long as the edits started from it. They did not if another
+      // window of the browser has saved it since, or if the file was opened again before it landed.
+      const isStart = replaced === officeBaseline?.base64;
+      const isSave =
+        replaced === lastOfficeSaveRef.current || (onDisk && isOfficeSave(fileIdentity, onDisk));
+      if ((isSave && isStart) || (onDisk && isOwnSave(onDisk))) return { copy: null, version };
+      return { copy: await keepCopy(source, activePath, replaced), version };
     } catch (cause) {
       if (isRefusal(cause)) throw cause;
       const reason = cause instanceof Error ? cause.message : "Try again.";
       throw new Error(`Could not keep the previous version, so nothing was saved: ${reason}`);
+    }
+  }
+
+  /**
+   * Has the file tree read again what a save may have added to it: the copy in the file's folder,
+   * or a file that was gone, for which the machine also makes the missing folders again. A folder
+   * can have thousands of files, so the other saves leave its listing alone.
+   */
+  function refreshTree(copy?: string | null) {
+    const folders = ancestorDirs(activePath);
+    const outdated = isMissingFileError(readError) ? folders : copy ? folders.slice(-1) : [];
+    for (const dir of outdated) {
+      void queryClient.invalidateQueries({ queryKey: fsListKey(source, dir) });
     }
   }
 

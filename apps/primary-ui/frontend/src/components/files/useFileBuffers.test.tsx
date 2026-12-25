@@ -2,7 +2,13 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 
-import { onlineManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import {
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+  QueryObserver,
+  useQuery,
+} from "@tanstack/react-query";
 import { act, StrictMode, type ComponentProps } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
@@ -17,6 +23,7 @@ import {
   fsFileKey,
   fsListKey,
   fsReadOptions,
+  listStoreDir,
   readStoreFile,
   readStoreFileBinary,
 } from "../../lib/files";
@@ -105,6 +112,8 @@ async function openEditor(
     silent: undefined as RegExp | undefined,
     /** How many reads it was asked for. */
     reads: 0,
+    /** The folders it was asked to list, in order. */
+    listed: [] as string[],
     /** The files of which no read succeeds. */
     unreachable: undefined as RegExp | undefined,
     /** How many more writes succeed. */
@@ -158,6 +167,14 @@ async function openEditor(
           version: versionOf(stored),
         });
       };
+      if (url.includes("/fs/list")) {
+        server.listed.push(path);
+        const inside = path && `${path}/`;
+        const names = [...server.disk.keys()]
+          .filter((file) => file.startsWith(inside))
+          .map((file) => file.slice(inside.length).split("/")[0]);
+        return Response.json({ entries: [...new Set(names)].map((name) => ({ name })) });
+      }
       if (url.includes("/fs/write")) {
         server.writes.push(path);
         server.bases.push(sent.base_version);
@@ -284,6 +301,22 @@ async function openEditor(
     }
   }
 
+  /** Shows these folders as the file tree beside the page does, and answers what is in them. */
+  async function openTree(...dirs: string[]) {
+    const folders = dirs.map(
+      (dir) =>
+        new QueryObserver(cache, {
+          queryKey: fsListKey(undefined, dir),
+          queryFn: () => listStoreDir(undefined, dir),
+        }),
+    );
+    await step(() => {
+      for (const folder of folders) context.after(folder.subscribe(() => {}));
+    });
+    return () =>
+      folders.map((folder) => folder.getCurrentResult().data?.entries.map(({ name }) => name));
+  }
+
   const editor = {
     open: (name: string) => step(() => show(`${name}.${extension}`)),
     edit: (line: string) => step(() => kind.edit(page.buffers, line)),
@@ -315,7 +348,7 @@ async function openEditor(
   await server.put("b", "b");
   await editor.open("a");
   assert.deepEqual(editor.shows(), ["a", "saved"]);
-  return { editor, server, page, cache, show, step };
+  return { editor, server, page, cache, show, step, openTree };
 }
 
 for (const extension of everyKind) {
@@ -743,6 +776,23 @@ for (const extension of everyKind) {
     if (extension !== "txt") assert.equal(server.disk.get(copy), opened);
   });
 
+  test(`${extension}: a file that a save brings back is in the file tree again, with its folder`, async (context) => {
+    const { editor, server, cache, step, openTree } = await openEditor(context, extension);
+    await server.put("plans/a", "a");
+    await editor.open("plans/a");
+    const tree = await openTree("", "plans");
+    const before = tree();
+    await editor.edit("a, edited");
+    server.disk.delete(`plans/${file}`);
+    await editor.save();
+    await step(() => cache.invalidateQueries({ queryKey: ["files", "list"] }));
+    assert.deepEqual(tree(), [[file, `b.${extension}`], []]);
+
+    await editor.saveAnyway();
+    const copies = extension === "txt" ? [] : [`a.original.${extension}`];
+    assert.deepEqual(tree(), [before[0], [...copies, file].sort()]);
+  });
+
   test(`${extension}: a file that changes while its save is on the way is not replaced either`, async (context) => {
     const { editor, server, page } = await openEditor(context, extension);
     const error = () => page.buffers.saveError;
@@ -877,16 +927,18 @@ for (const extension of officeKinds) {
   });
 
   test(`${extension}: the copy is in the folder of its file, which is read again for it`, async (context) => {
-    const { editor, server, cache } = await openEditor(context, extension);
-    const outdated = (dir: string) => cache.getQueryState(fsListKey(undefined, dir))?.isInvalidated;
-    for (const dir of ["", "plans.v2"]) cache.setQueryData(fsListKey(undefined, dir), {});
+    const { editor, server, openTree } = await openEditor(context, extension);
     await server.put("plans.v2/a", "a");
     await editor.open("plans.v2/a");
+    const tree = await openTree("", "plans.v2");
+    server.listed = [];
     await editor.edit("a, edited");
     await editor.save();
     assert.deepEqual(server.writes, [`plans.v2/${copy}`, `plans.v2/${file}`]);
-    assert.equal(outdated("plans.v2"), true);
-    assert.equal(outdated(""), false);
+    assert.deepEqual(tree()[1], [copy, file].sort());
+    await editor.edit("a, edited again");
+    await editor.save();
+    assert.deepEqual(server.listed, ["plans.v2"], "nothing else has a new file");
   });
 
   for (const versions of [true, false]) {
@@ -915,6 +967,41 @@ for (const extension of officeKinds) {
       assert.deepEqual(server.writes, [copy, file, secondCopy, file, thirdCopy, file]);
       const copies = [copy, secondCopy, thirdCopy].map((name) => server.disk.get(name));
       assert.deepEqual(copies, [original, byAgent, byAgentAgain]);
+    });
+
+    test(`${extension}: what another window of the browser has saved since is kept as well${machine}`, async (context) => {
+      const { editor, server, page } = await openEditor(context, extension, { versions });
+      const original = server.disk.get(file)!;
+      await editor.edit("in the other window");
+      await editor.save();
+      const saved = server.disk.get(file)!;
+      // From here on this is a window that was opened before that save. They share the storage.
+      server.disk.set(file, original);
+      await editor.visitAgain();
+      server.disk.set(file, saved);
+
+      await editor.edit("in this window");
+      await editor.save();
+      if (versions) await editor.saveAnyway();
+      assert.equal(page.buffers.keptAs, secondCopy);
+      assert.equal(server.disk.get(secondCopy), saved);
+      assert.equal(server.disk.get(copy), original);
+    });
+
+    test(`${extension}: an earlier save that lands once its file is open again is kept as well${machine}`, async (context) => {
+      const { editor, server, page } = await openEditor(context, extension, { versions });
+      await editor.edit("first");
+      const answer = server.hold("write");
+      await editor.save();
+      await editor.open("b");
+      await editor.open("a");
+      await editor.edit("second");
+      await answer();
+      const first = server.disk.get(file);
+      await (versions ? editor.saveAnyway() : editor.save());
+      assert.deepEqual(editor.stands(), ["second", "saved", null]);
+      assert.equal(page.buffers.keptAs, secondCopy);
+      assert.equal(server.disk.get(secondCopy), first);
     });
 
     test(`${extension}: a file that is gone or empty by the time of its save is kept as it was opened${machine}`, async (context) => {
@@ -950,7 +1037,8 @@ for (const extension of officeKinds) {
   });
 
   test(`${extension}: a save that cannot keep the previous version writes nothing`, async (context) => {
-    const { editor, server, page } = await openEditor(context, extension);
+    const { editor, server, page, openTree } = await openEditor(context, extension);
+    const tree = await openTree("");
     const original = server.disk.get(file);
     const refused = async (writes: string[], reason: string, press = editor.save) => {
       server.writes = [];
@@ -970,6 +1058,7 @@ for (const extension of officeKinds) {
     server.room = 1;
     await refused([copy, file], diskFull);
     assert.equal(server.disk.get(file), original);
+    assert.deepEqual(tree(), [[copy, file, `b.${extension}`].sort()]);
 
     server.room = Infinity;
     server.writes = [];
