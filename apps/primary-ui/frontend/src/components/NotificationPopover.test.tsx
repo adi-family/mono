@@ -185,6 +185,22 @@ test("a notice stays while the pointer is on it", async (context) => {
   assert.equal(page.notice(), undefined);
 });
 
+test("an error that comes while a notice is shown stays long enough to be read", async (context) => {
+  const page = openPage(context, "page");
+  let notice: string | null = "Saved.";
+  let error: string | null = null;
+  // Several pages forget both messages, whichever of them was dismissed or has hidden itself.
+  const clear = () => (notice = error = null);
+  const draw = () => page.draw(<Messages actions={{ notice, error, clear }} slotPrefix="page" />);
+  await draw();
+  await page.pass(4800);
+  error = "Failed to fetch";
+  await draw();
+  await page.pass(4999);
+  await draw();
+  assert.equal(page.error(), "Failed to fetch");
+});
+
 test("only the message that is dismissed is forgotten", async (context) => {
   const page = openPage(context, "page");
   const cleared: string[] = [];

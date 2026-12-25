@@ -66,7 +66,9 @@ export function NotificationPopover({
     if (!visibleNotice || autoHideMs <= 0 || paused) return;
     const timer = window.setTimeout(hideNotice, autoHideMs);
     return () => window.clearTimeout(timer);
-  }, [visibleNotice, autoHideMs, paused]);
+    // `visibleError` starts the delay again, because some owners forget both messages at once: an
+    // error that has only just come would go with the notice before anybody could read it.
+  }, [visibleNotice, visibleError, autoHideMs, paused]);
 
   if (!visibleNotice && !visibleError) return null;
 
