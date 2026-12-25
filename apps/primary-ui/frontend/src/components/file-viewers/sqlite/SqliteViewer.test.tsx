@@ -89,16 +89,16 @@ class FakeStore {
   mostRows?: number;
   /** How many rows the list of tables says that each has, if that is not true any more. */
   listedRows?: number;
-  private held?: Promise<void>;
+  private held?: { reads: RegExp; until: Promise<void> };
 
   constructor(...statements: string[]) {
     for (const statement of statements) this.db.run(statement);
   }
 
-  /** Keeps the answers for single cells back until the returned function is called. */
-  hold() {
+  /** Keeps the answers for single cells, or for `reads`, back until the returned function is called. */
+  hold(reads = /\bWHERE\b/) {
     let release!: () => void;
-    this.held = new Promise((resolve) => (release = resolve));
+    this.held = { reads, until: new Promise((resolve) => (release = resolve)) };
     return () => {
       this.held = undefined;
       release();
@@ -151,7 +151,7 @@ class FakeStore {
     const { sql, params = [] } = JSON.parse(String(init.body));
     this.asked.push({ url, sql, params, signal: init.signal ?? undefined });
     const readsCell = url.endsWith("/query") && /\bWHERE\b/.test(sql);
-    if (readsCell) await this.held;
+    if (url.endsWith("/query") && this.held?.reads.test(sql)) await this.held.until;
     let answer: object;
     try {
       if (readsCell && this.refusal) throw new Error(this.refusal);
@@ -257,6 +257,8 @@ async function openViewer(context: TestContext, store: FakeStore) {
         ({ attributes, textContent }) => (attributes["aria-label"] ?? textContent) === label,
       );
       assert.ok(button, `there is a button ${label}`);
+      // A browser sends no click to a disabled one.
+      if (button.attributes.disabled !== undefined) return;
       return step(() => button.props.onClick({ stopPropagation() {} }));
     },
     /** What stands between the buttons that turn the page. */
@@ -616,7 +618,11 @@ test("the page after a cut one starts with the first row that was left out", asy
   };
   shows(pages[0]);
   for (const page of pages.slice(1)) {
+    const answer = store.hold(/\bOFFSET\b/);
     await viewer.press("Next page");
+    // Nobody knows yet that this page is cut, too.
+    await viewer.press("Next page");
+    await viewer.step(answer);
     shows(page);
   }
   for (const page of pages.slice(0, -1).reverse()) {
@@ -634,6 +640,20 @@ test("a cut page has a next one, however few rows the table is said to have", as
 
   await viewer.press("Next page");
   assert.equal(viewer.ids()[0], 41);
+});
+
+test("the pages after one that cannot be read are still reached", async (context) => {
+  const store = new FakeStore(
+    `CREATE VIEW numbers AS
+     WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < 250)
+     SELECT id, json(iif(id = 150, '{', '1')) AS value FROM n`,
+  );
+  const viewer = await openViewer(context, store);
+  await viewer.press("Next page");
+  assert.match(viewer.text(), /malformed JSON/);
+
+  await viewer.press("Next page");
+  assert.equal(viewer.ids()[0], 201);
 });
 
 test("the SQL tab says how many rows it got, and when there were more", async (context) => {

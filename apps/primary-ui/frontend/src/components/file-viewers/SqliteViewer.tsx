@@ -452,7 +452,11 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
           onPrevPage={() =>
             setPageStarts((starts) => (starts.length > 1 ? starts.slice(0, -1) : starts))
           }
-          onNextPage={() => setPageStarts((starts) => [...starts, nextPageStart])}
+          onNextPage={() => {
+            // Only the rows of this page say where the next one starts. The button is not disabled
+            // while they load, because a disabled one is another element, which loses the focus.
+            if (!rowsQuery.isPending) setPageStarts((starts) => [...starts, nextPageStart]);
+          }}
         />
 
         {/* Status / error banner */}
