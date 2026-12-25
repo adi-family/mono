@@ -365,6 +365,23 @@ test("a panel that is loaded again is still its machine's", async () => {
   assert.equal(await answer.text(), "tab: GET box /api/health");
 });
 
+test("the page that a machine redirects to is still that machine's", async () => {
+  const browser = new Browser();
+  const tab = browser.openTab("tab");
+  // The browser asks for the link, and under the same id for where it leads.
+  const follow = async (path) => {
+    const link = { mode: "navigate", resulting: "docs", destination: "document", referrer: "" };
+    await browser.fetch("/n/box/docs", tab.id, link);
+    return (await browser.fetch(path, tab.id, link)).text();
+  };
+
+  assert.equal(await follow("/page"), SHIMMED);
+  assert.equal(await follow("/"), "tab: GET box /");
+  const answer = async (client) => (await browser.fetch("/api/health", client)).text();
+  assert.equal(await answer("docs"), "tab: GET box /api/health");
+  assert.equal(await answer(tab.id), "the client's own page", "the page it replaces is no panel");
+});
+
 test("this client's address leads out of a panel, and the panel's own link home does not", async () => {
   const browser = new Browser();
   browser.openTab("tab");

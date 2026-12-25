@@ -3,26 +3,42 @@
 <head>
 <meta charset="utf-8">
 <script>
-// Inside a panel's frame this page is a mistake: the frame was opened at `/n/<petname>/`, and when
-// the panel asked for a page again, the service worker could not tell that it was the panel. Ahead
-// of all but the encoding, because nothing below is wanted then. `start` in `src/lib.rs` knows too.
+// In place of a panel's page this one is a mistake: the panel asked for a page, and the service
+// worker could not tell that it was the panel. This script leads back there. It is ahead of all but
+// the encoding, because the browser then drops what comes after it, and no client is started that
+// would take the mesh from the tab that has it.
 (() => {
-  const frame = window.frameElement;
-  const panel = frame && /^\/n\/[^/]+/.exec(new URL(frame.src, location.href).pathname);
-  if (!panel) return;
-  if (!location.pathname.startsWith("/n/")) {
-    location.replace(panel[0] + location.pathname + location.search + location.hash);
+  const { pathname, search, hash } = location;
+  const lead = (panel) => location.replace(panel + pathname + search + hash);
+
+  if (window.frameElement) {
+    // The shell opened the frame at `/n/<petname>/`.
+    const { src } = window.frameElement;
+    const panel = /^\/n\/[^/]+/.exec(new URL(src, location.href).pathname);
+    if (!panel) return;
+    if (!pathname.startsWith("/n/")) return lead(panel[0]);
+    // The right address, answered by the static host, as there was no worker yet. Once there is
+    // one, which may be the case by now, the page is asked for again. But only once, because a
+    // browser can be told to pass the worker by. `start` in `src/lib.rs` starts nothing meanwhile.
+    const ASKED = "adi-mesh-client: asked again";
+    if (!navigator.serviceWorker || history.state === ASKED) return;
+    navigator.serviceWorker.ready.then(() => {
+      history.replaceState(ASKED, "");
+      location.reload();
+    });
     return;
   }
-  // The right address, answered by the static host, as there was no worker yet. Once there is one,
-  // which may be the case by now, the page is asked for again. But only once, because a browser can
-  // be told to pass the worker by.
-  const ASKED = "adi-mesh-client: asked again";
-  if (!navigator.serviceWorker || history.state === ASKED) return;
-  navigator.serviceWorker.ready.then(() => {
-    history.replaceState(ASKED, "");
-    location.reload();
-  });
+
+  // In a tab of the panel's own, `panel-shim.js` has left the name of the machine. It does not
+  // count where this client is wanted: at its address when somebody typed that, which is the way
+  // back to the list of machines, and at an entry of the tab's history that has shown the list.
+  const LIST = "adi-mesh-client: the list of machines";
+  const [{ type }] = performance.getEntriesByType("navigation");
+  const linked = document.referrer.startsWith(`${location.origin}/`);
+  const typed = pathname === "/" && type === "navigate" && !linked;
+  const node = sessionStorage.getItem("adi-mesh-client: node");
+  if (node && !typed && history.state !== LIST && !pathname.startsWith("/n/")) lead(`/n/${node}`);
+  else history.replaceState(LIST, "");
 })();
 </script>
 <!-- `viewport-fit=cover` plus the safe-area insets in the stylesheet: installed on an iPhone this

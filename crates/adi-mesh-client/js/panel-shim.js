@@ -1,4 +1,4 @@
-// Injected as the first thing inside a panel's <head> (see `sw.js`). Three jobs, all of which have
+// Injected as the first thing inside a panel's <head> (see `sw.js`). Four jobs, all of which have
 // to happen before any of the panel's own scripts run.
 //
 // **1. Give the panel back the root.** The iframe is opened at `/n/<petname>/` so the worker can
@@ -18,6 +18,11 @@
 // **3. Name the node in a link to another tab.** A new tab is a client that the worker has not seen,
 // and nothing in `/files?path=a.md` says whose file that is, so the tab would get this client's own
 // page. The link has its prefix back for as long as the browser needs to follow it.
+//
+// **4. Leave the name of the node in such a tab.** WebKit and Firefox do not tell the worker which
+// page a new one replaces, and no browser does in a tab that it restores. So the tab can be given
+// this client when it is loaded again, and there is no frame around it that says whose page it was.
+// `index.html` finds the name in the tab's `sessionStorage`, and leads the tab back.
 
 (() => {
   const script = document.currentScript;
@@ -38,6 +43,7 @@
     if (pathname === prefix || pathname.startsWith(`${prefix}/`)) {
       history.replaceState(null, "", (pathname.slice(prefix.length) || "/") + search + hash);
     }
+    if (parent === window) sessionStorage.setItem("adi-mesh-client: node", node);
   } catch {
     // A browser that refuses the rewrite leaves the panel on `/n/<node>/`, where its router lands
     // on its home view and everything else still works. Worth degrading to, not worth failing on.
@@ -89,8 +95,12 @@
 
   for (const type of ["click", "auxclick"]) {
     // After the panel's own handlers, because they can note the address, change it, or keep the
-    // browser from following it. One that stops the event is the last to have it.
-    window.addEventListener(type, follow);
+    // browser from following it. A router can have its own on `window`, too, where the last one
+    // added comes last. One that stops the event is the last to have it.
+    document.addEventListener(type, () => {
+      window.removeEventListener(type, follow);
+      window.addEventListener(type, follow);
+    });
     const watch = (event) => {
       for (const name of ["stopPropagation", "stopImmediatePropagation"]) {
         const stop = event[name];

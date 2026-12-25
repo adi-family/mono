@@ -498,14 +498,22 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     (async () => {
       await ready;
-      const node = nodeFor.get(event.clientId);
+      const asking = nodeFor.get(event.clientId);
+      // Every navigation has an id of its own. One that is known already has been to the machine,
+      // which answered it with a redirect.
+      const redirected = nodeFor.get(event.resultingClientId);
+      const node = redirected ?? asking;
       const navigates = event.request.mode === "navigate";
       // The address of this client, opened in a tab that shows a panel or the error one left there:
       // the way back to the list of machines. A link home in the panel comes with a referrer, or
       // with the name of the node, and a panel that reloads there says so.
       const { destination, referrer, isReloadNavigation } = event.request;
       const typed =
-        destination === "document" && url.pathname === "/" && !referrer && !isReloadNavigation;
+        destination === "document" &&
+        url.pathname === "/" &&
+        !referrer &&
+        !isReloadNavigation &&
+        !redirected;
       // `/__adi/` is this origin's own, even inside a panel — it holds the shim, and the shim is
       // requested *by* the panel, whose client id is mapped to a node. Without this exception the
       // worker would faithfully forward the request for the shim to the node, get a 404, and the
@@ -514,7 +522,7 @@ self.addEventListener("fetch", (event) => {
       // is silent everywhere except in the panel, which is why the reservation is stated here.
       if (node && !typed && !url.pathname.startsWith(RESERVED)) {
         // A panel asking for something on its own origin — which, for a panel, is its node.
-        remember(event.clientId, node);
+        if (asking) remember(event.clientId, asking);
         if (navigates) remember(event.resultingClientId, node);
         return fromNode(event.request, node, url.pathname + url.search, navigates);
       }

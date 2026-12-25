@@ -73,7 +73,10 @@ one origin cannot host two of them by URL. The client id does it instead:
    node, whatever its path. `/__adi/` is the one reserved exception, because that is where the shim
    itself lives and a panel has to be able to load it.
 5. A page that the panel asks for, because it reloads, is a new client id and gets step 2 again.
-   Should the frame be given this client instead, a script in `index.html` leads it back to step 1.
+   Not every browser says which page the new one replaces, though. Should the frame be given this
+   client instead, or a tab that a link in the panel opened, a script in `index.html` leads it back
+   to step 1. It finds the machine in the address of the frame, or in the tab's `sessionStorage`,
+   where the shim has left it.
 
 `new WebSocket()` is the one thing no service worker can see — it is not a `fetch`, and no `fetch`
 event ever fires for it. The shim replaces the constructor with one that asks the shell, and the

@@ -103,7 +103,9 @@ fn read_deep_link() -> Option<String> {
     if let Ok(history) = window.history() {
         let href = location.href().unwrap_or_default();
         let wiped = href.split('#').next().unwrap_or(&href);
-        let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(wiped));
+        // With the state it has, by which `index.html` knows that this entry is not a panel's.
+        let state = history.state().unwrap_or(wasm_bindgen::JsValue::NULL);
+        let _ = history.replace_state_with_url(&state, "", Some(wiped));
     }
     Some(token)
 }
