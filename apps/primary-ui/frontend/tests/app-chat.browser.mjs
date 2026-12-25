@@ -521,6 +521,14 @@ try {
     await send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...point });
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...point });
   }
+  /**
+   * Opens a page by its tab in the phone's bar. In the first frame after a change of page the bar
+   * scrolls by itself (ShowcaseLayout.tsx), and a point measured before that lies on another tab.
+   */
+  async function openTab(href) {
+    await evaluate("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))");
+    await click(`[data-slot="global-navigation"] a[href="${href}"]`);
+  }
   async function doubleClick(selector) {
     await evaluate(`${q(selector)}.scrollIntoView({block:'center'})`);
     const point = await evaluate(`(() => { const r=${q(selector)}.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2}; })()`);
@@ -2235,9 +2243,9 @@ addEventListener("message", ({ data }) => {
     await until(() => evaluate(`${q(listLink(main))} !== null`), "inbox loads conversations");
     await click('[aria-label="ADI home"]');
     await until(() => evaluate(`location.pathname === '/' && !!document.querySelector('main[aria-label="Home"]')`), "Home tab opens apps");
-    await click('[data-slot="global-navigation"] a[href="/marketplace"]');
+    await openTab("/marketplace");
     await until(() => evaluate(`location.pathname === '/marketplace' && !!document.querySelector('main[aria-label="Marketplace"]')`), "Marketplace tab opens");
-    await click('[data-slot="global-navigation"] a[href="/chats"]');
+    await openTab("/chats");
     await until(() => evaluate(`location.pathname === '/chats' && location.search === '' && !!document.querySelector('[data-mobile-screen="chats"] [data-slot="app-chat-sidebar"]')`), "Chats tab opens inbox");
     assert.equal(await evaluate(`document.querySelector('main[aria-label="Marketplace"]') === null`), true, "the previous page is gone once the tab route changes");
     assert.ok(await evaluate(`${q('[data-slot="global-navigation"] a[aria-label="Settings"]')}.getAttribute('href') === '/settings'`));
