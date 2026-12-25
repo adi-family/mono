@@ -1912,6 +1912,16 @@ impl SessionStore {
         transcript::append(&conn, agent, id, turn)
     }
 
+    /// [`append_turn`](Self::append_turn) inside [`with_outbox`](Self::with_outbox), whose
+    /// transaction records the turn together with everything else its closure writes.
+    ///
+    /// # Errors
+    /// Those of [`append_turn`](Self::append_turn). Nothing the closure wrote is kept then.
+    pub(crate) fn add_turn(&self, agent: &str, id: &str, turn: Turn) -> Result<()> {
+        let conn = self.conn()?;
+        transcript::insert(&conn, agent, id, turn)
+    }
+
     /// Drop the turn numbered `from` and everything after it. See [`transcript::truncate`].
     ///
     /// # Errors

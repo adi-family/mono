@@ -3762,23 +3762,15 @@ impl Agents {
     /// Answer a turn that no engine was given with `text`, and put an error outcome with this
     /// `reason` in the place of the launch mark.
     ///
-    /// One commit for the two, because a look that found neither would read an ending of its own
-    /// out of the empty log, and the reason would never be the run's outcome. When it cannot be
-    /// made the mark stays, and the run is found [lost](LAUNCH_LOST) once its grace is over.
+    /// One commit for all of it. A look that found neither the mark nor the outcome would read an
+    /// ending of its own out of the empty log, and one that found the question unanswered would file
+    /// the previous answer under it. When the commit cannot be made the mark stays, and the run is
+    /// found [lost](LAUNCH_LOST) once its grace is over.
     ///
     /// A run that something else is still going to move has not ended with this turn, so it gets the
     /// answer alone. An outcome is recorded once: whoever waits for the run would hear of a failure
     /// now, and never how it really ended.
     fn fail_turn(&self, store: &SessionStore, agent: &str, run_id: &str, text: &str, reason: &str) {
-        let _ = store.append_turn(
-            agent,
-            run_id,
-            assistant_turn(&TurnContent {
-                text: text.to_string(),
-                steps: Vec::new(),
-                metrics: None,
-            }),
-        );
         let over = !Pending::of(&self.config, store, agent).blocks(run_id);
         let mut outcome =
             store::RunOutcome::of(None, text, store::started_at(run_id), store::now_ms());
@@ -3788,7 +3780,16 @@ impl Agents {
         // the race, so this cannot double up with a watcher that notices the same run. The claim
         // and the event it announces are made atomic here (ADI-MONO-149), inside the one
         // `with_event` transaction, rather than racing a crash between them.
-        let _ = self.with_event(|| {
+        let written = self.with_event(|| {
+            store.add_turn(
+                agent,
+                run_id,
+                assistant_turn(&TurnContent {
+                    text: text.to_string(),
+                    steps: Vec::new(),
+                    metrics: None,
+                }),
+            )?;
             let recorded = over && store.record_outcome(agent, run_id, &outcome)?;
             store.clear_launching(agent, run_id)?;
             let event = recorded.then(|| AgentRunFinished {
@@ -3803,6 +3804,12 @@ impl Agents {
             });
             Ok(((), event))
         });
+        if let Err(error) = written {
+            tracing::warn!(
+                agent, conv = run_id, %error,
+                "couldn't record why a turn did not start: {text}"
+            );
+        }
     }
 
     /// Announce once that a turn has parked waiting on a lease's unlock
@@ -13319,6 +13326,32 @@ mod tests {
                 let _ = std::fs::remove_dir_all(store.config.root());
             }
         }
+    }
+
+    /// The reason is recorded together with the ending, or neither is and the launch mark stays. With
+    /// the mark gone and no reason, the next look files the previous answer under the question that
+    /// never reached an engine.
+    #[test]
+    fn a_reason_that_cannot_be_recorded_leaves_the_launch_mark() {
+        let store = scratch("reason-unwritable");
+        store.save("solver", spec("harness:adi")).expect("save");
+        let conv = seed_conversation(&store, "solver", "harness:adi", "/tmp");
+        rusqlite::Connection::open(store.sessions().db_path())
+            .and_then(|sql| {
+                sql.execute_batch(
+                    "CREATE TRIGGER full BEFORE INSERT ON turns WHEN NEW.role = 'assistant'
+                     BEGIN SELECT RAISE(ABORT, 'no room'); END;",
+                )
+            })
+            .expect("install the trigger");
+        have_wait(&store, "wake", &conv);
+
+        let _ = awaits::tick(&store);
+
+        let record = store.sessions().get("solver", &conv).expect("record");
+        assert_eq!((record.launching, record.outcome.is_some()), (true, false));
+        assert!(run_events(&store).is_empty(), "{:?}", run_events(&store));
+        let _ = std::fs::remove_dir_all(store.config.root());
     }
 
     /// Whether `conv` of `solver` still has an open question or an await of its own.
