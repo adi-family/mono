@@ -784,13 +784,20 @@
     min-width: auto;
   }
 
-  /* Six tabs of 4rem just fill a screen of 390px, which then looks like the whole bar. With five and a half, the
-     one that is cut off shows that more follow. The screen ends 0.5rem of padding past the bar's content. */
-  @media (max-width: 479px) {
+  /* Tabs of 4rem can just fill the screen, as six do at 390px and ten at 640px, which then looks like the whole bar.
+     So while tabs are out of view, the screen ends in the middle of one, which shows that more follow. Each number
+     takes over at the width where that many tabs of 4rem fit; from 680px on, only the last tab can be cut off.
+     The screen ends 0.5rem of padding past the bar's content. */
+  @media (max-width: 679px) {
+    [data-mobile-screen] { --tabs-in-view: 9.5; }
+
     [data-mobile-screen] [data-slot="global-navigation"] :is(a, button) {
-      flex-basis: max(4rem, (100% + 0.5rem) / 5.5);
+      flex-basis: max(4rem, (100% + 0.5rem) / var(--tabs-in-view));
     }
   }
+  @media (max-width: 615px) { [data-mobile-screen] { --tabs-in-view: 7.5; } }
+  @media (max-width: 487px) { [data-mobile-screen] { --tabs-in-view: 5.5; } }
+  @media (max-width: 359px) { [data-mobile-screen] { --tabs-in-view: 4.5; } }
 
   [data-mobile-screen] > [data-slot="app-topbar"] {
     grid-column: 1;

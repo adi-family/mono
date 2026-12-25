@@ -1,4 +1,14 @@
-import { memo, Suspense, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { ChevronRight, Search } from "lucide-react";
 import { Outlet, useLocation } from "react-router-dom";
 
@@ -240,6 +250,27 @@ function useOpenTabInView(pathname: string) {
   return sidebar;
 }
 
+/**
+ * A narrow window on a desktop has the same bar, and the wheel of most mice only turns up and down. Over
+ * a bar that hides tabs it moves the tabs, and not the page behind.
+ */
+function useWheelOverTabs(sidebar: RefObject<HTMLElement | null>) {
+  useEffect(() => {
+    const bar = sidebar.current?.querySelector("nav");
+    if (!bar) return;
+    const onWheel = (event: WheelEvent) => {
+      // With Ctrl the wheel zooms, and a pinch on a touchpad arrives as the same event.
+      if (event.ctrlKey || bar.scrollWidth <= bar.clientWidth) return;
+      if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+      event.preventDefault();
+      bar.scrollLeft += event.deltaY;
+    };
+    // Not React's `onWheel`: that one is passive and could not keep the page where it is.
+    bar.addEventListener("wheel", onWheel, { passive: false });
+    return () => bar.removeEventListener("wheel", onWheel);
+  }, [sidebar]);
+}
+
 interface ShowcaseLayoutFrameProps {
   pathname: string;
   mobileScreen: string;
@@ -259,6 +290,7 @@ const ShowcaseLayoutFrame = memo(function ShowcaseLayoutFrame({
 }: ShowcaseLayoutFrameProps) {
   const hasTintedSidebar = route.secondaryNav === "chat" || route.secondaryNav === "files";
   const sidebar = useOpenTabInView(pathname);
+  useWheelOverTabs(sidebar);
 
   return (
     <AppLayout

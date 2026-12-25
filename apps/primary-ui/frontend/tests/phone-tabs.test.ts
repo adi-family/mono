@@ -1,6 +1,6 @@
 /**
- * The tab bar of a phone, in Chrome, on a build of this app. The test's own server answers every API
- * request with an error, and the browser can reach nothing else.
+ * The tab bar of a phone, and of a window as narrow as one, in Chrome, on a build of this app. The test's
+ * own server answers every API request with an error, and the browser can reach nothing else.
  * Run: bun test tests/phone-tabs.test.ts
  * Optional: PLAYWRIGHT_CHANNEL, for another browser than the installed Google Chrome.
  */
@@ -22,6 +22,8 @@ import { chromium, type Browser, type Page } from "@playwright/test";
 const frontend = resolve(import.meta.dir, "..");
 const BAR = '[data-slot="global-navigation"]';
 const HEIGHT = 700;
+const BAR_Y = HEIGHT - 28;
+const PAGE_Y = HEIGHT / 2;
 
 let dist: string;
 let server: ReturnType<typeof Bun.serve>;
@@ -77,10 +79,14 @@ async function drawn(page: Page) {
   );
 }
 
-/** Loads a page of the app on a touch screen of this width. */
-async function load(width: number, path: string): Promise<Page> {
+/**
+ * Loads a page of the app on a phone of this width, or in a window on a touch screen. Only on a phone does
+ * a page that is too wide make the whole layout larger, which takes the bar off the screen.
+ */
+async function load(width: number, path: string, { isMobile = true } = {}): Promise<Page> {
   const page = await browser.newPage({
     viewport: { width, height: HEIGHT },
+    isMobile,
     hasTouch: true,
     serviceWorkers: "block",
   });
@@ -95,6 +101,11 @@ async function load(width: number, path: string): Promise<Page> {
 async function resize(page: Page, width: number, height: number) {
   await page.setViewportSize({ width, height });
   await page.waitForFunction((to) => innerWidth === to, width);
+}
+
+/** Makes the page larger than the screen, so that it can be scrolled. */
+async function enlarge(page: Page, size: string) {
+  await page.addStyleTag({ content: `[data-slot="app-content"] { ${size} }` });
 }
 
 /** Changes the page as a link in the app does, without a load. */
@@ -119,12 +130,19 @@ async function swipe(page: Page, from: { x: number; y: number }, by: { x: number
   await devtools.detach();
 }
 
+/** Turns the wheel of a mouse that is over this point of the screen. */
+async function turnWheel(page: Page, over: { x: number; y: number }, by: { x: number; y: number }) {
+  await page.mouse.move(over.x, over.y);
+  await page.mouse.wheel(by.x, by.y);
+}
+
 /** What is on the screen: the bar, its tabs from left to right, the page. */
 async function look(page: Page) {
   await drawn(page);
   return page.evaluate((selector) => {
     const bar = document.querySelector(selector)!;
     const { left, right } = bar.getBoundingClientRect();
+    const view = visualViewport!;
     const tabs = [...bar.querySelectorAll("a, button")].map((tab) => {
       const edges = tab.getBoundingClientRect();
       const text = document.createRange();
@@ -135,7 +153,12 @@ async function look(page: Page) {
         width: edges.width,
         left: edges.left,
         right: edges.right,
-        cut: Math.max(0, left - edges.left, edges.right - right),
+        cut: Math.max(
+          0,
+          view.offsetLeft - edges.left,
+          edges.right - view.offsetLeft - view.width,
+          edges.bottom - view.offsetTop - view.height,
+        ),
         label: { left: label.left, right: label.right },
       };
     });
@@ -179,29 +202,61 @@ for (const width of [320, 375, 430, 767]) {
 
     test("a finger on the bar brings every tab into view and leaves the page where it is", async () => {
       const page = await load(width, "/analytics");
-      const larger = '[data-slot="app-content"] { min-width: 200vw; min-height: 300vh }';
-      await page.addStyleTag({ content: larger });
-      const start = { path: "/analytics", x: 0, y: 0 };
-      const onBar = { x: width / 2, y: HEIGHT - 28 };
+      await enlarge(page, "min-height: 300vh");
+      const onBar = { x: width / 2, y: BAR_Y };
 
-      for (const { by, tab } of [
-        { by: -3 * width, tab: -1 },
-        { by: 3 * width, tab: 0 },
-      ]) {
-        await swipe(page, onBar, { x: by, y: 0 });
-        expect((await look(page)).tabs.at(tab)!.cut).toBe(0);
-        // Only a swipe that begins at the end of the bar can be handed on to the page.
-        await swipe(page, onBar, { x: by, y: 0 });
-        expect((await look(page)).page).toEqual(start);
-      }
+      await swipe(page, onBar, { x: -3 * width, y: 0 });
+      expect((await look(page)).tabs.at(-1)!.cut).toBe(0);
+      await swipe(page, onBar, { x: 3 * width, y: 0 });
+      expect((await look(page)).tabs.at(0)!.cut).toBe(0);
       await swipe(page, onBar, { x: 0, y: -200 });
-      expect((await look(page)).page).toEqual(start);
+      expect((await look(page)).page).toEqual({ path: "/analytics", x: 0, y: 0 });
 
-      await swipe(page, { x: width / 2, y: HEIGHT / 2 }, { x: 0, y: -200 });
+      await swipe(page, { x: width / 2, y: PAGE_Y }, { x: 0, y: -200 });
       expect((await look(page)).page.y).toBeGreaterThan(100);
     });
   });
 }
+
+test("a bar at its end does not hand a swipe on to a page that is wider than the window", async () => {
+  const page = await load(375, "/analytics", { isMobile: false });
+  await enlarge(page, "min-width: 200vw");
+  await swipe(page, { x: 187, y: BAR_Y }, { x: -900, y: 0 });
+  expect((await look(page)).tabs.at(-1)!.cut).toBe(0);
+  await swipe(page, { x: 187, y: BAR_Y }, { x: -900, y: 0 });
+  expect((await look(page)).page.x).toBe(0);
+
+  await swipe(page, { x: 187, y: PAGE_Y }, { x: -200, y: 0 });
+  expect((await look(page)).page.x).toBeGreaterThan(100);
+});
+
+test("in a narrow window the wheel of a mouse over the bar moves the tabs and not the page", async () => {
+  const page = await load(640, "/analytics", { isMobile: false });
+  await enlarge(page, "min-height: 300vh");
+  const onBar = { x: 320, y: BAR_Y };
+  await turnWheel(page, onBar, { x: 0, y: 400 });
+  expect((await look(page)).tabs.at(-1)!.cut).toBe(0);
+  await turnWheel(page, onBar, { x: 0, y: 400 });
+  expect((await look(page)).page.y).toBe(0);
+  await turnWheel(page, onBar, { x: 0, y: -400 });
+  expect((await look(page)).tabs.at(0)!.cut).toBe(0);
+
+  // A pinch on a touchpad arrives as a wheel with Ctrl held down, and is for the browser to zoom with.
+  await page.keyboard.down("Control");
+  await turnWheel(page, onBar, { x: 0, y: 400 });
+  await page.keyboard.up("Control");
+  expect((await look(page)).tabs.at(0)!.cut).toBe(0);
+
+  await turnWheel(page, onBar, { x: 400, y: 0 });
+  expect((await look(page)).tabs.at(-1)!.cut).toBe(0);
+});
+
+test("the wheel of a mouse over a bar with room for all tabs moves the page", async () => {
+  const page = await load(767, "/analytics", { isMobile: false });
+  await enlarge(page, "min-height: 300vh");
+  await turnWheel(page, { x: 383, y: BAR_Y }, { x: 0, y: 400 });
+  expect((await look(page)).page.y).toBe(400);
+});
 
 test("a turned phone and the way back from a conversation keep the open page's tab in view", async () => {
   const page = await load(375, "/settings");
@@ -222,12 +277,21 @@ test("a turned phone and the way back from a conversation keep the open page's t
   expect(await cutOf(page, "Chats")).toBe(0);
 });
 
-test("a phone's screen ends in the middle of a tab, which shows that more follow", async () => {
-  const page = await load(360, "/chats");
-  for (const width of [360, 375, 390, 393, 402, 412, 430]) {
+// The table of the event log makes that page wider than a phone, and the bar goes off the screen with it.
+test.todo("the event log's tab is in view when the log has something to show", async () => {
+  const page = await load(375, "/events");
+  await page.locator('[data-slot="event-log-item"]').first().waitFor();
+  expect(await cutOf(page, "Events")).toBe(0);
+});
+
+test("while a tab is out of view, the screen ends in the middle of one, which shows that more follow", async () => {
+  const page = await load(320, "/chats");
+  for (let width = 320; width < 768; width += 8) {
     await resize(page, width, HEIGHT);
     const cut = (await look(page)).tabs.map((tab) => tab.cut / tab.width);
-    expect(cut.find((share) => share > 0) ?? 0).toBeCloseTo(0.5, 1);
+    if (cut.at(-1)! < 1) continue;
+    const share = cut.find((share) => share > 0);
+    expect({ width, share }).toEqual({ width, share: expect.closeTo(0.5, 1) });
   }
 });
 
