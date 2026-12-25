@@ -31,7 +31,7 @@ import type { FileConflict } from "./useFileBuffers";
 /** What the office editors do not read of a file, for the most part: a save leaves it out. */
 const DROPPED_BY_SAVE: Partial<Record<FileKind, string>> = {
   xlsx: "formulas, number formats, merged cells, styles, charts, and macros",
-  docx: "headers, footers, comments, page setup, fonts, colors, charts, and some pictures",
+  docx: "headers, footers, comments, page setup, equations, fonts, colors, charts, and some pictures",
   pptx: "charts, diagrams, layouts, animations, media, and links",
 };
 
