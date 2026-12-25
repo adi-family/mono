@@ -320,7 +320,8 @@ final class ChatThread {
 
     /// What the composer holds once `message` was not sent: the message again, above whatever has
     /// been typed since. It is for the person to send again, never for the app: after a timeout the
-    /// machine may have the message already, and then the next read shows it.
+    /// machine may have the message already. If it was a reply, the next read shows it. A chat's first
+    /// message has no run to read yet, so a chat that did start is only in the list of chats.
     static func putBack(_ message: String, above draft: String) -> String {
         [message, draft]
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
