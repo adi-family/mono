@@ -37,7 +37,7 @@
     "build:types": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.tests.json",
     "test": "bun test tests",
-    "test:browser": "bun tests/choices.browser.mjs && bun tests/chat.browser.mjs"
+    "test:browser": "bun tests/choices.browser.mjs && bun tests/chat.browser.mjs && bun tests/sidebar.browser.mjs"
   },
   "peerDependencies": {
     "react": ">=19",
