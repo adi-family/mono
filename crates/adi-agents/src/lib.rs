@@ -3752,33 +3752,44 @@ impl Agents {
         Ok(())
     }
 
-    /// Append an error assistant turn, and put a [`LAUNCH_FAILED`] outcome in the place of the
-    /// launch mark.
+    /// Say in the chat that a turn could not start, and end the run with [`LAUNCH_FAILED`] unless it
+    /// [waits for something else](Self::fail_turn).
+    fn note_launch_failure(&self, store: &SessionStore, agent: &str, run_id: &str, error: &Error) {
+        let text = format!("The run could not start: {error}");
+        self.fail_turn(store, agent, run_id, &text, LAUNCH_FAILED);
+    }
+
+    /// Answer a turn that no engine was given with `text`, and put an error outcome with this
+    /// `reason` in the place of the launch mark.
     ///
     /// One commit for the two, because a look that found neither would read an ending of its own
     /// out of the empty log, and the reason would never be the run's outcome. When it cannot be
     /// made the mark stays, and the run is found [lost](LAUNCH_LOST) once its grace is over.
-    fn note_launch_failure(&self, store: &SessionStore, agent: &str, run_id: &str, error: &Error) {
-        let text = format!("The run could not start: {error}");
+    ///
+    /// A run that something else is still going to move has not ended with this turn, so it gets the
+    /// answer alone. An outcome is recorded once: whoever waits for the run would hear of a failure
+    /// now, and never how it really ended.
+    fn fail_turn(&self, store: &SessionStore, agent: &str, run_id: &str, text: &str, reason: &str) {
         let _ = store.append_turn(
             agent,
             run_id,
             assistant_turn(&TurnContent {
-                text: text.clone(),
+                text: text.to_string(),
                 steps: Vec::new(),
                 metrics: None,
             }),
         );
+        let over = !Pending::of(&self.config, store, agent).blocks(run_id);
         let mut outcome =
-            store::RunOutcome::of(None, &text, store::started_at(run_id), store::now_ms());
-        outcome.terminal_reason = Some(LAUNCH_FAILED.to_string());
+            store::RunOutcome::of(None, text, store::started_at(run_id), store::now_ms());
+        outcome.terminal_reason = Some(reason.to_string());
         outcome.is_error = true;
         // Only the writer announces, as everywhere else an ending is recorded: the record settles
         // the race, so this cannot double up with a watcher that notices the same run. The claim
         // and the event it announces are made atomic here (ADI-MONO-149), inside the one
         // `with_event` transaction, rather than racing a crash between them.
         let _ = self.with_event(|| {
-            let recorded = store.record_outcome(agent, run_id, &outcome)?;
+            let recorded = over && store.record_outcome(agent, run_id, &outcome)?;
             store.clear_launching(agent, run_id)?;
             let event = recorded.then(|| AgentRunFinished {
                 agent: agent.to_string(),
@@ -3828,7 +3839,7 @@ impl Agents {
     /// [`note_launch_failure`](Self::note_launch_failure) writes a real launch failure, since
     /// nothing here ever reaches a runner to fail on its own: the user's own messages leave the
     /// queue as the questions of a turn like any other, then comes the refusal as the answer, then
-    /// the same `is_error` outcome a dead launch gets. Every message that was waiting, because that
+    /// the same [ending](Self::fail_turn) a dead launch gets. Every message that was waiting, because that
     /// is what the turn it refuses would have been handed — one refusal answers them all, rather
     /// than one per poll until the queue runs dry.
     fn fail_turn_for_missing_lease(
@@ -3853,34 +3864,7 @@ impl Agents {
         }
 
         let failure = format!("{} isn't unlocked on this server", names.join(", "));
-        let _ = store.append_turn(
-            agent,
-            run_id,
-            assistant_turn(&TurnContent {
-                text: failure.clone(),
-                steps: Vec::new(),
-                metrics: None,
-            }),
-        );
-        let mut outcome =
-            store::RunOutcome::of(None, &failure, store::started_at(run_id), store::now_ms());
-        outcome.terminal_reason = Some(LEASE_MISSING_FAILED.to_string());
-        outcome.is_error = true;
-        let _ = self.with_event(|| {
-            let recorded = store.record_outcome(agent, run_id, &outcome)?;
-            store.clear_launching(agent, run_id)?;
-            let event = recorded.then(|| AgentRunFinished {
-                agent: agent.to_string(),
-                run_id: run_id.to_string(),
-                terminal_reason: outcome.terminal_reason.clone(),
-                is_error: true,
-                duration_ms: outcome.duration_ms,
-                active_ms: None,
-                cost_micro_usd: None,
-                result_head: outcome.result_head.clone(),
-            });
-            Ok(((), event))
-        });
+        self.fail_turn(store, agent, run_id, &failure, LEASE_MISSING_FAILED);
         Advanced::Started
     }
 
@@ -13259,6 +13243,82 @@ mod tests {
         rusqlite::Connection::open(sessions.db_path())
             .and_then(|sql| sql.execute("UPDATE questions SET deadline = 1", []))
             .expect("long ago");
+    }
+
+    /// A wake whose turn cannot start says why in the chat, and that is the end of the run only if
+    /// nothing else is going to move it. An ending is recorded once, so whoever waits for a run that
+    /// still waits itself would hear of this one and never of the real one.
+    #[test]
+    fn a_turn_that_cannot_start_ends_only_a_run_that_waits_for_nothing_else() {
+        for refused_by in ["the launch", "the lease"] {
+            for other in ["nothing", "await", "question"] {
+                let case = format!("{refused_by}, {other}").replace([',', ' '], "-");
+                let (store, agent, conv) = if refused_by == "the lease" {
+                    refused_chat(&case)
+                } else {
+                    let store = scratch(&case);
+                    // Names no provider, so its runner refuses every turn.
+                    store.save("solver", spec("harness:adi")).expect("save");
+                    let agent = store.get("solver").expect("get").expect("present");
+                    let conv = seed_conversation(&store, "solver", "harness:adi", "/tmp");
+                    (store, agent, conv)
+                };
+                match other {
+                    "await" => {
+                        let pending = awaits::Awaits::with_config(store.config().clone());
+                        let request = awaits::Request {
+                            note: "the other child".into(),
+                            events: vec!["adi.agents.run.finished".into()],
+                            ..awaits::Request::default()
+                        };
+                        awaits::register(&pending, "solver", &conv, &request).expect("register");
+                    }
+                    "question" => {
+                        let request = store::AskRequest {
+                            questions: vec![store::Question {
+                                header: String::new(),
+                                question: "ship it?".into(),
+                                options: Vec::new(),
+                                multi_select: false,
+                            }],
+                            ..store::AskRequest::default()
+                        };
+                        store
+                            .sessions()
+                            .ask("solver", &conv, &request)
+                            .expect("ask");
+                    }
+                    _ => {}
+                }
+                have_wait(&store, "wake", &conv);
+                let _ = awaits::tick(&store);
+                store.advance_queue(&agent, &conv);
+
+                let run = store.runs(&agent).remove(0);
+                let said = said_in_chat(&store, "solver", &conv);
+                let (_, last) = said.last().expect("a chat");
+                assert!(
+                    last.contains("could not start") || last.contains("isn't unlocked"),
+                    "{case}: {said:?}"
+                );
+                let ended = run_events(&store)
+                    .iter()
+                    .any(|name| name == "adi.agents.run.finished");
+                let over = other == "nothing";
+                assert_eq!((run.outcome.is_some(), ended), (over, over), "{case}");
+                if !over {
+                    assert_eq!(run.state, RunLifecycle::Waiting, "{case}");
+                }
+                assert!(
+                    !store
+                        .sessions()
+                        .get("solver", &conv)
+                        .expect("record")
+                        .launching
+                );
+                let _ = std::fs::remove_dir_all(store.config.root());
+            }
+        }
     }
 
     /// Whether `conv` of `solver` still has an open question or an await of its own.
