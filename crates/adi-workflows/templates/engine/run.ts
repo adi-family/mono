@@ -6,7 +6,10 @@
  *
  * `argv`: `[modulePath, inputJson]` — `modulePath` is the *pinned*, content-addressed copy of the
  * workflow file (never the live path: see `crate::pin`), `inputJson` the run's input, or empty
- * for none. Env: `ADI_RUN_ID`, `ADI_RUN_DIR`, `ADI_SLOT` (schedule runs only, else empty).
+ * for none. Env: `ADI_RUN_ID`, `ADI_RUN_DIR`, `ADI_SLOT` (schedule runs only, else empty), and
+ * `ADI_MARK_REQUESTS`, which is `1` from a host that can tell marked lines from what other programs
+ * print (see `claimStdout`). The host of an older build does not set it, and takes every line for a
+ * request.
  *
  * Exactly one of three terminal lines ends this process, always followed by `process.exit(0)` as
  * soon as it is out: `{"type":"result","value":…}` (the workflow returned, validated against its
@@ -28,7 +31,7 @@ const { Suspend, TaskGaveUp, createCtx } = client;
 
 // A client that an older build has seeded does not have `claimStdout`. It writes its requests to
 // `process.stdout`, which then has to stay what it is.
-const stdout = client.claimStdout?.() ?? process.stdout;
+const stdout = client.claimStdout?.(process.env.ADI_MARK_REQUESTS === "1") ?? process.stdout;
 
 /** A pipe takes 64 KB at once, and `process.exit` drops what it has not taken yet, so this waits for
  * the whole line to be out. It never resolves, and whoever calls it has to await it: the body would

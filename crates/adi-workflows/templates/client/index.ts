@@ -171,20 +171,32 @@ export class Suspend extends Error {
   }
 }
 
-/** The process's real stdout, once [`claimStdout`] has put stderr in its place. */
-let claimed: typeof process.stdout | undefined;
+/** Writes to the process's real stdout. */
+interface HostPipe {
+  write(line: string, written?: () => void): boolean;
+}
+
+/** Where requests go, once [`claimStdout`] has put stderr in the place of the process's stdout. */
+let claimed: HostPipe | undefined;
 
 /** Keep stdout for what the host is to read there, and send whatever else this process prints to
  * stderr. For the two harnesses (`run.ts` and `describe.ts`), before they import a workflow file: a
  * `console.log` in the file, or in anything it imports, would otherwise be a line of the protocol.
- * Returns the real stdout.
+ * Returns what writes to the real stdout.
  *
- * Out of its reach is a program that a workflow starts with the stdout it inherits. The host passes
- * over what such a program prints. */
-export function claimStdout(): typeof process.stdout {
+ * Out of its reach is a program that a workflow starts with the stdout it inherits, and such a
+ * program can print JSON that looks just like a request. So with `marked`, everything written there
+ * begins with a mark that no other program knows, and the first line tells the host what it is.
+ *
+ * The mark is made up here, because one that the host passes in the environment would reach those
+ * programs too: `Bun.spawn` hands on the environment this process got, even after a variable is
+ * deleted from `process.env`. */
+export function claimStdout(marked = false): HostPipe {
   if (!claimed) {
-    claimed = process.stdout;
-    const { stderr } = process;
+    const { stderr, stdout } = process;
+    const mark = marked ? crypto.randomUUID() : "";
+    if (marked) stdout.write(`${JSON.stringify({ requestMark: mark })}\n`);
+    claimed = { write: (line, written) => stdout.write(mark + line, written) };
     // Bun's own `console` writes to descriptor 1 whatever `process.stdout` is, and it blocks while
     // a pipe is full, so that a workflow that logs a lot would hang wherever the host does not read
     // stderr as it comes. A stream buffers instead.

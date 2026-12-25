@@ -3,6 +3,8 @@
 //! written to its stdin. See `@adi/workflows`' own `createCtx` doc for the TS side of this same
 //! contract, and [`crate::attempt`] for who drives it.
 //!
+//! The harness is not alone on that stdout: see [`HarnessLines`].
+//!
 //! `JSON.stringify` leaves out a key whose value is `undefined`, a function or a symbol, and a
 //! request that does not parse here fails the run. So everything a workflow may leave out has a
 //! default, and so has the `value` of a step: one that only acts returns nothing. The fields
@@ -13,7 +15,7 @@ use serde_json::Value;
 
 /// How every request begins. `JSON.stringify` keeps the order in which an object got its keys, and
 /// `type` is the first one the harness gives it.
-const OPENING: &[u8] = br#"{"type":""#;
+const OPENING: &str = r#"{"type":""#;
 
 /// One line read off an attempt's stdout — either a checkpoint asking for a reply, or one of the
 /// three terminal facts that end the attempt with no reply expected.
@@ -88,29 +90,6 @@ pub enum Request {
 }
 
 impl Request {
-    /// The request on one line of the child's stdout, or `None` if there is none.
-    ///
-    /// The harness keeps what a workflow prints off its stdout, but not what a program prints that
-    /// the workflow starts with that same stdout. Such a program may also leave its last line open,
-    /// and then the next request begins in the middle of a line.
-    ///
-    /// # Errors
-    /// There is a request on the line, but not one this host can read. The harness waits for the
-    /// reply all the same.
-    pub fn read(line: &[u8]) -> serde_json::Result<Option<Self>> {
-        let mut unreadable = None;
-        for (at, opening) in line.windows(OPENING.len()).enumerate() {
-            if opening != OPENING {
-                continue;
-            }
-            match serde_json::from_slice(&line[at..]) {
-                Ok(request) => return Ok(Some(request)),
-                Err(e) => unreadable = unreadable.or(Some(e)),
-            }
-        }
-        unreadable.map_or(Ok(None), Err)
-    }
-
     /// Whether this line ends the attempt (true) or is a checkpoint awaiting a reply (false).
     #[must_use]
     pub fn is_terminal(&self) -> bool {
@@ -124,23 +103,85 @@ impl Request {
     }
 }
 
+/// Finds the harness's requests among whatever else is on an attempt's stdout.
+///
+/// The harness keeps what a workflow prints off that stdout, but not what a program prints that the
+/// workflow starts with it. This can be anything, and some of it looks just like a request:
+/// `claude --output-format stream-json` ends with a `{"type":"result",…}`. So the harness begins
+/// each request with a mark of its own. Its first line says what the mark is, and goes out before
+/// the workflow is loaded.
+#[derive(Debug, Default)]
+pub struct HarnessLines {
+    mark: Option<String>,
+}
+
+/// The first line of a harness that marks its requests.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Announcement {
+    #[serde(rename = "requestMark")]
+    mark: String,
+}
+
+impl HarnessLines {
+    /// The request on `line`, or `None` if there is none. It need not be at the start, because a
+    /// program can leave its last line open.
+    pub fn request_on<'a>(&mut self, line: &'a str) -> Option<&'a str> {
+        if let Some(mark) = &self.mark {
+            return line.split_once(mark.as_str()).map(|(_, request)| request);
+        }
+        if let Ok(Announcement { mark }) = serde_json::from_str(line) {
+            self.mark = Some(mark);
+            return None;
+        }
+        unmarked_request_on(line)
+    }
+}
+
+/// What passes for the request on `line` when the harness marks none, because an older build has
+/// seeded it or its client: the first object that this host can read as one, or else the first that
+/// looks like one. The harness may be waiting for a reply to that.
+fn unmarked_request_on(line: &str) -> Option<&str> {
+    let mut objects = line.match_indices(OPENING).map(|(at, _)| &line[at..]);
+    objects
+        .clone()
+        .find(|object| serde_json::from_str::<Request>(object).is_ok())
+        .or_else(|| objects.next())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const STEP: &str = r#"{"type":"step","key":"a"}"#;
+    /// One that this host cannot read. The harness waits for a reply to it all the same.
+    const UNREADABLE: &str = r#"{"type":"levitate","key":"a"}"#;
+
     #[test]
-    fn a_request_is_told_from_what_a_program_printed_around_it() {
-        let step = Some("Step { key: \"a\" }");
-        for (line, expected) in [
-            (r#"{"type":"step","key":"a"}"#, step),
+    fn once_there_is_a_mark_only_what_follows_it_is_a_request() {
+        let mut lines = HarnessLines::default();
+        assert_eq!(lines.request_on("{\"requestMark\":\"m-1\"}\n"), None);
+        for printed in ["", "pushed", STEP, UNREADABLE, r#"{"requestMark":"m-2"}"#] {
+            assert_eq!(lines.request_on(printed), None, "{printed}");
+            for request in [STEP, UNREADABLE] {
+                let line = format!("{printed}m-1{request}");
+                assert_eq!(lines.request_on(&line), Some(request), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_mark_a_request_is_told_by_its_looks() {
+        let mut lines = HarnessLines::default();
+        for (line, request) in [
+            (STEP, Some(STEP)),
+            (UNREADABLE, Some(UNREADABLE)),
             ("pushed", None),
             ("", None),
-            (r#"99%{"type":"step","key":"a"}"#, step),
-            (r#"{"type":"module"}{"type":"step","key":"a"}"#, step),
+            (&format!("99%{STEP}"), Some(STEP)),
+            (&format!("{UNREADABLE}{STEP}"), Some(STEP)),
         ] {
-            let request = Request::read(format!("{line}\n").as_bytes()).expect(line);
-            let shown = request.map(|request| format!("{request:?}"));
-            assert_eq!(shown.as_deref(), expected, "{line}");
+            assert_eq!(lines.request_on(line), request, "{line}");
         }
     }
 
@@ -148,13 +189,11 @@ mod tests {
     #[test]
     fn an_object_inside_a_request_is_not_taken_for_one() {
         let task = r#"{"type":"task","key":"a","title":"t","input":{"type":"suspend"}}"#;
-        assert!(matches!(
-            Request::read(task.as_bytes()),
-            Ok(Some(Request::Task { .. }))
-        ));
         let untitled = task.replace(r#""title":"t","#, "");
-        let error = Request::read(untitled.as_bytes()).expect_err("it has no title");
-        assert!(error.to_string().contains("title"), "{error}");
+        for request in [task, &untitled] {
+            let mut lines = HarnessLines::default();
+            assert_eq!(lines.request_on(request), Some(request));
+        }
     }
 
     /// The first is what reaches the host of `{type, key, value: undefined}`. The harness never

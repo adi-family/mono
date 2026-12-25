@@ -24,7 +24,7 @@ use adi_events::Events;
 use adi_tasks::{NewTask, TaskStatus, Tasks};
 
 use crate::pour::WorkflowRunPourer;
-use crate::rpc::Request;
+use crate::rpc::{HarnessLines, Request};
 use crate::store::{
     MAX_STEP_VALUE_BYTES, RunRow, StepKind, StepOutcome, StepRecord, WorkflowStore,
 };
@@ -250,6 +250,7 @@ impl Attempt {
             .env("ADI_RUN_ID", &run.run_key)
             .env("ADI_RUN_DIR", run_dir.display().to_string())
             .env("ADI_SLOT", slot)
+            .env("ADI_MARK_REQUESTS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -270,6 +271,7 @@ impl Attempt {
         let child = Arc::new(Mutex::new(child));
         let (_under_way, _) = watch(&child, timeout);
 
+        let mut lines = HarnessLines::default();
         let mut ended = loop {
             // Bytes, not a `String`: a program that the body starts can put anything on this pipe,
             // and what it puts there need not be UTF-8.
@@ -285,13 +287,17 @@ impl Attempt {
                     break Ok(Outcome::Crashed(String::new()));
                 }
             }
-            let request = match Request::read(&line) {
-                Ok(Some(request)) => request,
-                Ok(None) => continue,
+            let line = String::from_utf8_lossy(&line);
+            let Some(request) = lines.request_on(&line) else {
+                continue;
+            };
+            let request: Request = match serde_json::from_str(request) {
+                Ok(request) => request,
+                // Not one to pass over, since the harness waits for the reply.
                 Err(e) => {
                     break Ok(Outcome::Failed(format!(
                         "couldn't parse a line from the run harness: {e} (line: {})",
-                        shortened(String::from_utf8_lossy(&line).trim())
+                        shortened(request.trim())
                     )));
                 }
             };
@@ -2266,21 +2272,19 @@ mod tests {
         std::fs::remove_dir_all(config.root()).ok();
     }
 
-    /// The other way the relay loop ends without a reply: a request the host cannot read. The
-    /// harness carries on to its next checkpoint and waits there for an answer the host, having
-    /// already failed the attempt, will never send. This body also swallows a failed reply and
-    /// idles past the bound, so closing its stdin would not end it in time either — only killing
-    /// it does.
+    /// The other way the relay loop ends without a reply: a request the host cannot read, here
+    /// because a time that is none goes out as `null`. The harness waits for an answer the host,
+    /// having already failed the attempt, will never send. This body also swallows a failed reply
+    /// and idles past the bound, so closing its stdin would not end it in time either — only
+    /// killing it does.
     #[test]
     fn a_request_that_does_not_parse_fails_the_attempt_instead_of_hanging_it() {
         let outcome = outcome_of_one_attempt(
             "unreadable-request",
             "import { manual, workflow } from \"@adi/workflows\";\n\
-             import { writeSync } from \"node:fs\";\n\
              export const on = manual();\n\
              export default workflow(async (ctx, input) => {\n\
-             \x20 writeSync(1, '{\"type\":\"levitate\",\"key\":\"up\"}\\n');\n\
-             \x20 await ctx.step({ key: \"after\", fn: () => 1 }).catch(() => {});\n\
+             \x20 await ctx.sleep({ key: \"nap\", until: \"soon\" }).catch(() => {});\n\
              \x20 await Bun.sleep(60_000);\n\
              \x20 return {};\n\
              });\n",
@@ -2288,7 +2292,7 @@ mod tests {
         match outcome {
             Outcome::Failed(reason) => assert!(
                 reason.contains("couldn't parse a line from the run harness")
-                    && reason.contains("\"key\":\"up\""),
+                    && reason.contains("(line: {\"type\":\"sleep\",\"key\":\"nap\""),
                 "unexpected reason: {reason}"
             ),
             other => panic!("expected Failed quoting the request, got {other:?}"),
@@ -2363,6 +2367,37 @@ mod tests {
              });\n",
         );
         assert_eq!(outcome, Outcome::Completed(json!({"a": 1, "b": 2})));
+    }
+
+    /// `claude --output-format stream-json` ends with a line like the first, the third is how the
+    /// API behind it says that it is overloaded, and the last three are what a harness sends.
+    #[test]
+    fn json_that_a_program_prints_is_not_taken_for_a_request() {
+        let lines = json!([
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"the report"}"#,
+            r#"{"type":"text","text":"hi"}"#,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            r#"{"type":"step_save","key":"a","value":"printed"}"#,
+            r#"{"type":"result","value":"printed"}"#,
+            r#"{"type":"suspend"}"#,
+        ]);
+        let outcome = outcome_of_one_attempt(
+            "printed-json",
+            &format!(
+                "import {{ $ }} from \"bun\";\n\
+                 import {{ manual, workflow }} from \"@adi/workflows\";\n\
+                 const print = async () => {{ await $`printf '%s\\n' ${{{lines}}}`; }};\n\
+                 // Not while the file is described, since all of stdout is the answer then.\n\
+                 if (Bun.main.endsWith(\"run.ts\")) await print();\n\
+                 export const on = manual();\n\
+                 export default workflow(async (ctx, input) => {{\n\
+                 \x20 await print();\n\
+                 \x20 const report = await ctx.step({{ key: \"a\", fn: async () => {{ await print(); return \"the report\"; }} }});\n\
+                 \x20 return {{ report }};\n\
+                 }});\n"
+            ),
+        );
+        assert_eq!(outcome, Outcome::Completed(json!({"report": "the report"})));
     }
 
     /// A body that takes whatever `checkpoint` throws for a failure, and has something to do then
@@ -2462,34 +2497,82 @@ mod tests {
         std::fs::write(&path, seeded.replace(newer, older)).expect("an older file");
     }
 
-    /// An older client cannot claim stdout, and writes its requests to `process.stdout`.
+    /// An older client cannot claim stdout, or puts no mark on what it writes there, and an older
+    /// harness does not ask it to. The host then has to tell a request by its looks.
     #[test]
-    fn a_run_completes_with_a_client_older_than_its_harness() {
-        let config = scratch("older-client");
-        let engine = Engine::with_config(config.clone());
-        engine.bootstrap().expect("bootstrap");
-        put_back_older(
-            &config,
-            "node_modules/@adi/workflows/index.ts",
-            "export function claimStdout",
-            "function claimStdout",
-        );
+    fn a_run_completes_whichever_of_client_and_harness_is_older() {
+        for (tag, file, newer, older) in [
+            (
+                "client-without-claim",
+                "node_modules/@adi/workflows/index.ts",
+                "export function claimStdout",
+                "function claimStdout",
+            ),
+            (
+                "client-without-marks",
+                "node_modules/@adi/workflows/index.ts",
+                "claimStdout(marked = false)",
+                "claimStdout(_: unknown, marked = false)",
+            ),
+            (
+                "harness-without-marks",
+                "workflows-engine/run.ts",
+                "process.env.ADI_MARK_REQUESTS === \"1\"",
+                "",
+            ),
+        ] {
+            let config = scratch(tag);
+            let engine = Engine::with_config(config.clone());
+            engine.bootstrap().expect("bootstrap");
+            put_back_older(&config, file, newer, older);
+            write_workflow(
+                &config,
+                "wf.ts",
+                "import { $ } from \"bun\";\n\
+                 import { manual, workflow } from \"@adi/workflows\";\n\
+                 export const on = manual();\n\
+                 export default workflow(async (ctx, input) => {\n\
+                 \x20 const a = await ctx.step({ key: \"a\", fn: async () => { await $`echo pushed`; return 1; } });\n\
+                 \x20 return { a };\n\
+                 });\n",
+            );
+            engine
+                .start_manual("wf", &json!({}), "req-1")
+                .expect("start");
+            assert_eq!(
+                engine.run_tick()[0].outcome,
+                Outcome::Completed(json!({"a": 1})),
+                "{tag}"
+            );
+            std::fs::remove_dir_all(config.root()).ok();
+        }
+    }
+
+    /// An older build may still be running when a newer one seeds the harness. It does not ask for
+    /// marks, and it may fail a run for any line that is not a request and nothing else.
+    #[test]
+    fn a_host_that_does_not_ask_for_marks_gets_none() {
+        let config = scratch("older-host");
+        crate::describe::bootstrap(&config).expect("bootstrap");
         write_workflow(
             &config,
-            "plain.ts",
+            "wf.ts",
             "import { manual, workflow } from \"@adi/workflows\";\n\
              export const on = manual();\n\
-             export default workflow(async (ctx, input) => {\n\
-             \x20 return { a: await ctx.step({ key: \"a\", fn: () => 1 }) };\n\
-             });\n",
+             export default workflow(async () => 1);\n",
         );
-
-        engine
-            .start_manual("plain", &json!({}), "req-1")
-            .expect("start");
+        let output = Command::new("bun")
+            .arg("run")
+            .arg(crate::describe::run_script_path(&config))
+            .arg(config.module("workflows").dir().join("wf.ts"))
+            .env("PATH", adi_config::augmented_path())
+            .env("ADI_RUN_ID", "wf@1")
+            .env_remove("ADI_MARK_REQUESTS")
+            .output()
+            .expect("bun");
         assert_eq!(
-            engine.run_tick()[0].outcome,
-            Outcome::Completed(json!({"a": 1}))
+            String::from_utf8_lossy(&output.stdout),
+            "{\"type\":\"result\",\"value\":1}\n"
         );
         std::fs::remove_dir_all(config.root()).ok();
     }
