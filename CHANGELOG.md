@@ -20,6 +20,19 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.70.0 — 2026-12-25
+
+### Added
+
+- **Notifications inbox and preferences**: a topbar Notifications bell (`⌘⇧N`) shows what needs your attention across all agents, shared chats, and paired machines, with inline quick-reply for agent questions, Do Not Disturb mute presets, snooze, and a crisp woodblock sound.
+- **Per-category notification settings** (**Settings → Notifications**): configure inbox, desktop, and sound alerts separately for **Tagged me in chats** (`@handle` mentions, `@all`, direct messages) and **Started by me chats** (need answer, finished, failed, waiting on secret unlock, goal closed, interim progress reports), plus per-chat mute/watch from the chat header bell.
+- **Machine identity on human launches**: runs and agent definitions started by a person now record the originating machine id (`human@<machine>` locally, `human:<user>@<machine>` across the fleet).
+
+### Changed
+
+- **Unattributed API launches count as automation**: calling `POST /api/agents/run` (or GraphQL `startConversation`) without `launched_by` now defaults to `automation` instead of `human`, so background dashboard jobs and scripts no longer appear in **Started by me** or trigger **Started by me** notifications.
+- **"Finished" notifications wait until a run is truly done**: a turn that ends with active awaits, queued follow-ups, an unanswered question, or open goals no longer fires a finished alert.
+
 ## 1.69.0 — 2026-12-25
 
 ### Added
