@@ -1,7 +1,8 @@
 //! The router client: holds the outbound WebSocket for one `(node, provider)` pair, reconnecting
 //! with backoff, pinging it so a path that died without a word is noticed, acking and
-//! deduplicating `event` frames, and handing each decoded [`ChannelMessage`] off to the bus and to
-//! [`dispatch`].
+//! deduplicating `event` frames, and handing each decoded
+//! [`ChannelMessage`](crate::message::ChannelMessage) off to the bus and to
+//! [`dispatch`](crate::dispatch).
 //!
 //! **One socket per provider**, per the spec: a node talking to both Telegram and Slack holds two
 //! [`RouterClient`]s, so losing one never touches the other.
