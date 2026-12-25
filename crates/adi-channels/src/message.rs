@@ -72,7 +72,7 @@ pub struct ChannelMessage {
     /// This message's id, if it quoted/replied to an earlier one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
-    /// What the provider actually called it (`"message"`, `"edited_message"`, `"app_mention"`, …)
+    /// What the provider actually called it (`"message"`, `"channel_post"`, `"app_mention"`, …)
     /// — for an adapter-specific trigger that needs more than the normalized shape; never parsed
     /// past the adapter itself.
     pub raw_kind: String,

@@ -7636,8 +7636,8 @@ pub struct LlmSummary {
     pub clients: Vec<LlmGroupDto>,
     /// Calls per hour over the window, oldest bucket first — the shape of the traffic.
     pub buckets: Vec<LlmBucketDto>,
-    /// Every provider and model the journal has ever seen, so a filter can offer one that has
-    /// been quiet all day.
+    /// Every provider and model among the calls the journal still holds, so a filter can offer one
+    /// that has been quiet all day.
     pub known_providers: Vec<String>,
     pub known_models: Vec<String>,
     /// How many calls the journal holds in total, whatever the filter.

@@ -3787,8 +3787,8 @@ struct AuthFileFingerprint {
 ### struct `ChatgptIdClaims`
 
 ```rust
-pub(crate) struct ChatgptIdClaims {
-    pub(crate) user: String,
+struct ChatgptIdClaims {
+    user: String,
     plan: Option<String>,
 }
 ```

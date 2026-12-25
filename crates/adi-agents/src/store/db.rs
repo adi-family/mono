@@ -1,4 +1,4 @@
-//! The database the session store keeps everything in, and the one-time import that fills it.
+//! The database the session store keeps everything in.
 //!
 //! # Why a database, and why this one
 //!

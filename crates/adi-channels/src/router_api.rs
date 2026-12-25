@@ -72,9 +72,9 @@ pub struct Registered {
 struct SendRequest<'a> {
     connection: &'a str,
     text: &'a str,
-    /// The provider thread key (§5: a chat id, or `channel:thread_ts`) -- needed for Slack's
-    /// `send` to know *which* channel in a team-wide routing key to post into; harmlessly ignored
-    /// by Telegram, whose routing key alone already names the chat.
+    /// The provider thread key (§5: `chat`, `chat:topic`, or `channel:thread_ts`). Slack needs it
+    /// to know which channel of the workspace to post into. Telegram takes the topic from it, and
+    /// answers in the chat itself without one.
     #[serde(skip_serializing_if = "Option::is_none")]
     thread: Option<&'a str>,
 }
@@ -190,9 +190,9 @@ impl RouterApi {
 
     /// Post `text` back through `connection`, over the router's own credential for whichever
     /// service the connection belongs to — the only path a reply ever takes (§1: "a node never
-    /// calls Telegram/Slack directly"). `thread` is the connection's own thread key (§5); some
-    /// providers (Slack) need it to know which channel in a workspace-wide routing key to post
-    /// into, others (Telegram) ignore it since the routing key alone already names the chat.
+    /// calls Telegram/Slack directly"). `thread` is the connection's own thread key (§5): Slack
+    /// needs it to know which channel of the workspace to post into, and Telegram takes the topic
+    /// from it, or answers in the chat itself without one.
     ///
     /// # Errors
     /// [`Error::Http`] if the request can't be sent; [`Error::Router`] on a non-2xx status.
@@ -245,9 +245,10 @@ impl RouterApi {
     }
 
     /// Ask the provider for an ephemeral "thinking…" indicator on `connection`'s `thread` (Slack's
-    /// `assistant.threads.setStatus`; a no-op for a provider with no such concept, like Telegram —
-    /// `apps/channel-router`'s own `/send` handler tolerates an adapter without `setThinking`).
-    /// `status` is the text to show; an empty string clears it.
+    /// `assistant.threads.setStatus`, Telegram's `sendChatAction`; a no-op for a provider with no
+    /// such concept, whose adapter in `apps/channel-router` has no `setThinking`). `status` is the
+    /// text to show; an empty string clears it. Telegram shows its own "typing…" whatever the text,
+    /// and that cannot be cleared: it fades after a few seconds.
     ///
     /// # Errors
     /// [`Error::Http`] if the request can't be sent; [`Error::Router`] on a non-2xx status.

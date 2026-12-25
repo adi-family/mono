@@ -24,7 +24,7 @@ the library. The CLI records command errors, including invalid MCP launch argume
 Claude session readers import MCP connection/authentication failures, failed tool results,
 and failed final results when folding a turn. Agent, ADI session, engine session, and raw
 log path are retained as context. This also imports existing raw logs when next read.
-The collection timestamp is when the record entered the store, not the historical failure
+The collection timestamp is when ADI logged the record, not the historical failure
 time. Successful tool output and model thinking are not imported.
 
 The app records synchronous API error responses without request bodies/query strings. The
