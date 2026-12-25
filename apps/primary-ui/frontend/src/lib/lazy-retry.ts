@@ -3,6 +3,9 @@ import { lazy, type ComponentType, type LazyExoticComponent } from "react";
 const CHUNK_RELOAD_KEY = "adi.chunk-reload-at.v1";
 const CHUNK_RELOAD_COOLDOWN_MS = 15_000;
 
+/** When this page last asked to be reloaded. Unlike the stored time, it ends with the page. */
+let reloadAskedAt = -Infinity;
+
 const CHUNK_ERROR_PATTERNS = [
   /failed to fetch dynamically imported module/i,
   /importing a module script failed/i,
@@ -70,8 +73,29 @@ export function reloadOnceForChunkError(options: ReloadOnceOptions = {}): boolea
     return false;
   }
 
+  reloadAskedAt = currentTime;
   reload();
   return true;
+}
+
+/**
+ * What `factory` loads. It never settles once the page is being reloaded, which keeps Suspense
+ * pending, so the user never sees an error flash before the fresh bundle paints.
+ */
+export async function loadChunk<M>(
+  factory: () => Promise<M>,
+  options: ReloadOnceOptions = {},
+): Promise<M> {
+  try {
+    const module = await factory();
+    // Vite hands over nothing where `installChunkErrorRecovery` has taken care of the error.
+    if (module) return module;
+  } catch (error) {
+    // For the same reason a factory that picks an export out of its module fails on `undefined`.
+    const reloading = (options.now ?? Date.now)() - reloadAskedAt < CHUNK_RELOAD_COOLDOWN_MS;
+    if (!reloading && !(isChunkLoadError(error) && reloadOnceForChunkError(options))) throw error;
+  }
+  return new Promise<M>(() => {});
 }
 
 /**
@@ -82,16 +106,7 @@ export function lazyWithRetry<T extends ComponentType<any>>(
   factory: () => Promise<{ default: T }>,
   options?: ReloadOnceOptions,
 ): LazyExoticComponent<T> {
-  return lazy(() =>
-    factory().catch((error: unknown) => {
-      if (isChunkLoadError(error) && reloadOnceForChunkError(options)) {
-        // Keep Suspense pending while the browser navigates to the reloaded page so the user
-        // never sees an error flash before the fresh bundle paints.
-        return new Promise<{ default: T }>(() => {});
-      }
-      throw error;
-    }),
-  );
+  return lazy(() => loadChunk(factory, options));
 }
 
 /** Register Vite's `vite:preloadError` listener to recover from stale CSS/preload chunks too. */
