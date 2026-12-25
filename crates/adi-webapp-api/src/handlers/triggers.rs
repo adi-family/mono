@@ -5,6 +5,7 @@ use adi_triggers::Error as TriggerStoreError;
 use adi_triggers::HookSecret;
 use adi_triggers::RunState;
 use adi_triggers::Supervisor;
+use adi_triggers::Trigger;
 use adi_triggers::TriggerManifest;
 use adi_triggers::Triggers;
 use adi_triggers::clean_trigger_on;
@@ -122,29 +123,26 @@ pub fn parse_save_trigger(
     ))
 }
 
-/// Refuse a save of `name` that was made from another version than the stored one; see
-/// [`SaveTrigger::expected_updated_at`].
+/// What is stored under `name` now, for a save that is about to replace it. A save that was made
+/// from another version is refused; see [`SaveTrigger::expected_updated_at`].
 ///
 /// # Errors
-/// The 409 [`Response`] for that, or the one for a stored definition that cannot be read: its
-/// version is unknown then, and to take it for none would let a new trigger replace it.
+/// The 409 [`Response`] for that, or the one for a stored definition that cannot be read. Taken for
+/// none, a new trigger would replace it, and a webhook would lose the secret that no save sends
+/// along and be open to anybody.
 pub fn check_trigger_version(
     store: &Triggers,
     name: &str,
     expected: Option<u64>,
-) -> Result<(), Response> {
-    let Some(expected) = expected else {
-        return Ok(());
-    };
+) -> Result<Option<Trigger>, Response> {
     let stored = store.get(name).map_err(|e| Response::from(&e))?;
-    let stamp = stored.map(|trigger| trigger.manifest.updated_at);
-    if stamp == (expected != 0).then_some(expected) {
-        return Ok(());
-    }
-    let what = match stamp {
-        Some(_) if expected == 0 => "already exists, so the new one was not saved",
-        Some(_) => "was changed since it was opened, so it was not saved",
-        None => "was deleted since it was opened, so it was not saved",
+    let stamp = stored.as_ref().map(|trigger| trigger.manifest.updated_at);
+    let what = match (expected, stamp) {
+        (None, _) | (Some(0), None) => return Ok(stored),
+        (Some(expected), Some(stamp)) if expected != 0 && expected == stamp => return Ok(stored),
+        (Some(0), Some(_)) => "already exists, so the new one was not saved",
+        (Some(_), Some(_)) => "was changed since it was opened, so it was not saved",
+        (Some(_), None) => "was deleted since it was opened, so it was not saved",
     };
     Err(error(409, &format!("trigger {name} {what}")))
 }
@@ -190,20 +188,18 @@ pub fn commit_trigger(
 /// as clearing it.
 #[must_use]
 pub fn save_trigger(store: &Triggers, supervisor: &Supervisor, body: &[u8]) -> Response {
-    match parse_save_trigger(body) {
-        Ok((name, mut manifest, clear_hook_secret, expected)) => {
-            let previous_extra = store.get(&name).ok().flatten().map(|t| t.manifest.extra);
-            adi_triggers::reconcile_hook_secret(
-                previous_extra.as_ref(),
-                clear_hook_secret,
-                &mut manifest.extra,
-            );
-            let (Ok(resp) | Err(resp)) =
-                commit_trigger(store, supervisor, &name, manifest, expected);
-            resp
-        }
-        Err(resp) => resp,
-    }
+    let saved = parse_save_trigger(body).and_then(|parsed| {
+        let (name, mut manifest, clear_hook_secret, expected) = parsed;
+        let previous = check_trigger_version(store, &name, expected)?;
+        adi_triggers::reconcile_hook_secret(
+            previous.as_ref().map(|trigger| &trigger.manifest.extra),
+            clear_hook_secret,
+            &mut manifest.extra,
+        );
+        commit_trigger(store, supervisor, &name, manifest, expected)
+    });
+    let (Ok(resp) | Err(resp)) = saved;
+    resp
 }
 
 /// Decode a `{ "name": "…" }` body into the trimmed name it names — the shape
@@ -690,14 +686,15 @@ mod tests {
         assert_eq!(panel.save(None).status, 200);
     }
 
-    /// Its version is unknown then. Taken for none, a new trigger would replace what is there.
+    /// Its version is unknown then, and so is the secret of its webhook. Taken for none, a new trigger
+    /// would replace what is there, and the webhook would be open to anybody.
     #[test]
-    fn a_save_that_states_a_version_leaves_a_definition_that_does_not_load() {
+    fn a_save_leaves_a_definition_that_does_not_load() {
         let panel = Panel::new();
         let broken = "kind = \"";
         panel.write(broken);
-        for expected in [0, STAMP] {
-            let Response { status, body } = panel.save(Some(expected));
+        for expected in [None, Some(0), Some(STAMP)] {
+            let Response { status, body } = panel.save(expected);
             assert_eq!(status, 500, "{body}");
             assert_eq!(panel.stored().as_deref(), Some(broken));
         }

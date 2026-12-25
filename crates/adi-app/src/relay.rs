@@ -401,10 +401,10 @@ async fn save_as(
         Err(resp) => return resp,
     };
     // Before a relay is asked for an endpoint, of which it gives a node only so many.
-    if let Err(refused) = handlers::check_trigger_version(triggers, &name, expected) {
-        return refused;
-    }
-    let previous = triggers.get(&name).ok().flatten();
+    let previous = match handlers::check_trigger_version(triggers, &name, expected) {
+        Ok(previous) => previous,
+        Err(refused) => return refused,
+    };
     let previous_extra = previous.as_ref().map(|t| &t.manifest.extra);
 
     // ADI-MONO-242: the panel never receives the real inline hook secret to round-trip, so a
@@ -1157,6 +1157,19 @@ mod tests {
         save(None).await;
         hook.triggers.delete("hook").expect("delete");
         save(Some(0)).await;
+    }
+
+    /// The page never gets a webhook's secret, so a save without the stored one leaves it open.
+    #[tokio::test]
+    async fn a_save_leaves_a_definition_that_does_not_load() {
+        let hook = Saved::with("save-broken", &[]);
+        save_broken(&hook.triggers, "hook");
+        let body = r#"{"name":"hook","kind":"webhook","code":"ours"}"#;
+        let no_relay = || panic!("there is no relay to tell");
+        let saving = save_as(no_relay, &hook.triggers, &hook.supervisor, body.as_bytes());
+        let Response { status, body } = saving.await;
+        assert_eq!(status, 500, "{body}");
+        assert!(hook.triggers.get("hook").is_err(), "it has been replaced");
     }
 
     /// A relay gives a node only so many endpoints, and nobody would hear of the one it took.
