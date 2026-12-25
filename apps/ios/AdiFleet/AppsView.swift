@@ -227,17 +227,24 @@ private struct AppTile: View {
     }
 }
 
-extension View {
-    /// Where an `AppRoute` goes: the service, full-screen, on the node it names — asking that node
-    /// to share it first when this phone holds no grant for it.
-    func appDestination(_ model: FleetModel) -> some View {
-        navigationDestination(for: AppRoute.self) { route in
-            if let node = model.nodes.first(where: { $0.petname == route.node }) {
-                ServiceView(
-                    node: node, service: route.service,
-                    share: !model.granted(route.service, on: node),
-                    path: route.path, model: model)
-            }
+/// Where an `AppRoute` goes: the service, full-screen, on the node it names — asking that node to
+/// share it first when this phone holds no grant for it.
+struct AppPage: View {
+    let route: AppRoute
+    let model: FleetModel
+
+    var body: some View {
+        if let node = model.nodes.first(where: { $0.petname == route.node }) {
+            ServiceView(
+                node: node, service: route.service,
+                share: !model.granted(route.service, on: node),
+                path: route.path, model: model)
         }
+    }
+}
+
+extension View {
+    func appDestination(_ model: FleetModel) -> some View {
+        navigationDestination(for: AppRoute.self) { AppPage(route: $0, model: model) }
     }
 }

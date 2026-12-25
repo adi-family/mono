@@ -26,18 +26,13 @@ struct ServiceView: View {
     @State private var failure: String?
     @State private var asking = false
     @State private var challenge = AuthChallenge()
-    /// The page of this service that was last asked for in a new tab.
-    @State private var tab: Tab?
+    /// The page that was last asked for in a new tab.
+    @State private var tab: AppRoute?
     /// Counts the tries at opening this service. Changing it is what runs the opening again.
     @State private var attempt = 0
     /// True once the node has agreed to share the service, so a second try does not ask again —
     /// and does not wait out the node's grant window a second time.
     @State private var granted = false
-
-    private struct Tab: Identifiable {
-        let path: String
-        var id: String { path }
-    }
 
     var body: some View {
         Group {
@@ -46,7 +41,7 @@ struct ServiceView: View {
                     url: url,
                     node: node.petname,
                     challenge: challenge,
-                    opened: { tab = Tab(path: $0) },
+                    opened: { open($0, askedBy: url) },
                     // A page that never arrived is a dark, empty screen with nothing to say why —
                     // which reads as the app being broken rather than the service being down.
                     failed: { failure = $0 }
@@ -164,13 +159,23 @@ struct ServiceView: View {
         // been typed into it, and closing this one is the way back to it.
         .sheet(item: $tab) { tab in
             NavigationStack {
-                ServiceView(node: node, service: service, path: tab.path, model: model)
+                AppPage(route: tab, model: model)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("Done") { self.tab = nil }
                         }
                     }
             }
+        }
+    }
+
+    /// Open what the page wants in a new tab.
+    private func open(_ address: URL?, askedBy page: URL) {
+        let paired = model.nodes.map(\.petname)
+        switch NewTab(address, askedBy: page, of: service, on: node.petname, paired: paired) {
+        case .app(let route): tab = route
+        case .away(let address): UIApplication.shared.open(address)
+        case nil: break
         }
     }
 
@@ -233,13 +238,13 @@ private struct WebView: UIViewRepresentable {
     /// the URL is a loopback port and says nothing about whose service is behind it.
     let node: String
     let challenge: AuthChallenge
-    /// Called with the path when the page asks for another one of its service in a new tab.
-    let opened: (String) -> Void
+    /// Called with the address when the page asks for one in a new tab.
+    let opened: (URL?) -> Void
     /// Called with the reason when the page itself could not be loaded.
     let failed: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(page: url, node: node, challenge: challenge, opened: opened, failed: failed)
+        Coordinator(node: node, challenge: challenge, opened: opened, failed: failed)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -275,19 +280,17 @@ private struct WebView: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
-        private let page: URL
         private let node: String
         private let challenge: AuthChallenge
-        private let opened: (String) -> Void
+        private let opened: (URL?) -> Void
         private let failed: (String) -> Void
         /// What the page is asking the person right now.
         fileprivate weak var dialog: UIAlertController?
 
         init(
-            page: URL, node: String, challenge: AuthChallenge,
-            opened: @escaping (String) -> Void, failed: @escaping (String) -> Void
+            node: String, challenge: AuthChallenge,
+            opened: @escaping (URL?) -> Void, failed: @escaping (String) -> Void
         ) {
-            self.page = page
             self.node = node
             self.challenge = challenge
             self.opened = opened
@@ -341,11 +344,7 @@ private struct WebView: UIViewRepresentable {
             for navigationAction: WKNavigationAction,
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
-            switch NewTab(navigationAction.request.url, askedBy: page) {
-            case .own(let path): opened(path)
-            case .away(let address): UIApplication.shared.open(address)
-            case nil: break
-            }
+            opened(navigationAction.request.url)
             return nil
         }
 

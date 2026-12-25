@@ -189,8 +189,9 @@ final class ChatTests: XCTestCase {
     }
 }
 
-/// A control panel with one chat in it, served from this process. Every read of the chat succeeds,
-/// and a message sent to it is left unanswered until the test refuses it.
+/// A control panel with one chat and one app in it, served from this process. Every read of the chat
+/// succeeds, and a message sent to it is left unanswered until the test refuses it. The app is on the
+/// panel's own port, and its page links to a page of the panel by the panel's name.
 final class StubPanel {
     /// What a refused message is answered with.
     static let refusal = "The stub would not take it."
@@ -275,17 +276,25 @@ final class StubPanel {
             answer(connection, 200, #"{"turns":[{"role":"assistant","text":"Hello","seq":0}],"total_turns":1}"#)
         } else if path.hasPrefix("/api/agents/runs/all") {
             answer(connection, 200, #"{"agents":[{"name":"stub-agent","runs":[{"run_id":"1","title":"Stub chat"}]}]}"#)
+        } else if path == "/api/dashboards" {
+            answer(connection, 200, #"{"dashboards":[{"id":"shop","name":"Shop","host":"shop.adi","frontend_port":\#(port)}]}"#)
+        } else if path == "/" {
+            answer(connection, 200, #"<a target="_blank" href="http://app.adi/library">Open the library</a>"#, "text/html")
+        } else if path == "/library" {
+            answer(connection, 200, "<p>Nothing in the library</p>", "text/html")
         } else {
-            // Its apps and its agents, which no test here looks at.
+            // Its agents, which no test here looks at.
             answer(connection, 200, "{}")
         }
     }
 
-    private func answer(_ connection: NWConnection, _ status: Int, _ json: String) {
-        let head = "HTTP/1.1 \(status) \(status == 200 ? "OK" : "Bad Gateway")\r\nContent-Type: application/json\r\n"
-            + "Content-Length: \(json.utf8.count)\r\nConnection: close\r\n\r\n"
+    private func answer(
+        _ connection: NWConnection, _ status: Int, _ body: String, _ type: String = "application/json"
+    ) {
+        let head = "HTTP/1.1 \(status) \(status == 200 ? "OK" : "Bad Gateway")\r\nContent-Type: \(type)\r\n"
+            + "Content-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n"
         connection.send(
-            content: Data((head + json).utf8), contentContext: .finalMessage, isComplete: true,
+            content: Data((head + body).utf8), contentContext: .finalMessage, isComplete: true,
             completion: .contentProcessed { _ in connection.cancel() })
     }
 }

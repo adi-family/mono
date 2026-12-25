@@ -96,7 +96,8 @@ struct ChatView: View {
         // host only that machine can resolve. Opened here it becomes the same service over the
         // mesh; every other link goes to the browser as usual.
         .environment(\.openURL, OpenURLAction { url in
-            guard let target = appRoute(for: url) else { return .systemAction }
+            let paired = model.nodes.map(\.petname)
+            guard let target = AppRoute(url, from: route.node, paired: paired) else { return .systemAction }
             open(target)
             return .handled
         })
@@ -109,28 +110,6 @@ struct ChatView: View {
     private static func panelPath(_ agent: String, _ run: String) -> String {
         let encoded = run.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? run
         return "/chats/\(encoded)"
-    }
-
-    /// The service a URL names, if it names one on a machine this phone can reach:
-    /// `<label>.adi` on the chat's own node, or `<label>.<node>.n.adi` on a paired one.
-    private func appRoute(for url: URL) -> AppRoute? {
-        guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), let host = url.host?.lowercased() else {
-            return nil
-        }
-        let labels = host.split(separator: ".").map(String.init)
-        let node: String
-        if labels.count == 2, labels[1] == "adi" {
-            node = route.node
-        } else if labels.count == 4, labels[2] == "n", labels[3] == "adi",
-                  model.nodes.contains(where: { $0.petname == labels[1] })
-        {
-            node = labels[1]
-        } else {
-            return nil
-        }
-        var path = url.path.isEmpty ? "/" : url.path
-        if let query = url.query { path += "?\(query)" }
-        return AppRoute(node: node, service: labels[0], path: path)
     }
 
     /// A chat that has not started: who it is with, and where.

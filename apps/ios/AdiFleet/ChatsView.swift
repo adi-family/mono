@@ -8,13 +8,6 @@ struct ChatRoute: Hashable {
     let title: String
 }
 
-/// A page of a service on a node — where a link inside a chat goes when it names one.
-struct AppRoute: Hashable {
-    let node: String
-    let service: String
-    var path = "/"
-}
-
 /// Every conversation on every paired machine, newest first.
 ///
 /// One list on the page surface (§2.5). A row is a chat's title over one dim line — the agent,

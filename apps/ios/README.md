@@ -197,8 +197,16 @@ the node will actually serve — the same thing pairing does for the grants it w
 never consulted when opening: the node decides every request on its own copy (§5).
 
 A page's `confirm`, `alert` and `prompt` come up as the phone's own dialogs. What it opens in a new
-tab comes up in a sheet over it when it is on the same service, whose port only this app can reach.
-Any other web or mail address goes to the phone, and nothing else is opened (`NewTab`).
+tab comes up in a sheet over it when only this app can open it: a page of the same service, whose
+port is this app's own, or an app that the address names, `http://<label>.adi/…` on the same machine
+and `http://<label>.<machine>.n.adi/…` on another one that this phone is paired with. As with a tile,
+the grant is asked for first if this phone does not hold it. Links in a chat follow the same rule
+(`AppRoute`). Any other web or mail address goes to the phone, and nothing else is opened (`NewTab`).
+
+A sign-in therefore leaves for Safari, and it can finish there only if it returns to a public
+address, as *Callback relay* does for a secret. *OAuth sign-in* returns to the page's own address,
+where nothing answers while Safari is in front, because the app is frozen. A tool server's sign-in
+returns to a loopback port of its machine, and on the phone that is the phone itself.
 
 ## Two decisions worth knowing
 
