@@ -214,6 +214,7 @@ fn start_over(
     }
 
     status.pipeline_version = 0;
+    status.incomplete = true;
     storage.update_status(&status)?;
 
     if holds_vectors || index.dimensions() != dimensions {
@@ -354,6 +355,10 @@ pub async fn index_project(
         } else {
             PIPELINE_VERSION
         },
+        incomplete: progress
+            .errors
+            .iter()
+            .any(|error| error.kind != FileErrorKind::Unindexable),
     };
     storage.update_status(&status)?;
 

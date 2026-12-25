@@ -413,6 +413,7 @@ mod tests {
             last_indexed: Some("2024-01-01".to_string()),
             storage_size_bytes: 1024,
             pipeline_version: crate::indexer::PIPELINE_VERSION,
+            incomplete: true,
         };
 
         storage.update_status(&status).unwrap();
@@ -425,6 +426,7 @@ mod tests {
             crate::indexer::PIPELINE_VERSION,
             "the pipeline version has to survive a round trip, or every run rebuilds"
         );
+        assert!(retrieved.incomplete);
     }
 
     /// A fresh database reports pipeline 0, which is what makes an index written before the

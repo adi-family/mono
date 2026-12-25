@@ -250,6 +250,10 @@ pub struct Status {
     /// [`crate::indexer::PIPELINE_VERSION`]. 0 for an index written before this was recorded, and
     /// for one whose rebuild for `embedding_model` has not got through every file yet.
     pub pipeline_version: u32,
+    /// Whether files are missing here that another run may store: the last one failed on some, or
+    /// the one that began this index, or began it over for another model, never got to its end.
+    /// Files no run can index ([`FileErrorKind::Unindexable`]) do not count.
+    pub incomplete: bool,
 }
 
 /// What an indexing run did.

@@ -390,11 +390,13 @@ fn a_change_of_model_that_dies_half_way_can_be_finished_or_taken_back() {
             let status = indexer.status().unwrap();
             assert_eq!(status.embedding_model, on_record);
             assert_eq!(status.pipeline_version, 0);
+            assert!(status.incomplete, "nobody would learn what is missing");
             assert_eq!((indexer.index.dimensions(), indexer.index.count()), (8, 0));
 
             project.index(&indexer);
             assert_eq!(project.search(&indexer).unwrap(), ["example"]);
             assert_eq!(indexer.index.count(), 1);
+            assert!(!indexer.status().unwrap().incomplete);
         }
     }
 }
@@ -408,6 +410,7 @@ fn a_first_run_that_dies_has_left_its_model_on_record() {
 
         let indexer = project.open(Model::new("model-b", 4));
         assert_refused(project.search(&indexer), name, "model-b");
+        assert!(indexer.status().unwrap().incomplete);
     }
 }
 

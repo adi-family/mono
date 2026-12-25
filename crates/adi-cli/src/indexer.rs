@@ -569,6 +569,7 @@ fn status(path: Option<&Path>, json: bool) -> Result<(), String> {
 
     println!("Files:      {}", status.indexed_files);
     println!("Symbols:    {}", status.indexed_symbols);
+    println!("Vectors:    {}", indexer.vector_count());
     println!("Model:      {}", status.embedding_model);
     println!("Dimensions: {}", status.embedding_dimensions);
     println!("Storage:    {} bytes", status.storage_size_bytes);
@@ -635,10 +636,26 @@ fn open(path: Option<&Path>) -> Result<Indexer, String> {
         report_text_only(&error);
     }
     let indexer = open_with(path, embedder)?;
-    if indexer.opened_during_run() {
-        eprintln!("another process is indexing this project — results may be partial");
+    let incomplete = indexer.status().is_ok_and(|status| status.incomplete);
+    if let Some(gap) = known_gap(indexer.opened_during_run(), incomplete) {
+        eprintln!("{gap}");
     }
     Ok(indexer)
+}
+
+/// Why this index may lack code that is in the project, if there is a reason. A query looks the
+/// same either way, and whoever gets no result would take it that there is no such code.
+fn known_gap(opened_during_run: bool, incomplete: bool) -> Option<&'static str> {
+    if opened_during_run {
+        Some("another process is indexing this project — results may be partial")
+    } else if incomplete {
+        Some(
+            "the last indexing run did not store every file — results may be partial; run \
+             `adi-mono indexer index` to finish it",
+        )
+    } else {
+        None
+    }
 }
 
 fn open_with(path: Option<&Path>, embedder: Arc<dyn Embedder>) -> Result<Indexer, String> {
@@ -809,6 +826,18 @@ mod tests {
             .expect_err("the other run may be storing vectors");
         assert!(refusal.contains(&error.to_string()), "{refusal}");
         assert!(refusal.contains("another process"), "{refusal}");
+    }
+
+    #[test]
+    fn a_reader_is_told_about_missing_files_and_what_to_do_about_them() {
+        assert_eq!(known_gap(false, false), None);
+        let unfinished = known_gap(false, true).expect("files are missing");
+        assert!(unfinished.contains("`adi-mono indexer index`"));
+        // The run that is on is already seeing to them.
+        for incomplete in [false, true] {
+            let running = known_gap(true, incomplete).expect("files may be missing");
+            assert!(running.starts_with("another process"), "{running}");
+        }
     }
 
     #[test]

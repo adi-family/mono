@@ -1246,6 +1246,7 @@ pub struct Status {
     pub last_indexed: Option<String>,
     pub storage_size_bytes: u64,
     pub pipeline_version: u32,
+    pub incomplete: bool,
 }
 ```
 

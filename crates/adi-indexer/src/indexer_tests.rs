@@ -910,6 +910,7 @@ mod tests {
         let status = fixture.storage.get_status().unwrap();
         assert_eq!(status.embedding_model, "stub");
         assert_eq!(status.pipeline_version, crate::indexer::PIPELINE_VERSION);
+        assert!(!status.incomplete);
         fixture.run(&config);
         assert_eq!(fixture.symbol("kept").unwrap().id, before.id);
     }
@@ -1037,9 +1038,11 @@ mod tests {
             expected.resize(20, FileErrorKind::NotTried);
             assert_eq!(kinds(&progress), expected);
             assert_eq!(backend.0.load(Ordering::SeqCst), 4);
+            assert!(fixture.storage.get_status().unwrap().incomplete);
 
             assert!(fixture.run(&config).errors.is_empty());
             assert_eq!(fixture.index.count() as u64, indexed_before + 20);
+            assert!(!fixture.storage.get_status().unwrap().incomplete);
         }
     }
 
@@ -1053,6 +1056,7 @@ mod tests {
         let progress = fixture.run(&Config::default());
         assert_eq!((progress.files_processed, progress.files_total), (1, 2));
         assert_eq!(kinds(&progress), [FileErrorKind::Unindexable]);
+        assert!(!fixture.storage.get_status().unwrap().incomplete);
         assert_eq!(progress.errors[0].path, bad.display().to_string());
         assert!(fixture.vector("good").is_some());
     }

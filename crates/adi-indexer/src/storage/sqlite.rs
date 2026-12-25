@@ -906,6 +906,7 @@ impl Storage for SqliteStorage {
             pipeline_version: get_status_value("pipeline_version")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0),
+            incomplete: get_status_value("incomplete").as_deref() == Some("1"),
         })
     }
 
@@ -932,6 +933,11 @@ impl Storage for SqliteStorage {
         conn.execute(
             "INSERT OR REPLACE INTO status (key, value) VALUES ('pipeline_version', ?1)",
             params![status.pipeline_version.to_string()],
+        )?;
+
+        conn.execute(
+            "INSERT OR REPLACE INTO status (key, value) VALUES ('incomplete', ?1)",
+            params![if status.incomplete { "1" } else { "0" }],
         )?;
 
         Ok(())
