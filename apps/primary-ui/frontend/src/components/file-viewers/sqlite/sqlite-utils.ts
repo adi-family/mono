@@ -19,8 +19,8 @@ export type SqliteTab = "data" | "sql" | "schema";
 export interface SqliteCell {
   type: "null" | "integer" | "real" | "text" | "blob";
   /**
-   * The text itself, or the literal that SQLite writes for any other value. Of a blob outside the
-   * primary key it is only the size in bytes.
+   * The text itself, or the literal that SQLite writes for any other value. A page may have only the
+   * start of it, and has only the size in bytes of a blob outside the primary key.
    */
   text: string;
 }
@@ -105,32 +105,48 @@ export function readCell(answer: unknown): SqliteCell {
 }
 
 /**
- * Reads `?1` rows of a table after the first `?2`. Of a text that is too long for the table it reads
- * one character more than is shown, by which `isCut` tells it from a whole one, and of a blob it
- * reads the size. The primary key is read whole, because `rowKey` finds rows by it.
+ * Reads `?1` rows of a table or a view after the first `?2`. Of a text that is too long for the
+ * table it reads one character more than is shown, by which `isCut` tells it from a whole one, and of
+ * a blob it reads the size, or its first bytes if it is a key. Without a rowid the primary key is
+ * read whole, because `rowKey` finds rows by it.
  *
  * The condition measures the start and not the cell: `substr` ends at a NUL character, so a text
  * with an early one would come back short and look whole. Such a text is read whole instead.
  *
  * The columns are named with their table, because SQLite takes a quoted name that it does not know
  * for a text.
+ *
+ * A view is read by a plain `SELECT *` in a subquery, which SQLite keeps apart because it has an
+ * OFFSET. With the functions called on the view itself, SQLite would sort all rows of a view that has
+ * an ORDER BY, with every cell whole, for each page. The columns of any other view it would compute
+ * again for each of their uses here. A table is read without the subquery, which loads all of every
+ * cell, blobs too.
  */
 export function pageSql(
   table: string,
   columns: string[],
-  { hasRowid, keyColumns }: Pick<SqlitePage, "hasRowid" | "keyColumns">,
+  {
+    isView,
+    hasRowid,
+    keyColumns,
+  }: Pick<SqlitePage, "hasRowid" | "keyColumns"> & { isView: boolean },
 ): string {
   const cells = columns.map((name) => {
     const cell = `t.${quoteIdent(name)}`;
     const start = `substr(${cell}, 1, ${SHOWN_CHARS + 1})`;
     const text = `CASE WHEN length(${start}) > ${SHOWN_CHARS} THEN ${start} ELSE ${cell} END`;
-    const read = keyColumns.includes(name)
-      ? typedSql(cell)
-      : typedSql(cell, text, `length(${cell})`);
+    const isKey = keyColumns.includes(name);
+    const read =
+      isKey && !hasRowid
+        ? typedSql(cell)
+        : typedSql(cell, text, isKey ? `quote(${start})` : `length(${cell})`);
     return `${read} AS ${quoteIdent(name)}`;
   });
   if (hasRowid) cells.unshift(`${typedSql("t.rowid")} AS __adi_rowid__`);
-  return `SELECT ${cells.join(", ")} FROM ${quoteIdent(table)} AS t LIMIT ?1 OFFSET ?2`;
+  const rows = isView
+    ? `(SELECT * FROM ${quoteIdent(table)} LIMIT ?1 OFFSET ?2) AS t`
+    : `${quoteIdent(table)} AS t LIMIT ?1 OFFSET ?2`;
+  return `SELECT ${cells.join(", ")} FROM ${rows}`;
 }
 
 /** Reads all of one cell, or the size of a blob. */

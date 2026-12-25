@@ -120,11 +120,20 @@ class FakeStore {
     return this.db.query(`SELECT ${literals.join(", ")} FROM ${table}`).values();
   }
 
+  /** The steps in which SQLite reads a page with this statement. */
+  plan(sql: string): string[] {
+    const steps = this.db.query(`EXPLAIN QUERY PLAN ${sql}`).values(100, 0);
+    // A subquery is numbered by where it stands in the statement.
+    return steps.map(([, , , step]: unknown[]) => String(step).replace(/ \d+$/, ""));
+  }
+
   private tables() {
-    const names = this.db.query("SELECT name FROM sqlite_master WHERE type = 'table'").values();
-    return names.map(([name]: string[]) => ({
+    const tables = this.db
+      .query("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') ORDER BY name")
+      .values();
+    return tables.map(([name, kind]: string[]) => ({
       name,
-      kind: "table",
+      kind,
       rows: this.listedRows ?? this.db.query(`SELECT count(*) FROM "${name}"`).values()[0][0],
       columns: this.db
         .query(`SELECT name, type, "notnull", pk FROM pragma_table_info(?1)`)
@@ -392,6 +401,55 @@ test("the field opens in the row that was clicked, wherever that is by then", as
   await viewer.save("new");
   assert.deepEqual(bodies(store), [long("two"), "new"]);
 });
+
+test("the field of a deleted row does not open in a new one that gets its rowid", async (context) => {
+  const store = notes();
+  store.db.run("CREATE TRIGGER keep BEFORE DELETE ON notes BEGIN SELECT RAISE(ABORT, 'kept'); END");
+  const viewer = await openViewer(context, store);
+  await viewer.click(2, "size");
+  await viewer.type("33");
+  await viewer.press("Delete row", 2);
+  assert.match(viewer.text(), /kept/);
+  assert.deepEqual(viewer.field(), { row: 2, value: "33" }, "the row is still there");
+
+  store.db.run("DROP TRIGGER keep");
+  await viewer.press("Delete row", 2);
+  store.db.run("INSERT INTO notes (body, size) VALUES ('new', 4)");
+  await viewer.press("Refresh tables");
+  assert.deepEqual(viewer.ids(), [1, 2, 3]);
+  assert.equal(viewer.field(), undefined);
+});
+
+for (const [what, query, values] of [
+  [
+    "is sorted",
+    "SELECT id, value FROM runs ORDER BY created DESC",
+    ["9007199254740993", "BLOB · 2 B", "2", "NULL"],
+  ],
+  [
+    "computes a column",
+    "SELECT id, (SELECT count(*) FROM runs AS r WHERE r.created < runs.created) AS value FROM runs",
+    ["3", "1", "2", "0"],
+  ],
+] as const) {
+  test(`a page of a view that ${what} takes no more work than the view itself`, async (context) => {
+    const store = new FakeStore(
+      "CREATE TABLE runs (id INTEGER PRIMARY KEY, created INTEGER, value)",
+      "INSERT INTO runs VALUES (1, 30, 9007199254740993), (2, 10, 2.0), (3, 20, x'0102'), (4, 5, NULL)",
+      `CREATE VIEW recent AS ${query}`,
+    );
+    const viewer = await openViewer(context, store);
+    assert.deepEqual(
+      values.map((_, row) => viewer.cell(row, "value").textContent),
+      values,
+    );
+
+    const page = store.asked.find(({ sql }) => /\bOFFSET\b/.test(sql ?? ""));
+    // A step at `t` only takes a row over from the view.
+    const steps = store.plan(page!.sql!).filter((step) => !step.endsWith(" t"));
+    assert.deepEqual(steps, store.plan("SELECT * FROM recent LIMIT ?1 OFFSET ?2"));
+  });
+}
 
 /** A table with a long text in each of its rows, which have the ids 1 to 150. */
 const manyNotes = () =>

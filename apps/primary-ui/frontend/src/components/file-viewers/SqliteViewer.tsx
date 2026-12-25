@@ -120,7 +120,7 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
     retry: false,
     queryFn: async ({ signal }): Promise<SqlitePage> => {
       if (!activeTableInfo) return { columns: [], rows: [], hasRowid: false, keyColumns: [] };
-      const { name } = activeTableInfo;
+      const { name, kind } = activeTableInfo;
       const keyColumns = activeTableInfo.columns.filter((c) => c.pk).map((c) => c.name);
       // `activeTableInfo.columns` leaves out the generated ones.
       const { columns } = await sqliteQuery(
@@ -131,7 +131,7 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
         signal,
       );
       const readPage = async (hasRowid: boolean) => {
-        const sql = pageSql(name, columns, { hasRowid, keyColumns });
+        const sql = pageSql(name, columns, { isView: kind === "view", hasRowid, keyColumns });
         const res = await sqliteQuery(source, path, sql, [PAGE_SIZE, pageStart], signal);
         return { ...res, rows: res.rows.map((row) => row.map(readCell)), hasRowid, keyColumns };
       };
@@ -295,6 +295,9 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
       if (!key) throw new Error("Cannot delete from a table without rowid or primary key.");
       const sql = `DELETE FROM ${quoteIdent(activeTableInfo.name)} WHERE ${key.where}`;
       const res = await sqliteExec(source, path, sql, key.params);
+      // SQLite may give the rowid of this row to the next one that is inserted.
+      const deleted = JSON.stringify(key);
+      setEditingCell((current) => (JSON.stringify(current?.key) === deleted ? null : current));
       setMutationNotice(`Deleted ${res.changes} row${res.changes === 1 ? "" : "s"}.`);
       await refreshAll();
     } catch (err) {

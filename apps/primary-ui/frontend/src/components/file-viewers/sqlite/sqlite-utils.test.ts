@@ -34,7 +34,7 @@ function openNotes(
     run: (sql: string, params: unknown[] = []): number => db.run(sql, params).changes,
     page(): SqlitePage {
       const { columnNames } = db.query("SELECT * FROM notes LIMIT 0");
-      const read = db.query(pageSql("notes", columnNames, { hasRowid, keyColumns }));
+      const read = db.query(pageSql("notes", columnNames, { isView: false, hasRowid, keyColumns }));
       const rows = read.values(100, 0).map((row: unknown[]) => row.map(readCell));
       return { rows, columns: read.columnNames, hasRowid, keyColumns };
     },
@@ -64,7 +64,23 @@ test("a page has the start of a long cell, and every other cell as it is", (cont
   );
   // A failed comparison of the cells themselves would print megabytes.
   const lengths = [id, body, twice].map(({ text }) => text.length);
-  assert.deepEqual(lengths, [1500, 1001, 1001]);
+  assert.deepEqual(lengths, [1001, 1001, 1001]);
+});
+
+test("a long key is read whole only where no rowid finds its row", (context) => {
+  for (const [type, key, hasRowid, length] of [
+    ["TEXT", "k".repeat(5000), true, 1001],
+    ["TEXT", "k".repeat(5000), false, 5000],
+    // Two digits for each byte, in `X'…'`.
+    ["BLOB", new Uint8Array(5000), true, 2005],
+    ["BLOB", new Uint8Array(5000), false, 10_003],
+  ] as const) {
+    const notes = openNotes(context, `id ${type} PRIMARY KEY`, { keyColumns: ["id"], hasRowid });
+    notes.insert(key);
+    const [id] = notes.page().rows[0].slice(-1);
+    assert.equal(id.text.length, length, `${type}, ${hasRowid ? "with" : "without"} a rowid`);
+    assert.match(shownCell(id), type === "TEXT" ? /^k{1000}…$/ : /^X'0{998}…$/);
+  }
 });
 
 test("a cell that the page has only in part is never taken for a whole one", (context) => {
