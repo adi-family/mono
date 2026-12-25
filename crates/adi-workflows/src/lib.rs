@@ -75,6 +75,7 @@ pub use starters::{SUBSCRIBER as EVENT_STARTER_SUBSCRIBER, Started};
 pub use status::WaitingOn;
 pub use store::{RunRow, StepKind, StepOutcome, StepRecord, WorkflowStore};
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -158,6 +159,13 @@ pub(crate) fn where_matches(
         .all(|(key, want)| payload.get(key) == Some(want))
 }
 
+/// Whether a sweep finds a schedule in `shape`. It passes over one whose cron is refused.
+fn has_schedule(shape: &WorkflowShape) -> bool {
+    shape.on.iter().any(|trigger| {
+        matches!(trigger, TriggerDef::Schedule { cron, .. } if normalize_five_field(cron).is_ok())
+    })
+}
+
 /// Bundles every store this crate's starters need, and the two ticks that drive them — the one
 /// thing a host process (`adi-app`) holds and calls once a second, beside its dispatch/goals/
 /// awaits ticks.
@@ -173,6 +181,9 @@ pub struct Engine {
     /// on, off its own thread — agrees on what's already been tried. See [`readiness`] for why
     /// this is a cache, never load-bearing for correctness.
     readiness: Arc<readiness::Readiness>,
+    /// The workflows that had no schedule at the last sweep and have no cursor left, so that
+    /// `schedules.db` is not opened for them every second. Shared like `readiness`.
+    unscheduled: Arc<std::sync::Mutex<BTreeSet<String>>>,
 }
 
 impl Default for Engine {
@@ -197,6 +208,7 @@ impl Engine {
             tasks: Tasks::with_config(config.clone()),
             events: Events::with_config(config.clone()),
             readiness: Arc::new(readiness::Readiness::new()),
+            unscheduled: Arc::default(),
             config,
         }
     }
@@ -216,6 +228,7 @@ impl Engine {
             tasks: Tasks::with_config(config.clone()),
             events: Events::with_config(config.clone()),
             readiness: Arc::new(readiness::Readiness::with_safety_interval(safety_interval)),
+            unscheduled: Arc::default(),
             config,
         }
     }
@@ -242,12 +255,51 @@ impl Engine {
     /// Drop-in for the same once-a-second loop `adi-agents`' dispatch/goals/awaits ticks run on.
     #[must_use]
     pub fn schedule_tick(&self, now: jiff::Timestamp) -> Vec<StartedRun> {
+        self.forget_removed_schedules();
         let source = WorkflowScheduleSource::new(self.config.clone());
         let pourer = self.pourer();
         adi_schedules::tick(&self.schedules, &source, &pourer, now)
             .into_iter()
             .map(StartedRun::from)
             .collect()
+    }
+
+    /// Drop the cursors of every workflow whose last schedule was taken out of its file, so that
+    /// one that is put back starts from now, as an edited one does. The sweep itself keeps them: a
+    /// workflow without rules is to it the same as one whose file it could not read, which is still
+    /// owed what it misses.
+    ///
+    /// One that is off is not looked at. To describe a file is to run it, and
+    /// [`set_enabled`](Self::set_enabled) drops the cursors when it comes on again.
+    fn forget_removed_schedules(&self) {
+        let has_none = |file: &WorkflowFile| {
+            self.runs.is_enabled(&file.id).unwrap_or(false)
+                && describe::describe(&self.config, &file.path)
+                    .is_ok_and(|shape| !has_schedule(&shape))
+        };
+        let found: BTreeSet<String> = discover::workflow_files(&self.config)
+            .into_iter()
+            .filter(has_none)
+            .map(|file| file.id)
+            .collect();
+        let mut unscheduled = self
+            .unscheduled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        unscheduled.retain(|workflow| found.contains(workflow));
+        for workflow in found {
+            if unscheduled.contains(&workflow) {
+                continue;
+            }
+            if let Err(e) = self.schedules.forget(&workflow) {
+                tracing::warn!(
+                    %workflow, error = %e,
+                    "couldn't drop the cursors of a workflow that has no schedule any more"
+                );
+                continue;
+            }
+            unscheduled.insert(workflow);
+        }
     }
 
     /// Catch up the shared event log and pour a run for every workflow whose `on: event(...)`
@@ -627,6 +679,12 @@ mod tests {
         assert!(run.root_task.is_some());
     }
 
+    /// The run keys that one sweep of the schedules starts.
+    fn sweep(engine: &Engine, now: &str) -> Vec<String> {
+        let started = engine.schedule_tick(now.parse().expect("an instant"));
+        started.into_iter().map(|run| run.run_key).collect()
+    }
+
     #[test]
     fn enabling_a_workflow_again_does_not_start_what_passed_while_it_was_off() {
         let config = scratch("re-enabled");
@@ -638,10 +696,7 @@ mod tests {
             "import { schedule } from \"@adi/workflows\";\n\
              export const on = schedule(\"0 9 * * *\", \"UTC\");\n",
         );
-        let sweep = |now: &str| -> Vec<String> {
-            let started = engine.schedule_tick(now.parse().expect("an instant"));
-            started.into_iter().map(|run| run.run_key).collect()
-        };
+        let sweep = |now| sweep(&engine, now);
         let switch = |enabled| engine.set_enabled("daily", enabled).expect("switch");
 
         switch(true);
@@ -666,6 +721,101 @@ mod tests {
             sweep("2026-01-08T14:00:00Z"),
             ["daily@2026-01-08T09:00:00Z"]
         );
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    const DAILY: &str = "import { schedule } from \"@adi/workflows\";\n\
+                         export const on = schedule(\"0 9 * * *\", \"UTC\");\n";
+    const MANUAL: &str = "import { manual } from \"@adi/workflows\";\n\
+                          export const on = manual();\n";
+
+    /// An engine whose one workflow, `daily`, has run on the first of January.
+    fn ran_daily(tag: &str) -> Engine {
+        let config = scratch(tag);
+        let engine = Engine::with_config(config.clone());
+        engine.bootstrap().expect("bootstrap");
+        write_workflow(&config, "daily.ts", DAILY);
+        engine.set_enabled("daily", true).expect("enable");
+        sweep(&engine, "2026-01-01T08:00:00Z");
+        assert_eq!(
+            sweep(&engine, "2026-01-01T09:00:00Z"),
+            ["daily@2026-01-01T09:00:00Z"]
+        );
+        engine
+    }
+
+    /// A sweep lists neither a workflow without a schedule nor one whose file it cannot describe.
+    /// Only the second is still owed what it misses.
+    #[test]
+    fn a_schedule_that_is_put_back_starts_from_now_unless_its_file_was_broken_meanwhile() {
+        let bad_cron = DAILY.replace("0 9 * * *", "daily");
+        let broken = DAILY.replace("\"0 9", "(\"0 9");
+        let missed: &[&str] = &["daily@2026-01-04T09:00:00Z"];
+        for (meanwhile, owed) in [(MANUAL, &[][..]), (&bad_cron, &[]), (&broken, missed)] {
+            let engine = ran_daily("put-back");
+            write_workflow(&engine.config, "daily.ts", meanwhile);
+            assert!(sweep(&engine, "2026-01-02T14:00:00Z").is_empty());
+            write_workflow(&engine.config, "daily.ts", DAILY);
+            let started = sweep(&engine, "2026-01-04T14:00:00Z");
+            assert_eq!(started, owed, "{meanwhile}");
+            assert_eq!(
+                sweep(&engine, "2026-01-05T09:00:00Z"),
+                ["daily@2026-01-05T09:00:00Z"]
+            );
+            std::fs::remove_dir_all(engine.config.root()).ok();
+        }
+    }
+
+    #[test]
+    fn a_removed_schedule_is_forgotten_once_and_again_only_if_that_failed() {
+        let engine = ran_daily("forgotten-once");
+        let dir = engine.schedules.dir();
+        let db = rusqlite::Connection::open(dir.join("schedules.db")).expect("open");
+        db.execute_batch(
+            "CREATE TRIGGER refuse BEFORE DELETE ON schedule_rule_cursor
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .expect("refuse");
+        write_workflow(&engine.config, "daily.ts", MANUAL);
+        sweep(&engine, "2026-01-02T14:00:00Z");
+        db.execute_batch("DROP TRIGGER refuse").expect("allow");
+        drop(db);
+
+        let cursors = || -> usize {
+            let db = rusqlite::Connection::open(dir.join("schedules.db")).expect("open");
+            db.query_row("SELECT count(*) FROM schedule_rule_cursor", [], |row| {
+                row.get(0)
+            })
+            .expect("count")
+        };
+        assert_eq!(cursors(), 1);
+        sweep(&engine, "2026-01-02T14:00:01Z");
+        assert_eq!(cursors(), 0);
+
+        // The two files that come and go with a connection are entries of it.
+        let changed = || std::fs::metadata(&dir).and_then(|dir| dir.modified());
+        let before = changed().expect("stat");
+        sweep(&engine, "2026-01-02T14:00:02Z");
+        assert_eq!(changed().expect("stat"), before);
+        std::fs::remove_dir_all(engine.config.root()).ok();
+    }
+
+    #[test]
+    fn a_sweep_makes_no_database_without_schedules_and_runs_no_file_that_is_off() {
+        let config = scratch("no-schedules");
+        let engine = Engine::with_config(config.clone());
+        engine.bootstrap().expect("bootstrap");
+        let leaves_a_mark = "await Bun.write(`${import.meta.dir}/ran`, \"\");\n";
+        write_workflow(&config, "off.ts", &format!("{MANUAL}{leaves_a_mark}"));
+        write_workflow(&config, "on.ts", MANUAL);
+        engine.set_enabled("on", true).expect("enable");
+
+        assert!(sweep(&engine, "2026-01-01T08:00:00Z").is_empty());
+        assert!(!engine.schedules.dir().exists());
+        let mark = config.module("workflows").dir().join("ran");
+        assert!(!mark.exists());
+        engine.describe_workflow("off").expect("listed");
+        assert!(mark.exists(), "the file does leave a mark when it is run");
         std::fs::remove_dir_all(config.root()).ok();
     }
 

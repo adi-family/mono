@@ -12,8 +12,10 @@ use crate::store::{Due, ScheduleStore};
 /// the workflow files (`on: schedule(cron, tz)`, spec section E) — this crate never parses one
 /// itself.
 ///
-/// A workflow is listed with all of its rules or not at all: the sweep takes one that is missing
-/// for removed, and forgets how far it had come ([`ScheduleStore::reconcile`]).
+/// A workflow is listed with all of its rules or not at all: the sweep takes a rule that is missing
+/// for removed, and forgets how far it had come ([`ScheduleStore::reconcile`]). A workflow that is
+/// missing may only have been unreadable, and keeps its place. If it is known to have no schedule
+/// any more, that is for the caller to say, with [`ScheduleStore::forget`].
 pub trait ScheduleSource {
     fn schedules(&self) -> Vec<ScheduleRule>;
 }
@@ -193,10 +195,10 @@ mod tests {
         let nine = daily("wf", 9);
         for (tag, edited) in [
             ("edited-cron", daily("wf", 11)),
-            // 10:00 UTC.
+            // 08:00 UTC.
             (
                 "edited-zone",
-                ScheduleRule::new("wf", "0 0 11 * * *", "Europe/Berlin"),
+                ScheduleRule::new("wf", "0 0 9 * * *", "Europe/Berlin"),
             ),
         ] {
             let store = scratch(tag);

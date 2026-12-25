@@ -153,7 +153,8 @@ impl ScheduleStore {
     ///   others are still owed.
     ///
     /// A workflow with no rule in `rules` keeps its cursors, since it may only have been
-    /// unreadable for a moment. What it misses meanwhile is owed.
+    /// unreadable for a moment. What it misses meanwhile is owed. If it is known to have no
+    /// schedule any more, [`forget`](Self::forget) is what drops them.
     ///
     /// # Errors
     /// [`Error::Store`] on a read/write failure, and nothing has changed then.
@@ -166,12 +167,17 @@ impl ScheduleStore {
             .map_err(|e| Error::Store(anyhow::anyhow!("couldn't reconcile the cursors: {e}")))
     }
 
-    /// Drop every cursor of `workflow`, so that its rules start from now at the next sweep. For
-    /// one that is about to be switched on again: what passed while it was off is not owed.
+    /// Drop every cursor of `workflow`, so that its rules start from now when they are next swept.
+    /// For one that is about to be switched on again, or whose last schedule was taken out: what
+    /// passes while it is off, or without a schedule, is not owed.
     ///
     /// # Errors
     /// [`Error::Store`] on a write failure, and nothing is dropped then.
     pub fn forget(&self, workflow: &str) -> Result<()> {
+        // Most workflows never had a schedule. They are no reason to create a database.
+        if matches!(self.db_path().try_exists(), Ok(false)) {
+            return Ok(());
+        }
         forget_on(&mut self.connect()?, workflow)
             .map_err(|e| Error::Store(anyhow::anyhow!("couldn't drop a workflow's cursors: {e}")))
     }

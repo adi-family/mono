@@ -272,6 +272,7 @@ pub struct Engine {
     tasks: Tasks,
     events: Events,
     readiness: Arc<readiness::Readiness>,
+    unscheduled: Arc<std::sync::Mutex<BTreeSet<String>>>,
 }
 ```
 
