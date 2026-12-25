@@ -25,7 +25,8 @@ use adi_webapp_api::handlers::{
 };
 use adi_webapp_api::types::{
     AgentPeek, CustomChatAgentLink, CustomChatParticipant, CustomChatParticipantKind,
-    CustomChatRoom, CustomChatRoomView, CustomChatsState, SendCustomChatMessage, UpdateCustomChat,
+    CustomChatRoom, CustomChatRoomView, CustomChatsState, EditCustomChatMessage,
+    SendCustomChatMessage, UpdateCustomChat,
 };
 use tokio::task::JoinSet;
 use tracing::warn;
@@ -880,6 +881,67 @@ pub(crate) async fn message(
     })
 }
 
+/// `POST /api/custom-chats/message/edit` — edit an existing human message authored by `sender`
+/// in-place under the per-room async lock.
+pub(crate) async fn edit_message(
+    app: &Arc<App>,
+    body: &[u8],
+    sender: Option<FleetSender<'_>>,
+) -> Response {
+    let req: EditCustomChatMessage = match serde_json::from_slice(body) {
+        Ok(req) => req,
+        Err(_) => return error(400, "expected { id, message_id, text }"),
+    };
+    let id = req.id.trim().to_string();
+    if !handlers::valid_custom_chat_id(&id) {
+        return error(400, "invalid custom chat id");
+    }
+
+    let lock = room_async_lock(&id);
+    let _guard = lock.lock().await;
+
+    let mut room = match handlers::load_custom_chat_room(app.agents.config(), &id) {
+        Ok(Some(room)) => room,
+        Ok(None) => return error(404, &format!("custom chat “{id}” not found")),
+        Err(e) => return error(500, &e),
+    };
+    if !handlers::custom_chat_sender_allowed(app.agents.config(), &room, sender) {
+        return error(403, "you are not a participant in this custom chat");
+    }
+
+    let base = room.clone();
+    let edited = match handlers::apply_custom_chat_message_edit(
+        &mut room,
+        sender,
+        &req.message_id,
+        &req.text,
+    ) {
+        Ok(edited) => edited,
+        Err((status, msg)) => return error(status, &msg),
+    };
+
+    let sync = sync_room(app, &mut room).await;
+    if (edited || sync.mutated)
+        && let Err(e) = handlers::merge_and_save_custom_chat_room(app.agents.config(), &base, &room)
+    {
+        return error(500, &e);
+    }
+    if !sync.running_agents.is_empty() {
+        ensure_background_room_watcher(Arc::clone(app), room.id.clone());
+    }
+
+    ok_json(&CustomChatRoomViewEnvelope {
+        view: CustomChatRoomView {
+            room,
+            running_agents: sync.running_agents,
+        },
+        dispatch_errors: Vec::new(),
+        sync_errors: sync.sync_errors,
+        pending_questions: sync.pending_questions,
+        viewer_id: Some(handlers::custom_chat_viewer_id(sender)),
+    })
+}
+
 /// `POST /api/custom-chats/update` — async room update that prunes removed `agent_links` and
 /// syncs both local and remote agent runs.
 pub(crate) async fn update(
@@ -998,6 +1060,7 @@ mod tests {
                 at: 1,
                 run_id: None,
                 reply_to: None,
+                edited_at: None,
             }],
             agent_links: Vec::new(),
             hidden: false,
@@ -1029,6 +1092,7 @@ mod tests {
             at: 2,
             run_id: None,
             reply_to: None,
+            edited_at: None,
         });
         assert_eq!(current_relay_rounds(&room), 0);
         remove_room_runtime_state(&room.id);

@@ -218,8 +218,8 @@ function ChatComposer({
               {image.url ? (
                 <a href={image.url} target="_blank" rel="noreferrer">
                   {!image.mediaType ||
-                  ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(
-                    image.mediaType,
+                  ["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"].includes(
+                    image.mediaType.split(";")[0]?.trim().toLowerCase() ?? "",
                   ) ? (
                     <img
                       src={image.url}

@@ -1333,6 +1333,7 @@ mod tests {
                         at: now - 2_000,
                         run_id: None,
                         reply_to: None,
+                        edited_at: None,
                     },
                     CustomChatMessage {
                         id: "m2".into(),
@@ -1344,6 +1345,7 @@ mod tests {
                         at: now - 1_000,
                         run_id: None,
                         reply_to: None,
+                        edited_at: None,
                     },
                     // Own message should never notify self even with @all.
                     CustomChatMessage {
@@ -1356,6 +1358,7 @@ mod tests {
                         at: now - 500,
                         run_id: None,
                         reply_to: None,
+                        edited_at: None,
                     },
                 ],
                 agent_links: vec![],
@@ -1386,6 +1389,7 @@ mod tests {
                     at: now - 100,
                     run_id: None,
                     reply_to: None,
+                    edited_at: None,
                 }],
                 agent_links: vec![],
                 hidden: false,

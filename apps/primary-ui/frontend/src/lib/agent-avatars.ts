@@ -59,8 +59,23 @@ export function predefinedAvatarLabel(avatar?: string | null): string | null {
   return PRESET_BY_VALUE.get(avatar.trim())?.label ?? null;
 }
 
+const EXT_TO_MIME: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+};
+
+function inferAvatarMime(file: Pick<File, "type" | "name">): string {
+  const declared = (file.type || "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (declared) return declared;
+  const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+  return EXT_TO_MIME[ext] ?? "";
+}
+
 async function prepareAvatarPayload(file: File): Promise<{ blob: Blob; contentType: string }> {
-  const mime = (file.type || "").toLowerCase();
+  const mime = inferAvatarMime(file);
   if (mime === "image/gif") {
     if (file.size > MAX_AVATAR_UPLOAD_BYTES) {
       throw new Error("GIF avatar is larger than 2 MB.");
@@ -68,8 +83,30 @@ async function prepareAvatarPayload(file: File): Promise<{ blob: Blob; contentTy
     return { blob: file, contentType: "image/gif" };
   }
 
+  const isDirectlyUploadable =
+    (mime === "image/png" ||
+      mime === "image/jpeg" ||
+      mime === "image/jpg" ||
+      mime === "image/webp") &&
+    file.size <= MAX_AVATAR_UPLOAD_BYTES;
+
+  if (typeof createImageBitmap !== "function") {
+    if (isDirectlyUploadable) {
+      return { blob: file, contentType: mime === "image/jpg" ? "image/jpeg" : mime };
+    }
+    throw new Error("Avatar image is too large (max 2 MB).");
+  }
+
   // Center-crop and scale static raster uploads to 512x512 so avatars stay small and sharp.
-  const bitmap = await createImageBitmap(file);
+  let bitmap: ImageBitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch (err) {
+    if (isDirectlyUploadable) {
+      return { blob: file, contentType: mime === "image/jpg" ? "image/jpeg" : mime };
+    }
+    throw err instanceof Error ? err : new Error("Could not decode avatar image.");
+  }
   try {
     const side = Math.min(bitmap.width, bitmap.height);
     const sx = Math.floor((bitmap.width - side) / 2);
@@ -79,7 +116,12 @@ async function prepareAvatarPayload(file: File): Promise<{ blob: Blob; contentTy
     canvas.width = out;
     canvas.height = out;
     const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("Could not prepare image in this browser.");
+    if (!ctx) {
+      if (isDirectlyUploadable) {
+        return { blob: file, contentType: mime === "image/jpg" ? "image/jpeg" : mime };
+      }
+      throw new Error("Could not prepare image in this browser.");
+    }
     ctx.drawImage(bitmap, sx, sy, side, side, 0, 0, out, out);
 
     const encode = (type: string, quality?: number) =>
@@ -92,7 +134,12 @@ async function prepareAvatarPayload(file: File): Promise<{ blob: Blob; contentTy
     }
     const fallbackType = mime === "image/png" ? "image/png" : "image/jpeg";
     const fallback = await encode(fallbackType, 0.88);
-    if (!fallback) throw new Error("Could not encode avatar image.");
+    if (!fallback) {
+      if (isDirectlyUploadable) {
+        return { blob: file, contentType: mime === "image/jpg" ? "image/jpeg" : mime };
+      }
+      throw new Error("Could not encode avatar image.");
+    }
     if (fallback.size > MAX_AVATAR_UPLOAD_BYTES) {
       throw new Error("Avatar image is too large (max 2 MB).");
     }
@@ -106,7 +153,8 @@ export async function uploadAgentAvatar(
   file: File,
   source?: string,
 ): Promise<{ avatar: string; avatar_url: string }> {
-  if (!file.type.startsWith("image/") || file.type === "image/svg+xml") {
+  const mime = inferAvatarMime(file);
+  if (!mime.startsWith("image/") || mime === "image/svg+xml") {
     throw new Error("Please choose a PNG, JPEG, WebP, or GIF image.");
   }
   const { blob, contentType } = await prepareAvatarPayload(file);

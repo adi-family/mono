@@ -8,7 +8,9 @@ import type { Agent } from "../../lib/app-chat";
 import { useCall } from "../../lib/call-context";
 import { callRoomKeyForCustomChat } from "../../lib/call-protocol";
 import { agentRunningKey, type CustomChatSummary } from "../../lib/custom-chats";
+import { sourceKey } from "../../lib/app-chat-sources";
 import { formatSidebarTimestamp } from "../../lib/messenger-format";
+import { formatMessengerPreview } from "../../lib/messenger-stickers";
 import { resolveUserDisplay, type UserProfile } from "../../lib/user-profiles";
 import type { FleetNode } from "../../lib/users";
 import { AgentAvatar } from "../AgentAvatar";
@@ -50,7 +52,7 @@ function roomSubtitle(room: CustomChatSummary): string {
     return `${room.running_agents.map((a) => `@${a}`).join(", ")} thinking…`;
   }
   if (room.last_message) {
-    const snippet = room.last_message.text.replace(/\s+/g, " ").trim();
+    const snippet = formatMessengerPreview(room.last_message.text).replace(/\s+/g, " ").trim();
     const who = room.last_message.sender_label;
     return snippet ? `${who}: ${snippet}` : who;
   }
@@ -333,12 +335,14 @@ export function CustomChatDragPreview({
 export function StarredUsersSection({
   starredUsers,
   userProfiles,
+  userProfilesBySource,
   onOpenUser,
   onUserContextMenu,
   onUnstarUser,
 }: {
   starredUsers: StarredUserItem[];
   userProfiles?: ReadonlyMap<string, UserProfile>;
+  userProfilesBySource?: ReadonlyMap<string, ReadonlyMap<string, UserProfile>>;
   onOpenUser: (user: StarredUserItem) => void;
   onUserContextMenu: (user: StarredUserItem, event: ContextMenuTriggerEvent) => void;
   onUnstarUser: (user: StarredUserItem) => void;
@@ -354,10 +358,11 @@ export function StarredUsersSection({
       </div>
       <ul className="space-y-0.5">
         {starredUsers.map((user) => {
+          const profilesForUser = userProfilesBySource?.get(sourceKey(user.source)) ?? userProfiles;
           const resolved = resolveUserDisplay(
             user.petname,
             user.label,
-            userProfiles?.get(user.petname.toLowerCase()),
+            profilesForUser?.get(user.petname.toLowerCase()),
           );
           return (
             <li key={`${user.source ?? ""}:${user.petname}`} className="group flex items-center">

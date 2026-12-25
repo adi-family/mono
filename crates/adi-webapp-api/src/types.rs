@@ -4018,6 +4018,9 @@ pub struct CustomChatMessage {
     /// Optional quoted parent message when this message is a direct reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<CustomChatReplyRef>,
+    /// Unix milliseconds when this message was last edited, if ever.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<u64>,
 }
 
 /// Full persisted state of a custom chat room (`custom-chats/<id>.json`).
@@ -4090,6 +4093,14 @@ pub struct SendCustomChatMessage {
     /// Optional message id within the room that this message replies to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to_id: Option<String>,
+}
+
+/// `POST /api/custom-chats/message/edit` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditCustomChatMessage {
+    pub id: String,
+    pub message_id: String,
+    pub text: String,
 }
 
 /// `POST /api/custom-chats/update` request.

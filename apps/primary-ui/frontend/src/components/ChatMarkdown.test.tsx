@@ -161,3 +161,31 @@ describe("ChatMarkdown mention resolution", () => {
     );
   });
 });
+
+describe("ChatMarkdown image URL resolution", () => {
+  it("rewrites internal ADI attachment and avatar image paths for local and remote sources", () => {
+    const localHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ChatMarkdown>
+          {"![shot](/api/agents/attachment/att-1) ![me](/api/user/avatar/0123456789abcdef.jpg)"}
+        </ChatMarkdown>
+      </MemoryRouter>,
+    );
+    assert.ok(localHtml.includes('src="/api/app/agents/attachment/att-1"'));
+    assert.ok(localHtml.includes('src="/api/app/user/avatar/0123456789abcdef.jpg"'));
+
+    const remoteHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ChatMarkdown source="hetzner-nosh">
+          {"![shot](/api/agents/attachment/att-1) ![bot](/api/agents/avatar/0123456789abcdef.png)"}
+        </ChatMarkdown>
+      </MemoryRouter>,
+    );
+    assert.ok(remoteHtml.includes('src="/api/app/node/hetzner-nosh/api/agents/attachment/att-1"'));
+    assert.ok(
+      remoteHtml.includes(
+        'src="/api/app/node/hetzner-nosh/api/agents/avatar/0123456789abcdef.png"',
+      ),
+    );
+  });
+});

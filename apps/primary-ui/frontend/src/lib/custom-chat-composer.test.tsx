@@ -24,7 +24,14 @@ import type { CustomChatMessage, CustomChatRoomView } from "./custom-chats";
 const roomA = "/chats/custom/a";
 const roomB = "/chats/custom/b";
 const normalChat = "/chats/run-1";
-const empty = { draft: "", reply: undefined, context: undefined, error: null, sending: false };
+const empty = {
+  draft: "",
+  reply: undefined,
+  editing: undefined,
+  context: undefined,
+  error: null,
+  sending: false,
+};
 
 const said = (id: string): CustomChatMessage => ({
   id,
@@ -76,7 +83,7 @@ async function openRooms(t: TestContext) {
       HTMLIFrameElement: class {},
     },
     fetch: async (url: string, init?: RequestInit) => {
-      if (!url.endsWith("/custom-chats/message"))
+      if (!url.endsWith("/custom-chats/message") && !url.endsWith("/custom-chats/message/edit"))
         return Response.json({ nodes: [], agents: chats });
       return new Promise<Response>((resolve, reject) => {
         requests.push({
@@ -202,8 +209,15 @@ async function openRooms(t: TestContext) {
     },
     /** What the open room shows. */
     get shown() {
-      const { draft, replyingTo, appContext, error, sending } = page.composer;
-      return { draft, reply: replyingTo?.id, context: appContext?.text, error, sending };
+      const { draft, replyingTo, editingMessage, appContext, error, sending } = page.composer;
+      return {
+        draft,
+        reply: replyingTo?.id,
+        editing: editingMessage?.id,
+        context: appContext?.text,
+        error,
+        sending,
+      };
     },
     go: (path: string) => act(async () => navigate(path)),
     change: (step: (composer: ReturnType<typeof useCustomChatComposer>) => void) =>
@@ -271,6 +285,7 @@ test("a message that fails after a switch goes back to its own room", async (t) 
   assert.deepEqual(page.shown, {
     draft: "for a only",
     reply: "m1",
+    editing: undefined,
     context: "3 rows",
     error: "no route to hub",
     sending: false,
@@ -321,6 +336,7 @@ test("a failed message goes above what was written since", async (t) => {
   assert.deepEqual(page.shown, {
     draft: "the first one\n\n@writer ",
     reply: "m2",
+    editing: undefined,
     context: "4 rows",
     error: "no route to hub",
     sending: false,
@@ -456,4 +472,143 @@ test("a click on a mention adds it to the draft of the open room", async (t) => 
     "Which one, @designer @writer ",
     "@editor ",
   ]);
+});
+
+test("editing a message stashes draft, skips unchanged saves, and posts edits", async (t) => {
+  const page = await openRooms(t);
+  const original: CustomChatMessage = {
+    id: "m1",
+    sender_kind: "user",
+    sender_id: "local",
+    sender_label: "You",
+    text: "Typo here",
+    at: 1,
+  };
+  const other: CustomChatMessage = {
+    id: "m2",
+    sender_kind: "user",
+    sender_id: "local",
+    sender_label: "You",
+    text: "Second message",
+    at: 2,
+  };
+
+  await page.change(({ setDraft, setReplyingTo }) => {
+    setDraft("unsent draft");
+    setReplyingTo(said("m0"));
+  });
+  await page.change(({ startEditing }) => startEditing(original));
+  assert.deepEqual(page.shown, {
+    ...empty,
+    draft: "Typo here",
+    editing: "m1",
+  });
+
+  // Switching to edit another message preserves the original stashed draft.
+  await page.change(({ startEditing }) => startEditing(other));
+  assert.deepEqual(page.shown, {
+    ...empty,
+    draft: "Second message",
+    editing: "m2",
+  });
+
+  // Cancelling restores the stashed draft.
+  await page.change(({ cancelEditing }) => cancelEditing());
+  assert.deepEqual(page.shown, { ...empty, draft: "unsent draft" });
+
+  // Starting edit and submitting unchanged text skips the network request and restores draft.
+  await page.change(({ startEditing }) => startEditing(original));
+  const noop = await page.send("  Typo here  ");
+  assert.equal(await noop.ended, null);
+  assert.equal(page.requests.length, 0);
+  assert.deepEqual(page.shown, { ...empty, draft: "unsent draft" });
+
+  // Submitting modified text sends to /custom-chats/message/edit and restores stashed draft.
+  await page.change(({ startEditing }) => startEditing(original));
+  const { ended } = await page.send("Fixed typo");
+  assert.equal(page.requests.length, 1);
+  assert.ok(page.requests[0].url.endsWith("/custom-chats/message/edit"));
+  assert.deepEqual(page.requests[0].body, {
+    id: "a",
+    message_id: "m1",
+    text: "Fixed typo",
+  });
+  await page.answer(0, saved("a"));
+  assert.equal(await ended, null);
+  assert.deepEqual(page.shown, { ...empty, draft: "unsent draft" });
+});
+
+test("a failed edit restores edit state in its own room and keeps programmatic sends separate", async (t) => {
+  const page = await openRooms(t);
+  const original: CustomChatMessage = {
+    id: "m1",
+    sender_kind: "user",
+    sender_id: "local",
+    sender_label: "You",
+    text: "Before",
+    at: 1,
+  };
+
+  await page.change(({ setDraft, startEditing }) => {
+    setDraft("keep me");
+    startEditing(original);
+  });
+
+  // Programmatic send does not disturb open edit mode.
+  const programmatic = await page.send("Snippet action", false);
+  assert.ok(page.requests[0].url.endsWith("/custom-chats/message"));
+  await page.answer(0, saved("a"));
+  assert.equal(await programmatic.ended, null);
+  assert.deepEqual(page.shown, { ...empty, draft: "Before", editing: "m1" });
+
+  // Failed edit after switching rooms restores edit mode and text back in room A.
+  const failed = await page.send("After edit");
+  await page.go(roomB);
+  await page.answer(1, refused());
+  assert.equal(await failed.ended, "no route to hub");
+  assert.deepEqual(page.shown, empty);
+
+  await page.go(roomA);
+  assert.deepEqual(page.shown, {
+    ...empty,
+    draft: "After edit",
+    editing: "m1",
+    error: "no route to hub",
+  });
+
+  // Replying to a message while editing exits edit mode and restores the stashed draft.
+  await page.change(({ setReplyingTo }) => setReplyingTo(said("m2")));
+  assert.deepEqual(page.shown, { ...empty, draft: "keep me", reply: "m2" });
+});
+
+test("sending a sticker carries reply_to while keeping the unsent text draft intact", async (t) => {
+  const page = await openRooms(t);
+  await page.change(({ setDraft, setReplyingTo }) => {
+    setDraft("still typing");
+    setReplyingTo(said("m1"));
+  });
+
+  let ended!: Promise<string | null>;
+  await act(async () => {
+    ended = page.composer.sendSticker("[sticker:vibe-ship-it]").then(
+      () => null,
+      (error: Error) => error.message,
+    );
+  });
+  assert.deepEqual(page.requests[0].body, {
+    id: "a",
+    text: "[sticker:vibe-ship-it]",
+    reply_to_id: "m1",
+  });
+  assert.deepEqual(page.shown, { ...empty, draft: "still typing", sending: true });
+
+  // If delivery fails, reply_to is restored and the text draft stays untouched.
+  await page.answer(0, refused());
+  assert.equal(await ended, "no route to hub");
+  assert.deepEqual(page.shown, {
+    ...empty,
+    draft: "still typing",
+    reply: "m1",
+    error: "no route to hub",
+  });
 });

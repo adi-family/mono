@@ -7,6 +7,7 @@ import {
   Copy,
   ImagePlus,
   Loader2,
+  RefreshCw,
   RotateCcw,
   Sparkles,
   Trash2,
@@ -16,6 +17,7 @@ import {
 import { Button, SettingsSection, cn } from "@design-system/ui";
 
 import { PREDEFINED_AGENT_AVATARS } from "../../lib/agent-avatars";
+import { getFleetNodes, savedFleetNodes } from "../../lib/app-chat";
 import { errorText } from "../../lib/app-chat-errors";
 import { chatQueryKeys } from "../../lib/app-chat-queries";
 import { sourceName } from "../../lib/app-chat-sources";
@@ -25,11 +27,12 @@ import {
   getUserProfile,
   isUnsupportedUserProfilesError,
   normalizeUsernameInput,
-  resolveUserAvatarUrl,
   saveUserProfile,
   savedUserProfile,
+  syncUserProfileToNode,
   uploadUserAvatar,
   validateUsernameDraft,
+  type ProfileNodeSyncResult,
 } from "../../lib/user-profiles";
 import { UserAvatar } from "../UserAvatar";
 
@@ -57,6 +60,21 @@ export function ProfileSettings() {
     initialDataUpdatedAt: () => savedUserProfile(undefined)?.savedAt,
   });
 
+  // Load paired fleet nodes when on This machine so profile/avatar changes can sync across servers.
+  const fleetNodesQuery = useQuery({
+    queryKey: chatQueryKeys.fleet,
+    queryFn: ({ signal }) => getFleetNodes(signal),
+    enabled: source === undefined,
+    staleTime: 30_000,
+    retry: false,
+    initialData: () => savedFleetNodes()?.data,
+    initialDataUpdatedAt: () => savedFleetNodes()?.savedAt,
+  });
+  const unlockedPairedNodes = useMemo(
+    () => (fleetNodesQuery.data ?? []).filter((n) => !n.locked).map((n) => n.node),
+    [fleetNodesQuery.data],
+  );
+
   const serverProfile = profileQuery.data;
   const unsupported = profileQuery.isError && isUnsupportedUserProfilesError(profileQuery.error);
 
@@ -68,6 +86,9 @@ export function ProfileSettings() {
   const [uploading, setUploading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [copyingLocal, setCopyingLocal] = useState(false);
+  const [syncToPaired, setSyncToPaired] = useState(true);
+  const [syncingFleet, setSyncingFleet] = useState(false);
+  const [syncSummary, setSyncSummary] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [savedFlash, setSavedFlash] = useState(false);
   const savedTimerRef = useRef<number | null>(null);
@@ -78,8 +99,13 @@ export function ProfileSettings() {
     setUsername(serverProfile?.username ?? "");
     setAvatar(serverProfile?.avatar ?? "");
     setActionError(null);
-    setSavedFlash(false);
   }, [source, serverProfile?.id, serverProfile?.updated_at]);
+
+  // Only reset transient save/sync banners when switching target servers.
+  useEffect(() => {
+    setSavedFlash(false);
+    setSyncSummary(null);
+  }, [source]);
 
   useEffect(
     () => () => {
@@ -122,6 +148,43 @@ export function ProfileSettings() {
     }, 2200);
   }
 
+  async function syncProfileAcrossFleet(profile: {
+    display_name?: string;
+    username?: string;
+    avatar?: string;
+  }) {
+    if (source !== undefined || unlockedPairedNodes.length === 0) return;
+    setSyncingFleet(true);
+    setSyncSummary(null);
+    try {
+      const results: ProfileNodeSyncResult[] = await Promise.all(
+        unlockedPairedNodes.map((node) => syncUserProfileToNode(profile, node)),
+      );
+      const syncedNodes: string[] = [];
+      const notes: string[] = [];
+      const errors: string[] = [];
+      for (const result of results) {
+        if (result.status === "synced") {
+          syncedNodes.push(result.node);
+          queryClient.setQueryData(chatQueryKeys.userProfile(result.node), result.profile);
+          void queryClient.invalidateQueries({ queryKey: chatQueryKeys.userProfiles(result.node) });
+          if (result.note) notes.push(result.note);
+        } else if (result.status === "error") {
+          errors.push(`${result.node}: ${result.error}`);
+        }
+      }
+      const parts: string[] = [];
+      if (syncedNodes.length > 0) parts.push(`Synced to ${syncedNodes.join(", ")}.`);
+      if (notes.length > 0) parts.push(notes.join("; "));
+      if (parts.length > 0) setSyncSummary(parts.join(" "));
+      if (errors.length > 0) {
+        setActionError(`Some servers did not sync: ${errors.join("; ")}`);
+      }
+    } finally {
+      setSyncingFleet(false);
+    }
+  }
+
   async function persistProfile(next: { display_name: string; username: string; avatar: string }) {
     setSaving(true);
     setActionError(null);
@@ -130,6 +193,9 @@ export function ProfileSettings() {
       queryClient.setQueryData(chatQueryKeys.userProfile(source), updated);
       await queryClient.invalidateQueries({ queryKey: chatQueryKeys.userProfiles(source) });
       markSaved();
+      if (source === undefined && syncToPaired && unlockedPairedNodes.length > 0) {
+        await syncProfileAcrossFleet(updated);
+      }
     } catch (error) {
       setActionError(errorText(error));
     } finally {
@@ -162,35 +228,22 @@ export function ProfileSettings() {
     if (!source || !localProfile || copyingLocal) return;
     setCopyingLocal(true);
     setActionError(null);
+    setSyncSummary(null);
     try {
-      let nextAvatar = localProfile.avatar ?? "";
-      if (nextAvatar.startsWith("upload:")) {
-        const localUrl = resolveUserAvatarUrl(nextAvatar, undefined);
-        if (localUrl) {
-          const res = await fetch(localUrl);
-          if (res.ok) {
-            const blob = await res.blob();
-            const ext = nextAvatar.split(".").pop() || "webp";
-            const file = new File([blob], `avatar.${ext}`, {
-              type: blob.type || "image/webp",
-            });
-            const uploaded = await uploadUserAvatar(file, source);
-            nextAvatar = uploaded.avatar;
-          } else {
-            nextAvatar = "";
-          }
-        }
+      const result = await syncUserProfileToNode(localProfile, source);
+      if (result.status === "synced") {
+        setDisplayName(result.profile.display_name ?? "");
+        setUsername(result.profile.username ?? "");
+        setAvatar(result.profile.avatar ?? "");
+        queryClient.setQueryData(chatQueryKeys.userProfile(source), result.profile);
+        await queryClient.invalidateQueries({ queryKey: chatQueryKeys.userProfiles(source) });
+        if (result.note) setSyncSummary(result.note);
+        markSaved();
+      } else if (result.status === "error") {
+        setActionError(result.error);
+      } else {
+        setActionError(`${sourceName(source)} does not support user profiles yet.`);
       }
-      const nextDisplay = localProfile.display_name ?? "";
-      const nextUsername = localProfile.username ?? "";
-      setDisplayName(nextDisplay);
-      setUsername(nextUsername);
-      setAvatar(nextAvatar);
-      await persistProfile({
-        display_name: nextDisplay,
-        username: nextUsername,
-        avatar: nextAvatar,
-      });
     } catch (error) {
       setActionError(errorText(error));
     } finally {
@@ -245,6 +298,44 @@ export function ProfileSettings() {
                 <Copy aria-hidden="true" className="size-3.5" />
               )}
               <span>{copyingLocal ? "Copying…" : "Copy from This machine"}</span>
+            </Button>
+          ) : source === undefined && unlockedPairedNodes.length > 0 ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={
+                syncingFleet || saving || uploading || Boolean(usernameError || displayNameError)
+              }
+              disabledReason={
+                syncingFleet
+                  ? "Syncing profile to paired servers."
+                  : usernameError || displayNameError || "Updating profile."
+              }
+              onClick={() =>
+                void (isDirty
+                  ? persistProfile({
+                      display_name: trimmedDisplayName,
+                      username: normalizedUsername,
+                      avatar,
+                    })
+                  : syncProfileAcrossFleet({
+                      display_name: trimmedDisplayName,
+                      username: normalizedUsername,
+                      avatar,
+                    }))
+              }
+            >
+              {syncingFleet ? (
+                <Loader2 aria-hidden="true" className="size-3.5 animate-spin" />
+              ) : (
+                <RefreshCw aria-hidden="true" className="size-3.5" />
+              )}
+              <span>
+                {syncingFleet
+                  ? "Syncing…"
+                  : `Sync to ${unlockedPairedNodes.length} ${unlockedPairedNodes.length === 1 ? "server" : "servers"}`}
+              </span>
             </Button>
           ) : undefined
         }
@@ -520,10 +611,30 @@ export function ProfileSettings() {
             </div>
           </div>
 
+          {syncSummary && (
+            <p role="status" className="text-muted-foreground text-xs">
+              {syncSummary}
+            </p>
+          )}
+
           {actionError && (
             <p role="alert" className="text-destructive text-xs">
               {actionError}
             </p>
+          )}
+
+          {source === undefined && unlockedPairedNodes.length > 0 && (
+            <label className="text-muted-foreground flex items-center gap-2 text-xs select-none">
+              <input
+                type="checkbox"
+                checked={syncToPaired}
+                onChange={(event) => setSyncToPaired(event.target.checked)}
+                className="accent-primary size-3.5 rounded"
+              />
+              <span>
+                Also sync avatar &amp; profile to paired servers ({unlockedPairedNodes.join(", ")})
+              </span>
+            </label>
           )}
 
           <div className="flex flex-wrap items-center gap-2 pt-1">

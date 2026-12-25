@@ -22,6 +22,20 @@ export interface UpdateUserProfilePayload {
 
 const TARGET_AVATAR_PX = 512;
 const RESERVED_USERNAMES = new Set(["all", "everyone", "here", "system", "local"]);
+const EXT_TO_MIME: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+};
+
+function inferAvatarMime(file: Pick<File, "type" | "name">): string {
+  const declared = (file.type || "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (declared) return declared;
+  const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+  return EXT_TO_MIME[ext] ?? "";
+}
 
 function optionalText(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
@@ -178,7 +192,7 @@ export async function saveUserProfile(
 }
 
 async function prepareUserAvatarPayload(file: File): Promise<{ blob: Blob; contentType: string }> {
-  const mime = (file.type || "").toLowerCase();
+  const mime = inferAvatarMime(file);
   if (mime === "image/gif") {
     if (file.size > MAX_AVATAR_UPLOAD_BYTES) {
       throw new Error("GIF avatar is larger than 2 MB.");
@@ -186,7 +200,30 @@ async function prepareUserAvatarPayload(file: File): Promise<{ blob: Blob; conte
     return { blob: file, contentType: "image/gif" };
   }
 
-  const bitmap = await createImageBitmap(file);
+  const isDirectlyUploadable =
+    (mime === "image/png" ||
+      mime === "image/jpeg" ||
+      mime === "image/jpg" ||
+      mime === "image/webp") &&
+    file.size <= MAX_AVATAR_UPLOAD_BYTES;
+
+  if (typeof createImageBitmap !== "function") {
+    if (isDirectlyUploadable) {
+      return { blob: file, contentType: mime === "image/jpg" ? "image/jpeg" : mime };
+    }
+    throw new Error("Avatar image is too large (max 2 MB).");
+  }
+
+  let bitmap: ImageBitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch (err) {
+    if (isDirectlyUploadable) {
+      return { blob: file, contentType: mime === "image/jpg" ? "image/jpeg" : mime };
+    }
+    throw err instanceof Error ? err : new Error("Could not decode avatar image.");
+  }
+
   try {
     const side = Math.min(bitmap.width, bitmap.height);
     const sx = Math.floor((bitmap.width - side) / 2);
@@ -196,7 +233,12 @@ async function prepareUserAvatarPayload(file: File): Promise<{ blob: Blob; conte
     canvas.width = out;
     canvas.height = out;
     const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("Could not prepare image in this browser.");
+    if (!ctx) {
+      if (isDirectlyUploadable) {
+        return { blob: file, contentType: mime === "image/jpg" ? "image/jpeg" : mime };
+      }
+      throw new Error("Could not prepare image in this browser.");
+    }
     ctx.drawImage(bitmap, sx, sy, side, side, 0, 0, out, out);
 
     const encode = (type: string, quality?: number) =>
@@ -208,7 +250,12 @@ async function prepareUserAvatarPayload(file: File): Promise<{ blob: Blob; conte
     }
     const fallbackType = mime === "image/png" ? "image/png" : "image/jpeg";
     const fallback = await encode(fallbackType, 0.88);
-    if (!fallback) throw new Error("Could not encode avatar image.");
+    if (!fallback) {
+      if (isDirectlyUploadable) {
+        return { blob: file, contentType: mime === "image/jpg" ? "image/jpeg" : mime };
+      }
+      throw new Error("Could not encode avatar image.");
+    }
     if (fallback.size > MAX_AVATAR_UPLOAD_BYTES) {
       throw new Error("Avatar image is too large (max 2 MB).");
     }
@@ -218,14 +265,12 @@ async function prepareUserAvatarPayload(file: File): Promise<{ blob: Blob; conte
   }
 }
 
-export async function uploadUserAvatar(
-  file: File,
+/** Upload already-encoded raster avatar bytes directly to `source` without re-encoding. */
+export async function uploadUserAvatarBlob(
+  blob: Blob,
+  contentType: string,
   source?: string,
 ): Promise<{ avatar: string; avatar_url: string }> {
-  if (!file.type.startsWith("image/") || file.type === "image/svg+xml") {
-    throw new Error("Please choose a PNG, JPEG, WebP, or GIF image.");
-  }
-  const { blob, contentType } = await prepareUserAvatarPayload(file);
   const res = await fetch(`${appApiBase(source)}/user/avatar`, {
     method: "POST",
     headers: { "Content-Type": contentType },
@@ -249,4 +294,97 @@ export async function uploadUserAvatar(
     avatar: json.avatar,
     avatar_url: typeof json.avatar_url === "string" ? json.avatar_url : "",
   };
+}
+
+export async function uploadUserAvatar(
+  file: File,
+  source?: string,
+): Promise<{ avatar: string; avatar_url: string }> {
+  const mime = inferAvatarMime(file);
+  if (!mime.startsWith("image/") || mime === "image/svg+xml") {
+    throw new Error("Please choose a PNG, JPEG, WebP, or GIF image.");
+  }
+  const { blob, contentType } = await prepareUserAvatarPayload(file);
+  return uploadUserAvatarBlob(blob, contentType, source);
+}
+
+export type ProfileNodeSyncResult =
+  | { node: string; status: "synced"; profile: UserProfile; note?: string }
+  | { node: string; status: "unsupported" }
+  | { node: string; status: "error"; error: string };
+
+/**
+ * Copy a local profile (including uploaded avatar bytes, without lossy re-encoding) to a paired
+ * remote server. If the username is already taken on that server (409), still syncs avatar and
+ * display name so the user's avatar works there too.
+ */
+export async function syncUserProfileToNode(
+  localProfile: Pick<UserProfile, "display_name" | "username" | "avatar">,
+  targetNode: string,
+): Promise<ProfileNodeSyncResult> {
+  try {
+    let nextAvatar = localProfile.avatar?.trim() ?? "";
+    if (nextAvatar.startsWith("upload:")) {
+      const localUrl = resolveUserAvatarUrl(nextAvatar, undefined);
+      if (!localUrl) {
+        return { node: targetNode, status: "error", error: "Invalid local avatar reference." };
+      }
+      const res = await fetch(localUrl);
+      if (!res.ok) {
+        return {
+          node: targetNode,
+          status: "error",
+          error: `Could not read local avatar (${res.status}).`,
+        };
+      }
+      const blob = await res.blob();
+      const ext = nextAvatar.split(".").pop()?.toLowerCase() ?? "";
+      const contentType =
+        (res.headers.get("content-type") || blob.type || "").split(";")[0]?.trim().toLowerCase() ||
+        EXT_TO_MIME[ext] ||
+        "image/jpeg";
+      const uploaded = await uploadUserAvatarBlob(blob, contentType, targetNode);
+      nextAvatar = uploaded.avatar;
+    }
+
+    const displayName = localProfile.display_name?.trim() ?? "";
+    const username = localProfile.username?.trim() ?? "";
+    try {
+      const profile = await saveUserProfile(
+        {
+          display_name: displayName,
+          username,
+          avatar: nextAvatar,
+        },
+        targetNode,
+      );
+      return { node: targetNode, status: "synced", profile };
+    } catch (error) {
+      if (error instanceof AppChatError && error.status === 409 && username) {
+        const profile = await saveUserProfile(
+          {
+            display_name: displayName,
+            avatar: nextAvatar,
+          },
+          targetNode,
+        );
+        return {
+          node: targetNode,
+          status: "synced",
+          profile,
+          note: `@${username} is taken on ${targetNode}; synced avatar and display name`,
+        };
+      }
+      throw error;
+    }
+  } catch (error) {
+    if (isUnsupportedUserProfilesError(error)) {
+      return { node: targetNode, status: "unsupported" };
+    }
+    return {
+      node: targetNode,
+      status: "error",
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
 }

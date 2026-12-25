@@ -446,23 +446,24 @@ fn held_auth(secrets: &Secrets, node: &str) -> Result<String, node::CallError> {
     })
 }
 
-/// Forward a binary GET (e.g. a dashboard icon) to a paired node, preserving its Content-Type.
+/// Forward a binary GET (e.g. a dashboard icon or avatar) to a paired node, preserving its Content-Type.
 pub(crate) async fn proxy_bytes(
     secrets: &Secrets,
     node: &str,
     path: &str,
 ) -> Result<(String, Vec<u8>), Response> {
-    node::require_paired(node)?;
-    let Some(credential) = credentials(secrets).remove(node) else {
-        return Err(handlers::error(
-            401,
-            &format!(
-                "{node} is locked here — give this machine its password on the Fleet page first"
-            ),
-        ));
-    };
-    let auth = credential.auth();
-    node::get_bytes(node, path, &auth, LIST_TIMEOUT)
+    proxy_bytes_with_timeout(secrets, node, path, LIST_TIMEOUT).await
+}
+
+/// Forward a binary GET to a paired node with an explicit timeout (e.g. larger chat attachments).
+pub(crate) async fn proxy_bytes_with_timeout(
+    secrets: &Secrets,
+    node: &str,
+    path: &str,
+    timeout: std::time::Duration,
+) -> Result<(String, Vec<u8>), Response> {
+    let auth = held_auth(secrets, node).map_err(|e| handlers::error(e.status, &e.message))?;
+    node::get_bytes(node, path, &auth, timeout)
         .await
         .map_err(|e| handlers::error(e.status, &e.message))
 }

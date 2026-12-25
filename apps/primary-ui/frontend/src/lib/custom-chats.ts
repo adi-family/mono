@@ -46,6 +46,7 @@ export interface CustomChatMessage {
   at: number;
   run_id?: string;
   reply_to?: CustomChatReplyRef;
+  edited_at?: number;
 }
 
 export interface CustomChatAgentLink {
@@ -252,6 +253,10 @@ function messageOf(value: unknown): CustomChatMessage {
   const runId = optionalText(item.run_id);
   const senderSource = optionalText(item.sender_source);
   const replyTo = replyRefOf(item.reply_to);
+  const editedAt =
+    typeof item.edited_at === "number" && Number.isFinite(item.edited_at) && item.edited_at > 0
+      ? item.edited_at
+      : undefined;
   return {
     id: requiredText(item.id),
     sender_kind: participantKindOf(item.sender_kind),
@@ -262,6 +267,7 @@ function messageOf(value: unknown): CustomChatMessage {
     at: number(item.at),
     ...(runId ? { run_id: runId } : {}),
     ...(replyTo ? { reply_to: replyTo } : {}),
+    ...(editedAt ? { edited_at: editedAt } : {}),
   };
 }
 
@@ -350,7 +356,7 @@ export function isUnsupportedCustomChatsError(error: unknown): boolean {
   );
 }
 
-function roomViewFromWire(data: JsonObject): CustomChatRoomView {
+export function roomViewFromWire(data: JsonObject): CustomChatRoomView {
   const dispatchErrors = Array.isArray(data.dispatch_errors)
     ? stringListOf(data.dispatch_errors)
     : [];
@@ -458,6 +464,16 @@ export async function sendCustomChatMessage(
   source?: string,
 ): Promise<CustomChatRoomView> {
   const raw = await request("/custom-chats/message", undefined, payload, source);
+  const view = roomViewFromWire(raw);
+  writeSaved(savedRoomKey(view.room.id, source), view);
+  return view;
+}
+
+export async function editCustomChatMessage(
+  payload: { id: string; message_id: string; text: string },
+  source?: string,
+): Promise<CustomChatRoomView> {
+  const raw = await request("/custom-chats/message/edit", undefined, payload, source);
   const view = roomViewFromWire(raw);
   writeSaved(savedRoomKey(view.room.id, source), view);
   return view;

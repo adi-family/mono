@@ -22,6 +22,7 @@ import {
   parseAdiHref,
   parseAdiRefToken,
 } from "../lib/adi-refs";
+import { APP_API_BASE, appApiBase } from "../lib/app-api";
 import { copyText } from "../lib/copy-text";
 import {
   detectStoreFileLink,
@@ -494,8 +495,78 @@ function MarkdownTable({ node: _node, ...props }: ComponentProps<"table"> & Extr
   );
 }
 
+const INTERNAL_IMAGE_ROUTE_RE =
+  /^\/api\/(?:agents\/(?:attachment|avatar)\/|user\/avatar\/|dashboards\/[^/?#]+\/icon(?:[?#]|$))/;
+
+/** Rewrite internal ADI API image paths to target `source` (and showcase `/api/app` base). */
+export function resolveMarkdownImageSrc(rawSrc: string, source?: string): string {
+  const src = rawSrc.trim();
+  if (!src) return src;
+  if (src.startsWith("/api/node/")) {
+    return APP_API_BASE === "/api" ? src : `${APP_API_BASE}${src.slice("/api".length)}`;
+  }
+  if (INTERNAL_IMAGE_ROUTE_RE.test(src)) {
+    try {
+      return `${appApiBase(source)}${src.slice("/api".length)}`;
+    } catch {
+      return src;
+    }
+  }
+  return src;
+}
+
 function MarkdownImage({ node: _node, src, alt, ...props }: ComponentProps<"img"> & ExtraProps) {
-  return src ? <img {...props} src={src} alt={alt ?? ""} loading="lazy" /> : <span>{alt}</span>;
+  const { source } = useContext(MarkdownHostContext);
+  const resolvedSrc = src ? resolveMarkdownImageSrc(src, source) : "";
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
+
+  useEffect(() => {
+    setFailedSrc(null);
+    setRetryCount(0);
+  }, [resolvedSrc]);
+
+  if (!resolvedSrc) return <span>{alt}</span>;
+
+  if (failedSrc === resolvedSrc) {
+    return (
+      <span
+        data-slot="markdown-image-error"
+        className="border-border/70 bg-muted/40 text-muted-foreground inline-flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs"
+      >
+        <span>{alt?.trim() ? `Could not load “${alt.trim()}”` : "Could not load image"}</span>
+        <button
+          type="button"
+          className="text-foreground underline underline-offset-2"
+          onClick={() => {
+            setFailedSrc(null);
+            setRetryCount((n) => n + 1);
+          }}
+        >
+          Retry
+        </button>
+        <a
+          href={resolvedSrc}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-foreground underline underline-offset-2"
+        >
+          Open
+        </a>
+      </span>
+    );
+  }
+
+  return (
+    <img
+      {...props}
+      key={`${resolvedSrc}#${retryCount}`}
+      src={resolvedSrc}
+      alt={alt ?? ""}
+      loading="lazy"
+      onError={() => setFailedSrc(resolvedSrc)}
+    />
+  );
 }
 
 /**

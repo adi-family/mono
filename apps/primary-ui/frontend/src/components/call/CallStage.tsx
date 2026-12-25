@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   Activity,
   Check,
@@ -39,6 +40,15 @@ import {
   normalizeCallSource,
   type CallPeerInfo,
 } from "../../lib/call-protocol";
+import { chatQueryKeys } from "../../lib/app-chat-queries";
+import {
+  getUserProfile,
+  indexUserProfiles,
+  listUserProfiles,
+  savedUserProfile,
+  savedUserProfiles,
+} from "../../lib/user-profiles";
+import { UserAvatar } from "../UserAvatar";
 
 function initialsOf(name: string): string {
   const words = name
@@ -179,7 +189,10 @@ function RemoteVisualCanvas({
 }
 
 function ParticipantTile({
+  id,
   name,
+  avatar,
+  avatarSource,
   muted,
   speaking,
   video,
@@ -188,7 +201,10 @@ function ParticipantTile({
   slot,
   localVideoStream,
 }: {
+  id: string;
   name: string;
+  avatar?: string;
+  avatarSource?: string;
   muted: boolean;
   speaking: boolean;
   video: boolean;
@@ -214,6 +230,15 @@ function ParticipantTile({
         ) : (
           <RemoteVisualCanvas senderSlot={slot} kind={MEDIA_KIND_VIDEO} />
         )
+      ) : avatar ? (
+        <UserAvatar
+          id={id}
+          label={name}
+          avatar={avatar}
+          source={avatarSource}
+          size="lg"
+          className={cn("transition-transform", speaking && "scale-105 ring-2 ring-emerald-500/60")}
+        />
       ) : (
         <div
           className={cn(
@@ -290,6 +315,27 @@ export function CallStage({
 
   const isInThisCall = activeCall?.roomKey === roomKey && activeCall?.source === resolvedSource;
   const remoteActiveRoom = getActiveRoom(roomKey, resolvedSource);
+  const profilesQuery = useQuery({
+    queryKey: chatQueryKeys.userProfiles(resolvedSource),
+    queryFn: ({ signal }) => listUserProfiles(signal, resolvedSource),
+    enabled: isInThisCall,
+    staleTime: 30_000,
+    retry: false,
+    initialData: () => savedUserProfiles(resolvedSource)?.data,
+    initialDataUpdatedAt: () => savedUserProfiles(resolvedSource)?.savedAt,
+  });
+  const localProfileQuery = useQuery({
+    queryKey: chatQueryKeys.userProfile(undefined),
+    queryFn: ({ signal }) => getUserProfile(signal, undefined),
+    enabled: isInThisCall && resolvedSource !== undefined,
+    staleTime: 30_000,
+    retry: false,
+    initialData: () => savedUserProfile(undefined)?.data,
+    initialDataUpdatedAt: () => savedUserProfile(undefined)?.savedAt,
+  });
+  const profilesById = useMemo(() => indexUserProfiles(profilesQuery.data), [profilesQuery.data]);
+  const localAvatarFallback =
+    resolvedSource !== undefined ? localProfileQuery.data?.avatar : undefined;
   const canShareScreen = useMemo(() => supportsDisplayMedia(), []);
   const canSelectSpeaker = useMemo(() => supportsSpeakerSelect(), []);
 
@@ -718,19 +764,31 @@ export function CallStage({
                       : "grid-cols-2 sm:grid-cols-3 md:grid-cols-4",
               )}
             >
-              {allPeers.map(({ isSelf, peer }) => (
-                <ParticipantTile
-                  key={isSelf ? "self" : `peer-${peer.slot}`}
-                  name={peer.name}
-                  muted={peer.muted}
-                  speaking={peer.speaking}
-                  video={peer.video}
-                  screen={peer.screen}
-                  isSelf={isSelf}
-                  slot={peer.slot}
-                  localVideoStream={isSelf ? snap.localVideoStream : undefined}
-                />
-              ))}
+              {allPeers.map(({ isSelf, peer }) => {
+                const profile = profilesById.get(peer.id.toLowerCase());
+                const peerAvatar = profile?.avatar ?? (isSelf ? localAvatarFallback : undefined);
+                const peerAvatarSource = profile?.avatar
+                  ? resolvedSource
+                  : isSelf && localAvatarFallback
+                    ? undefined
+                    : resolvedSource;
+                return (
+                  <ParticipantTile
+                    key={isSelf ? "self" : `peer-${peer.slot}`}
+                    id={peer.id}
+                    name={peer.name}
+                    avatar={peerAvatar}
+                    avatarSource={peerAvatarSource}
+                    muted={peer.muted}
+                    speaking={peer.speaking}
+                    video={peer.video}
+                    screen={peer.screen}
+                    isSelf={isSelf}
+                    slot={peer.slot}
+                    localVideoStream={isSelf ? snap.localVideoStream : undefined}
+                  />
+                );
+              })}
             </div>
           </div>
         )}

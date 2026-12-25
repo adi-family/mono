@@ -13,7 +13,11 @@ import { useQueryClient } from "@tanstack/react-query";
 import type { ChatMentionTarget } from "../components/ChatMarkdown";
 import { errorText } from "./app-chat-errors";
 import { chatQueryKeys } from "./app-chat-queries";
-import { sendCustomChatMessage, type CustomChatMessage } from "./custom-chats";
+import {
+  editCustomChatMessage,
+  sendCustomChatMessage,
+  type CustomChatMessage,
+} from "./custom-chats";
 import { useStableList } from "./local-model-store";
 import type { McpAppModelContext } from "./mcp-apps";
 
@@ -21,6 +25,9 @@ import type { McpAppModelContext } from "./mcp-apps";
 interface RoomComposer {
   draft: string;
   replyingTo: CustomChatMessage | null;
+  editingMessage: CustomChatMessage | null;
+  /** Unsent draft saved while editing a message, restored when editing finishes or cancels. */
+  stashedDraft: string | null;
   appContext: McpAppModelContext | null;
   error: string | null;
   sending: boolean;
@@ -29,6 +36,8 @@ interface RoomComposer {
 const emptyComposer: RoomComposer = {
   draft: "",
   replyingTo: null,
+  editingMessage: null,
+  stashedDraft: null,
   appContext: null,
   error: null,
   sending: false,
@@ -96,13 +105,57 @@ export function useCustomChatComposer(roomId: string, source?: string) {
      * well, because the composer and MCP apps answer to it themselves.
      */
     async function send(message: string, { fromComposer }: { fromComposer: boolean }) {
-      const { sending, replyingTo, appContext } = store.read(key);
+      const { sending, replyingTo, editingMessage, stashedDraft, appContext } = store.read(key);
       if (sending) throw new Error("A message is already being sent.");
       const text = message.trim();
       if (!text) {
         if (!fromComposer) throw new Error("Message text is empty.");
         return;
       }
+
+      if (fromComposer && editingMessage) {
+        if (text === editingMessage.text.trim()) {
+          change({
+            draft: stashedDraft ?? "",
+            editingMessage: null,
+            stashedDraft: null,
+            error: null,
+          });
+          return;
+        }
+        const takenEdit = { editingMessage, stashedDraft };
+        change({
+          error: null,
+          sending: true,
+          draft: takenEdit.stashedDraft ?? "",
+          editingMessage: null,
+          stashedDraft: null,
+        });
+        try {
+          const updated = await editCustomChatMessage(
+            {
+              id: roomId,
+              message_id: takenEdit.editingMessage.id,
+              text,
+            },
+            source,
+          );
+          queryClient.setQueryData(chatQueryKeys.customChat(roomId, source), updated);
+          void queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
+          settle({});
+        } catch (error) {
+          const since = store.read(key);
+          settle({
+            error: errorText(error),
+            draft: since.editingMessage ? since.draft : text,
+            editingMessage: since.editingMessage ?? takenEdit.editingMessage,
+            stashedDraft: since.editingMessage ? since.stashedDraft : takenEdit.stashedDraft,
+          });
+          throw error;
+        }
+        return;
+      }
+
       const taken = fromComposer ? { replyingTo, appContext } : null;
       change({
         error: null,
@@ -144,13 +197,89 @@ export function useCustomChatComposer(roomId: string, source?: string) {
       }
     }
 
+    /**
+     * Sends a standalone sticker immediately, carrying `replyingTo` if set while preserving any
+     * unsent text draft in the composer.
+     */
+    async function sendSticker(token: string) {
+      const { sending, replyingTo } = store.read(key);
+      if (sending) throw new Error("A message is already being sent.");
+      const text = token.trim();
+      if (!text) return;
+      const takenReply = replyingTo;
+      change({
+        error: null,
+        sending: true,
+        ...(takenReply ? { replyingTo: null } : {}),
+      });
+      try {
+        const updated = await sendCustomChatMessage(
+          {
+            id: roomId,
+            text,
+            ...(takenReply ? { reply_to_id: takenReply.id } : {}),
+          },
+          source,
+        );
+        queryClient.setQueryData(chatQueryKeys.customChat(roomId, source), updated);
+        void queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
+        const failures = updated.dispatch_errors ?? [];
+        settle(
+          failures.length
+            ? { error: `Message saved, but some agents failed: ${failures.join("; ")}` }
+            : {},
+        );
+      } catch (error) {
+        const since = store.read(key);
+        settle({
+          error: errorText(error),
+          ...(takenReply ? { replyingTo: since.replyingTo ?? takenReply } : {}),
+        });
+        throw error;
+      }
+    }
+
     return {
       setDraft: (next: SetStateAction<string>) =>
         change({ draft: typeof next === "function" ? next(store.read(key).draft) : next }),
-      setReplyingTo: (replyingTo: CustomChatMessage | null) => change({ replyingTo }),
+      setReplyingTo: (replyingTo: CustomChatMessage | null) => {
+        const cur = store.read(key);
+        if (replyingTo && cur.editingMessage) {
+          change({
+            replyingTo,
+            draft: cur.stashedDraft ?? "",
+            editingMessage: null,
+            stashedDraft: null,
+            error: null,
+          });
+        } else {
+          change({ replyingTo });
+        }
+      },
+      startEditing: (editingMessage: CustomChatMessage) => {
+        const cur = store.read(key);
+        change({
+          editingMessage,
+          stashedDraft: cur.editingMessage ? cur.stashedDraft : cur.draft,
+          draft: editingMessage.text,
+          replyingTo: null,
+          error: null,
+        });
+      },
+      cancelEditing: () => {
+        const cur = store.read(key);
+        if (!cur.editingMessage) return;
+        change({
+          draft: cur.stashedDraft ?? "",
+          editingMessage: null,
+          stashedDraft: null,
+          error: null,
+        });
+      },
       setAppContext: (appContext: McpAppModelContext | null) => change({ appContext }),
       setError: (error: string | null) => change({ error }),
       send,
+      sendSticker,
       /** Drops everything prepared in the room, for when it has been deleted. */
       discard: () => store.remove(key),
     };

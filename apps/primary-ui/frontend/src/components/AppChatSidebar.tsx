@@ -1250,7 +1250,7 @@ export function AppChatSidebar() {
 
           <StarredUsersSection
             starredUsers={folderStarredUsers}
-            userProfiles={userProfilesBySource.get(sourceKey(undefined))}
+            userProfilesBySource={userProfilesBySource}
             onOpenUser={(user) => void openDirectUserChat(user)}
             onUserContextMenu={(user, event) => {
               dismissMenus();

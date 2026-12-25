@@ -539,6 +539,17 @@ async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
     }
 
     if req.method == "GET"
+        && let Some((node, rest)) = viewer::split_node_path(&req.path)
+        && rest
+            .split('?')
+            .next()
+            .unwrap_or(rest)
+            .starts_with("/api/agents/attachment/")
+    {
+        return serve_remote_attachment(&mut stream, &app.secrets, node, rest).await;
+    }
+
+    if req.method == "GET"
         && let Some(file) = req.route_path().strip_prefix("/api/agents/avatar/")
     {
         return serve_agent_avatar(&mut stream, &app.agents, file).await;
@@ -552,7 +563,7 @@ async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
             .unwrap_or(rest)
             .starts_with("/api/agents/avatar/")
     {
-        return serve_remote_agent_avatar(&mut stream, &app.secrets, node, rest).await;
+        return serve_remote_avatar(&mut stream, &app.secrets, node, rest).await;
     }
 
     if req.method == "GET"
@@ -569,7 +580,7 @@ async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
             .unwrap_or(rest)
             .starts_with("/api/user/avatar/")
     {
-        return serve_remote_agent_avatar(&mut stream, &app.secrets, node, rest).await;
+        return serve_remote_avatar(&mut stream, &app.secrets, node, rest).await;
     }
 
     if req.method == "GET"
@@ -781,6 +792,9 @@ async fn async_route(app: &Arc<App>, req: &http::Request) -> Option<Response> {
         }
         ("POST", "/api/custom-chats/message") => {
             custom_chats::message(app, &req.body, fleet_sender(req)).await
+        }
+        ("POST", "/api/custom-chats/message/edit") => {
+            custom_chats::edit_message(app, &req.body, fleet_sender(req)).await
         }
         ("POST", "/api/custom-chats/update") => {
             custom_chats::update(app, &req.body, fleet_sender(req)).await
@@ -1963,8 +1977,9 @@ async fn serve_user_avatar(
     http::write_icon(stream, avatar.content_type, true, &avatar.bytes).await
 }
 
-/// Stream a paired node's uploaded agent avatar through `/api/node/<node>/api/agents/avatar/<file>`.
-async fn serve_remote_agent_avatar(
+/// Stream a paired node's uploaded agent or user avatar through
+/// `/api/node/<node>/api/{agents,user}/avatar/<file>`.
+async fn serve_remote_avatar(
     stream: &mut TcpStream,
     secrets: &adi_secrets::Secrets,
     node: &str,
@@ -1991,12 +2006,46 @@ async fn serve_attachment(stream: &mut TcpStream, agents: &Agents, id: &str) -> 
     let Some((media_type, bytes)) = handlers::attachment_bytes(agents, id) else {
         return http::write_json(stream, 404, r#"{"ok":false,"error":"no such attachment"}"#).await;
     };
-    let (media_type, disposition) = if RENDERABLE.contains(&media_type.as_str()) {
-        (media_type, "inline")
+    let (media_type, disposition) = attachment_content_headers(&media_type);
+    http::write_cached(stream, &media_type, disposition, &bytes).await
+}
+
+/// Stream a paired node's chat attachment through `/api/node/<node>/api/agents/attachment/<id>`
+/// as raw binary bytes (never UTF-8 JSON text) so images and PDFs arrive intact.
+async fn serve_remote_attachment(
+    stream: &mut TcpStream,
+    secrets: &adi_secrets::Secrets,
+    node: &str,
+    rest: &str,
+) -> anyhow::Result<()> {
+    match viewer::proxy_bytes_with_timeout(secrets, node, rest, node::CONTROL_TIMEOUT).await {
+        Ok((content_type, bytes)) => {
+            let (media_type, disposition) = attachment_content_headers(&content_type);
+            http::write_cached(stream, &media_type, disposition, &bytes).await
+        }
+        Err(response) => http::write_json(stream, response.status, &response.body).await,
+    }
+}
+
+/// Normalize an attachment Content-Type against [`RENDERABLE`], forcing non-renderable types
+/// (including HTML and SVG) to download as `application/octet-stream`.
+fn attachment_content_headers(raw_content_type: &str) -> (String, &'static str) {
+    let base = raw_content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let canonical = if base == "image/jpg" {
+        "image/jpeg".to_string()
+    } else {
+        base
+    };
+    if RENDERABLE.contains(&canonical.as_str()) {
+        (canonical, "inline")
     } else {
         ("application/octet-stream".to_string(), "attachment")
-    };
-    http::write_cached(stream, &media_type, disposition, &bytes).await
+    }
 }
 
 /// Resolve downloads within the reports directory, never from a raw request path.
@@ -3203,5 +3252,33 @@ mod tests {
         ] {
             assert!(!is_safe_diagnose_name(bad), "{bad:?} must be rejected");
         }
+    }
+
+    #[test]
+    fn attachment_content_headers_normalizes_images_and_blocks_active_types() {
+        assert_eq!(
+            attachment_content_headers("image/jpeg"),
+            ("image/jpeg".to_string(), "inline")
+        );
+        assert_eq!(
+            attachment_content_headers("IMAGE/JPG; charset=binary"),
+            ("image/jpeg".to_string(), "inline")
+        );
+        assert_eq!(
+            attachment_content_headers("image/png; charset=binary"),
+            ("image/png".to_string(), "inline")
+        );
+        assert_eq!(
+            attachment_content_headers("application/pdf"),
+            ("application/pdf".to_string(), "inline")
+        );
+        assert_eq!(
+            attachment_content_headers("image/svg+xml"),
+            ("application/octet-stream".to_string(), "attachment")
+        );
+        assert_eq!(
+            attachment_content_headers("text/html; charset=utf-8"),
+            ("application/octet-stream".to_string(), "attachment")
+        );
     }
 }

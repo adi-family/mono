@@ -1,30 +1,101 @@
+import { useEffect, useState } from "react";
+
 import { attachmentUrl, type AgentTurn } from "../../lib/app-chat";
+
+const IMAGE_MIME_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/gif",
+]);
+
+function isRenderableImageMime(mediaType?: string): boolean {
+  if (!mediaType) return false;
+  const base = mediaType.split(";")[0]?.trim().toLowerCase() ?? "";
+  return IMAGE_MIME_TYPES.has(base);
+}
+
+function AttachmentImage({ href, name }: { href: string; name: string }) {
+  const [failedHref, setFailedHref] = useState<string | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
+
+  useEffect(() => {
+    setFailedHref(null);
+    setRetryCount(0);
+  }, [href]);
+
+  if (failedHref === href) {
+    return (
+      <div
+        data-slot="chat-attachment-error"
+        className="border-border/70 bg-muted/40 text-muted-foreground inline-flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs"
+      >
+        <span>{name || "Attached image"}</span>
+        <button
+          type="button"
+          className="text-foreground underline underline-offset-2"
+          onClick={() => {
+            setFailedHref(null);
+            setRetryCount((n) => n + 1);
+          }}
+        >
+          Retry
+        </button>
+        <a
+          href={href}
+          target="_blank"
+          rel="noreferrer"
+          className="text-foreground underline underline-offset-2"
+        >
+          Open
+        </a>
+      </div>
+    );
+  }
+
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      className="focus-visible:ring-ring inline-block rounded-md outline-none focus-visible:ring-2"
+    >
+      <img
+        key={`${href}#${retryCount}`}
+        src={href}
+        alt={name || "Attached image"}
+        loading="lazy"
+        className="max-h-48 max-w-full rounded-md object-contain"
+        onError={() => setFailedHref(href)}
+      />
+    </a>
+  );
+}
 
 export function AppChatAttachments({ turn, source }: { turn: AgentTurn; source?: string }) {
   if (!turn.images.length) return null;
   return (
     <ul aria-label="Attachments" className="text-muted-foreground mt-2 space-y-1 text-xs">
-      {turn.images.map((image) => (
-        <li key={image.id} className="wrap-anywhere">
-          <a
-            href={attachmentUrl(image.id, source)}
-            target="_blank"
-            rel="noreferrer"
-            className="focus-visible:ring-ring inline-block rounded-md outline-none focus-visible:ring-2"
-          >
-            {["image/png", "image/jpeg", "image/webp", "image/gif"].includes(image.media_type) ? (
-              <img
-                src={attachmentUrl(image.id, source)}
-                alt={image.name || "Attached image"}
-                loading="lazy"
-                className="max-h-48 max-w-full rounded-md object-contain"
-              />
+      {turn.images.map((image) => {
+        const href = attachmentUrl(image.id, source);
+        return (
+          <li key={image.id} className="wrap-anywhere">
+            {isRenderableImageMime(image.media_type) ? (
+              <AttachmentImage href={href} name={image.name || "Attached image"} />
             ) : (
-              image.name || "Attached file"
+              <a
+                href={href}
+                target="_blank"
+                rel="noreferrer"
+                className="focus-visible:ring-ring inline-block rounded-md outline-none focus-visible:ring-2"
+              >
+                {image.name || "Attached file"}
+              </a>
             )}
-          </a>
-        </li>
-      ))}
+          </li>
+        );
+      })}
     </ul>
   );
 }

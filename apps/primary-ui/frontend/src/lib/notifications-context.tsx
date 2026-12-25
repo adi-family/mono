@@ -50,6 +50,7 @@ import {
 const FALLBACK_POLL_MS = 10_000;
 const CHIME_COOLDOWN_MS = 1_500;
 const MAX_INDIVIDUAL_DESKTOP_ALERTS = 2;
+const CHAT_SYNC_BEFORE_NOTIFY_MS = 800;
 
 export type ThreadNotificationReason = "started_by_me" | "watched" | "muted" | "off";
 
@@ -255,6 +256,77 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const syncChatDataForNotifications = useCallback(
+    async (items: readonly NotificationItem[]) => {
+      const seen = new Set<string>();
+      const tasks: Promise<unknown>[] = [];
+      let needsIndexes = false;
+
+      for (const item of items) {
+        if (item.room_id) {
+          const roomKey = `room:${sourceKey(item.source)}:${item.room_id}`;
+          if (!seen.has(roomKey)) {
+            seen.add(roomKey);
+            tasks.push(
+              queryClient.invalidateQueries({
+                queryKey: chatQueryKeys.customChat(item.room_id, item.source),
+                refetchType: "active",
+              }),
+            );
+          }
+          const listKey = `rooms:${sourceKey(item.source)}`;
+          if (!seen.has(listKey)) {
+            seen.add(listKey);
+            tasks.push(
+              queryClient.invalidateQueries({
+                queryKey: chatQueryKeys.customChats(item.source),
+                refetchType: "active",
+              }),
+            );
+          }
+        }
+        if (item.agent && item.run_id) {
+          const threadRef = {
+            agent: item.agent,
+            runId: item.run_id,
+            ...(item.source ? { source: item.source } : {}),
+          };
+          const tKey = `thread:${sourceKey(item.source)}:${item.agent}:${item.run_id}`;
+          if (!seen.has(tKey)) {
+            seen.add(tKey);
+            tasks.push(
+              queryClient.invalidateQueries({
+                queryKey: chatQueryKeys.thread(threadRef),
+                refetchType: "active",
+              }),
+            );
+          }
+          needsIndexes = true;
+        }
+      }
+
+      if (needsIndexes) {
+        tasks.push(
+          queryClient.invalidateQueries({
+            queryKey: chatQueryKeys.allIndexes,
+            refetchType: "active",
+          }),
+          queryClient.invalidateQueries({
+            queryKey: chatQueryKeys.allActiveThreads,
+            refetchType: "active",
+          }),
+        );
+      }
+
+      if (tasks.length === 0) return;
+      await Promise.race([
+        Promise.allSettled(tasks),
+        new Promise<void>((resolve) => window.setTimeout(resolve, CHAT_SYNC_BEFORE_NOTIFY_MS)),
+      ]);
+    },
+    [queryClient],
+  );
+
   const deliverNewAlerts = useCallback(
     (source: string | undefined, next: NotificationsState) => {
       const sKey = sourceKey(source);
@@ -275,9 +347,14 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
         fresh.push(item);
       }
 
-      deliverItems(fresh, next.settings);
+      if (fresh.length === 0) return;
+      // Refresh the affected chat room / thread before chiming or showing the desktop alert so
+      // messages are already rendered rather than lagging behind their notification.
+      void syncChatDataForNotifications(fresh).finally(() => {
+        deliverItems(fresh, next.settings);
+      });
     },
-    [deliverItems],
+    [deliverItems, syncChatDataForNotifications],
   );
 
   const applySourceState = useCallback(

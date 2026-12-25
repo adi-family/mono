@@ -1,5 +1,5 @@
 //! Custom chat rooms (`GET /api/custom-chats`, `GET /api/custom-chats/get`,
-//! `POST /api/custom-chats/create`, `message`, `update`, `delete`).
+//! `POST /api/custom-chats/create`, `message`, `message/edit`, `update`, `delete`).
 //!
 //! Rooms are persisted as atomic JSON files under `<config>/custom-chats/<id>.json`.
 //! Any mix of local agents, remote paired-node agents, and paired fleet users can participate:
@@ -8,7 +8,7 @@
 //! - Single agent: that sole agent responds to every human message automatically.
 //! - Zero agents (user-only / DM room): messages persist without launching any agent.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,8 +21,8 @@ use super::response::{FromBody, Response, error, ok_json};
 use crate::types::{
     AgentTurn, CreateCustomChat, CustomChatAgentLink, CustomChatMessage, CustomChatParticipant,
     CustomChatParticipantKind, CustomChatRef, CustomChatReplyRef, CustomChatRoom,
-    CustomChatRoomView, CustomChatSummary, CustomChatsState, SendCustomChatMessage,
-    UpdateCustomChat,
+    CustomChatRoomView, CustomChatSummary, CustomChatsState, EditCustomChatMessage,
+    SendCustomChatMessage, UpdateCustomChat,
 };
 
 const MODULE_NAME: &str = "custom-chats";
@@ -93,6 +93,10 @@ impl FromBody for CreateCustomChat {
 
 impl FromBody for SendCustomChatMessage {
     const EXPECTED: &'static str = "expected { id, text, sender_label? }";
+}
+
+impl FromBody for EditCustomChatMessage {
+    const EXPECTED: &'static str = "expected { id, message_id, text }";
 }
 
 impl FromBody for UpdateCustomChat {
@@ -197,10 +201,40 @@ pub fn merge_and_save_custom_chat_room(
         disk.participants = updated.participants.clone();
     }
 
-    let mut known_msg_ids: HashSet<String> = disk.messages.iter().map(|m| m.id.clone()).collect();
+    let base_by_id: HashMap<&str, &CustomChatMessage> =
+        base.messages.iter().map(|m| (m.id.as_str(), m)).collect();
+    let mut disk_idx_by_id: HashMap<String, usize> = disk
+        .messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.id.clone(), i))
+        .collect();
+    let mut edited_ids: HashMap<String, String> = HashMap::new();
     for msg in &updated.messages {
-        if known_msg_ids.insert(msg.id.clone()) {
+        if let Some(&idx) = disk_idx_by_id.get(&msg.id) {
+            let existing = &mut disk.messages[idx];
+            if msg.edited_at > existing.edited_at {
+                existing.text = msg.text.clone();
+                existing.edited_at = msg.edited_at;
+                edited_ids.insert(existing.id.clone(), existing.text.clone());
+            } else if base_by_id
+                .get(msg.id.as_str())
+                .is_some_and(|b| b.reply_to != msg.reply_to)
+            {
+                existing.reply_to = msg.reply_to.clone();
+            }
+        } else {
+            disk_idx_by_id.insert(msg.id.clone(), disk.messages.len());
             disk.messages.push(msg.clone());
+        }
+    }
+    if !edited_ids.is_empty() {
+        for msg in &mut disk.messages {
+            if let Some(reply) = msg.reply_to.as_mut()
+                && let Some(new_text) = edited_ids.get(&reply.id)
+            {
+                reply.text = reply_preview_snippet(new_text);
+            }
         }
     }
 
@@ -605,6 +639,7 @@ pub fn append_custom_chat_system_notice(room: &mut CustomChatRoom, text: &str) -
         at,
         run_id: None,
         reply_to: None,
+        edited_at: None,
     });
     if at > room.updated_at {
         room.updated_at = at;
@@ -831,14 +866,18 @@ pub fn custom_chat_sender_markers(sender: Option<FleetSender<'_>>) -> Vec<Marker
     }
 }
 
+fn reply_preview_snippet(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(240).collect()
+}
+
 fn build_reply_ref(room: &CustomChatRoom, reply_to_id: Option<&str>) -> Option<CustomChatReplyRef> {
     let target_id = reply_to_id?.trim();
     if target_id.is_empty() {
         return None;
     }
     let parent = room.messages.iter().find(|m| m.id == target_id)?;
-    let collapsed = parent.text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let preview: String = collapsed.chars().take(240).collect();
+    let preview = reply_preview_snippet(&parent.text);
     Some(CustomChatReplyRef {
         id: parent.id.clone(),
         sender_kind: parent.sender_kind,
@@ -847,6 +886,55 @@ fn build_reply_ref(room: &CustomChatRoom, reply_to_id: Option<&str>) -> Option<C
         sender_source: parent.sender_source.clone(),
         text: preview,
     })
+}
+
+/// Apply an in-place edit to a human message authored by `sender` inside `room`.
+///
+/// Updates any `reply_to` quote previews in the room that reference the edited message.
+/// Returns `Ok(true)` if the message text changed, `Ok(false)` if unchanged, or `Err((status, msg))`.
+pub fn apply_custom_chat_message_edit(
+    room: &mut CustomChatRoom,
+    sender: Option<FleetSender<'_>>,
+    message_id: &str,
+    new_text: &str,
+) -> Result<bool, (u16, String)> {
+    let message_id = message_id.trim();
+    if message_id.is_empty() {
+        return Err((400, "message_id is required".to_string()));
+    }
+    let trimmed = new_text.trim();
+    if trimmed.is_empty() {
+        return Err((400, "message text is required".to_string()));
+    }
+    let viewer_id = custom_chat_viewer_id(sender);
+    let Some(idx) = room.messages.iter().position(|m| m.id == message_id) else {
+        return Err((404, "message not found".to_string()));
+    };
+    let target = &room.messages[idx];
+    if target.sender_kind != CustomChatParticipantKind::User
+        || !target.sender_id.eq_ignore_ascii_case(&viewer_id)
+    {
+        return Err((403, "you can only edit your own messages".to_string()));
+    }
+    if target.text == trimmed {
+        return Ok(false);
+    }
+
+    let prev_edited = target.edited_at.unwrap_or(0);
+    let now = custom_chat_now_ms().max(prev_edited.saturating_add(1));
+    room.messages[idx].text = trimmed.to_string();
+    room.messages[idx].edited_at = Some(now);
+
+    let preview = reply_preview_snippet(trimmed);
+    for msg in &mut room.messages {
+        if let Some(reply) = msg.reply_to.as_mut()
+            && reply.id == message_id
+        {
+            reply.text = preview.clone();
+        }
+    }
+    room.updated_at = room.updated_at.max(now);
+    Ok(true)
 }
 
 /// Resolve `(sender_id, sender_label)` applying the caller's server `UserProfile` when available.
@@ -936,6 +1024,7 @@ fn append_custom_chat_human_message_resolved(
         at,
         run_id: None,
         reply_to,
+        edited_at: None,
     });
     room.updated_at = at;
 }
@@ -1001,6 +1090,7 @@ pub fn apply_custom_chat_remote_turns(
                     at,
                     run_id: Some(run_id.clone()),
                     reply_to: None,
+                    edited_at: None,
                 });
                 if at > room.updated_at {
                     room.updated_at = at;
@@ -1083,6 +1173,7 @@ pub fn sync_local_room_agent_turns_detailed(
                         at,
                         run_id: Some(run_id.clone()),
                         reply_to: None,
+                        edited_at: None,
                     });
                     if at > room.updated_at {
                         room.updated_at = at;
@@ -1486,6 +1577,56 @@ pub fn custom_chat_message(
     })
 }
 
+/// `POST /api/custom-chats/message/edit` — edit an existing human message authored by `sender`
+/// (local-only fallback handler for unit tests and direct calls).
+#[must_use]
+pub fn custom_chat_edit_message(
+    store: &Agents,
+    body: &[u8],
+    sender: Option<FleetSender<'_>>,
+) -> Response {
+    let req = require!(body, EditCustomChatMessage);
+    let id = req.id.trim();
+    if !valid_custom_chat_id(id) {
+        return error(400, "invalid custom chat id");
+    }
+
+    let _guard = room_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut room = match load_room_unlocked(store.config(), id) {
+        Ok(Some(room)) => room,
+        Ok(None) => return error(404, &format!("custom chat “{id}” not found")),
+        Err(e) => return error(500, &e),
+    };
+    if !custom_chat_sender_allowed(store.config(), &room, sender) {
+        return error(403, "you are not a participant in this custom chat");
+    }
+
+    let edited = match apply_custom_chat_message_edit(&mut room, sender, &req.message_id, &req.text)
+    {
+        Ok(edited) => edited,
+        Err((status, msg)) => return error(status, &msg),
+    };
+
+    let (synced, running_agents, pending_questions) =
+        sync_local_room_agent_turns_detailed(store, &mut room);
+    if (edited || synced)
+        && let Err(e) = save_room_unlocked(store.config(), &room)
+    {
+        return error(500, &e);
+    }
+
+    ok_json(&CustomChatRoomViewEnvelope {
+        view: CustomChatRoomView {
+            room,
+            running_agents,
+        },
+        dispatch_errors: Vec::new(),
+        sync_errors: Vec::new(),
+        pending_questions,
+        viewer_id: Some(custom_chat_viewer_id(sender)),
+    })
+}
+
 /// `POST /api/custom-chats/update` — rename a custom chat room or update its participants.
 #[must_use]
 pub fn custom_chat_update(store: &Agents, body: &[u8]) -> Response {
@@ -1775,6 +1916,205 @@ mod tests {
     }
 
     #[test]
+    fn edit_message_enforces_ownership_updates_reply_quotes_and_merges_safely() {
+        let store = scratch_agents("edit-msg");
+        let created = custom_chat_create(
+            &store,
+            br#"{"title":"Edit Sync","participants":[{"kind":"user","id":"alice-laptop","label":"Alice"}]}"#,
+        );
+        assert_eq!(created.status, 200);
+        let view: CustomChatRoomView = serde_json::from_str(&created.body).expect("view");
+        let room_id = view.room.id;
+
+        // Local user sends a message.
+        let posted = custom_chat_message(
+            &store,
+            serde_json::to_vec(&SendCustomChatMessage {
+                id: room_id.clone(),
+                text: "Original text".to_string(),
+                sender_label: None,
+                reply_to_id: None,
+            })
+            .expect("json")
+            .as_slice(),
+            None,
+        );
+        assert_eq!(posted.status, 200);
+        let after_first: CustomChatRoomView = serde_json::from_str(&posted.body).expect("view");
+        let first_id = after_first.room.messages[0].id.clone();
+        assert_eq!(after_first.room.messages[0].edited_at, None);
+
+        // Alice replies to the first message.
+        let alice = FleetSender {
+            petname: "alice-laptop",
+            nickname: "Alice",
+            user: "alice",
+        };
+        let replied = custom_chat_message(
+            &store,
+            serde_json::to_vec(&SendCustomChatMessage {
+                id: room_id.clone(),
+                text: "Replying to you".to_string(),
+                sender_label: None,
+                reply_to_id: Some(first_id.clone()),
+            })
+            .expect("json")
+            .as_slice(),
+            Some(alice),
+        );
+        assert_eq!(replied.status, 200);
+        let after_reply: CustomChatRoomView = serde_json::from_str(&replied.body).expect("view");
+        let alice_msg_id = after_reply.room.messages[1].id.clone();
+
+        // No-op edit does not set edited_at.
+        let noop = custom_chat_edit_message(
+            &store,
+            serde_json::to_vec(&EditCustomChatMessage {
+                id: room_id.clone(),
+                message_id: first_id.clone(),
+                text: "  Original text  ".to_string(),
+            })
+            .expect("json")
+            .as_slice(),
+            None,
+        );
+        assert_eq!(noop.status, 200);
+        let after_noop: CustomChatRoomView = serde_json::from_str(&noop.body).expect("view");
+        assert_eq!(after_noop.room.messages[0].edited_at, None);
+
+        // Blank edit is rejected with 400.
+        let blank = custom_chat_edit_message(
+            &store,
+            serde_json::to_vec(&EditCustomChatMessage {
+                id: room_id.clone(),
+                message_id: first_id.clone(),
+                text: "   ".to_string(),
+            })
+            .expect("json")
+            .as_slice(),
+            None,
+        );
+        assert_eq!(blank.status, 400);
+
+        // Unknown message returns 404.
+        let unknown = custom_chat_edit_message(
+            &store,
+            serde_json::to_vec(&EditCustomChatMessage {
+                id: room_id.clone(),
+                message_id: "msg-does-not-exist".to_string(),
+                text: "Hi".to_string(),
+            })
+            .expect("json")
+            .as_slice(),
+            None,
+        );
+        assert_eq!(unknown.status, 404);
+
+        // Alice cannot edit local user's message; local user cannot edit Alice's message.
+        let forbidden_alice = custom_chat_edit_message(
+            &store,
+            serde_json::to_vec(&EditCustomChatMessage {
+                id: room_id.clone(),
+                message_id: first_id.clone(),
+                text: "Hijacked".to_string(),
+            })
+            .expect("json")
+            .as_slice(),
+            Some(alice),
+        );
+        assert_eq!(forbidden_alice.status, 403);
+
+        let forbidden_local = custom_chat_edit_message(
+            &store,
+            serde_json::to_vec(&EditCustomChatMessage {
+                id: room_id.clone(),
+                message_id: alice_msg_id.clone(),
+                text: "Hijacked".to_string(),
+            })
+            .expect("json")
+            .as_slice(),
+            None,
+        );
+        assert_eq!(forbidden_local.status, 403);
+
+        // Local user edits their own message -> text, edited_at, and Alice's reply quote all update.
+        let edited = custom_chat_edit_message(
+            &store,
+            serde_json::to_vec(&EditCustomChatMessage {
+                id: room_id.clone(),
+                message_id: first_id.clone(),
+                text: "Updated text".to_string(),
+            })
+            .expect("json")
+            .as_slice(),
+            None,
+        );
+        assert_eq!(edited.status, 200, "{}", edited.body);
+        let after_edit: CustomChatRoomView = serde_json::from_str(&edited.body).expect("view");
+        assert_eq!(after_edit.room.messages[0].text, "Updated text");
+        let first_edit_at = after_edit.room.messages[0].edited_at.expect("edited_at");
+        assert_eq!(
+            after_edit.room.messages[1]
+                .reply_to
+                .as_ref()
+                .map(|r| r.text.as_str()),
+            Some("Updated text")
+        );
+
+        // Alice can edit her own message.
+        let alice_edit = custom_chat_edit_message(
+            &store,
+            serde_json::to_vec(&EditCustomChatMessage {
+                id: room_id.clone(),
+                message_id: alice_msg_id.clone(),
+                text: "Replying with fix".to_string(),
+            })
+            .expect("json")
+            .as_slice(),
+            Some(alice),
+        );
+        assert_eq!(alice_edit.status, 200, "{}", alice_edit.body);
+        let after_alice_edit: CustomChatRoomView =
+            serde_json::from_str(&alice_edit.body).expect("view");
+        assert_eq!(after_alice_edit.room.messages[1].text, "Replying with fix");
+        assert!(after_alice_edit.room.messages[1].edited_at.is_some());
+
+        // Merge with an older snapshot does NOT revert the newer edit, while a newer edit wins.
+        let stale_snapshot = after_reply.room.clone();
+        assert!(
+            merge_and_save_custom_chat_room(store.config(), &stale_snapshot, &stale_snapshot)
+                .expect("merge")
+        );
+        let after_stale = load_custom_chat_room(store.config(), &room_id)
+            .expect("load")
+            .expect("room");
+        assert_eq!(after_stale.messages[0].text, "Updated text");
+        assert_eq!(after_stale.messages[1].text, "Replying with fix");
+
+        let mut newer = after_stale.clone();
+        assert!(
+            apply_custom_chat_message_edit(&mut newer, None, &first_id, "Updated twice")
+                .expect("apply")
+        );
+        let second_edit_at = newer.messages[0].edited_at.expect("edited_at");
+        assert!(second_edit_at > first_edit_at);
+        assert!(
+            merge_and_save_custom_chat_room(store.config(), &after_stale, &newer).expect("merge")
+        );
+        let reloaded = load_custom_chat_room(store.config(), &room_id)
+            .expect("load")
+            .expect("room");
+        assert_eq!(reloaded.messages[0].text, "Updated twice");
+        assert_eq!(
+            reloaded.messages[1]
+                .reply_to
+                .as_ref()
+                .map(|r| r.text.as_str()),
+            Some("Updated twice")
+        );
+    }
+
+    #[test]
     fn extract_mentions_skips_code_blocks_inline_code_and_npm_scopes() {
         let text = concat!(
             "Hey @alice, install @tanstack/react-query and `@inline-agent` or ``@double-tick``.\n",
@@ -1939,6 +2279,7 @@ mod tests {
             at: now,
             run_id: None,
             reply_to: None,
+            edited_at: None,
         }];
         for i in 1..=8 {
             messages.push(CustomChatMessage {
@@ -1951,6 +2292,7 @@ mod tests {
                 at: now + i as u64,
                 run_id: Some(format!("run-{i}")),
                 reply_to: None,
+                edited_at: None,
             });
         }
         let mut room = CustomChatRoom {
@@ -1977,6 +2319,7 @@ mod tests {
             at: now + 9,
             run_id: Some("run-1".to_string()),
             reply_to: None,
+            edited_at: None,
         });
         assert_eq!(relay_rounds_since_last_human(&room), 1);
     }

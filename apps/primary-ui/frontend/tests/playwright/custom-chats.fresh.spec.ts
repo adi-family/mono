@@ -74,7 +74,29 @@ test.describe("Custom chats (messenger UI) — isolated adi-app instance", () =>
     await expect(secondMsg.locator('[data-slot="messenger-reply-quote"]')).toContainText(
       "Deployment checklist is ready for review.",
     );
-    await assertNoLayoutOverflow(page, "Custom chat with messages and reply quote");
+
+    // Edit the first message -> edit bar appears, updated text + edited badge + reply quote update.
+    await firstMsg.hover();
+    await firstMsg.getByRole("button", { name: "Edit message" }).click();
+    await expect(chatMain.locator('[data-slot="messenger-edit-bar"]')).toBeVisible();
+    await expect(chatMain.locator('[data-slot="messenger-edit-bar"]')).toContainText(
+      "Deployment checklist is ready for review.",
+    );
+
+    await composer.click();
+    await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
+    await page.keyboard.type("Deployment checklist is approved and ready.");
+    await chatMain.getByRole("button", { name: "Save edit" }).click();
+
+    const editedFirstMsg = chatMain
+      .locator('[data-slot="messenger-message"]')
+      .filter({ hasText: "Deployment checklist is approved and ready." });
+    await expect(editedFirstMsg).toBeVisible();
+    await expect(editedFirstMsg.locator('[data-slot="messenger-message-edited"]')).toBeVisible();
+    await expect(secondMsg.locator('[data-slot="messenger-reply-quote"]')).toContainText(
+      "Deployment checklist is approved and ready.",
+    );
+    await assertNoLayoutOverflow(page, "Custom chat with messages, edit, and reply quote");
 
     // Manage members: add ops-bot into the room.
     await chatMain.getByRole("button", { name: "Members" }).click();
@@ -90,13 +112,19 @@ test.describe("Custom chats (messenger UI) — isolated adi-app instance", () =>
     await renameInput.press("Enter");
     await expect(chatMain.getByRole("heading", { name: "v2.0 Launch Room" })).toBeVisible();
 
-    // Reload -> room title, members, messages, and reply quote all persist.
+    // Reload -> room title, members, edited message, and updated reply quote all persist.
     await page.reload();
     await expect(chatMain.getByRole("heading", { name: "v2.0 Launch Room" })).toBeVisible();
     await expect(chatMain.locator("header")).toContainText("ops-bot");
     await expect(chatMain.locator('[data-slot="messenger-message"]')).toHaveCount(2);
+    await expect(
+      chatMain
+        .locator('[data-slot="messenger-message"]')
+        .filter({ hasText: "Deployment checklist is approved and ready." })
+        .locator('[data-slot="messenger-message-edited"]'),
+    ).toBeVisible();
     await expect(chatMain.locator('[data-slot="messenger-reply-quote"]')).toContainText(
-      "Deployment checklist is ready for review.",
+      "Deployment checklist is approved and ready.",
     );
 
     // Delete the room via Chat options -> redirects back to /chats and removes room from sidebar.

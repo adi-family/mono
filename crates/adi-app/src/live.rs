@@ -57,9 +57,11 @@ pub(crate) fn watchable(method: &str, path: &str, body: &str) -> Option<Duration
     match method {
         "GET" => match path {
             "/api/health" => Some(IDLE),
+            "/api/custom-chats/get" => Some(FAST),
             "/api/agents"
             | "/api/agents/runs/all"
             | "/api/calls"
+            | "/api/custom-chats"
             | "/api/dashboards"
             | "/api/dashboards/templates"
             | "/api/db"
@@ -930,6 +932,11 @@ mod tests {
     fn only_reads_are_watchable() {
         assert_eq!(watchable("GET", "/api/health", ""), Some(IDLE));
         assert_eq!(watchable("GET", "/api/calls", ""), Some(SLOW));
+        assert_eq!(watchable("GET", "/api/custom-chats", ""), Some(SLOW));
+        assert_eq!(
+            watchable("GET", "/api/custom-chats/get?id=cc-1", ""),
+            Some(FAST)
+        );
         assert_eq!(watchable("GET", "/api/tasks", ""), Some(SLOW));
         assert_eq!(watchable("GET", "/api/llm/backends", ""), Some(SLOW));
         assert_eq!(watchable("POST", "/api/agents/peek", ""), Some(FAST));

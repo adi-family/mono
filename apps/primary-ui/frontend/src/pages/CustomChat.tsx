@@ -19,6 +19,7 @@ import {
   Pencil,
   RefreshCw,
   Reply,
+  Smile,
   Square,
   Trash2,
   User,
@@ -37,9 +38,11 @@ import { CallButton } from "../components/call/CallButton";
 import { CallStage } from "../components/call/CallStage";
 import { ChatMarkdown, type ChatMentionTarget } from "../components/ChatMarkdown";
 import { ChatMicrophone } from "../components/ChatMicrophone";
+import { MessengerMediaPicker, MessengerStickerView } from "../components/MessengerMediaPicker";
 import { renderRoomMessagesContext } from "../lib/voice-realtime";
 import { RichComposerInput, serializeRichComposer } from "../components/RichComposerInput";
 import { copyAdiRef } from "../lib/adi-refs";
+import { appApiBase } from "../lib/app-api";
 import { AppChatError, stopConversation } from "../lib/app-chat";
 import { errorText } from "../lib/app-chat-errors";
 import { useChatList } from "../lib/app-chat-list";
@@ -62,11 +65,13 @@ import {
   participantMentionHandle,
   removeSavedCustomChat,
   roomReplyRuleHint,
+  roomViewFromWire,
   savedCustomChat,
   updateCustomChat,
   type CustomChatMessage,
   type CustomChatParticipant,
 } from "../lib/custom-chats";
+import { useLiveEndpoint } from "../lib/live-ws";
 import { useLinkedMessageScroll } from "../lib/linked-message-scroll";
 import {
   formatDayDivider,
@@ -79,11 +84,20 @@ import {
   senderAccentKey,
   shouldGroupWithPrevious,
 } from "../lib/messenger-format";
+import {
+  formatMessengerPreview,
+  isEmojiOnlyMessage,
+  parseStickerMessage,
+  stickerToken,
+  type MessengerSticker,
+} from "../lib/messenger-stickers";
 import { setSettingsSource } from "../lib/settings-source";
 import {
+  getUserProfile,
   indexUserProfiles,
   listUserProfiles,
   resolveUserDisplay,
+  savedUserProfile,
   savedUserProfiles,
 } from "../lib/user-profiles";
 import { loadUsers, usersKey } from "../lib/users";
@@ -134,16 +148,21 @@ export function CustomChat() {
     setDraft,
     replyingTo,
     setReplyingTo,
+    editingMessage,
+    startEditing,
+    cancelEditing,
     appContext,
     setAppContext,
     error: sendError,
     setError: setSendError,
     sending,
     send,
+    sendSticker,
     discard: discardComposer,
   } = useCustomChatComposer(roomId, source);
   const [caretOffset, setCaretOffset] = useState(0);
   const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
+  const [mediaPickerOpen, setMediaPickerOpen] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -161,6 +180,7 @@ export function CustomChat() {
   const openRoomRef = useRef(roomId);
   openRoomRef.current = roomId;
   const composerRef = useRef<HTMLDivElement>(null);
+  const mediaPickerTriggerRef = useRef<HTMLButtonElement>(null);
   const actionsMenuRef = useRef<HTMLDivElement>(null);
   const copyTimerRef = useRef<number | null>(null);
   const flashTimerRef = useRef<number | null>(null);
@@ -175,6 +195,7 @@ export function CustomChat() {
   useEffect(() => {
     setCaretOffset(0);
     setDismissedMentionKey(null);
+    setMediaPickerOpen(false);
     setMentionIndex(0);
     setEditingTitle(false);
     setTitleDraft("");
@@ -238,18 +259,40 @@ export function CustomChat() {
     [],
   );
 
+  const liveRoomPath = useMemo(() => {
+    if (!roomId) return "";
+    try {
+      return `${appApiBase(source)}/custom-chats/get?id=${encodeURIComponent(roomId)}`;
+    } catch {
+      return "";
+    }
+  }, [roomId, source]);
+
+  const liveRoom = useLiveEndpoint({
+    enabled: Boolean(liveRoomPath),
+    path: liveRoomPath,
+    queryKey: chatQueryKeys.customChat(roomId, source),
+    transform: (data) =>
+      roomViewFromWire(
+        data && typeof data === "object" && !Array.isArray(data)
+          ? (data as Record<string, unknown>)
+          : {},
+      ),
+  });
+
   const roomQuery = useQuery({
     queryKey: chatQueryKeys.customChat(roomId, source),
     queryFn: ({ signal }) => getCustomChat(roomId, signal, source),
     enabled: Boolean(roomId),
     retry: false,
     refetchInterval: (query) => {
+      if (liveRoom) return false;
       // No 404 ends by itself: the chat is gone, or its machine needs an update or pairing.
       if (query.state.error instanceof AppChatError && query.state.error.status === 404) {
         return false;
       }
       const running = query.state.data?.running_agents.length ?? 0;
-      return running > 0 ? 1_500 : 5_000;
+      return running > 0 ? 1_500 : 2_500;
     },
     initialData: () => (roomId ? savedCustomChat(roomId, source)?.data : undefined),
     initialDataUpdatedAt: () => (roomId ? savedCustomChat(roomId, source)?.savedAt : undefined),
@@ -289,6 +332,18 @@ export function CustomChat() {
     initialData: () => savedUserProfiles(source)?.data,
     initialDataUpdatedAt: () => savedUserProfiles(source)?.savedAt,
   });
+
+  // Fallback for own avatar in remote rooms when the user uploaded an avatar locally before syncing.
+  const localProfileQuery = useQuery({
+    queryKey: chatQueryKeys.userProfile(undefined),
+    queryFn: ({ signal }) => getUserProfile(signal, undefined),
+    enabled: source !== undefined,
+    staleTime: 30_000,
+    retry: false,
+    initialData: () => savedUserProfile(undefined)?.data,
+    initialDataUpdatedAt: () => savedUserProfile(undefined)?.savedAt,
+  });
+  const localAvatarFallback = source !== undefined ? localProfileQuery.data?.avatar : undefined;
 
   const profilesById = useMemo(
     () => indexUserProfiles(userProfilesQuery.data),
@@ -524,6 +579,29 @@ export function CustomChat() {
     editable?.focus();
   }
 
+  function focusComposerEnd() {
+    window.requestAnimationFrame(() => {
+      const editable = composerRef.current?.querySelector<HTMLElement>(
+        "[data-slot=chat-composer-input]",
+      );
+      if (!editable) return;
+      editable.focus();
+      if (editable instanceof HTMLTextAreaElement || editable instanceof HTMLInputElement) {
+        const len = editable.value.length;
+        editable.setSelectionRange(len, len);
+      } else if (editable.isContentEditable) {
+        const selection = window.getSelection();
+        if (selection) {
+          const range = document.createRange();
+          range.selectNodeContents(editable);
+          range.collapse(false);
+          selection.removeAllRanges();
+          selection.addRange(range);
+        }
+      }
+    });
+  }
+
   function applyMention(option: MentionOption) {
     if (!activeMention) return;
     const prefix = draft.slice(0, activeMention.start);
@@ -541,6 +619,12 @@ export function CustomChat() {
     focusComposer();
   }
 
+  function startEditMessage(msg: CustomChatMessage) {
+    startEditing(msg);
+    setCaretOffset(msg.text.length);
+    focusComposerEnd();
+  }
+
   function appendDraftText(text: string) {
     setDraft((current) => {
       const next = [current.trimEnd(), text.trim()].filter(Boolean).join(" ");
@@ -549,6 +633,19 @@ export function CustomChat() {
       if (openRoomRef.current === roomId) setCaretOffset(next.length);
       return next;
     });
+  }
+
+  function handleInsertEmoji(emoji: string) {
+    setDraft((current) => {
+      const pos = Math.max(0, Math.min(caretOffset, current.length));
+      const next = `${current.slice(0, pos)}${emoji}${current.slice(pos)}`;
+      if (openRoomRef.current === roomId) setCaretOffset(pos + emoji.length);
+      return next;
+    });
+  }
+
+  function handleSelectSticker(sticker: MessengerSticker) {
+    void sendSticker(stickerToken(sticker.id)).catch(() => {});
   }
 
   const handleComposerSend = useCallback(
@@ -810,7 +907,9 @@ export function CustomChat() {
   const composerDisabledReason = voiceBusy
     ? "Finish dictation before sending your message."
     : sending
-      ? "Sending message."
+      ? editingMessage
+        ? "Saving edit."
+        : "Sending message."
       : "";
 
   const headerSubtitle = isDirectUserChat
@@ -1461,7 +1560,9 @@ export function CustomChat() {
                   })
                 : null;
             const msgLink = `${roomUrl}#${msg.id}`;
-            const isHighlighted = highlightedMessageId === msg.id || flashedMessageId === msg.id;
+            const isBeingEdited = editingMessage?.id === msg.id;
+            const isHighlighted =
+              highlightedMessageId === msg.id || flashedMessageId === msg.id || isBeingEdited;
             const repliesToMe = Boolean(
               msg.reply_to &&
               isOwnCustomChatMessage(msg.reply_to, {
@@ -1489,6 +1590,8 @@ export function CustomChat() {
               : msg.sender_label || (isOwnUser ? "You" : msg.sender_id);
             const clock = msg.at > 0 ? formatMessageClock(msg.at) : "";
             const fullTime = msg.at > 0 ? formatFullTimestamp(msg.at) : "";
+            const sticker = parseStickerMessage(msg.text);
+            const emojiOnly = !sticker && isEmojiOnlyMessage(msg.text);
 
             return (
               <div key={msg.id}>
@@ -1498,6 +1601,7 @@ export function CustomChat() {
                   data-slot="messenger-message"
                   data-grouped={grouped ? "true" : "false"}
                   data-own={isOwnUser ? "true" : "false"}
+                  data-editing={isBeingEdited ? "true" : undefined}
                   data-affects-me={affectsMe ? "true" : undefined}
                   onDoubleClick={(event) => {
                     if (window.getSelection()?.toString()) return;
@@ -1544,8 +1648,16 @@ export function CustomChat() {
                         <UserAvatar
                           id={msg.sender_id}
                           label={displayLabel}
-                          avatar={resolvedSender?.avatar}
-                          source={source}
+                          avatar={
+                            resolvedSender?.avatar ?? (isOwnUser ? localAvatarFallback : undefined)
+                          }
+                          source={
+                            resolvedSender?.avatar
+                              ? source
+                              : isOwnUser && localAvatarFallback
+                                ? undefined
+                                : source
+                          }
                           senderSource={msg.sender_source}
                           size="md"
                         />
@@ -1627,24 +1739,44 @@ export function CustomChat() {
                           {replySenderLabel}
                         </span>
                         <span className="text-muted-foreground line-clamp-2 text-[12px] leading-4">
-                          {replyPreviewText(msg.reply_to.text)}
+                          {replyPreviewText(formatMessengerPreview(msg.reply_to.text))}
                         </span>
                       </button>
                     )}
 
                     {/* Message body */}
-                    <div className="text-foreground text-[14px] leading-[1.45] [&_img]:max-h-96 [&_img]:rounded-xl [&_img]:border [&_img]:border-border/40">
-                      <ChatMarkdown
-                        source={isOwnUser ? source : effectiveAgentSource}
-                        allowSnippets={isAgent}
-                        mentions={markdownMentions}
-                        onMentionClick={insertMentionHandle}
-                        onSendMessage={isAgent ? handleSnippetSend : undefined}
-                        onUpdateModelContext={isAgent ? setAppContext : undefined}
+                    {sticker ? (
+                      <MessengerStickerView sticker={sticker} />
+                    ) : emojiOnly ? (
+                      <p
+                        data-slot="messenger-jumboji"
+                        className="my-0.5 text-4xl leading-snug select-text"
                       >
-                        {msg.text}
-                      </ChatMarkdown>
-                    </div>
+                        {msg.text.trim()}
+                      </p>
+                    ) : (
+                      <div className="text-foreground text-[14px] leading-[1.45] [&_img]:max-h-96 [&_img]:rounded-xl [&_img]:border [&_img]:border-border/40">
+                        <ChatMarkdown
+                          source={isOwnUser ? source : effectiveAgentSource}
+                          allowSnippets={isAgent}
+                          mentions={markdownMentions}
+                          onMentionClick={insertMentionHandle}
+                          onSendMessage={isAgent ? handleSnippetSend : undefined}
+                          onUpdateModelContext={isAgent ? setAppContext : undefined}
+                        >
+                          {msg.text}
+                        </ChatMarkdown>
+                      </div>
+                    )}
+                    {msg.edited_at && (
+                      <span
+                        data-slot="messenger-message-edited"
+                        title={`Edited ${formatFullTimestamp(msg.edited_at)}`}
+                        className="text-muted-foreground/70 mt-0.5 inline-block text-[10px] italic select-none"
+                      >
+                        edited
+                      </span>
+                    )}
                   </div>
 
                   {/* Floating hover action toolbar (zero layout height at rest) */}
@@ -1662,6 +1794,18 @@ export function CustomChat() {
                       <Reply aria-hidden="true" className="size-3" />
                       <span className="hidden sm:inline">Reply</span>
                     </button>
+                    {isOwnUser && !sticker && (
+                      <button
+                        type="button"
+                        title="Edit message"
+                        aria-label="Edit message"
+                        className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-1 rounded px-1.5 transition-colors"
+                        onClick={() => startEditMessage(msg)}
+                      >
+                        <Pencil aria-hidden="true" className="size-3" />
+                        <span className="hidden sm:inline">Edit</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       title="Copy message"
@@ -1853,6 +1997,33 @@ export function CustomChat() {
           </div>
         )}
 
+        {editingMessage && (
+          <div
+            data-slot="messenger-edit-bar"
+            className="border-border/70 border-l-primary bg-muted/40 mb-2 flex items-center gap-2 rounded-lg border border-l-[3px] px-2.5 py-1.5 text-xs"
+          >
+            <Pencil aria-hidden="true" className="text-primary size-3.5 shrink-0" />
+            <div className="min-w-0 flex-1">
+              <p className="text-primary truncate text-[11px] font-semibold">Editing message</p>
+              <p className="text-muted-foreground truncate text-[11px]">
+                {replyPreviewText(editingMessage.text, 120)}
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-label="Cancel edit"
+              title="Cancel edit"
+              className="text-muted-foreground hover:text-foreground shrink-0 rounded p-0.5 transition-colors"
+              onClick={() => {
+                cancelEditing();
+                focusComposer();
+              }}
+            >
+              <X aria-hidden="true" className="size-3.5" />
+            </button>
+          </div>
+        )}
+
         {replyingTo &&
           (() => {
             const replyBarAccent = senderAccent(senderAccentKey(replyingTo));
@@ -1874,7 +2045,7 @@ export function CustomChat() {
                     Replying to {replyingTo.sender_label}
                   </p>
                   <p className="text-muted-foreground truncate text-[11px]">
-                    {replyPreviewText(replyingTo.text, 120)}
+                    {replyPreviewText(formatMessengerPreview(replyingTo.text), 120)}
                   </p>
                 </div>
                 <button
@@ -1896,74 +2067,130 @@ export function CustomChat() {
           </p>
         )}
 
-        <ChatComposer
-          key={`${source ?? ""}:${room.id}`}
-          value={draft}
-          onValueChange={(next) => {
-            setDraft(next);
-            window.requestAnimationFrame(syncCaretFromDom);
-          }}
-          onSend={handleComposerSend}
-          disabled={Boolean(composerDisabledReason)}
-          disabledReason={composerDisabledReason || "The chat is unavailable."}
-          placeholder={
-            roomAgents.length > 1
-              ? "Write a message… use @agent or @all to trigger replies"
-              : `Write a message to ${room.title}…`
-          }
-          sendLabel="Send message"
-          renderInput={(inputProps) => (
-            <RichComposerInput
-              {...inputProps}
-              onKeyDownIntercept={(event) => {
-                if (filteredMentions.length === 0) {
-                  if (event.key === "Escape" && replyingTo) {
+        <div className="relative">
+          <MessengerMediaPicker
+            open={mediaPickerOpen}
+            onClose={() => setMediaPickerOpen(false)}
+            onSelectEmoji={handleInsertEmoji}
+            onSelectSticker={handleSelectSticker}
+            triggerRef={mediaPickerTriggerRef}
+          />
+          <ChatComposer
+            key={`${source ?? ""}:${room.id}`}
+            value={draft}
+            onValueChange={(next) => {
+              setDraft(next);
+              window.requestAnimationFrame(syncCaretFromDom);
+            }}
+            onSend={handleComposerSend}
+            disabled={Boolean(composerDisabledReason)}
+            disabledReason={composerDisabledReason || "The chat is unavailable."}
+            placeholder={
+              editingMessage
+                ? "Edit your message…"
+                : roomAgents.length > 1
+                  ? "Write a message… use @agent or @all to trigger replies"
+                  : `Write a message to ${room.title}…`
+            }
+            sendLabel={editingMessage ? "Save edit" : "Send message"}
+            sendingLabel={editingMessage ? "Saving edit…" : "Sending message…"}
+            renderInput={(inputProps) => (
+              <RichComposerInput
+                {...inputProps}
+                onKeyDownIntercept={(event) => {
+                  if (filteredMentions.length === 0) {
+                    if (event.key === "Escape" && editingMessage) {
+                      event.preventDefault();
+                      cancelEditing();
+                      return true;
+                    }
+                    if (event.key === "Escape" && replyingTo) {
+                      event.preventDefault();
+                      setReplyingTo(null);
+                      return true;
+                    }
+                    if (
+                      event.key === "ArrowUp" &&
+                      !draft.trim() &&
+                      !editingMessage &&
+                      !replyingTo
+                    ) {
+                      const lastOwn = [...room.messages].reverse().find(
+                        (msg) =>
+                          msg.sender_id !== "system" &&
+                          !parseStickerMessage(msg.text) &&
+                          isOwnCustomChatMessage(msg, {
+                            viewerId: effectiveViewerId,
+                            source,
+                            askingUser,
+                          }),
+                      );
+                      if (lastOwn) {
+                        event.preventDefault();
+                        startEditMessage(lastOwn);
+                        return true;
+                      }
+                    }
+                    return false;
+                  }
+                  if (event.key === "ArrowDown") {
                     event.preventDefault();
-                    setReplyingTo(null);
+                    setMentionIndex((i) => (i + 1) % filteredMentions.length);
+                    return true;
+                  }
+                  if (event.key === "ArrowUp") {
+                    event.preventDefault();
+                    setMentionIndex(
+                      (i) => (i - 1 + filteredMentions.length) % filteredMentions.length,
+                    );
+                    return true;
+                  }
+                  if (event.key === "Enter" || event.key === "Tab") {
+                    event.preventDefault();
+                    const chosen = filteredMentions[mentionIndex] ?? filteredMentions[0];
+                    if (chosen) applyMention(chosen);
+                    return true;
+                  }
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    if (activeMentionKey) setDismissedMentionKey(activeMentionKey);
                     return true;
                   }
                   return false;
-                }
-                if (event.key === "ArrowDown") {
-                  event.preventDefault();
-                  setMentionIndex((i) => (i + 1) % filteredMentions.length);
-                  return true;
-                }
-                if (event.key === "ArrowUp") {
-                  event.preventDefault();
-                  setMentionIndex(
-                    (i) => (i - 1 + filteredMentions.length) % filteredMentions.length,
-                  );
-                  return true;
-                }
-                if (event.key === "Enter" || event.key === "Tab") {
-                  event.preventDefault();
-                  const chosen = filteredMentions[mentionIndex] ?? filteredMentions[0];
-                  if (chosen) applyMention(chosen);
-                  return true;
-                }
-                if (event.key === "Escape") {
-                  event.preventDefault();
-                  if (activeMentionKey) setDismissedMentionKey(activeMentionKey);
-                  return true;
-                }
-                return false;
+                }}
+              />
+            )}
+          >
+            <Button
+              ref={mediaPickerTriggerRef}
+              type="button"
+              variant={mediaPickerOpen ? "secondary" : "ghost"}
+              size="icon"
+              className="size-7 shrink-0"
+              aria-label="Emoji and stickers"
+              title="Emoji and stickers"
+              aria-expanded={mediaPickerOpen}
+              aria-haspopup="dialog"
+              data-slot="messenger-media-trigger"
+              disabled={sending}
+              disabledReason="Sending message."
+              onClick={() => setMediaPickerOpen((open) => !open)}
+            >
+              <Smile aria-hidden="true" className="size-4" />
+            </Button>
+            <ChatMicrophone
+              key={`${source ?? ""}:${room.id}`}
+              onText={appendDraftText}
+              chat={{
+                agent: room.title,
+                context: () => renderRoomMessagesContext(room.messages),
+                onCommit: handleSnippetSend,
               }}
+              disabledReason={sending ? "Sending message." : ""}
+              onBusyChange={setVoiceBusy}
             />
-          )}
-        >
-          <ChatMicrophone
-            key={`${source ?? ""}:${room.id}`}
-            onText={appendDraftText}
-            chat={{
-              agent: room.title,
-              context: () => renderRoomMessagesContext(room.messages),
-              onCommit: handleSnippetSend,
-            }}
-            disabledReason={sending ? "Sending message." : ""}
-            onBusyChange={setVoiceBusy}
-          />
-        </ChatComposer>
+          </ChatComposer>
+        </div>
 
         {roomAgents.length > 0 && (
           <p className="text-muted-foreground mt-1.5 px-1 text-[11px]">

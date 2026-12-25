@@ -10,6 +10,7 @@ import {
   resolveUserDisplay,
   savedUserProfile,
   savedUserProfiles,
+  syncUserProfileToNode,
   validateUsernameDraft,
   type UserProfile,
 } from "./user-profiles";
@@ -118,5 +119,73 @@ describe("user profiles helpers", () => {
     );
     assert.equal(isUnsupportedUserProfilesError(new AppChatError("Not found", 404)), true);
     assert.equal(isUnsupportedUserProfilesError(new AppChatError("Peer offline", 502)), false);
+  });
+
+  it("syncs local avatar bytes and profile to a paired node and falls back on 409 username conflict", async () => {
+    const calls: Array<{ url: string; method: string; contentType?: string; body?: string }> = [];
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const headers = new Headers(init?.headers);
+        const contentType = headers.get("content-type") ?? undefined;
+        calls.push({
+          url,
+          method,
+          contentType,
+          body: typeof init?.body === "string" ? init.body : undefined,
+        });
+
+        if (url === "/api/app/user/avatar/0123456789abcdef.jpg") {
+          return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]), {
+            status: 200,
+            headers: { "Content-Type": "image/jpeg" },
+          });
+        }
+        if (url === "/api/app/node/hetzner-nosh/api/user/avatar") {
+          return Response.json({
+            ok: true,
+            avatar: "upload:0123456789abcdef.jpg",
+            avatar_url: "/api/user/avatar/0123456789abcdef.jpg",
+          });
+        }
+        if (url === "/api/app/node/hetzner-nosh/api/user/profile") {
+          const body = JSON.parse(String(init?.body ?? "{}"));
+          if (body.username === "taken") {
+            return Response.json({ ok: false, error: "username already taken" }, { status: 409 });
+          }
+          return Response.json({
+            id: "igors-macbook-pro",
+            display_name: body.display_name,
+            username: body.username ?? "existing",
+            avatar: body.avatar,
+            updated_at: 42,
+          });
+        }
+        return Response.json({ ok: false, error: "unexpected" }, { status: 404 });
+      }) as typeof fetch;
+
+      const result = await syncUserProfileToNode(
+        {
+          display_name: "Ihor",
+          username: "taken",
+          avatar: "upload:0123456789abcdef.jpg",
+        },
+        "hetzner-nosh",
+      );
+      assert.equal(result.status, "synced");
+      if (result.status === "synced") {
+        assert.equal(result.profile.avatar, "upload:0123456789abcdef.jpg");
+        assert.match(result.note ?? "", /taken/);
+      }
+      assert.equal(calls[0]?.url, "/api/app/user/avatar/0123456789abcdef.jpg");
+      assert.equal(calls[1]?.url, "/api/app/node/hetzner-nosh/api/user/avatar");
+      assert.equal(calls[1]?.contentType, "image/jpeg");
+      assert.equal(calls[2]?.url, "/api/app/node/hetzner-nosh/api/user/profile");
+      assert.equal(calls[3]?.url, "/api/app/node/hetzner-nosh/api/user/profile");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
