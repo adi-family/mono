@@ -38,11 +38,10 @@ impl Version {
     /// The version that `file` is at, together with the files it imports by a relative path.
     ///
     /// # Errors
-    /// [`Failure::Host`] if `file` can't be read, and otherwise whatever kept it from being built
-    /// into one module with what it imports.
+    /// Whatever kept `file` from being read, or from being built into one module with what it
+    /// imports.
     pub(crate) fn of(file: &Path) -> std::result::Result<Self, Failure> {
-        let content = std::fs::read(file)
-            .map_err(|e| Error::Describe(format!("couldn't read {}: {e}", file.display())))?;
+        let content = std::fs::read(file).map_err(|e| Failure::to_read(file, &e))?;
         let is_bundle = imports_by_relative_path(&String::from_utf8_lossy(&content));
         let content = if is_bundle { bundle(file)? } else { content };
         Ok(Self { content, is_bundle })

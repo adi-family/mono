@@ -391,9 +391,13 @@ mod tests {
     #[test]
     fn only_a_verdict_on_the_file_makes_a_run_that_fails() {
         assert!(version_to_run(Err(Failure::File("Unexpected ;".into()))).is_ok());
-        assert!(version_to_run(Err(Failure::Unfinished("too slow".into()))).is_err());
-        let gone = Error::Describe("couldn't read it".into());
-        assert!(version_to_run(Err(Failure::Host(gone))).is_err());
+        for no_verdict in [
+            Failure::Unfinished("too slow".into()),
+            Failure::Unreadable("not allowed".into()),
+            Failure::Host(Error::Describe("couldn't spawn bun".into())),
+        ] {
+            assert!(version_to_run(Err(no_verdict)).is_err());
+        }
     }
 
     fn claimed(pourer: &WorkflowRunPourer) -> RunRow {

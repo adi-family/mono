@@ -131,6 +131,7 @@ Why a workflow file can't be described, or bundled.
 pub(crate) enum Failure {
     File(String),
     Unfinished(String),
+    Unreadable(String),
     Host(Error),
 }
 ```
@@ -509,6 +510,7 @@ The first line of a harness that marks its requests.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Announcement {
+    #[serde(rename = "requestMark")]
     mark: String,
 }
 ```

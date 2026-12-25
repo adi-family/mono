@@ -200,8 +200,22 @@ pub(crate) enum Failure {
     /// `bun` took too long over it, or was killed. That can be the file's doing, or that of a
     /// machine which is busy or out of memory.
     Unfinished(String),
-    /// Anything else, which the next try may not meet.
+    /// It can't be read. Another file may well be.
+    Unreadable(String),
+    /// Anything else. It would have come of any other file as well, and the next try may not meet it.
     Host(Error),
+}
+
+impl Failure {
+    /// What it is when reading `file` fails with `error`.
+    pub(crate) fn to_read(file: &Path, error: &std::io::Error) -> Self {
+        let why = format!("couldn't read {}: {error}", file.display());
+        // `ENFILE` and `EMFILE`, which `std` has no names for: no file can be opened at the moment.
+        if cfg!(unix) && matches!(error.raw_os_error(), Some(23 | 24)) {
+            return Self::Host(Error::Describe(why));
+        }
+        Self::Unreadable(why)
+    }
 }
 
 impl From<Error> for Failure {
@@ -213,7 +227,9 @@ impl From<Error> for Failure {
 impl From<Failure> for Error {
     fn from(failure: Failure) -> Self {
         match failure {
-            Failure::File(why) | Failure::Unfinished(why) => Self::Describe(why),
+            Failure::File(why) | Failure::Unfinished(why) | Failure::Unreadable(why) => {
+                Self::Describe(why)
+            }
             Failure::Host(error) => error,
         }
     }
@@ -222,7 +238,7 @@ impl From<Failure> for Error {
 struct CacheEntry {
     mtime: SystemTime,
     len: u64,
-    /// The file's shape, or the text of a [`Failure`] that is not the host's.
+    /// The file's shape, or the text of its [`Failure::File`] or [`Failure::Unfinished`].
     found: std::result::Result<WorkflowShape, String>,
     /// When this was found out, if it only stands for [`RECHECK_AFTER`].
     provisional_since: Option<Instant>,
@@ -244,6 +260,14 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
 /// crate's own harness is seeded to. [`Error::Store`] if the copy that its runs read can't be
 /// written.
 pub fn describe(config: &Config, path: &Path) -> Result<WorkflowShape> {
+    Ok(shape_of(config, path)?)
+}
+
+/// [`describe`], for a caller to whom it matters what a failure is about.
+pub(crate) fn shape_of(
+    config: &Config,
+    path: &Path,
+) -> std::result::Result<WorkflowShape, Failure> {
     describe_rechecking(config, path, RECHECK_AFTER)
 }
 
@@ -251,8 +275,8 @@ fn describe_rechecking(
     config: &Config,
     path: &Path,
     recheck_after: Duration,
-) -> Result<WorkflowShape> {
-    let shape = remembered(path, recheck_after, || {
+) -> std::result::Result<WorkflowShape, Failure> {
+    remembered(path, recheck_after, || {
         let version = Version::of(path)?;
         let shape = if version.is_bundle() {
             let (_, pinned) = version.pin(config)?;
@@ -263,8 +287,7 @@ fn describe_rechecking(
             run_describe(config, path)?
         };
         Ok((shape, version.is_bundle()))
-    })?;
-    Ok(shape)
+    })
 }
 
 /// What the pinned copy at `path` declares. It is described as it is, even if it still imports
@@ -284,15 +307,15 @@ fn describe_pinned_rechecking(
 }
 
 /// What is known of the file at `path`, or else what `find_out` returns: its shape, and whether
-/// that is provisional, which is to say that it stands for no longer than `recheck_after`. What is
-/// wrong with the file is always provisional, and a [`Failure::Host`] is not remembered at all.
+/// that is provisional, which is to say that it stands for no longer than `recheck_after`. What
+/// came of running `bun` on the file is always provisional if it is a failure, and any other failure
+/// is not remembered at all.
 fn remembered(
     path: &Path,
     recheck_after: Duration,
     find_out: impl FnOnce() -> std::result::Result<(WorkflowShape, bool), Failure>,
 ) -> std::result::Result<WorkflowShape, Failure> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| Error::Describe(format!("couldn't stat {}: {e}", path.display())))?;
+    let meta = std::fs::metadata(path).map_err(|e| Failure::to_read(path, &e))?;
     let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     let len = meta.len();
 
@@ -314,7 +337,7 @@ fn remembered(
     let (found, is_provisional) = match find_out() {
         Ok((shape, is_provisional)) => (Ok(shape), is_provisional),
         Err(Failure::File(why) | Failure::Unfinished(why)) => (Err(why), true),
-        Err(host) => return Err(host),
+        Err(other) => return Err(other),
     };
     let mut guard = cache()
         .lock()
@@ -586,7 +609,7 @@ mod tests {
         let config = scratch("imports");
         bootstrap(&config).expect("bootstrap");
         let file = workflow_file(&config, "report.ts", IMPORTS_LIB);
-        let recheck = || describe_rechecking(&config, &file, Duration::ZERO);
+        let recheck = || Ok::<_, Error>(describe_rechecking(&config, &file, Duration::ZERO)?);
 
         workflow_file(&config, "lib.ts", "export const name = (;\n");
         let error = recheck().expect_err("nothing to import").to_string();
@@ -643,9 +666,9 @@ mod tests {
         );
         let file = workflow_file(&config, "broken.ts", &body);
         let runs_when_described = |recheck_after| {
-            let error = describe_rechecking(&config, &file, recheck_after)
-                .expect_err("it throws")
-                .to_string();
+            let failure =
+                describe_rechecking(&config, &file, recheck_after).expect_err("it throws");
+            let error = Error::from(failure).to_string();
             assert!(error.contains("not today"), "{error}");
             std::fs::read(&runs).expect("it has run").len()
         };
@@ -658,15 +681,20 @@ mod tests {
         std::fs::remove_dir_all(config.root()).ok();
     }
 
-    /// As when the machine is out of processes for a moment.
+    /// As when the machine is out of processes for a moment, or nobody may read the file yet.
     #[test]
-    fn a_failure_that_is_not_the_files_own_is_not_remembered() {
+    fn a_failure_is_not_remembered_if_bun_has_not_run_on_the_file() {
         let config = scratch("host");
         let file = workflow_file(&config, "fine.ts", "");
         let no_bun = || Err(Error::Describe("couldn't spawn bun".into()).into());
         assert!(matches!(
             remembered(&file, RECHECK_AFTER, no_bun),
             Err(Failure::Host(_))
+        ));
+        let not_allowed = || Err(Failure::Unreadable("not allowed".into()));
+        assert!(matches!(
+            remembered(&file, RECHECK_AFTER, not_allowed),
+            Err(Failure::Unreadable(_))
         ));
 
         let shape = WorkflowShape {
@@ -677,6 +705,20 @@ mod tests {
         let found = remembered(&file, RECHECK_AFTER, || Ok((shape.clone(), false)));
         assert_eq!(found.expect("the next time"), shape);
         std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_says_nothing_about_the_others() {
+        let file = Path::new("report.ts");
+        let failure = |code| Failure::to_read(file, &std::io::Error::from_raw_os_error(code));
+        for of_this_file in [2, 13] {
+            assert!(matches!(failure(of_this_file), Failure::Unreadable(_)));
+        }
+        if cfg!(unix) {
+            for out_of_descriptors in [23, 24] {
+                assert!(matches!(failure(out_of_descriptors), Failure::Host(_)));
+            }
+        }
     }
 
     #[cfg(unix)]

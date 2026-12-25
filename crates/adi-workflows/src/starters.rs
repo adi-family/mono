@@ -12,9 +12,9 @@
 use adi_events::Events;
 
 use crate::causation;
-use crate::describe::TriggerDef;
+use crate::describe::{self, Failure, TriggerDef};
 use crate::discover::{self, WorkflowFile};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::pour::WorkflowRunPourer;
 use crate::store::WorkflowStore;
 
@@ -38,8 +38,9 @@ pub struct Started {
 /// batch row, and ack the whole batch — once, regardless of how many runs it started. A workflow
 /// file that fails to describe (bad syntax, a broken import) is logged and treated as having no
 /// event triggers for this tick, exactly like `adi_schedules::tick` skipping one bad rule: it
-/// must never stop the rest of the batch from being matched against every other workflow. Only a
-/// store that can't say which workflows are enabled leaves the batch to the next tick.
+/// must never stop the rest of the batch from being matched against every other workflow. Only what
+/// is wrong with none of the files, and would be in the way of any, leaves the batch to the next
+/// tick (see [`listening`]).
 ///
 /// Before pouring, reads the matched event's own causer (`caused_by_run`/`workflow_run` on its
 /// payload — see [`causation::causer_of_payload`]) and refuses the match — logging why, starting
@@ -67,7 +68,7 @@ pub fn tick(
         Ok(listening) => listening,
         Err(e) => {
             // Not acked, or a workflow that is enabled would miss the whole batch.
-            tracing::warn!(error = %e, "couldn't tell which workflows are enabled; their events wait");
+            tracing::warn!(error = %e, "couldn't tell which events start a workflow; they wait");
             return Vec::new();
         }
     };
@@ -126,7 +127,8 @@ pub fn tick(
 /// costs a look into the store, and may cost a run of `bun`.
 ///
 /// # Errors
-/// [`Error::Store`](crate::error::Error::Store) if the store can't say what is enabled.
+/// If the store can't say what is enabled, `bun` can't be started, or the copy that a file is
+/// described from can't be written.
 fn listening(
     config: &adi_config::Config,
     store: &WorkflowStore,
@@ -136,7 +138,7 @@ fn listening(
         // Disabled is the default for a workflow this store has never been told about (see
         // `WorkflowStore::is_enabled`) — same gate the schedule starter applies.
         if store.is_enabled(&file.id)? {
-            let triggers = event_triggers(config, &file);
+            let triggers = event_triggers(config, &file)?;
             listening.push((file, triggers));
         }
     }
@@ -145,27 +147,30 @@ fn listening(
 
 /// Just the `event(...)` triggers out of a workflow file's full `on` list — a describe failure is
 /// logged and reads as "none", so one broken file never stops the rest of the batch matching.
-fn event_triggers(config: &adi_config::Config, file: &WorkflowFile) -> Vec<EventPattern> {
-    match crate::describe::describe(config, &file.path) {
-        Ok(shape) => shape
-            .on
-            .into_iter()
-            .filter_map(|t| match t {
-                TriggerDef::Event {
-                    pattern,
-                    where_clause,
-                } => Some(EventPattern {
-                    pattern,
-                    where_clause,
-                }),
-                TriggerDef::Schedule { .. } | TriggerDef::Manual => None,
-            })
-            .collect(),
-        Err(e) => {
+///
+/// # Errors
+/// That of a [`Failure::Host`], which is about no file in particular.
+fn event_triggers(config: &adi_config::Config, file: &WorkflowFile) -> Result<Vec<EventPattern>> {
+    let shape = match describe::shape_of(config, &file.path) {
+        Ok(shape) => shape,
+        Err(Failure::Host(e)) => return Err(e),
+        Err(failure) => {
+            let e = Error::from(failure);
             tracing::warn!(workflow = %file.id, path = %file.path.display(), error = %e, "couldn't describe a workflow file; treating it as having no event triggers this tick");
-            Vec::new()
+            return Ok(Vec::new());
         }
-    }
+    };
+    let triggers = shape.on.into_iter().filter_map(|t| match t {
+        TriggerDef::Event {
+            pattern,
+            where_clause,
+        } => Some(EventPattern {
+            pattern,
+            where_clause,
+        }),
+        TriggerDef::Schedule { .. } | TriggerDef::Manual => None,
+    });
+    Ok(triggers.collect())
 }
 
 struct EventPattern {
@@ -380,6 +385,67 @@ mod tests {
         std::fs::rename(&aside, &dir).expect("the store back in its place");
         let started = tick(&events, &config, &store(&config), &pourer(&config));
         assert_eq!(started.len(), 1, "{started:?}");
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// Nothing is wrong with the file, and no other one could be described either.
+    #[test]
+    fn events_wait_until_the_copy_that_a_workflow_is_described_from_can_be_written() {
+        let config = scratch("no-copy");
+        crate::describe::bootstrap(&config).expect("bootstrap");
+        write_workflow(
+            &config,
+            "lib.ts",
+            "export const name = \"test.custom.happened\";\n",
+        );
+        write_workflow(
+            &config,
+            "on-custom.ts",
+            "import { event } from \"@adi/workflows\";\n\
+             import { name } from \"./lib\";\n\
+             export const on = event(name);\n",
+        );
+        let store = store(&config);
+        store.set_enabled("on-custom", true).expect("enable");
+        let events = Events::with_config(config.clone());
+        for _ in 0..5 {
+            events.emit("test.custom.happened", "{}").expect("emit");
+        }
+
+        let versions = config.root().join("workflows-versions");
+        std::fs::write(&versions, "").expect("a file where the copies go");
+        assert!(tick(&events, &config, &store, &pourer(&config)).is_empty());
+
+        std::fs::remove_file(&versions).expect("the file");
+        let started = tick(&events, &config, &store, &pourer(&config));
+        assert_eq!(started.len(), 5, "{started:?}");
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// It may stay like that for good, and every other workflow would wait as long.
+    #[cfg(unix)]
+    #[test]
+    fn events_do_not_wait_for_a_file_that_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let config = scratch("unreadable");
+        crate::describe::bootstrap(&config).expect("bootstrap");
+        let on_custom = "import { event } from \"@adi/workflows\";\n\
+                         export const on = event(\"test.custom.happened\");\n";
+        write_workflow(&config, "readable.ts", on_custom);
+        // It has no triggers either for a user who may read everything.
+        write_workflow(&config, "secret.ts", "export const on = (;\n");
+        let secret = config.module("workflows").dir().join("secret.ts");
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let store = store(&config);
+        store.set_enabled("readable", true).expect("enable");
+        store.set_enabled("secret", true).expect("enable");
+        let events = Events::with_config(config.clone());
+        events.emit("test.custom.happened", "{}").expect("emit");
+
+        let started = tick(&events, &config, &store, &pourer(&config));
+        assert_eq!(started.len(), 1, "{started:?}");
+        assert_eq!(started[0].workflow, "readable");
         std::fs::remove_dir_all(config.root()).ok();
     }
 
