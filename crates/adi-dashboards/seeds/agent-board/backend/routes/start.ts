@@ -7,5 +7,5 @@ export const path = "/start";
 
 export default async (req: Request) => {
   const { name, message } = await body(req);
-  return panel("/api/agents/run", { name, message });
+  return panel("/api/agents/run", { name, message, launched_by: "human" });
 };

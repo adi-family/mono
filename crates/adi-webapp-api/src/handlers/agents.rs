@@ -415,16 +415,16 @@ fn run_agent_as(
     let launched_by = match forced_launched_by {
         Some(forced) => forced,
         None => {
-            // Absent is a person: this endpoint is what the control panel presses, and everything
-            // else that launches an agent has its own path (the CLI, which reads its caller from
-            // the environment).
+            // Absent is automation: interactive human UIs (primary-ui, iOS AdiFleet, chat drawers)
+            // pass `launched_by: "human"` explicitly, while background dashboard jobs, webhooks,
+            // and scripts that omit `launched_by` must not pollute "Started by me" or notifications.
             let launched_by = req
                 .launched_by
                 .as_deref()
                 .map(str::trim)
                 .filter(|by| !by.is_empty())
-                .unwrap_or(adi_agents::launcher::HUMAN);
-            attribute_human(launched_by, sender)
+                .unwrap_or(adi_agents::launcher::AUTOMATION);
+            attribute_human(store.config(), launched_by, sender)
         }
     };
     // What this one run runs the agent *as* — see `adi_agents::overrides` for why an absent key and
@@ -1011,12 +1011,13 @@ pub fn review_run(store: &Agents, body: &[u8]) -> Response {
 
     // A person pressed Review. The brief is machine-written, but the run is theirs — and it is
     // their rail it has to be findable in afterwards.
+    let review_launcher = attribute_human(store.config(), adi_agents::launcher::HUMAN, None);
     let launch = match store.launch(
         &reviewer.name,
         &review.brief,
         &adi_agents::LaunchOptions {
             working_dir: working_dir.as_deref(),
-            launched_by: Some(adi_agents::launcher::HUMAN),
+            launched_by: Some(&review_launcher),
             ..adi_agents::LaunchOptions::default()
         },
     ) {
@@ -1865,17 +1866,37 @@ pub(super) fn asking_user<'a>(sender: Option<FleetSender<'a>>) -> Option<&'a str
         .map(|s| s.user)
 }
 
-/// Name a plain person launch with whoever is asking (`asking_user`) — `human:<user>` instead of
-/// the bare word, so `?filter=me` can tell this person's launches apart from a paired peer's
-/// later. Anything that already names an agent or automation is left exactly as sent: only the
-/// bare word, [`adi_agents::launcher::HUMAN`], is ever enriched.
-fn attribute_human(launched_by: &str, sender: Option<FleetSender<'_>>) -> String {
-    if launched_by != adi_agents::launcher::HUMAN {
+/// Attribute a human launch with who asked ([`asking_user`]) and which machine originated it:
+/// - Local launch (`sender: None`) → `human@<local-node>` (preserving an explicit `@machine` or
+///   `:user` if already set).
+/// - Fleet peer launch (`sender: Some(s)`) → `human:<user>@<petname>` (or `human@<petname>` when
+///   the peer credential has no username), always using the authenticated peer identity so a peer
+///   cannot spoof another user or machine.
+///
+/// Anything that already names an agent (`agent:<name>`) or automation (`automation`) is left
+/// untouched.
+pub(super) fn attribute_human(
+    config: &adi_config::Config,
+    launched_by: &str,
+    sender: Option<FleetSender<'_>>,
+) -> String {
+    if !adi_agents::launcher::is_human(launched_by) {
         return launched_by.to_string();
     }
-    match asking_user(sender) {
-        Some(user) => format!("{}{user}", adi_agents::launcher::HUMAN_PREFIX),
-        None => launched_by.to_string(),
+    match sender {
+        Some(s) => {
+            let machine = (!s.petname.trim().is_empty())
+                .then_some(s.petname.trim())
+                .or_else(|| (!s.nickname.trim().is_empty()).then_some(s.nickname.trim()));
+            adi_agents::launcher::format_human(asking_user(Some(s)), machine)
+        }
+        None => {
+            let user = adi_agents::launcher::human_user(launched_by);
+            let local_name = adi_mesh::node::nickname_in(config);
+            let machine = adi_agents::launcher::human_machine(launched_by)
+                .or_else(|| (!local_name.trim().is_empty()).then_some(local_name.trim()));
+            adi_agents::launcher::format_human(user, machine)
+        }
     }
 }
 
@@ -2683,12 +2704,12 @@ pub fn save_agent(store: &Agents, body: &[u8], sender: Option<FleetSender<'_>>) 
         // is looking at it. Everything else that creates a definition has its own path (the CLI,
         // which reads its caller from the environment).
         created_by: match req.created_by.as_deref().map(str::trim) {
-            Some(by) if !by.is_empty() => by.to_string(),
+            Some(by) if !by.is_empty() => attribute_human(store.config(), by, sender),
             // Absent is a person: named with whoever is asking (`attribute_human`, the same
             // identity a human run launch gets), so ADI-MONO-171 G3's "edit only agents they
-            // created" has a `human:<user>` to compare a mesh member's own agents against. A local
-            // caller (`sender: None`) still gets the bare word, unchanged.
-            _ => attribute_human(adi_agents::launcher::HUMAN, sender),
+            // created" has a `human:<user>@<machine>` to compare a mesh member's own agents
+            // against.
+            _ => attribute_human(store.config(), adi_agents::launcher::HUMAN, sender),
         },
         // The store owns the timestamps.
         created_at: 0,
@@ -2841,9 +2862,10 @@ fn member_run_refusal(
     let Some(self_user) = asking_user(sender) else {
         return refusal();
     };
-    let owner = format!("{}{self_user}", adi_agents::launcher::HUMAN_PREFIX);
     match store.runs(agent).into_iter().find(|r| r.run_id == run_id) {
-        Some(found) if found.launched_by == owner => None,
+        Some(found) if adi_agents::launcher::human_user(&found.launched_by) == Some(self_user) => {
+            None
+        }
         Some(_) => refusal(),
         None => None,
     }
@@ -2873,8 +2895,7 @@ fn member_agent_refusal(
     let Some(self_user) = asking_user(sender) else {
         return refusal();
     };
-    let owner = format!("{}{self_user}", adi_agents::launcher::HUMAN_PREFIX);
-    if existing.created_by == owner {
+    if adi_agents::launcher::human_user(&existing.created_by) == Some(self_user) {
         None
     } else {
         refusal()
@@ -4538,7 +4559,19 @@ mod tests {
             crate::types::LAUNCHED_BY_HUMAN_PREFIX,
             adi_agents::launcher::HUMAN_PREFIX
         );
-        for value in ["human", "human:igor", "", "automation", "agent:reviewer"] {
+        assert_eq!(
+            crate::types::LAUNCHED_BY_HUMAN_MACHINE_SEP,
+            adi_agents::launcher::HUMAN_MACHINE_SEP
+        );
+        for value in [
+            "human",
+            "human@studio",
+            "human:igor",
+            "human:igor@laptop-b",
+            "",
+            "automation",
+            "agent:reviewer",
+        ] {
             assert_eq!(
                 crate::types::launched_by_is_human(value),
                 adi_agents::launcher::is_human(value),
@@ -4547,6 +4580,11 @@ mod tests {
             assert_eq!(
                 crate::types::launched_by_user(value),
                 adi_agents::launcher::human_user(value),
+                "{value:?}"
+            );
+            assert_eq!(
+                crate::types::launched_by_machine(value),
+                adi_agents::launcher::human_machine(value),
                 "{value:?}"
             );
         }
@@ -4575,7 +4613,9 @@ mod tests {
     fn a_save_with_no_created_by_defaults_to_human_and_a_later_save_cannot_change_it() {
         let store = scratch("created-by-default");
         assert_eq!(save_agent(&store, &body(None, None), None).status, 200);
-        assert_eq!(saved(&store).created_by, adi_agents::launcher::HUMAN);
+        let initial = saved(&store).created_by;
+        assert!(adi_agents::launcher::is_human(&initial));
+        assert!(adi_agents::launcher::human_machine(&initial).is_some());
 
         let resaved = serde_json::json!({
             "name": "solver", "backend": "pty:claude", "created_by": "agent:reviewer",
@@ -4586,7 +4626,7 @@ mod tests {
         );
         assert_eq!(
             saved(&store).created_by,
-            adi_agents::launcher::HUMAN,
+            initial,
             "an edit cannot reassign who created the definition"
         );
     }
@@ -6497,12 +6537,15 @@ mod tests {
         );
     }
 
-    /// A plain launch is named with whoever asked, exactly when a message would be tagged with
-    /// them too — a bare local launch, or one with no username on the credential, stays bare.
+    /// A human launch carries both the user (when present) and the originating machine id:
+    /// `human:<user>@<petname>` for a fleet peer, `human@<local-node>` locally, and `human@<petname>`
+    /// for a peer with no username on its credential.
     #[test]
     fn attribute_human_names_a_plain_launch_when_the_sender_can_say_who() {
+        let store = scratch("attribute-human");
         assert_eq!(
             attribute_human(
+                store.config(),
                 adi_agents::launcher::HUMAN,
                 Some(FleetSender {
                     petname: "laptop-b",
@@ -6510,15 +6553,18 @@ mod tests {
                     user: "igor",
                 })
             ),
-            "human:igor",
+            "human:igor@laptop-b",
         );
-        assert_eq!(
-            attribute_human(adi_agents::launcher::HUMAN, None),
-            "human",
-            "a local launch names nobody",
+        let local = attribute_human(store.config(), adi_agents::launcher::HUMAN, None);
+        assert!(
+            adi_agents::launcher::is_human(&local)
+                && adi_agents::launcher::human_user(&local).is_none()
+                && adi_agents::launcher::human_machine(&local).is_some(),
+            "a local launch tags the local machine id: got {local:?}",
         );
         assert_eq!(
             attribute_human(
+                store.config(),
                 adi_agents::launcher::HUMAN,
                 Some(FleetSender {
                     petname: "laptop-b",
@@ -6526,11 +6572,12 @@ mod tests {
                     user: "",
                 })
             ),
-            "human",
-            "a peer with no username on its credential names nobody either",
+            "human@laptop-b",
+            "a peer with no username still tags its machine petname",
         );
         assert_eq!(
             attribute_human(
+                store.config(),
                 "agent:planner",
                 Some(FleetSender {
                     petname: "laptop-b",

@@ -312,14 +312,12 @@ fn filter_runs<'a>(
         .filter(|r| match run_filter {
             None => true,
             Some(RunFilter::Starred) => r.starred || agent_starred,
-            Some(RunFilter::Me) => match caller {
-                Some(c) => r.launched_by == format!("user:{}", c.user),
-                None => r.launched_by == "human",
-            },
-            Some(RunFilter::Mine) => match caller {
-                Some(c) => r.launched_by == format!("user:{}", c.user),
-                None => r.launched_by == "human" || r.launched_by.starts_with("agent:"),
-            },
+            Some(RunFilter::Me) => {
+                let asking = caller.map(|c| c.user.as_str()).filter(|u| !u.is_empty());
+                adi_agents::launcher::is_human(&r.launched_by)
+                    && adi_agents::launcher::human_user(&r.launched_by) == asking
+            }
+            Some(RunFilter::Mine) => adi_agents::launcher::is_human(&r.launched_by),
         })
         .collect()
 }
@@ -1162,12 +1160,19 @@ impl AgentsMutation {
         let store = app_ctx(ctx)?.agents.clone();
         let caller = caller_opt(ctx);
         let agent = input.agent.clone();
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "name": input.agent,
             "message": input.message,
             "attachments": input.attachments.unwrap_or_default(),
-            "launched_by": input.launched_by.unwrap_or_else(|| "human".to_string()),
         });
+        if let Some(launched_by) = input.launched_by
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "launched_by".to_string(),
+                serde_json::Value::String(launched_by),
+            );
+        }
         let value: serde_json::Value = run_blocking(move || {
             let body = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
             let sender = caller.as_ref().map(super::GraphqlCaller::as_fleet_sender);

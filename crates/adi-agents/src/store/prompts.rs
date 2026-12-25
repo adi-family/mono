@@ -93,15 +93,16 @@ fn replied(conn: &Connection, agent: &str) -> Vec<(u64, String)> {
 fn started(conn: &Connection, agent: &str) -> Vec<(u64, String)> {
     let Ok(mut stmt) = conn.prepare_cached(
         "SELECT s.started_at, s.message FROM sessions s
-          WHERE s.agent = ?1 AND (s.launched_by = ?2 OR s.launched_by LIKE ?4)
+          WHERE s.agent = ?1 AND (s.launched_by = ?2 OR s.launched_by LIKE ?4 OR s.launched_by LIKE ?5)
             AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.agent = s.agent AND t.session = s.id)
           ORDER BY s.started_at DESC LIMIT ?3",
     ) else {
         return Vec::new();
     };
     let human_named = format!("{}%", launcher::HUMAN_PREFIX);
+    let human_machine = format!("{}{}%", launcher::HUMAN, launcher::HUMAN_MACHINE_SEP);
     stmt.query_map(
-        rusqlite::params![agent, launcher::HUMAN, WINDOW, human_named],
+        rusqlite::params![agent, launcher::HUMAN, WINDOW, human_named, human_machine],
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
     )
     .map(|rows| {

@@ -1640,11 +1640,10 @@ fn launched_by() -> String {
 
     launcher::by_caller().unwrap_or_else(|| {
         if std::io::stdin().is_terminal() {
-            launcher::HUMAN
+            launcher::format_human(None, Some(&adi_mesh::node::nickname()))
         } else {
-            launcher::AUTOMATION
+            launcher::AUTOMATION.to_string()
         }
-        .to_string()
     })
 }
 
@@ -1653,7 +1652,8 @@ fn launched_by() -> String {
 /// unattended script (`AUTOMATION`), but nothing here ever runs unattended enough to need that
 /// distinction, so the CLI with no `$ADI_AGENT` is always a person saving a definition by hand.
 fn created_by_for_save() -> String {
-    launcher::by_caller().unwrap_or_else(|| launcher::HUMAN.to_string())
+    launcher::by_caller()
+        .unwrap_or_else(|| launcher::format_human(None, Some(&adi_mesh::node::nickname())))
 }
 
 /// The wake that reports a launched run back to whoever launched it.
@@ -2215,7 +2215,8 @@ pub(crate) mod tests {
             std::env::remove_var("ADI_AGENT");
             std::env::remove_var("ADI_RUN_ID");
         }
-        assert_eq!(created_by_for_save(), launcher::HUMAN);
+        assert!(launcher::is_human(&created_by_for_save()));
+        assert!(launcher::human_machine(&created_by_for_save()).is_some());
 
         #[allow(unsafe_code)]
         unsafe {

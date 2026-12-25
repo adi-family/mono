@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use adi_agents::{Agents, Error as AgentError, Marker};
 use adi_config::Config;
 
-use super::agents::FleetSender;
+use super::agents::{FleetSender, attribute_human};
 use super::response::{FromBody, Response, error, ok_json};
 use crate::types::{
     AgentTurn, CreateCustomChat, CustomChatAgentLink, CustomChatMessage, CustomChatParticipant,
@@ -1226,10 +1226,7 @@ pub fn dispatch_local_custom_chat_agent_scoped(
     }
 
     let prompt = build_custom_chat_prompt(room, agent_name, None, 0, true);
-    let launched_by = match sender.filter(|s| !s.user.is_empty()) {
-        Some(s) => format!("{}:{}", adi_agents::launcher::HUMAN, s.user),
-        None => adi_agents::launcher::HUMAN.to_string(),
-    };
+    let launched_by = attribute_human(store.config(), adi_agents::launcher::HUMAN, sender);
     let owner_instructions = custom_chat_owner_instructions(store.config(), sender);
     let lease = custom_chat_lease_for(store, agent_name, user_scope);
     let launch = store

@@ -3608,20 +3608,41 @@ pub const LAUNCHED_BY_HUMAN: &str = "human";
 /// [`LAUNCHED_BY_HUMAN`] is restated here.
 pub const LAUNCHED_BY_HUMAN_PREFIX: &str = "human:";
 
+/// Separator before the originating machine id on a human launch (`human@<machine>` or
+/// `human:<user>@<machine>`). Mirrors `adi_agents::launcher::HUMAN_MACHINE_SEP`.
+pub const LAUNCHED_BY_HUMAN_MACHINE_SEP: char = '@';
+
 /// Whether [`AgentRunInfo::launched_by`] reads as a person, named or not. Mirrors
 /// `adi_agents::launcher::is_human`.
 #[must_use]
 pub fn launched_by_is_human(launched_by: &str) -> bool {
-    launched_by == LAUNCHED_BY_HUMAN || launched_by.starts_with(LAUNCHED_BY_HUMAN_PREFIX)
+    launched_by == LAUNCHED_BY_HUMAN
+        || launched_by.starts_with(LAUNCHED_BY_HUMAN_PREFIX)
+        || launched_by
+            .strip_prefix(LAUNCHED_BY_HUMAN)
+            .is_some_and(|rest| rest.starts_with(LAUNCHED_BY_HUMAN_MACHINE_SEP))
 }
 
-/// The named person behind a human launch, or `None` for a bare [`LAUNCHED_BY_HUMAN`] launch,
-/// which names nobody in particular. Mirrors `adi_agents::launcher::human_user`.
+/// The named person behind a human launch (stripping any `@<machine>` suffix), or `None` for a
+/// bare [`LAUNCHED_BY_HUMAN`] or `human@<machine>` launch. Mirrors `adi_agents::launcher::human_user`.
 #[must_use]
 pub fn launched_by_user(launched_by: &str) -> Option<&str> {
-    launched_by
-        .strip_prefix(LAUNCHED_BY_HUMAN_PREFIX)
-        .filter(|u| !u.is_empty())
+    let rest = launched_by.strip_prefix(LAUNCHED_BY_HUMAN_PREFIX)?;
+    let user = rest
+        .split_once(LAUNCHED_BY_HUMAN_MACHINE_SEP)
+        .map_or(rest, |(u, _)| u);
+    (!user.is_empty()).then_some(user)
+}
+
+/// The originating machine id behind a human launch (`@<machine>`), or `None` when absent.
+/// Mirrors `adi_agents::launcher::human_machine`.
+#[must_use]
+pub fn launched_by_machine(launched_by: &str) -> Option<&str> {
+    if !launched_by_is_human(launched_by) {
+        return None;
+    }
+    let (_, machine) = launched_by.split_once(LAUNCHED_BY_HUMAN_MACHINE_SEP)?;
+    (!machine.is_empty()).then_some(machine)
 }
 
 /// Whether [`AgentDto::created_by`] counts as "mine" for the **Agents page's** Mine filter and the

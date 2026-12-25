@@ -345,10 +345,16 @@ function matchesAgentPageFilter(
   }
   if (options.filter === "mine" || options.filter === "me") {
     const launcher = conversation.launchedBy ?? "";
-    const human = launcher === "human" || launcher.startsWith("human:");
+    const human =
+      launcher === "human" || launcher.startsWith("human:") || launcher.startsWith("human@");
     if (!human) return false;
     if (options.filter === "me") {
-      const user = launcher === "human" ? null : launcher.slice("human:".length) || null;
+      let user: string | null = null;
+      if (launcher.startsWith("human:")) {
+        const rest = launcher.slice("human:".length);
+        const atIdx = rest.indexOf("@");
+        user = (atIdx >= 0 ? rest.slice(0, atIdx) : rest) || null;
+      }
       if (user !== (conversation.askingUser ?? null)) return false;
     }
   }

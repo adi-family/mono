@@ -7,15 +7,15 @@
 //! Three words and an absence:
 //!
 //! * [`HUMAN`] — a person asked for it. The control panel (somebody is looking at it), or a
-//!   terminal somebody typed into. [`HUMAN_PREFIX`] is the same word, named: `human:<user>` when
-//!   the request crossed the mesh under a credential (`adi_mesh`'s `FLEET_USER_HEADER`), which is
-//!   what tells one person's launches apart from another's once a fleet can
-//!   put more than one in the same session store. The bare word is still every local launch — a
-//!   machine paired with nobody, or a peer who verified with no username on the credential, is
-//!   only ever one person, and naming the only person it could be would be noise.
+//!   terminal somebody typed into. [`HUMAN_PREFIX`] names the person (`human:<user>`) when the
+//!   request crossed the mesh under a credential (`adi_mesh`'s `FLEET_USER_HEADER`), and
+//!   [`HUMAN_MACHINE_SEP`] attaches the originating machine id (`human@<machine>` for a local or
+//!   unnamed launch, `human:<user>@<machine>` for a named fleet peer). Bare `"human"` and
+//!   `"human:<user>"` without `@<machine>` remain valid for historical sessions.
 //! * `agent:<name>` — another agent's run asked for it, through a tool on its PATH. See
 //!   [`by_caller`].
-//! * [`AUTOMATION`] — something started it with nobody there: a trigger, a cron, a script.
+//! * [`AUTOMATION`] — something started it with nobody there: a trigger, a cron, a script, or an
+//!   API caller that did not declare itself a person.
 //! * `""` — nobody wrote it down. Every session opened before this existed, and any launcher that
 //!   declines to say. Never treated as human: a filter for "mine" that swept in everything
 //!   unattributed would be no filter at all on a machine with a year of history.
@@ -26,14 +26,35 @@
 pub const HUMAN: &str = "human";
 
 /// The prefix a human launch carries once it names who asked — `human:<user>`, the credential
-/// that named them. See the module doc for when a launch is named and when it stays bare.
+/// that named them. May also carry `@<machine>` via [`HUMAN_MACHINE_SEP`].
 pub const HUMAN_PREFIX: &str = "human:";
+
+/// Separator before the originating machine id on a human launch (`human@<machine>` or
+/// `human:<user>@<machine>`).
+pub const HUMAN_MACHINE_SEP: char = '@';
 
 /// Something with nobody watching asked for this run — a trigger, a schedule, a script.
 pub const AUTOMATION: &str = "automation";
 
 /// The prefix an agent-launched run carries, ahead of the launching agent's name.
 pub const AGENT_PREFIX: &str = "agent:";
+
+/// Format a human launcher tag with an optional username and optional originating machine id:
+/// - `(None, None)` -> `"human"`
+/// - `(None, Some("studio"))` -> `"human@studio"`
+/// - `(Some("igor"), None)` -> `"human:igor"`
+/// - `(Some("igor"), Some("laptop-b"))` -> `"human:igor@laptop-b"`
+#[must_use]
+pub fn format_human(user: Option<&str>, machine: Option<&str>) -> String {
+    let user = user.map(str::trim).filter(|s| !s.is_empty());
+    let machine = machine.map(str::trim).filter(|s| !s.is_empty());
+    match (user, machine) {
+        (Some(u), Some(m)) => format!("{HUMAN_PREFIX}{u}{HUMAN_MACHINE_SEP}{m}"),
+        (Some(u), None) => format!("{HUMAN_PREFIX}{u}"),
+        (None, Some(m)) => format!("{HUMAN}{HUMAN_MACHINE_SEP}{m}"),
+        (None, None) => HUMAN.to_string(),
+    }
+}
 
 /// `agent:<name>` when this process is running inside an agent's conversation, `None` when it is
 /// not.
@@ -49,16 +70,31 @@ pub fn by_caller() -> Option<String> {
 
 #[must_use]
 pub fn is_human(launched_by: &str) -> bool {
-    launched_by == HUMAN || launched_by.starts_with(HUMAN_PREFIX)
+    launched_by == HUMAN
+        || launched_by.starts_with(HUMAN_PREFIX)
+        || launched_by
+            .strip_prefix(HUMAN)
+            .is_some_and(|rest| rest.starts_with(HUMAN_MACHINE_SEP))
 }
 
-/// The named person behind a human launch — the part after [`HUMAN_PREFIX`] — or `None` for a
-/// bare [`HUMAN`] launch, which names nobody in particular.
+/// The named person behind a human launch — the part after [`HUMAN_PREFIX`] and before any
+/// `@<machine>` suffix — or `None` for a bare [`HUMAN`] or `human@<machine>` launch.
 #[must_use]
 pub fn human_user(launched_by: &str) -> Option<&str> {
-    launched_by
-        .strip_prefix(HUMAN_PREFIX)
-        .filter(|u| !u.is_empty())
+    let rest = launched_by.strip_prefix(HUMAN_PREFIX)?;
+    let user = rest.split_once(HUMAN_MACHINE_SEP).map_or(rest, |(u, _)| u);
+    (!user.is_empty()).then_some(user)
+}
+
+/// The originating machine id behind a human launch — the part after `@` in `human@<machine>` or
+/// `human:<user>@<machine>` — or `None` when none was recorded.
+#[must_use]
+pub fn human_machine(launched_by: &str) -> Option<&str> {
+    if !is_human(launched_by) {
+        return None;
+    }
+    let (_, machine) = launched_by.split_once(HUMAN_MACHINE_SEP)?;
+    (!machine.is_empty()).then_some(machine)
 }
 
 /// Whether this vocabulary's owner counts as "mine" for the **Agents page's** Mine filter — a
@@ -89,27 +125,62 @@ mod tests {
     #[test]
     fn only_the_word_human_reads_as_a_person() {
         assert!(is_human(HUMAN));
+        assert!(
+            is_human("human@studio"),
+            "a machine-tagged local launch is a person's"
+        );
         assert!(is_human("human:igor"), "a named launch is still a person's");
+        assert!(
+            is_human("human:igor@laptop-b"),
+            "a user+machine launch is a person's"
+        );
         assert!(!is_human(""));
         assert!(!is_human(AUTOMATION));
         assert!(!is_human("agent:adi-agent"));
+        assert!(!is_human("humanoid"));
     }
 
     #[test]
     fn human_user_names_only_a_tagged_launch() {
         assert_eq!(human_user(HUMAN), None);
+        assert_eq!(human_user("human@studio"), None);
         assert_eq!(human_user("human:igor"), Some("igor"));
+        assert_eq!(human_user("human:igor@laptop-b"), Some("igor"));
         assert_eq!(
             human_user("human:"),
             None,
             "an empty name is no name at all"
         );
+        assert_eq!(human_user("human:@laptop-b"), None);
         assert_eq!(human_user(AUTOMATION), None);
+    }
+
+    #[test]
+    fn human_machine_extracts_originating_machine() {
+        assert_eq!(human_machine(HUMAN), None);
+        assert_eq!(human_machine("human:igor"), None);
+        assert_eq!(human_machine("human@studio"), Some("studio"));
+        assert_eq!(human_machine("human:igor@laptop-b"), Some("laptop-b"));
+        assert_eq!(human_machine("human@"), None);
+        assert_eq!(human_machine("agent:coder@studio"), None);
+    }
+
+    #[test]
+    fn format_human_handles_user_and_machine_combinations() {
+        assert_eq!(format_human(None, None), "human");
+        assert_eq!(format_human(None, Some("studio")), "human@studio");
+        assert_eq!(format_human(Some("igor"), None), "human:igor");
+        assert_eq!(
+            format_human(Some("igor"), Some("laptop-b")),
+            "human:igor@laptop-b"
+        );
+        assert_eq!(format_human(Some(" "), Some("studio")), "human@studio");
     }
 
     #[test]
     fn mine_counts_human_and_unknown_but_not_machine_made() {
         assert!(is_mine(HUMAN));
+        assert!(is_mine("human@studio"));
         assert!(is_mine(""), "no definition has ever had this filled in");
         assert!(!is_mine(AUTOMATION));
         assert!(!is_mine("agent:adi-agent"));

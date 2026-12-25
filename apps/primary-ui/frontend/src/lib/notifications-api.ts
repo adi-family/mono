@@ -290,16 +290,36 @@ export function threadWatchKey(agent: string, runId: string): string {
   return `${agent}:${runId}`;
 }
 
+/** Parse a human `launchedBy` string (`human`, `human@machine`, `human:user`, `human:user@machine`). */
+export function parseHumanLauncher(launchedBy: string | null | undefined): {
+  isHuman: boolean;
+  user: string | null;
+  machine: string | null;
+} {
+  const raw = launchedBy?.trim() ?? "";
+  if (raw === "human") return { isHuman: true, user: null, machine: null };
+  if (raw.startsWith("human@")) {
+    const machine = raw.slice("human@".length) || null;
+    return { isHuman: true, user: null, machine };
+  }
+  if (raw.startsWith("human:")) {
+    const rest = raw.slice("human:".length);
+    const atIdx = rest.indexOf("@");
+    const user = (atIdx >= 0 ? rest.slice(0, atIdx) : rest) || null;
+    const machine = atIdx >= 0 ? rest.slice(atIdx + 1) || null : null;
+    return { isHuman: true, user, machine };
+  }
+  return { isHuman: false, user: null, machine: null };
+}
+
 /** Canonical "Started by me" check matching the backend's `?filter=me` and notifications feed. */
 export function isConversationStartedByMe(
   conversation: Pick<Conversation, "launchedBy" | "askingUser"> | null | undefined,
 ): boolean {
   if (!conversation) return false;
-  const launcher = conversation.launchedBy ?? "";
-  const human = launcher === "human" || launcher.startsWith("human:");
-  if (!human) return false;
-  const user = launcher === "human" ? null : launcher.slice("human:".length) || null;
-  return user === (conversation.askingUser ?? null);
+  const parsed = parseHumanLauncher(conversation.launchedBy);
+  if (!parsed.isHuman) return false;
+  return parsed.user === (conversation.askingUser ?? null);
 }
 
 /**

@@ -7,6 +7,7 @@ import {
   isRunTrulyFinished,
   isViewingNotificationTarget,
   normalizeNotificationsState,
+  parseHumanLauncher,
   sortNotifications,
   type NotificationItem,
 } from "./notifications-api";
@@ -93,13 +94,32 @@ test("suppresses alerts only when viewing the exact visible chat or custom room"
   assert.equal(isViewingNotificationTarget(room, "/tasks", "", true), false);
 });
 
-test("identifies conversations started by the current user", () => {
+test("identifies conversations started by the current user including machine tags", () => {
   assert.equal(isConversationStartedByMe({ launchedBy: "human", askingUser: null }), true);
+  assert.equal(isConversationStartedByMe({ launchedBy: "human@studio", askingUser: null }), true);
   assert.equal(isConversationStartedByMe({ launchedBy: "human:igor", askingUser: "igor" }), true);
-  assert.equal(isConversationStartedByMe({ launchedBy: "human:pat", askingUser: "igor" }), false);
+  assert.equal(
+    isConversationStartedByMe({ launchedBy: "human:igor@laptop-b", askingUser: "igor" }),
+    true,
+  );
+  assert.equal(
+    isConversationStartedByMe({ launchedBy: "human:pat@laptop-b", askingUser: "igor" }),
+    false,
+  );
   assert.equal(isConversationStartedByMe({ launchedBy: "agent:coder", askingUser: null }), false);
   assert.equal(isConversationStartedByMe({ launchedBy: "automation", askingUser: null }), false);
   assert.equal(isConversationStartedByMe({ launchedBy: "", askingUser: null }), false);
+
+  assert.deepEqual(parseHumanLauncher("human@studio"), {
+    isHuman: true,
+    user: null,
+    machine: "studio",
+  });
+  assert.deepEqual(parseHumanLauncher("human:igor@laptop-b"), {
+    isHuman: true,
+    user: "igor",
+    machine: "laptop-b",
+  });
 });
 
 test("treats a run as finished only when no awaits, queue, questions, or waiting state remain", () => {
