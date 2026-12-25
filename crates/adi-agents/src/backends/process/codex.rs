@@ -16,6 +16,9 @@ pub(crate) enum Continuation<'a> {
     Resume {
         thread_id: &'a str,
         revert_before_turn_id: Option<&'a str>,
+        /// Whether an earlier launch asked for that revert and ended without an answer, so that
+        /// Codex may no longer have the turn.
+        revert_asked: bool,
     },
 }
 
@@ -117,11 +120,13 @@ pub(crate) fn argv_with_cli(
     if let Continuation::Resume {
         thread_id,
         revert_before_turn_id,
+        revert_asked,
     } = cont
     {
         options["thread"]["threadId"] = (*thread_id).into();
         if let Some(before) = revert_before_turn_id {
             options["revertBeforeTurnId"] = (*before).into();
+            options["revertAsked"] = (*revert_asked).into();
         }
     }
     if !image_paths.is_empty() {
@@ -187,12 +192,14 @@ mod tests {
             &Continuation::Resume {
                 thread_id: "saved",
                 revert_before_turn_id: Some("turn-2"),
+                revert_asked: true,
             },
             &[],
         );
         let opts: serde_json::Value = serde_json::from_str(&args[4]).unwrap();
         assert_eq!(opts["thread"]["threadId"], "saved");
         assert_eq!(opts["revertBeforeTurnId"], "turn-2");
+        assert_eq!(opts["revertAsked"], true);
         assert_eq!(args.last().unwrap(), "-");
     }
 }

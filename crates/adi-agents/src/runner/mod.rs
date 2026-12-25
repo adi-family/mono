@@ -163,7 +163,11 @@ pub trait Runner: Send + Sync {
     }
 
     /// Make the engine forget everything it was told from `from` (unix millis) onwards, so the
-    /// next [`send`](Runner::send) continues from what came before.
+    /// next [`send`](Runner::send) continues from what came before. A `from` of 0 keeps nothing.
+    ///
+    /// `next` is the moment of the next message that began a turn of its own, if there was one: a
+    /// runner whose record of its turns may have gaps needs it to tell the turn that answered the
+    /// message at `from` from a later one.
     ///
     /// Called on an idle session only, and **before** the store drops the turns themselves — a
     /// runner that cannot find its cut fails here with the transcript still whole. A moment in
@@ -173,7 +177,7 @@ pub trait Runner: Send + Sync {
     /// # Errors
     /// Returns [`Error::Unsupported`](crate::Error::Unsupported), ready to show, when this engine
     /// keeps a history it cannot cut.
-    fn rewind(&self, _session: &dyn Session, _from: u64) -> Result<()> {
+    fn rewind(&self, _session: &dyn Session, _from: u64, _next: Option<u64>) -> Result<()> {
         Err(crate::Error::Unsupported(format!(
             "a {} conversation can't be rewound",
             self.kind()

@@ -1711,6 +1711,7 @@ pub(crate) enum Continuation<'a> {
     Resume {
         thread_id: &'a str,
         revert_before_turn_id: Option<&'a str>,
+        revert_asked: bool,
     },
 }
 ```
@@ -3687,7 +3688,7 @@ struct CodexTurnAnchor {
 What this runner keeps about a session: the child it started, and the engine session that child established. Nothing else — everything durable is the store's.
 
 ```rust
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pid: Option<u32>,
@@ -3703,10 +3704,14 @@ struct State {
     codex_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     codex_turns: Vec<CodexTurnAnchor>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    codex_turns_whole: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_turn_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_revert_before: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    codex_revert_asked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_credential: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

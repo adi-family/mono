@@ -226,7 +226,18 @@ def run(options, message):
         emit('thread.started', thread_id=thread)
         revert_before = options.get('revertBeforeTurnId')
         if revert_before:
-            request('thread/revert', {'threadId': thread, 'beforeTurnId': revert_before})
+            try:
+                request('thread/revert', {'threadId': thread, 'beforeTurnId': revert_before})
+            except RpcError as error:
+                reason = error.error.get('message') or str(error)
+                # An earlier launch may have made this cut and been stopped before it heard so. Only
+                # then does a missing turn mean that nothing is left to do.
+                if not (options.get('revertAsked') and revert_before in reason
+                        and 'not found' in reason):
+                    emit('thread.revert_refused', turn_id=revert_before)
+                    raise RuntimeError(
+                        'cannot make Codex forget the messages that were edited away: ' + reason
+                        + '; edit the first message or start a new conversation') from error
         turn_input = [{'type': 'text', 'text': message}]
         for image_path in options.get('images', []):
             turn_input.append({'type': 'localImage', 'path': image_path})

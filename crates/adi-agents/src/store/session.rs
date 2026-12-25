@@ -139,9 +139,9 @@ impl Session for SessionRef<'_> {
 /// lost, whatever its engine answered. Mark first leaves neither, which is a run that is over.
 ///
 /// For the one [`send`](crate::runner::Runner::send) of a start, and for nothing after it. What a
-/// runner writes later — the thread that waits for its child, a stop, a rewind — belongs to no
-/// launch and must not end the one of a newer turn, so [`state_writer`](Session::state_writer)
-/// hands out the plain writer.
+/// runner writes about an earlier turn — that `send` before its spawn, the thread that waits for a
+/// child, a stop, a rewind — belongs to no launch and must not end the one of a newer turn, so
+/// [`state_writer`](Session::state_writer) hands out the plain writer.
 #[derive(Debug)]
 pub(crate) struct LaunchSession<'a> {
     session: SessionRef<'a>,

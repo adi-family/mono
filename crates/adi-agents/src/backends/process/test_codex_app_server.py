@@ -27,7 +27,13 @@ for line in sys.stdin:
   assert p['threadId']=='locked' and p['excludeTurns'] is True
   r={'thread':{'id':'branched'}}
  elif m=='thread/revert':
-  assert p['threadId']=='saved' and p['beforeTurnId']=='turn-2'
+  assert p['threadId']=='saved'
+  refusal={'gone':'turn not found: gone','old':'thread/revert only supports paginated threads',
+           'lost':'thread not found: saved','busy':'turn busy is still running'}.get(p['beforeTurnId'])
+  if refusal:
+   print(json.dumps({'id':v['id'],'error':{'code':-32600,'message':refusal}}),flush=True)
+   continue
+  assert p['beforeTurnId']=='turn-2'
   r={}
  elif m in ('thread/start','thread/resume'): r={'thread':{'id':p.get('threadId','new')}}
  elif m=='turn/start': r={'turn':{'id':'turn-1'}}
@@ -80,9 +86,12 @@ class ProtocolTests(unittest.TestCase):
         output = io.StringIO()
         opts = {'command': [sys.executable, '-u', '-c', SERVER], 'thread': thread or {}}
         opts.update(extra)
-        with contextlib.redirect_stdout(output):
-            client.run(opts, mode)
-        return [json.loads(line) for line in output.getvalue().splitlines()]
+        try:
+            with contextlib.redirect_stdout(output):
+                client.run(opts, mode)
+        finally:
+            self.events = [json.loads(line) for line in output.getvalue().splitlines()]
+        return self.events
 
     def test_start_stream_complete(self):
         events = self.run_turn()
@@ -104,6 +113,24 @@ class ProtocolTests(unittest.TestCase):
             summary='auto',
         )
         self.assertEqual(events[0]['thread_id'], 'saved')
+        self.assertEqual(events[-1]['type'], 'turn.completed')
+
+    def test_a_revert_codex_refuses_fails_the_turn(self):
+        for before, asked in (('gone', False), ('old', False), ('old', True), ('lost', True),
+                              ('busy', True)):
+            with self.subTest(before=before, asked=asked):
+                with self.assertRaisesRegex(RuntimeError, 'edited away: .*; edit the first message'):
+                    self.run_turn(thread={'threadId': 'saved'}, revertBeforeTurnId=before,
+                                  revertAsked=asked)
+                self.assertEqual(self.events, [
+                    {'type': 'thread.started', 'thread_id': 'saved'},
+                    {'type': 'thread.revert_refused', 'turn_id': before},
+                ])
+
+    def test_a_revert_that_was_asked_before_may_find_its_turn_gone(self):
+        events = self.run_turn(thread={'threadId': 'saved'}, revertBeforeTurnId='gone',
+                               revertAsked=True)
+        self.assertEqual([e['type'] for e in events[:2]], ['thread.started', 'turn.started'])
         self.assertEqual(events[-1]['type'], 'turn.completed')
 
     def test_resume(self):

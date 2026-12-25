@@ -105,7 +105,8 @@ impl DetachedRunner {
         session_id: &str,
         codex_identity: Option<&CodexIdentity>,
     ) -> Result<Vec<String>> {
-        self.command(spec, session, message, session_id, codex_identity)
+        let state = State::read(session);
+        self.command(spec, session, &state, message, session_id, codex_identity)
             .map(|(argv, _)| argv)
     }
 
@@ -113,6 +114,7 @@ impl DetachedRunner {
         &self,
         spec: &RunSpec,
         session: &dyn Session,
+        state: &State,
         message: &str,
         session_id: &str,
         codex_identity: Option<&CodexIdentity>,
@@ -142,12 +144,11 @@ impl DetachedRunner {
             Backend::ProcessCodex => {
                 let mut config = decode::<ProcessCodexArguments>(&spec.arguments)?;
                 config.system_prompt = compose(spec, config.system_prompt);
-                let state = State::read(session);
                 let identity = codex_identity.expect("the Codex runner computes its identity");
                 let previous_thread = if state.reopen {
                     None
                 } else {
-                    codex_thread(&state, session)
+                    codex_thread(state, session)
                 };
                 let same_credential =
                     state.codex_credential.as_deref() == Some(identity.credential.as_str());
@@ -202,12 +203,15 @@ impl DetachedRunner {
                         _ => {}
                     }
                 }
-                let cont = if state.reopen {
+                // The turn that was to open the thread ended before Codex named one.
+                let never_opened = state.codex_turns_whole && previous_thread.is_none();
+                let cont = if state.reopen || never_opened {
                     CodexContinuation::First
                 } else if !session_id.trim().is_empty() {
                     CodexContinuation::Resume {
                         thread_id: session_id,
                         revert_before_turn_id: state.codex_revert_before.as_deref(),
+                        revert_asked: state.codex_revert_asked,
                     }
                 } else if same_credential
                     && state.codex_auth_context.is_none()
@@ -285,7 +289,6 @@ impl DetachedRunner {
                         with_knowledge(spec, with_workspace(spec, config.append_system_prompt)),
                     ),
                 );
-                let state = State::read(session);
                 // Not from `has_started`: the log is created before the spawn that can fail, and
                 // a chat that failed over arrives with the other engine's.
                 let established = state
@@ -469,14 +472,17 @@ impl Runner for DetachedRunner {
     }
 
     fn send(&self, spec: &RunSpec, session: &dyn Session, message: &str) -> Result<()> {
-        let mut state = State::read(session);
+        let observed = session.state();
+        let recorded = State::parse(observed.clone());
+        let mut state = recorded.clone();
         // Before the spawn, which archives the log this reads: nobody files a turn that outlived
         // the process that started it.
-        if matches!(self.backend, Backend::ProcessCodex)
-            && !state.reopen
-            && state.codex_turn_at.is_some()
-        {
-            absorb_codex_turn(&mut state, session.log_path());
+        if matches!(self.backend, Backend::ProcessCodex) {
+            absorb_codex_log(&mut state, session.log_path());
+            if !state.reopen {
+                // Of a launch that an older build did not date, there is only the thread to file.
+                state.codex_thread_id = codex_thread(&state, session);
+            }
         }
         let codex_identity =
             matches!(self.backend, Backend::ProcessCodex).then(|| CodexIdentity::of(spec));
@@ -484,8 +490,14 @@ impl Runner for DetachedRunner {
             self.engine_session_id_with_identity(&state, session, spec, codex_identity.as_ref());
         // Build the command before spawning anything, so an unrunnable engine or a mistyped
         // argument fails with nothing started and nothing written.
-        let (argv, stdin_bytes) =
-            self.command(spec, session, message, &session_id, codex_identity.as_ref())?;
+        let (argv, stdin_bytes) = self.command(
+            spec,
+            session,
+            &state,
+            message,
+            &session_id,
+            codex_identity.as_ref(),
+        )?;
 
         let log = session.log_path();
         let dir = log.parent().unwrap_or_else(|| Path::new("."));
@@ -496,6 +508,14 @@ impl Runner for DetachedRunner {
         // The reaper's half of the state slot, taken before the spawn so the thread has somewhere to
         // write the ending to the moment there is one.
         let writer = session.state_writer();
+        // The spawn takes the log away first and can fail after that, and then only the slot knows
+        // what it said. Not through `set_state`, which says that an engine is up. A slot that has
+        // changed meanwhile was changed by the reaper of the turn just read, to say the same.
+        if state != recorded
+            && let (Some(writer), Some(observed)) = (&writer, &observed)
+        {
+            writer.compare_and_set_state(observed, state.clone().into_value())?;
+        }
         let capture_codex_thread = matches!(self.backend, Backend::ProcessCodex);
         let capture_antigravity_conv = matches!(self.backend, Backend::ProcessAntigravity);
         let reaper_log = log.to_path_buf();
@@ -542,9 +562,6 @@ impl Runner for DetachedRunner {
                 state.reopen = false;
             }
             Backend::ProcessCodex => {
-                if state.reopen {
-                    state.codex_turns.clear();
-                }
                 let identity = codex_identity.expect("the Codex runner computes its identity");
                 state.codex_credential = Some(identity.credential);
                 state.codex_auth_context = Some(identity.auth_context.unwrap_or_else(|| {
@@ -564,13 +581,12 @@ impl Runner for DetachedRunner {
                 // A credential switch or full rewind deliberately starts a new thread. Drop the
                 // old login's id immediately; the new one is captured from `thread.started`.
                 if session_id.is_empty() {
-                    state.codex_thread_id = None;
-                    state.codex_turns.clear();
+                    state.forget_codex_thread();
+                    state.codex_turns_whole = true;
                 } else {
                     state.codex_thread_id = Some(session_id);
                 }
                 state.codex_turn_at = Some(now_unix_secs());
-                state.codex_revert_before = None;
                 state.reopen = false;
             }
             Backend::ProcessAntigravity => {
@@ -677,55 +693,14 @@ impl Runner for DetachedRunner {
         )
     }
 
-    fn rewind(&self, session: &dyn Session, from: u64) -> Result<()> {
+    fn rewind(&self, session: &dyn Session, from: u64, next: Option<u64>) -> Result<()> {
         match self.backend {
             Backend::HarnessAdi => Ok(()),
             Backend::HarnessClaudeSdk => {
                 let projects = harness::claude_rewind::projects();
                 rewind_claude(session, from, projects.as_deref())
             }
-            Backend::ProcessCodex => {
-                let mut state = State::read(session);
-                absorb_codex_turn(&mut state, session.log_path());
-                // Down to the anchors' whole seconds: compared in milliseconds, every anchor would
-                // lie before the message and nothing would be cut.
-                let from = from / 1000;
-                let target_index = state.codex_turns.iter().position(|t| t.at >= from);
-                match target_index {
-                    Some(0) => {
-                        state.codex_thread_id = None;
-                        state.codex_turns.clear();
-                        state.codex_revert_before = None;
-                        state.codex_turn_at = None;
-                        state.reopen = true;
-                    }
-                    Some(index) => {
-                        state.codex_revert_before = Some(state.codex_turns[index].turn_id.clone());
-                        state.codex_turns.truncate(index);
-                        state.codex_turn_at = None;
-                    }
-                    None if state.codex_turns.is_empty()
-                        && codex_thread(&state, session).is_some() =>
-                    {
-                        return Err(Error::Unsupported(
-                            "this older Codex conversation has no recorded turn ids to rewind to"
-                                .into(),
-                        ));
-                    }
-                    None if state.codex_turns.is_empty() => {
-                        state.codex_thread_id = None;
-                        state.codex_revert_before = None;
-                        state.codex_turn_at = None;
-                        state.reopen = true;
-                    }
-                    None => {
-                        // Target timestamp is after every completed/started Codex turn (e.g. an
-                        // errored turn that never reached `turn/start`); keep the prior turns intact.
-                        state.codex_turn_at = None;
-                    }
-                }
-                session.set_state(state.into_value())
-            }
+            Backend::ProcessCodex => rewind_codex(session, from, next),
             _ => Err(Error::Unsupported(format!(
                 "a {} conversation can't be rewound",
                 self.backend
@@ -838,7 +813,7 @@ struct CodexTurnAnchor {
 
 /// What this runner keeps about a session: the child it started, and the engine session that child
 /// established. Nothing else — everything durable is the store's.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pid: Option<u32>,
@@ -869,17 +844,33 @@ struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_thread_id: Option<String>,
     /// Ordered `(launch_unix_secs, codex_turn_id)` anchors recorded for this Codex thread so
-    /// [`DetachedRunner::rewind`] can call `thread/revert` with `beforeTurnId`.
+    /// [`DetachedRunner::rewind`] can call `thread/revert` with `beforeTurnId`. Those that a
+    /// [pending cut](Self::codex_revert_before) condemns stay until it is made.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     codex_turns: Vec<CodexTurnAnchor>,
+    /// Whether [`codex_turns`](Self::codex_turns) goes back to the opening of the thread, so that a
+    /// message with no turn there is one that Codex was never given.
+    ///
+    /// Absent on a thread from before this was kept: its turns may be older than the anchors, or
+    /// have been lost with a launcher that was gone when they ended. An older build that writes the
+    /// slot drops the mark, as it should.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    codex_turns_whole: bool,
     /// Launch timestamp (unix seconds) of the latest Codex turn while waiting for its `turn_id`.
     /// A rewind clears it, which is what says that the turn the log still names was cut and is not
     /// to be filed again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_turn_at: Option<u64>,
-    /// Set by a mid-thread Codex rewind, spent by the next turn's `thread/revert`.
+    /// Set by a mid-thread Codex rewind: the turn that the thread is to be reverted to before.
+    /// Every launch asks for it until one of them starts a turn, which Codex does only once it has
+    /// made the cut. Spent any earlier, a launch that was refused or stopped would leave the next
+    /// one to go on with what was edited away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_revert_before: Option<String>,
+    /// Whether a launch has asked for that cut and ended without an answer. Codex may have made it,
+    /// and then it no longer has the turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    codex_revert_asked: bool,
     /// Stable identity of the login beside which [`codex_thread_id`](Self::codex_thread_id) lives.
     /// Never a secret value; this is the pinned LLM backend's credential key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -916,10 +907,22 @@ impl State {
     /// The slot's contents, or an empty state. A slot written by a different runner is not an
     /// error: it reads as "nothing of mine here", which is exactly what it is.
     fn read(session: &dyn Session) -> Self {
-        session
-            .state()
-            .and_then(|value| serde_json::from_value(value).ok())
+        Self::parse(session.state())
+    }
+
+    fn parse(slot: Option<Value>) -> Self {
+        slot.and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default()
+    }
+
+    /// Drop everything that is about one Codex thread, for a turn that opens another.
+    fn forget_codex_thread(&mut self) {
+        self.codex_thread_id = None;
+        self.codex_turns.clear();
+        self.codex_turns_whole = false;
+        self.codex_turn_at = None;
+        self.codex_revert_before = None;
+        self.codex_revert_asked = false;
     }
 
     fn into_value(self) -> Value {
@@ -944,6 +947,56 @@ fn rewind_claude(session: &dyn Session, from: u64, projects: Option<&Path>) -> R
     }
     state.reopen = anchor.is_none();
     state.resume_at = anchor;
+    session.set_state(state.into_value())
+}
+
+/// [`Runner::rewind`] for `process:codex`: leave the next turn a cut to ask for, or have it open a
+/// thread of its own when nothing of this one is kept.
+///
+/// The turns on record say where to cut, and [not every record](State::codex_turns_whole) goes back
+/// to the start of its thread. In one that may have gaps, the first turn after a message need not be
+/// the one that answered it: to cut there, or not at all, could leave Codex with what was edited
+/// away. That is refused.
+fn rewind_codex(session: &dyn Session, from: u64, next: Option<u64>) -> Result<()> {
+    let mut state = State::read(session);
+    let launched = state.codex_turn_at.is_some();
+    absorb_codex_log(&mut state, session.log_path());
+    let opened = !state.reopen && codex_thread(&state, session).is_some();
+    let whole = state.codex_turns_whole;
+
+    let turns = &state.codex_turns;
+    // Down to the anchors' whole seconds: compared in milliseconds, every anchor would lie before
+    // the message and nothing would be cut.
+    let first = turns.iter().position(|turn| turn.at >= from / 1000);
+    let pending = state
+        .codex_revert_before
+        .as_ref()
+        .and_then(|cut| turns.iter().position(|turn| turn.turn_id == *cut));
+    let kept = &turns[..pending.unwrap_or(turns.len())];
+    let cut = first
+        .and_then(|index| kept.get(index))
+        .filter(|turn| whole || next.is_none_or(|next| turn.at < next / 1000))
+        .map(|turn| turn.turn_id.clone());
+
+    if from == 0 || !opened || (whole && first == Some(0)) {
+        state.forget_codex_thread();
+        state.reopen = true;
+    } else if cut.is_some() {
+        state.codex_revert_before = cut;
+        state.codex_revert_asked = false;
+    } else {
+        // Codex may never have been given the message: every turn after a pending cut failed to
+        // start, and so did the last one if the log of its launch names no turn. An empty record
+        // proves nothing, because a Codex that does not name its turns leaves one too.
+        let never_given =
+            whole || (first.is_none() && (pending.is_some() || (launched && next.is_none())));
+        if turns.is_empty() || !never_given {
+            return Err(Error::Unsupported(
+                "this older Codex conversation has no recorded turn ids to rewind to".into(),
+            ));
+        }
+    }
+    state.codex_turn_at = None;
     session.set_state(state.into_value())
 }
 
@@ -977,12 +1030,7 @@ fn forget_child(
     }
     state.pid = None;
     state.started = None;
-    if let Some(thread_id) = codex_thread_id {
-        state.codex_thread_id = Some(thread_id);
-    }
-    if let Some(turn_id) = codex_turn_id {
-        record_codex_turn(&mut state, turn_id);
-    }
+    file_codex_launch(&mut state, codex_thread_id, codex_turn_id);
     if let Some(conv_id) = antigravity_conversation_id {
         state.antigravity_conversation_id = Some(conv_id);
     }
@@ -995,43 +1043,76 @@ fn now_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn record_codex_turn(state: &mut State, turn_id: String) {
+/// File the thread and the turn that the log of the latest Codex launch names, unless a rewind has
+/// cut that turn since.
+///
+/// A launch may have gone on in a fork of the thread it was given, so the thread it names is the one
+/// to resume. A turn it names is the proof that a pending cut was made, and what was cut goes.
+fn file_codex_launch(state: &mut State, thread_id: Option<String>, turn_id: Option<String>) {
+    let Some(at) = state.codex_turn_at else {
+        return;
+    };
+    if let Some(thread_id) = thread_id {
+        state.codex_thread_id = Some(thread_id);
+    }
+    let Some(turn_id) = turn_id else {
+        return;
+    };
     if state.codex_turns.iter().any(|t| t.turn_id == turn_id) {
         return;
     }
-    let at = state.codex_turn_at.unwrap_or_else(now_unix_secs);
+    if let Some(cut) = state.codex_revert_before.take() {
+        state.codex_revert_asked = false;
+        if let Some(index) = state.codex_turns.iter().position(|t| t.turn_id == cut) {
+            state.codex_turns.truncate(index);
+        }
+    }
     state.codex_turns.push(CodexTurnAnchor { at, turn_id });
 }
 
-fn absorb_codex_turn(state: &mut State, log_path: &Path) {
-    if let Some(turn_id) = codex_turn_id(log_path) {
-        record_codex_turn(state, turn_id);
+/// [File](file_codex_launch) what the log says, for a launch that may have had nobody left to do so
+/// when it ended.
+fn absorb_codex_log(state: &mut State, log_path: &Path) {
+    if state.codex_turn_at.is_none() {
+        return;
     }
+    let Some(log) = log_head(log_path) else {
+        return;
+    };
+    let thread_id = codex_stream::thread_id(&log);
+    let turn_id = codex_stream::turn_id(&log);
+    // The cut is asked for as soon as the thread is open, and the turn starts as soon as it is made.
+    // A log that ends in between does not say whether it was.
+    if state.codex_revert_before.is_some()
+        && thread_id.is_some()
+        && turn_id.is_none()
+        && !codex_stream::revert_refused(&log)
+    {
+        state.codex_revert_asked = true;
+    }
+    file_codex_launch(state, thread_id, turn_id);
 }
 
-/// Read just the beginning of a Codex log, where `thread.started` is emitted. Capping this read is
-/// important: a tool-heavy run can leave a multi-megabyte log, while the id is one of its first
-/// records. The same helper also recovers sessions created by older ADI builds that did not yet
-/// persist the id in the runner state slot.
+/// The beginning of a log, where the engines announce the ids they go by. The cap is important: a
+/// tool-heavy run can leave a multi-megabyte log.
+fn log_head(path: &Path) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_PARSE_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(bytes)
+}
+
+/// The thread a Codex log names. Besides the thread of a launch, this recovers sessions created by
+/// older ADI builds that did not yet persist the id in the runner state slot.
 fn codex_thread_id(path: &Path) -> Option<String> {
-    let mut bytes = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(MAX_PARSE_BYTES)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    codex_stream::thread_id(&bytes)
+    codex_stream::thread_id(&log_head(path)?)
 }
 
-/// Read the `turn.started` event's `turn_id` from the start of a Codex log.
 fn codex_turn_id(path: &Path) -> Option<String> {
-    let mut bytes = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(MAX_PARSE_BYTES)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    codex_stream::turn_id(&bytes)
+    codex_stream::turn_id(&log_head(path)?)
 }
 
 /// The thread id already established by this session, including the log-only form written by ADI
@@ -1055,13 +1136,7 @@ fn codex_credential(spec: &RunSpec) -> &str {
 }
 
 fn antigravity_conversation_id(path: &Path) -> Option<String> {
-    let mut bytes = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(MAX_PARSE_BYTES)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    antigravity_stream::conversation_id(&bytes)
+    antigravity_stream::conversation_id(&log_head(path)?)
 }
 
 fn antigravity_conversation(state: &State, session: &dyn Session) -> Option<String> {
@@ -2765,6 +2840,9 @@ mod tests {
         agent: String,
         started: bool,
         state: Arc<Mutex<Option<Value>>>,
+        /// Whether [`set_state`](Session::set_state) was called, which inside a
+        /// [`send`](Runner::send) says that the engine is up.
+        engine_up: std::cell::Cell<bool>,
         log: PathBuf,
     }
 
@@ -2782,6 +2860,7 @@ mod tests {
                 agent: "solver".to_string(),
                 started: false,
                 state: Arc::new(Mutex::new(None)),
+                engine_up: std::cell::Cell::new(false),
                 log: dir.join("conv-1.log"),
             }
         }
@@ -2824,6 +2903,7 @@ mod tests {
         }
         fn set_state(&self, value: Value) -> Result<()> {
             *self.state.lock().unwrap() = Some(value);
+            self.engine_up.set(true);
             Ok(())
         }
         fn state_writer(&self) -> Option<Box<dyn StateWriter>> {
@@ -4826,7 +4906,7 @@ mod tests {
     fn a_rewind_before_claude_opened_a_session_asks_for_a_new_one() {
         let session = FakeSession::new("claude-reopened").started();
         DetachedRunner::new(Backend::HarnessClaudeSdk)
-            .rewind(&session, 0)
+            .rewind(&session, 0, None)
             .expect("rewind");
         assert!(State::read(&session).reopen);
     }
@@ -5550,7 +5630,7 @@ mod tests {
             .push(("CODEX_API_KEY".into(), "stable-test-login".into()));
         let auth_context = codex_auth_context(&run).expect("explicit key context");
 
-        // Mid-thread rewind: keeps turn-1 and queues revertBeforeTurnId = turn-2.
+        // Mid-thread rewind: keeps the thread and queues revertBeforeTurnId = turn-2.
         let mid = FakeSession::new("codex-rewind-mid")
             .started()
             .with_state(json!({
@@ -5563,19 +5643,20 @@ mod tests {
                     { "at": 300, "turn_id": "turn-3" }
                 ]
             }));
-        runner.rewind(&mid, 200_000).expect("mid-thread rewind");
+        runner
+            .rewind(&mid, 200_000, Some(300_000))
+            .expect("mid-thread rewind");
         let mid_state = State::read(&mid);
         assert_eq!(mid_state.codex_thread_id.as_deref(), Some("thread-1"));
         assert_eq!(mid_state.codex_revert_before.as_deref(), Some("turn-2"));
-        assert_eq!(mid_state.codex_turns.len(), 1);
         assert!(!mid_state.reopen);
         let argv = argv_of(Backend::ProcessCodex, &run, &mid, "retry turn 2");
         let opts: Value = serde_json::from_str(&argv[4]).unwrap();
         assert_eq!(opts["thread"]["threadId"], "thread-1");
         assert_eq!(opts["revertBeforeTurnId"], "turn-2");
 
-        // Rewinding the first turn clears the thread and reopens cleanly on the next turn.
-        runner.rewind(&mid, 100_000).expect("first-turn rewind");
+        // Rewinding to the first message clears the thread and reopens cleanly on the next turn.
+        runner.rewind(&mid, 0, None).expect("first-message rewind");
         let fresh_state = State::read(&mid);
         assert_eq!(fresh_state.codex_thread_id, None);
         assert!(fresh_state.codex_turns.is_empty());
@@ -5594,7 +5675,7 @@ mod tests {
                 "codex_auth_context": auth_context,
             }));
         assert!(matches!(
-            runner.rewind(&legacy, 100_000),
+            runner.rewind(&legacy, 100_000, None),
             Err(Error::Unsupported(msg)) if msg.contains("no recorded turn ids")
         ));
     }
@@ -5622,37 +5703,295 @@ mod tests {
         assert!(sent.codex_turn_at.is_some_and(|at| at > 300));
 
         runner
-            .rewind(&session, 299_500)
+            .rewind(&session, 299_500, Some(400_000))
             .expect("edit message three");
         let cut = State::read(&session);
         assert_eq!(cut.codex_revert_before.as_deref(), Some("turn-3"));
-        assert_eq!(turn_ids(&cut), ["turn-1", "turn-2"]);
     }
 
-    /// A rewind leaves the log as it is, so the log still names a turn that was cut. Filing it again
-    /// would have a later edit ask Codex to revert before a turn its thread no longer has.
+    /// The spawn archives the log first and can fail after that. What only the log said has to be in
+    /// the slot by then, and still without saying that an engine is up.
+    #[cfg(unix)]
+    #[test]
+    fn a_spawn_that_fails_keeps_what_only_the_codex_log_said() {
+        let runner = DetachedRunner::new(Backend::ProcessCodex);
+        for (tag, missing, kept) in [
+            (
+                "codex-failed-spawn",
+                vec!["codex_thread_id"],
+                vec!["turn-1", "turn-2", "turn-3"],
+            ),
+            // The slot of a build that kept no record of turns yet.
+            (
+                "codex-failed-spawn-undated",
+                vec!["codex_thread_id", "codex_turns", "codex_turn_at"],
+                vec![],
+            ),
+        ] {
+            let (session, run) = codex_chat_of_three(tag);
+            let mut slot = session.state().expect("state");
+            for field in missing {
+                slot.as_object_mut().expect("a slot").remove(field);
+            }
+            let session = session.with_state(slot);
+            let mut broken = run.clone();
+            broken.path = std::env::split_paths(&test_run_path())
+                .next()
+                .expect("the stand-in for Codex, without a python3 beside it")
+                .display()
+                .to_string();
+
+            let refused = runner
+                .send(&broken, &session, "message four")
+                .expect_err("there is no python3 to start");
+            assert!(refused.to_string().contains("couldn't spawn"), "{refused}");
+            assert!(!session.engine_up.get(), "{tag}");
+            assert_eq!(codex_thread_id(&session.log), None, "the log is a new one");
+
+            runner.send(&run, &session, "message five").expect("send");
+            let state = State::read(&session);
+            assert_eq!(state.codex_thread_id.as_deref(), Some("thread-1"), "{tag}");
+            assert_eq!(turn_ids(&state), kept, "{tag}");
+        }
+    }
+
+    /// A rewind leaves the log as it is, so the log still names the turn that was cut. Filed again,
+    /// it would pass for the turn that proves the cut was made. The slot is one that an older build
+    /// has rewound: it takes a cut turn off the record at once, where a newer one still finds it.
     #[cfg(unix)]
     #[test]
     fn a_codex_turn_a_rewind_has_cut_is_not_filed_again() {
         let runner = DetachedRunner::new(Backend::ProcessCodex);
-        for (tag, edited_at, kept) in [
-            ("codex-cut-last", 299_500, vec!["turn-1", "turn-2"]),
-            ("codex-cut-all", 99_500, vec![]),
-        ] {
-            let (session, run) = codex_chat_of_three(tag);
-            runner.rewind(&session, edited_at).expect("rewind");
-            runner.send(&run, &session, "reworded").expect("send");
+        let (session, run) = codex_chat_of_three("codex-cut-turn");
+        let mut slot = session.state().expect("state");
+        slot["codex_turn_at"].take();
+        slot["codex_revert_before"] = json!("turn-3");
+        slot["pid"] = json!(4321);
+        slot["started"] = json!(111);
+        let session = session.with_state(slot);
 
-            let state = State::read(&session);
-            assert_eq!(turn_ids(&state), kept, "{tag}");
-            assert_eq!(state.codex_revert_before, None, "{tag}: spent by this turn");
-            assert_eq!(state.codex_thread_id.is_some(), !kept.is_empty(), "{tag}");
+        // The reaper of the turn that was cut, late.
+        forget_child(
+            session.state_writer().expect("an owned slot").as_ref(),
+            Spawned {
+                pid: 4321,
+                started: Some(111),
+            },
+            Some("thread-1".into()),
+            Some("turn-3".into()),
+            None,
+        );
+        let state = State::read(&session);
+        assert_eq!(state.pid, None);
+        assert_eq!(turn_ids(&state), ["turn-1", "turn-2"]);
+        assert_eq!(state.codex_revert_before.as_deref(), Some("turn-3"));
+
+        runner.send(&run, &session, "reworded").expect("send");
+        assert_eq!(codex_options(&session)["revertBeforeTurnId"], "turn-3");
+    }
+
+    /// A turn can die before Codex has cut the thread: Codex refuses, or somebody stops the turn
+    /// while the thread loads. The turn after it has to ask again, or it is answered with what was
+    /// edited away still in the context. Asked twice, Codex may no longer have the turn, and only a
+    /// launch that heard no answer makes that a reason to go on.
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_cut_is_asked_for_until_a_turn_starts() {
+        const OPENED: &str = r#"{"type":"thread.started","thread_id":"thread-1"}"#;
+        const REFUSED: &str = r#"{"type":"thread.revert_refused","turn_id":"turn-3"}"#;
+        const STARTED: &str = r#"{"type":"turn.started","turn_id":"turn-4"}"#;
+        let runner = DetachedRunner::new(Backend::ProcessCodex);
+        let asked = |session: &FakeSession| {
+            let options = codex_options(session);
+            assert_eq!(options["thread"]["threadId"], "thread-1");
+            json!([options["revertBeforeTurnId"], options["revertAsked"]])
+        };
+
+        let again = json!(["turn-3", false]);
+        let maybe_made = json!(["turn-3", true]);
+        for (tag, log, next, after_another_edit) in [
+            ("silent", vec![], &again, &again),
+            ("refused", vec![OPENED, REFUSED], &again, &again),
+            ("unanswered", vec![OPENED], &maybe_made, &maybe_made),
+            (
+                "made",
+                vec![OPENED, STARTED],
+                &json!([null, null]),
+                &json!(["turn-4", false]),
+            ),
+        ] {
+            for (edit, expected) in [(false, next), (true, after_another_edit)] {
+                let (session, run) = codex_chat_of_three(&format!("codex-cut-{tag}-{edit}"));
+                runner
+                    .rewind(&session, 299_500, None)
+                    .expect("edit message three");
+                let reworded_at = crate::store::now_ms();
+                runner
+                    .send(&run, &session, &format!("reworded\n{}", log.join("\n")))
+                    .expect("send");
+                assert_eq!(asked(&session), again, "{tag}");
+
+                if edit {
+                    runner
+                        .rewind(&session, reworded_at, None)
+                        .expect("edit it again");
+                }
+                runner.send(&run, &session, "and on").expect("send");
+                assert_eq!(asked(&session), *expected, "{tag}, edited again: {edit}");
+                let last = if log.contains(&STARTED) {
+                    "turn-4"
+                } else {
+                    "turn-3"
+                };
+                assert_eq!(
+                    turn_ids(&State::read(&session)),
+                    ["turn-1", "turn-2", last],
+                    "{tag}: a turn is on record until its thread is known to be without it"
+                );
+            }
+        }
+    }
+
+    /// The turn that is to open a thread can die before there is one. Nothing is lost by opening it
+    /// with the next turn, while refusing for want of a thread id would refuse every turn from then
+    /// on.
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_thread_that_never_opened_is_opened_by_the_next_turn() {
+        let runner = DetachedRunner::new(Backend::ProcessCodex);
+        let (rewound, run) = codex_chat_of_three("codex-never-reopened");
+        for edited_at in [299_500, 0] {
+            runner
+                .rewind(&rewound, edited_at, None)
+                .expect("edit message three, and then the first");
+        }
+        let new = FakeSession::new("codex-never-opened");
+
+        for session in [&rewound, &new] {
+            let thread = || codex_options(session)["thread"]["threadId"].clone();
+            runner.send(&run, session, "first").expect("send");
+            assert_eq!(thread(), Value::Null);
+            let opened = r#"{"type":"thread.started","thread_id":"thread-2"}"#;
+            runner
+                .send(&run, session, &format!("again\n{opened}"))
+                .expect("there is no thread to miss");
+            assert_eq!(thread(), Value::Null);
+            runner.send(&run, session, "and on").expect("send");
+            assert_eq!(thread(), "thread-2");
+            assert_eq!(
+                codex_options(session)["revertBeforeTurnId"],
+                Value::Null,
+                "what was to be cut from the old thread is not in this one"
+            );
+        }
+    }
+
+    /// Which turn answered a message is known from the times on record, and that record can have
+    /// gaps: older chats have turns from before it was kept, or that were lost with their launcher.
+    /// An edit there must neither drop what is above it nor leave Codex with what it cut.
+    #[test]
+    fn a_codex_record_says_where_to_cut_or_that_it_cannot_tell() {
+        // Message n was asked at n00 s, and its turn, when on record, was launched a second later.
+        let turns = |recorded: &[u64]| -> Value {
+            recorded
+                .iter()
+                .map(|n| json!({ "at": n * 100 + 1, "turn_id": format!("turn-{n}") }))
+                .collect()
+        };
+        let late = json!({ "codex_turns": turns(&[4]) });
+        let cut_at_4 = |recorded: &[u64]| {
+            json!({
+                "codex_turns": turns(recorded),
+                "codex_revert_before": "turn-4",
+                "codex_revert_asked": true,
+            })
+        };
+        let late_cut = cut_at_4(&[4]);
+        let two_cut = cut_at_4(&[2, 4]);
+        let gap = json!({ "codex_turns": turns(&[1, 3]) });
+        let one = json!({ "codex_turns": turns(&[1]) });
+        let one_and_a_log = json!({ "codex_turns": turns(&[1]), "codex_turn_at": 301 });
+        let whole_gap = json!({ "codex_turns": turns(&[1, 3]), "codex_turns_whole": true });
+        let whole_late = json!({ "codex_turns": turns(&[2, 3]), "codex_turns_whole": true });
+        let whole_empty = json!({ "codex_turns_whole": true });
+        let unopened = json!({ "codex_turns_whole": true, "codex_thread_id": "" });
+        let let_go = json!({ "reopen": true, "codex_thread_id": "" });
+
+        let runner = DetachedRunner::new(Backend::ProcessCodex);
+        for (slot, edited, next, expected) in [
+            // The record begins with turn 4, and the thread before it.
+            (&late, 4, None, "cut before turn-4"),
+            (&late, 3, Some(4), "refused"),
+            (&late, 0, Some(2), "a new thread"),
+            // Turn 4 is cut already, or will be: 3 is the last message, or 5 and 6 did not start.
+            (&late_cut, 3, None, "refused"),
+            (&late_cut, 5, None, "cut before turn-4"),
+            (&late_cut, 5, Some(6), "cut before turn-4"),
+            (&two_cut, 2, Some(3), "cut before turn-2"),
+            // The turn of message 2 was lost, or never was. Of the last message the log can tell,
+            // as long as no edit has taken away the message that this log is about.
+            (&gap, 2, Some(3), "refused"),
+            (&one_and_a_log, 2, Some(3), "refused"),
+            (&one_and_a_log, 3, None, "nothing to cut"),
+            (&one, 2, None, "refused"),
+            // On a record that begins with its thread, only what Codex never got has no turn.
+            (&whole_gap, 2, Some(3), "cut before turn-3"),
+            (&whole_gap, 4, Some(5), "nothing to cut"),
+            (&whole_late, 2, Some(3), "a new thread"),
+            // A Codex that does not name its turns leaves this, however many it was given.
+            (&whole_empty, 2, None, "refused"),
+            // Without a thread there is nothing to cut: every turn died before one was opened.
+            (&unopened, 2, None, "a new thread"),
+            (&let_go, 2, None, "a new thread"),
+        ] {
+            let mut slot = slot.clone();
+            if slot.get("codex_thread_id").is_none() {
+                slot["codex_thread_id"] = json!("thread-1");
+            }
+            let session = FakeSession::new("codex-record")
+                .started()
+                .with_state(slot.clone());
+            session.write_log("=== turn started: unix 301 ===\n");
+
+            let next = next.map(|next: u64| next * 100_000);
+            let outcome = match runner.rewind(&session, edited * 100_000, next) {
+                Ok(()) => {
+                    let state = State::read(&session);
+                    assert_eq!(state.codex_turn_at, None, "the log is spent: {slot}");
+                    assert_eq!(state.codex_thread_id.is_none(), state.reopen, "{slot}");
+                    let same_cut = state.codex_revert_before.is_some()
+                        && slot["codex_revert_before"].as_str()
+                            == state.codex_revert_before.as_deref();
+                    assert_eq!(
+                        state.codex_revert_asked, same_cut,
+                        "only a cut that stands was asked for: {slot}"
+                    );
+                    match state.codex_revert_before {
+                        _ if state.reopen => "a new thread".to_string(),
+                        Some(turn) => format!("cut before {turn}"),
+                        None => "nothing to cut".to_string(),
+                    }
+                }
+                Err(refused) => {
+                    assert!(
+                        refused.to_string().contains("no recorded turn ids"),
+                        "{refused}"
+                    );
+                    assert_eq!(session.state().as_ref(), Some(&slot), "left as it was");
+                    "refused".to_string()
+                }
+            };
+            assert_eq!(outcome, expected, "message {edited} of {slot}");
         }
     }
 
     /// Three turns into a Codex thread, the last of them unrecorded: launched at 300 and named only
-    /// by the log. The run's `python3`, which every Codex turn is started through, does nothing, so
-    /// a [`send`](Runner::send) is real up to the engine.
+    /// by the log.
+    ///
+    /// The run's `python3`, which every Codex turn is started through, prints its arguments and
+    /// exits, so a [`send`](Runner::send) is real up to the engine. The log then holds the
+    /// [options](codex_options) of the turn, and lines of JSON in the message pass for what Codex
+    /// had to say.
     #[cfg(unix)]
     fn codex_chat_of_three(tag: &str) -> (FakeSession, RunSpec) {
         let session = FakeSession::new(tag).started();
@@ -5663,7 +6002,7 @@ mod tests {
         );
         let bin = session.log.with_file_name("bin");
         std::fs::create_dir_all(&bin).expect("stand-in directory");
-        std::os::unix::fs::symlink("/usr/bin/true", bin.join("python3")).expect("stand-in");
+        std::os::unix::fs::symlink("/bin/echo", bin.join("python3")).expect("stand-in");
 
         let mut run = spec(json!({}));
         run.path = format!("{}:{}", bin.display(), run.path);
@@ -5681,6 +6020,24 @@ mod tests {
             "codex_turn_at": 300
         }));
         (session, run)
+    }
+
+    /// What the last turn of a [`codex_chat_of_three`] was started with, once it has ended.
+    #[cfg(unix)]
+    fn codex_options(session: &FakeSession) -> Value {
+        for _ in 0..400 {
+            let log = std::fs::read_to_string(&session.log).expect("log");
+            if log.contains("=== turn ended") {
+                let at = log.find(r#"{"command":"#).expect("the options of the turn");
+                return serde_json::Deserializer::from_str(&log[at..])
+                    .into_iter()
+                    .next()
+                    .expect("one value")
+                    .expect("options");
+            }
+            std::thread::sleep(POLL);
+        }
+        panic!("the turn never ended");
     }
 
     #[cfg(unix)]
@@ -5711,7 +6068,14 @@ mod tests {
             let runner = DetachedRunner::new(backend.clone());
             assert_eq!(runner.image_delivery(), ImageDelivery::Inline);
             let (argv, stdin) = runner
-                .command(&run, &session, "describe this", "sid-1", None)
+                .command(
+                    &run,
+                    &session,
+                    &State::default(),
+                    "describe this",
+                    "sid-1",
+                    None,
+                )
                 .expect("command");
             assert!(
                 argv.windows(2)
@@ -5949,6 +6313,7 @@ mod tests {
             "pid": 4321,
             "started": 111,
             "session_id": "engine-thread",
+            "codex_turn_at": 300,
         }));
         let writer = session.state_writer().expect("an owned slot");
 
@@ -5975,6 +6340,14 @@ mod tests {
             state.codex_thread_id.as_deref(),
             Some("codex-thread"),
             "Codex's generated id is captured before the child is forgotten",
+        );
+        assert_eq!(
+            state.codex_turns,
+            [CodexTurnAnchor {
+                at: 300,
+                turn_id: "codex-turn-1".into()
+            }],
+            "and so is its turn, under the time of its launch",
         );
         assert_eq!(
             state.antigravity_conversation_id.as_deref(),

@@ -3462,7 +3462,13 @@ impl Agents {
                     .into(),
             ));
         }
-        runner.rewind(&session, target.at)?;
+        // What follows the message unanswered was asked in one turn with it.
+        let next = (seq + 1..)
+            .map_while(|later| store.turn(name, conv_id, later))
+            .skip_while(|turn| turn.role == store::ROLE_USER)
+            .find(|turn| turn.role == store::ROLE_USER);
+        let from = if seq == 0 { 0 } else { target.at };
+        runner.rewind(&session, from, next.map(|turn| turn.at))?;
         store.truncate_turns(name, conv_id, seq)?;
         store.clear_queue(name, conv_id)?;
         Ok(target)
@@ -14394,16 +14400,11 @@ mod tests {
             }))
             .expect("state");
 
-        for (seq, text, cut_at, anchors) in [(4, "three", "turn-3", 2), (2, "two", "turn-2", 1)] {
+        for (seq, text, cut_at) in [(4, "three", "turn-3"), (2, "two", "turn-2")] {
             let edited = agents.rewind("chat", &id, seq).expect("rewind");
             assert_eq!(edited.text, text);
             let state = session.state().expect("state");
             assert_eq!(state["codex_revert_before"], cut_at, "{state}");
-            assert_eq!(
-                state["codex_turns"].as_array().map(Vec::len),
-                Some(anchors),
-                "{state}"
-            );
             assert_eq!(state["codex_thread_id"], "thread-1", "{state}");
         }
 
@@ -14411,6 +14412,71 @@ mod tests {
         let state = session.state().expect("state");
         assert_eq!(state["reopen"], true, "a new thread is opened: {state}");
         assert!(state.get("codex_thread_id").is_none(), "{state}");
+        let _ = std::fs::remove_dir_all(agents.config.root());
+    }
+
+    /// A chat that is older than the record of its Codex turns. What was asked before the record
+    /// began can't be cut, and must not go with what can.
+    #[test]
+    fn an_edit_in_an_older_codex_chat_cuts_only_what_is_on_record() {
+        let agents = scratch("rewind-codex-older");
+        agents.save("chat", spec("process:codex")).expect("save");
+        let sessions = agents.sessions();
+        let id = sessions
+            .create("chat", Backend::ProcessCodex, "/tmp", "one")
+            .expect("create")
+            .id;
+        let ask = |at: u64, text: &str| store::Turn {
+            at,
+            ..store::user_turn(text)
+        };
+        let answer = |at: u64| store::Turn {
+            at,
+            ..store::assistant_turn(&TurnContent::default())
+        };
+        for turn in [
+            ask(100_900, "one"),
+            answer(105_000),
+            ask(200_900, "two"),
+            answer(205_000),
+            ask(300_900, "three"),
+            ask(300_950, "asked in the same turn"),
+            answer(305_000),
+            ask(400_900, "four"),
+            answer(405_000),
+        ] {
+            sessions.append_turn("chat", &id, turn).expect("append");
+        }
+        let session = sessions.session("chat", &id);
+        let slot = serde_json::json!({
+            "codex_thread_id": "thread-1",
+            "codex_turns": [
+                { "at": 301, "turn_id": "turn-3" },
+                { "at": 401, "turn_id": "turn-4" }
+            ]
+        });
+        session.set_state(slot.clone()).expect("state");
+
+        let refused = agents
+            .rewind("chat", &id, 2)
+            .expect_err("message two is not on record");
+        assert!(
+            refused.to_string().contains("no recorded turn ids"),
+            "{refused}"
+        );
+        assert_eq!(sessions.turn_count("chat", &id), 9, "nothing is dropped");
+        assert_eq!(session.state(), Some(slot));
+
+        agents.rewind("chat", &id, 4).expect("message three is");
+        let state = session.state().expect("state");
+        assert_eq!(state["codex_revert_before"], "turn-3", "{state}");
+        assert_eq!(state["codex_thread_id"], "thread-1", "{state}");
+
+        agents
+            .rewind("chat", &id, 0)
+            .expect("before the first message there is nothing to keep");
+        let state = session.state().expect("state");
+        assert_eq!(state["reopen"], true, "{state}");
         let _ = std::fs::remove_dir_all(agents.config.root());
     }
 

@@ -41,18 +41,7 @@ use crate::progress::{Step, ToolStatus, TurnContent, TurnMetrics, text_of};
 /// turn. Non-event lines are ignored for the same reason they are in [`parse`]: stderr shares this
 /// log and may contain arbitrary startup text.
 pub(crate) fn thread_id(log: &[u8]) -> Option<String> {
-    String::from_utf8_lossy(log).lines().find_map(|line| {
-        let event = serde_json::from_str::<Value>(line.trim()).ok()?;
-        if event.get("type").and_then(Value::as_str) != Some("thread.started") {
-            return None;
-        }
-        event
-            .get("thread_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(ToString::to_string)
-    })
+    first_id(log, "thread.started", "thread_id")
 }
 
 /// The durable turn id Codex announces right after `turn/start` in `turn.started`.
@@ -60,13 +49,25 @@ pub(crate) fn thread_id(log: &[u8]) -> Option<String> {
 /// Kept beside [`thread_id`] so the detached runner can record each turn's Codex id and pass it as
 /// `beforeTurnId` to `thread/revert` on rewind.
 pub(crate) fn turn_id(log: &[u8]) -> Option<String> {
+    first_id(log, "turn.started", "turn_id")
+}
+
+/// Whether Codex answered this launch that it would not make the `thread/revert` it was asked for.
+///
+/// ADI's own event, not Codex's. Without it a launch that was turned down and one that was stopped
+/// while it waited look the same, and only the second may have changed the thread.
+pub(crate) fn revert_refused(log: &[u8]) -> bool {
+    first_id(log, "thread.revert_refused", "turn_id").is_some()
+}
+
+fn first_id(log: &[u8], kind: &str, field: &str) -> Option<String> {
     String::from_utf8_lossy(log).lines().find_map(|line| {
         let event = serde_json::from_str::<Value>(line.trim()).ok()?;
-        if event.get("type").and_then(Value::as_str) != Some("turn.started") {
+        if event.get("type").and_then(Value::as_str) != Some(kind) {
             return None;
         }
         event
-            .get("turn_id")
+            .get(field)
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|id| !id.is_empty())
