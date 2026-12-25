@@ -11,6 +11,7 @@ import {
   getConversationIndex,
   savedAgents,
   savedConversationIndex,
+  type ConversationIndex,
 } from "../lib/app-chat";
 import { chatQueryKeys } from "../lib/app-chat-queries";
 import { listCustomChats } from "../lib/custom-chats";
@@ -273,22 +274,37 @@ function LiveResourceBlock({
   });
 
   // A link may lead to a chat of any age. One that names no agent takes the list of all of them.
+  const chatsOf = (agent?: string) => {
+    const limit = agent ? 150 : 5_000;
+    return {
+      queryKey: ["resource-block-conversations", effectiveSource ?? "", agent ?? "", limit],
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        getConversationIndex(signal, effectiveSource, {
+          ...(agent ? { agents: [agent] } : {}),
+          limit,
+        }),
+      staleTime: 30_000,
+      retry: false,
+      initialData: () => savedConversationIndex(effectiveSource, {})?.data,
+      // The saved list has only the newest chats, so however recent it is, it is not the answer.
+      initialDataUpdatedAt: 0,
+    };
+  };
+  const chatIn = (index?: ConversationIndex) =>
+    index?.conversations.find((chat) => adiRef.kind === "chat" && chat.runId === adiRef.runId);
   const chatAgent = adiRef.kind === "chat" ? adiRef.agent : undefined;
-  const chatsLimit = chatAgent ? 150 : 5_000;
   const chatsQuery = useQuery({
-    queryKey: ["resource-block-conversations", effectiveSource ?? "", chatAgent ?? "", chatsLimit],
-    queryFn: ({ signal }) =>
-      getConversationIndex(signal, effectiveSource, {
-        ...(chatAgent ? { agents: [chatAgent] } : {}),
-        limit: chatsLimit,
-      }),
+    ...chatsOf(chatAgent),
     enabled: visible && adiRef.kind === "chat",
-    staleTime: 30_000,
-    retry: false,
-    initialData: () => savedConversationIndex(effectiveSource, {})?.data,
-    // The saved list has only the newest chats, so however recent it is, it is not the answer.
-    initialDataUpdatedAt: 0,
   });
+  const listedChat = chatIn(chatsQuery.data);
+  // The link keeps the name that the agent had when it was written. If the agent was renamed since,
+  // the machine lists nothing under that name, but the chat is still among those of all agents.
+  const allChatsQuery = useQuery({
+    ...chatsOf(),
+    enabled: visible && Boolean(chatAgent) && chatsQuery.isFetched && !listedChat,
+  });
+  const chat = listedChat ?? chatIn(allChatsQuery.data);
 
   const customChatsQuery = useQuery({
     queryKey: chatQueryKeys.customChats(effectiveSource),
@@ -372,14 +388,13 @@ function LiveResourceBlock({
         };
       }
       case "chat": {
-        const conv = chatsQuery.data?.conversations.find((c) => c.runId === adiRef.runId);
-        if (!conv) return null;
-        const agentName = conv.agentDisplayName || conv.agent;
+        if (!chat) return null;
+        const agentName = chat.agentDisplayName || chat.agent;
         return {
-          title: conv.title || adiRef.runId,
-          subtitle: [agentName ? `@${agentName}` : null, conv.runId].filter(Boolean).join(" · "),
-          badge: conv.running ? "Running" : undefined,
-          badgeTone: conv.running ? "active" : undefined,
+          title: chat.title || adiRef.runId,
+          subtitle: [agentName ? `@${agentName}` : null, chat.runId].filter(Boolean).join(" · "),
+          badge: chat.running ? "Running" : undefined,
+          badgeTone: chat.running ? "active" : undefined,
         };
       }
       case "custom-chat": {
@@ -461,7 +476,7 @@ function LiveResourceBlock({
     adiRef,
     effectiveSource,
     tasksQuery.data,
-    chatsQuery.data,
+    chat,
     customChatsQuery.data,
     knowledgeNotesQuery.data,
     knowledgeBasesQuery.data,

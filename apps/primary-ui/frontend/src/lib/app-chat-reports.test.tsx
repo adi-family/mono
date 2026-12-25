@@ -48,19 +48,27 @@ function textOf(node: ReactNode): string {
  * `window` and the container hold the few fields that the pages and React read to run components
  * that draw nothing.
  */
-async function openPages(context: TestContext, failing: readonly string[], address = openChat) {
-  const server: {
-    failing: readonly string[];
+async function openPages(
+  context: TestContext,
+  failing: readonly string[],
+  address = openChat,
+  answer?: (path: string, machine?: string) => Promise<Response | undefined>,
+) {
+  const server = {
+    failing,
     /** Answers a path of a machine itself, if it returns something. */
-    answer?: (path: string, machine?: string) => Promise<Response | undefined>;
-  } = { failing };
+    answer,
+  };
   const page = {} as {
     selection: ReturnType<typeof useChatSelection>;
+    list: ReturnType<typeof useChatList>;
     thread: ReturnType<typeof useChatThread>;
     showHome: (shown: boolean) => void;
   };
   /** What the sidebar says for want of chats, render by render. */
   const sidebar: string[] = [];
+  /** How many chats it has, likewise. */
+  const rows: number[] = [];
   /** What was filed in the event log, by the part of the app and the machine it is about. */
   const reports: Record<string, string[]> = {};
   const polls = new Set<{ run: () => void }>();
@@ -123,9 +131,11 @@ async function openPages(context: TestContext, failing: readonly string[], addre
   function Page() {
     const [homeShown, showHome] = useState(true);
     page.selection = useChatSelection();
+    page.list = useChatList();
     page.thread = useChatThread();
     page.showHome = showHome;
-    const { isLoading, indexFailing, conversations } = useChatList();
+    const { isLoading, indexFailing, conversations } = page.list;
+    rows.push(conversations.length);
     sidebar.push(
       textOf(
         SidebarEmptyState({
@@ -186,7 +196,7 @@ async function openPages(context: TestContext, failing: readonly string[], addre
       </QueryClientProvider>,
     ),
   );
-  return { page, server, reports, sidebar, settled, poll };
+  return { page, server, reports, sidebar, rows, cache, settled, poll };
 }
 
 test("a read that never had an answer is one error until it has one, then one recovery", async (context) => {
@@ -318,4 +328,78 @@ test("the empty sidebar says that it is loading until every machine was asked", 
   await settled(() => page.selection.setFilter("mine"));
   assert.equal(meanwhile, loading);
   assert.equal(sidebar.at(-1), unavailable);
+});
+
+/** The newest 100 of 180 chats, all of one agent. */
+const chatsOf = (agent: string) => ({
+  agents: [
+    {
+      name: agent,
+      runs: Array.from({ length: 100 }, (_, n) => ({
+        run_id: `run-${n}`,
+        title: `Chat ${n}`,
+        last_activity: 1_000 - n,
+      })),
+    },
+  ],
+  total: 180,
+});
+
+/** Opens "All sessions" of two machines with the chats of `agent`. Their agent `designer` is starred. */
+async function openAllSessions(context: TestContext, agent: string) {
+  const answers: Record<string, object> = {
+    "/user/me/config": { featured_agents: ["designer", "studio:designer"] },
+    [agents]: { agents: [{ name: "designer" }, { name: "writer" }] },
+    [list]: chatsOf(agent),
+  };
+  const pages = await openPages(
+    context,
+    [],
+    newChat,
+    async (path) => answers[path] && Response.json(answers[path]),
+  );
+  const { page, rows, settled, sidebar } = pages;
+  // In this order, or "Only starred" is read by machine as well, and has an answer of its own.
+  await settled(() => page.selection.setFilter("all"));
+  await settled(() => page.selection.setGroup("machine"));
+  assert.equal(rows.at(-1), 200);
+  rows.length = sidebar.length = 0;
+  return { ...pages, answers };
+}
+
+const changes: [string, (page: Awaited<ReturnType<typeof openPages>>["page"]) => void][] = [
+  ["after Load more", ({ list }) => list.loadMore()],
+  ["under Only starred", ({ selection }) => selection.setFilter("starred")],
+];
+for (const [when, change] of changes)
+  test(`the chats stay ${when} while their machines are failing, and that is one error`, async (context) => {
+    const { cache, page, poll, reports, rows, server, settled } = await openAllSessions(
+      context,
+      "designer",
+    );
+    server.failing = [list];
+    await settled(() => change(page));
+    await poll(3);
+    // React Query does this to the answer that they are from, five minutes after it left the page.
+    cache.removeQueries({ type: "inactive" });
+    await poll(3);
+    assert.deepEqual([...new Set(rows)], [200]);
+    await settled(() => page.list.hideChat({ agent: "designer", runId: "run-0" }));
+    await poll(3);
+    assert.equal(rows.at(-1), 199, "the machine has hidden it, although it does not list the rest");
+    const failure = [failureOf(list)];
+    assert.deepEqual(reports, { Chats: failure, "Chats studio": failure });
+
+    server.failing = [];
+    await poll(3);
+    const recovered = [...failure, responding];
+    assert.deepEqual(reports, { Chats: recovered, "Chats studio": recovered });
+  });
+
+test("the sidebar is loading until it knows whether Only starred has chats", async (context) => {
+  const { answers, page, rows, settled, sidebar } = await openAllSessions(context, "writer");
+  answers[list] = chatsOf("designer");
+  await settled(() => page.selection.setFilter("starred"));
+  assert.deepEqual([...new Set(sidebar.filter((_, render) => rows[render] === 0))], [loading]);
+  assert.equal(rows.at(-1), 200);
 });

@@ -66,23 +66,6 @@ export const agentLoadMoreSize = 10;
 const chatRoot = ["app-chat"] as const;
 const threadKey = (ref: ConversationRef) =>
   [...chatRoot, "conversation", sourceKey(ref.source), ref.agent, ref.runId] as const;
-/** One view of a machine's list, however far it is loaded. */
-const indexViewKey = (
-  source: string | undefined,
-  filter: ChatFilter,
-  starredOnly: boolean,
-  includeHidden: boolean,
-  group: ChatGroup,
-) =>
-  [
-    ...chatRoot,
-    "conversations",
-    sourceKey(source),
-    filter,
-    starredOnly,
-    includeHidden,
-    group,
-  ] as const;
 
 export const chatQueryKeys = {
   all: chatRoot,
@@ -118,7 +101,6 @@ export const chatQueryKeys = {
     ] as const,
   activeThreads: (source: string | undefined, filter: ChatFilter, includeHidden: boolean) =>
     [...chatRoot, "active-threads", sourceKey(source), filter, includeHidden] as const,
-  indexView: indexViewKey,
   index: (
     source: string | undefined,
     filter: ChatFilter,
@@ -129,7 +111,13 @@ export const chatQueryKeys = {
     projectMore: Record<string, number>,
   ) =>
     [
-      ...indexViewKey(source, filter, starredOnly, includeHidden, group),
+      ...chatRoot,
+      "conversations",
+      sourceKey(source),
+      filter,
+      starredOnly,
+      includeHidden,
+      group,
       limit,
       projectMore,
     ] as const,
@@ -169,10 +157,10 @@ export async function invalidateAfterAction(client: QueryClient): Promise<void> 
  * had an answer: React Query drops it, and the query is pending, each time it is read again.
  */
 export function queryOutcomes<T>(results: UseQueryResult<T>[]) {
-  return results.map(({ data, error, isPending, isFetched, isPlaceholderData }) => ({
+  return results.map(({ data, error, isPending, isFetched }) => ({
     data,
     error,
     isPending,
-    isFailing: error !== null || (isFetched && (isPending || isPlaceholderData)),
+    isFailing: error !== null || (isFetched && isPending),
   }));
 }

@@ -40,6 +40,10 @@ const chats = Array.from({ length: 180 }, (_, n) => ({
 }));
 const agentNames = ["planner", "writer"];
 
+const tasks = async (count: number) => {
+  for (let task = 0; task < count; task++) await new Promise((resolve) => setTimeout(resolve, 0));
+};
+
 /** A read as the tests name it: a GraphQL operation with its variables, or an address. */
 function nameOf(method: string, path: string, body?: string): string {
   if (!path.endsWith("/graphql")) return `${method} ${path}`;
@@ -62,10 +66,10 @@ function answerOf(name: string, starred: string[]): object {
     return { total: own.length, items };
   };
   if (operation) {
-    const agents = (variables.agents ?? agentNames).map((agent: string) => ({
-      name: agent,
-      conversations: conversations(agent),
-    }));
+    const known = (variables.agents ?? agentNames).filter((name: string) =>
+      agentNames.includes(name),
+    );
+    const agents = known.map((name: string) => ({ name, conversations: conversations(name) }));
     return { data: { agents, activeThreads: [] } };
   }
   const limit = Number(new URLSearchParams(name.split("?")[1]).get("limit"));
@@ -98,6 +102,8 @@ function serve(context: TestContext, starred: string[] = []) {
     fetch: async (url: string, init?: RequestInit) => {
       const name = nameOf(init?.method ?? "GET", url, String(init?.body));
       if (readsList(name)) asked.push(name);
+      // Longer than a page needs to show that a read is out, as it is with a real server.
+      await tasks(3);
       return Response.json(answerOf(name, starred));
     },
   });
@@ -224,23 +230,8 @@ function browserWith(filter: ChatFilter, group: ChatGroup): Storage {
   };
 }
 
-/** Opens a chat page in a browser that knows which agents are starred. */
-async function openChats(
-  context: TestContext,
-  localStorage = browserWith("all", "machine"),
-  starred: string[] = [],
-  address = "/chats",
-) {
-  const page = {} as {
-    selection: ReturnType<typeof useChatSelection>;
-    list: ReturnType<typeof useChatList>;
-    /** What the sidebar has for the last group. */
-    section: ReturnType<typeof elementsIn>;
-  };
-  /** The agent of the open chat and the number of chats in the list, render by render. */
-  const agents: string[] = [];
-  const lengths: number[] = [];
-  const asked = serve(context, starred);
+/** A browser with `localStorage`. It has no document, so what it shows must draw nothing. */
+function openBrowser(context: TestContext, localStorage: Storage) {
   replaceGlobals(context, {
     IS_REACT_ACT_ENVIRONMENT: true,
     window: {
@@ -259,6 +250,56 @@ async function openChats(
   const wasServer = environmentManager.isServer();
   environmentManager.setIsServer(() => false);
   const cache = new QueryClient();
+  const root = createRoot({
+    nodeType: 1,
+    tagName: "DIV",
+    addEventListener() {},
+    ownerDocument: { nodeType: 9, addEventListener() {} },
+  } as unknown as Element);
+  context.after(async () => {
+    await act(async () => root.unmount());
+    cache.clear();
+    environmentManager.setIsServer(() => wasServer);
+  });
+
+  /** Does `step`, and waits until everything it made the page read is drawn. */
+  async function settled(step: () => unknown) {
+    await act(async () => void step());
+    let waiting: boolean;
+    do {
+      waiting = cache.isFetching() > 0;
+      await act(() => tasks(1));
+    } while (waiting || cache.isFetching() > 0);
+  }
+  const show = (page: ReactNode, address = "/") =>
+    settled(() =>
+      root.render(
+        <QueryClientProvider client={cache}>
+          <MemoryRouter initialEntries={[address]}>{page}</MemoryRouter>
+        </QueryClientProvider>,
+      ),
+    );
+  return { settled, show };
+}
+
+/** Opens a chat page in a browser that knows which agents are starred. */
+async function openChats(
+  context: TestContext,
+  localStorage = browserWith("all", "machine"),
+  starred: string[] = [],
+  address = "/chats",
+) {
+  const page = {} as {
+    selection: ReturnType<typeof useChatSelection>;
+    list: ReturnType<typeof useChatList>;
+    /** What the sidebar has for the last group. */
+    section: ReturnType<typeof elementsIn>;
+  };
+  /** The agent of the open chat and the number of chats in the list, render by render. */
+  const agents: string[] = [];
+  const lengths: number[] = [];
+  const asked = serve(context, starred);
+  const { settled, show } = openBrowser(context, localStorage);
 
   // Nothing here can be drawn, so the section is called for what it would draw.
   function Section({ section }: { section: ConversationSection }) {
@@ -290,38 +331,12 @@ async function openChats(
       (section) => <Section key={section.key} section={section} />,
     );
   }
-  const root = createRoot({
-    nodeType: 1,
-    tagName: "DIV",
-    addEventListener() {},
-    ownerDocument: { nodeType: 9, addEventListener() {} },
-  } as unknown as Element);
-  context.after(async () => {
-    await act(async () => root.unmount());
-    cache.clear();
-    environmentManager.setIsServer(() => wasServer);
-  });
-
-  /** Does `step`, and waits until everything it made the page read is drawn. */
-  async function settled(step: () => unknown) {
-    await act(async () => void step());
-    let waiting: boolean;
-    do {
-      waiting = cache.isFetching() > 0;
-      await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
-    } while (waiting);
-  }
   await getUserConfig();
-  await settled(() =>
-    root.render(
-      <QueryClientProvider client={cache}>
-        <MemoryRouter initialEntries={[address]}>
-          <AppChatProvider>
-            <Page />
-          </AppChatProvider>
-        </MemoryRouter>
-      </QueryClientProvider>,
-    ),
+  await show(
+    <AppChatProvider>
+      <Page />
+    </AppChatProvider>,
+    address,
   );
   return { page, asked, agents, lengths, settled };
 }
@@ -425,3 +440,24 @@ primaryTest("a link to a chat opens with the agent that the saved list has", asy
   const { agents } = await openChats(context, browser, ["writer"], "/chats/run-1");
   assert.equal(agents[0], "writer");
 });
+
+for (const [agent, expected] of [
+  ["writer", [ofAgents(["writer"], 150)]],
+  // The link was written before `writer` was renamed from this.
+  ["scribe", [ofAgents(["scribe"], 150), newestOf(5_000)]],
+] as const)
+  primaryTest(`a chat card that names ${agent} finds the chat`, async (context) => {
+    const asked = serve(context);
+    const { show } = openBrowser(context, browserWith("all", "flat"));
+    const drawn: { title?: string; subtitle?: string }[] = [];
+    // Nothing here can be drawn, so the card is called for what it would draw.
+    function Card() {
+      const card = ResourceBlock({ adiRef: { kind: "chat", agent, runId: "run-1" } });
+      drawn.push(card.type(card.props).props.live ?? {});
+      return null;
+    }
+    await show(<Card />);
+    const { title, subtitle } = drawn.at(-1)!;
+    assert.deepEqual([title, subtitle], ["Chat 1", "@writer · run-1"]);
+    assert.deepEqual(asked, expected);
+  });

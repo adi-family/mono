@@ -124,6 +124,8 @@ function useListState() {
   const [undoingHide, setUndoingHide] = useState(false);
   const [remembered, setRemembered] = useState<ReadonlyMap<string, Conversation>>(() => new Map());
   const pendingEdits = useRef(new Set<string>());
+  /** What each list had last, by `listId`. */
+  const lastIndexes = useRef(new Map<string, ConversationIndex>());
   const nextUndoId = useRef(0);
 
   // Agent starring is client-side (including personal overrides), so don't let the server drop
@@ -146,10 +148,9 @@ function useListState() {
         : group === "agent"
           ? agentPageSize + extraPerGroup
           : limit;
-    // "All sessions" and "Only starred" can stand in for each other, as the page filters rows too.
-    const indexViews = [starredOnly, !starredOnly].map((only) =>
-      chatQueryKeys.indexView(source, serverFilter, only, includeHidden, group),
-    );
+    // One list, however far it is loaded, and also if it is read for the starred agents only: the
+    // page filters the rows too.
+    const listId = JSON.stringify([key, serverFilter, includeHidden, group]);
     const indexKey = chatQueryKeys.index(
       source,
       serverFilter,
@@ -190,7 +191,7 @@ function useListState() {
     const activeThreadsView = activeThreadsViewId(source, activeSavedOptions);
     return {
       source,
-      indexViews,
+      listId,
       indexKey,
       indexVars,
       indexOptions,
@@ -269,14 +270,22 @@ function useListState() {
       // The list opens with the rows this browser last saw for this machine and view.
       initialData: () => savedConversationIndex(spec.source, spec.indexOptions)?.data,
       initialDataUpdatedAt: () => savedConversationIndex(spec.source, spec.indexOptions)?.savedAt,
-      // "Load more" reads a longer page under a key of its own. Until it answers, the rows of the
-      // page before it stay, or their section would be taken down and come back folded up.
-      placeholderData: () =>
-        spec.indexViews
-          .flatMap((queryKey) => client.getQueriesData<ConversationIndex>({ queryKey }).reverse())
-          .find(([, index]) => index)?.[1],
     })),
     combine: indexOutcomes,
+  });
+
+  // "Load more" reads a longer page under a key of its own, and so does a change between "All
+  // sessions" and "Only starred". Until that has an answer the rows stay, or their section would be
+  // taken down and come back folded up. `placeholderData` could not keep them: it passes for an
+  // answer, and React Query drops it when the read fails.
+  const shownIndexes = sourceSpecs.map(
+    ({ listId }, position) => indexResults[position].data ?? lastIndexes.current.get(listId),
+  );
+  useEffect(() => {
+    sourceSpecs.forEach(({ listId }, position) => {
+      const { data } = indexResults[position];
+      if (data) lastIndexes.current.set(listId, data);
+    });
   });
 
   useEffect(() => {
@@ -302,13 +311,14 @@ function useListState() {
 
   const sourceStates = sourceList.map((source, position) => {
     const result = indexResults[position];
+    const index = shownIndexes[position];
     const error = result.error ?? agentResults[position]?.error;
     const agents = agentsBySource[position] ?? [];
     const noneStarred = filter === "starred" && !agents.some((agent) => agent.starred);
     return {
       ...buildSourceRows({
         source,
-        index: result.data,
+        index,
         agents,
         overlays,
         filter,
@@ -323,7 +333,7 @@ function useListState() {
       ...(noneStarred && group !== "agent" ? { total: 0, groups: [] } : {}),
       isLoading: result.isPending,
       /** Still the rows saved on an earlier visit; this machine has not answered on this one. */
-      saved: result.data?.saved === true,
+      saved: index?.saved === true,
       error: error ? errorText(error) : null,
     };
   });
@@ -464,6 +474,9 @@ function useListState() {
       patchAnswers<ConversationIndex>(client, chatQueryKeys.allIndexes, (index) =>
         patchIndex(index, key, overlay),
       );
+      lastIndexes.current.forEach((index, listId, all) => {
+        all.set(listId, patchIndex(index, key, overlay));
+      });
       patchAnswers<AgentConversationsPage>(client, chatQueryKeys.allAgentThreads, (page) => ({
         ...page,
         conversations: page.conversations
