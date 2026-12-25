@@ -1710,14 +1710,17 @@ fn head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-/// Whether a service finds the same headers in `head` as the gateway does. `head` is given without
-/// the blank line that ends it: past that is body, which may hold anything.
+/// Whether a service splits `head` into the same headers as the gateway does. `head` is given
+/// without the blank line that ends it: past that is body, which may hold anything.
 ///
 /// Readers differ over a line that is not a name directly followed by a colon, and over a bare CR,
 /// a bare LF and a NUL: one skips the line, another repairs it into the header it resembles. The
-/// gateway takes a sender's headers out by their exact names ([`auth::strip_header`]), so a
-/// repaired one would get past it. RFC 9112 (§2.2, §5.1, §5.2) requires or allows refusing every
-/// such head, and browsers and HTTP libraries do not write them.
+/// gateway takes a sender's headers out by name ([`auth::strip_header`]), so a repaired one would
+/// get past it. RFC 9112 (§2.2, §5.1, §5.2) requires or allows refusing every such head, and
+/// browsers and HTTP libraries do not write them.
+///
+/// It does not settle what a service calls a header. `X_Adi_Fleet_Petname` is well-formed, and some
+/// services read it as the name with dashes, which is for the strip to allow for.
 fn well_formed(head: &[u8]) -> bool {
     let text = String::from_utf8_lossy(head);
     let lines = text.split("\r\n");
@@ -2793,9 +2796,9 @@ mod tests {
         }
     }
 
-    /// The gateway takes a sender's identity headers out by their exact names. A service that
-    /// repairs a malformed line into the header it resembles would read a petname from it that the
-    /// gateway never vouched for, so a head with one goes no further.
+    /// The gateway takes a sender's identity headers out by name. A service that repairs a
+    /// malformed line into the header it resembles would read a petname from it that the gateway
+    /// never vouched for, so a head with one goes no further.
     #[tokio::test]
     async fn a_malformed_head_is_answered_and_not_forwarded() {
         let credential = mesh_basic("igor", "hunter2");
@@ -2901,13 +2904,16 @@ mod tests {
     }
 
     /// Naming a header twice is well-formed, so these are for the strip to take out: every copy,
-    /// in any case, wherever it stands.
+    /// in any case, wherever it stands. So is writing `_` or `.` for the dashes of its name, which
+    /// makes no difference to PHP, and with `_` none to an application that reads CGI variables.
     #[tokio::test]
     async fn every_copy_of_an_identity_header_gives_way_to_the_gateways_own() {
         let copies = "X-Adi-Fleet-Petname: other\r\nx-adi-fleet-petname:other\r\n\
                       X-ADI-FLEET-PETNAME:\tother\r\nx-adi-fleet-node: other\r\n\
                       X-Adi-Fleet-Node:other\r\nX-Adi-Fleet-User: other\r\n\
-                      x-Adi-fleet-User: other\r\n";
+                      x-Adi-fleet-User: other\r\nX_Adi_Fleet_Petname: other\r\n\
+                      X-Adi-Fleet_Petname: other\r\nX.Adi.Fleet.Petname: other\r\n\
+                      x_adi_fleet_node: other\r\nX.Adi-Fleet_User: other\r\n";
         let request = |credential: &str, copies: &str| {
             format!(
                 "GET / HTTP/1.1\r\n{copies}Host: app.laptop-b.n.adi\r\n{credential}{copies}\r\n"

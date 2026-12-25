@@ -63,10 +63,10 @@ pub const MESH_AUTH_HEADER_LOWER: &[u8] = b"x-adi-authorization";
 /// caller from a local one, and which fleet node it came from.
 ///
 /// Attached on the node side ([`crate::gateway::negotiate`]), after the request is admitted and
-/// authenticated: any value the caller sent under this name is stripped first, so a peer cannot
-/// forge its own identity by sending the header itself. Nor can it send the header in a second
-/// request on the same stream, because only the first is carried to the service
-/// (`crate::exchange`).
+/// authenticated: any value the caller sent under this name, or under one that a service may read
+/// as this one ([`strip_header`]), is stripped first, so a peer cannot forge its own identity by
+/// sending the header itself. Nor can it send the header in a second request on the same stream,
+/// because only the first is carried to the service (`crate::exchange`).
 pub const FLEET_NODE_HEADER: &str = "X-Adi-Fleet-Node";
 
 /// [`FLEET_NODE_HEADER`] lowercased, for [`strip_header`].
@@ -327,9 +327,11 @@ fn sanitize_realm(realm: &str) -> String {
 /// just bytes.
 ///
 /// It relies on `head` being well-formed, as every head is by the time the gateway strips one. That
-/// leaves the header itself to remove, in any case and however often it is repeated. A malformed
-/// line that only resembles the header is copied like any other, and a service that repairs such a
-/// line would read the header after all.
+/// leaves the header itself to remove, in any case, however often it is repeated, and with any
+/// other separator in place of its dashes: an application that gets its headers as CGI variables
+/// reads `X_Adi_Fleet_Petname` and `X-Adi-Fleet-Petname` from the same one. A malformed line that
+/// only resembles the header is copied like any other, and a service that repairs such a line would
+/// read the header after all.
 ///
 /// `name` is matched case-insensitively and must be given in lowercase.
 #[must_use]
@@ -356,17 +358,21 @@ pub fn strip_header(head: &[u8], name: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Whether a header line names `name`, by the same rules [`parse_basic_credentials_in`] matches
-/// by — so a line it would have read is a line this removes.
+/// Whether a header line names `name`, or what a service may take for it. Every line that
+/// [`parse_basic_credentials_in`] would have read is among them, so what it read is removed.
 ///
-/// Exact but for case, so a padded or folded name is not a match. That is enough only in a
-/// well-formed head, which has none — see [`strip_header`].
+/// CGI turns each `-` of a name into `_` (RFC 3875 §4.1.18), and PHP each `.` as well. Rather than
+/// keep up with what every server replaces, this takes any character but a letter or a digit for
+/// the same one.
 fn is_header_named(line: &[u8], name: &[u8]) -> bool {
     let Some(colon) = line.iter().position(|&b| b == b':') else {
         return false;
     };
-    let header_name = &line[..colon];
-    !header_name.iter().any(u8::is_ascii_whitespace) && header_name.eq_ignore_ascii_case(name)
+    let folded = |b: &u8| match b.to_ascii_lowercase() {
+        b if b.is_ascii_alphanumeric() => b,
+        _ => b'-',
+    };
+    line[..colon].iter().map(folded).eq(name.iter().map(folded))
 }
 
 fn strip_cr(line: &[u8]) -> &[u8] {
@@ -449,6 +455,34 @@ mod tests {
             "request line intact: {text}"
         );
         assert!(text.ends_with("\r\n\r\n"), "head still terminated: {text}");
+    }
+
+    /// A name a service cannot tell from the header has to go with it, and one it can has to stay.
+    #[test]
+    fn a_header_is_stripped_under_every_name_a_service_may_read_it_by() {
+        for name in [
+            "X-Adi-Fleet-Petname",
+            "x_adi_fleet_petname",
+            "X-Adi-Fleet_Petname",
+            "X.Adi.Fleet.Petname",
+            "X~Adi|Fleet!Petname",
+        ] {
+            let sent = head(&[&format!("{name}: other"), "Accept: */*"]);
+            let left = strip_header(&sent, FLEET_PETNAME_HEADER_LOWER);
+            assert_eq!(left, head(&["Accept: */*"]), "{name}");
+        }
+        for name in [
+            "X-Adi-Fleet",
+            "X-Adi-Fleet-Petnames",
+            "X-Adi-Fleet-Petname-",
+            "X-Adi-Fleet-Petnam3",
+            "XAdiFleetPetname",
+            "X-Adi-Fleet-Node",
+        ] {
+            let sent = head(&[&format!("{name}: other")]);
+            let left = strip_header(&sent, FLEET_PETNAME_HEADER_LOWER);
+            assert_eq!(left, sent, "{name}");
+        }
     }
 
     fn head(lines: &[&str]) -> Vec<u8> {
