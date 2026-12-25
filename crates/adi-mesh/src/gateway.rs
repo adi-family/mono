@@ -706,7 +706,7 @@ where
     // supervises on demand is configured but nothing is listening.
     let upstream = match connect_for(&wanted, addr).await {
         Ok(upstream) => Some(upstream),
-        Err(e) if wanted.is_on_demand() => {
+        Err(_) if wanted.is_on_demand() => {
             wake_if_elsewhere(node, &wanted);
             info!(%peer, %service, %addr, "gateway: on-demand service is still starting; holding the page");
             None
@@ -766,7 +766,7 @@ where
         let wanted = node.wanted(&service, &target);
         match connect_for(&wanted, better).await {
             Ok(reconnected) => upstream = reconnected,
-            Err(e) if wanted.is_on_demand() => {
+            Err(_) if wanted.is_on_demand() => {
                 wake_if_elsewhere(node, &wanted);
                 info!(%service, %better, "gateway: on-demand backend still starting; holding the page");
                 let host = header_value(&head, "host").unwrap_or_default();
