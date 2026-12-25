@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Deref;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -137,11 +137,24 @@ fn add_column_if_missing(conn: &Connection, sql: &str) -> Result<()> {
 ///
 /// Callers queue for it, readers included: while one waits out its busy timeout on another
 /// process's write lock, every other thread's call waits too.
+///
+/// Somebody may delete the database while a service has it open, or put another in its place. SQLite
+/// does not look before a write in WAL mode. It goes on committing to files nobody else will ever
+/// open, and reports success. So every call first looks whether the connection still has the
+/// database open, all three of its [`Files`]. `workflows.db` alone would not do. A call in the
+/// middle of an `rm workflows.db*` creates a new database, and loses the new `workflows.db-wal` to
+/// the rest of that `rm`.
 #[derive(Debug)]
 struct Shared {
     path: PathBuf,
     /// `None` until a call needs it, and again after an open that failed.
-    conn: Mutex<Option<Connection>>,
+    open: Mutex<Option<Open>>,
+}
+
+#[derive(Debug)]
+struct Open {
+    conn: Connection,
+    files: Files,
 }
 
 impl Shared {
@@ -158,14 +171,14 @@ impl Shared {
         shared.retain(|_, other| other.strong_count() > 0);
         let new = Arc::new(Self {
             path: path.clone(),
-            conn: Mutex::new(None),
+            open: Mutex::new(None),
         });
         shared.insert(path, Arc::downgrade(&new));
         new
     }
 
     /// The connection, for this caller alone until the guard is dropped. It is opened here when
-    /// nothing has opened it yet, and again when the file it has open is no longer the database.
+    /// nothing has opened it yet, and again when what it has open is no longer the database.
     ///
     /// Every other call in the process waits for whoever holds it, so it is for running statements
     /// and nothing else. A [`WorkflowStore`] method called while holding it would wait here for
@@ -174,20 +187,20 @@ impl Shared {
     /// # Errors
     /// [`Error::Store`] with whatever kept it from being opened. The next call tries again.
     fn lock(&self) -> Result<Guard<'_>> {
-        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
-        if conn.as_ref().is_some_and(has_moved) {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if (open.as_ref()).is_some_and(|open| !open.files.are_the_database()) {
             // Closed before the next one is opened, not replaced by it. When only `workflows.db`
             // went, both have the same `-shm` open, and closing a file releases every POSIX lock
             // the process has on it: this one would take the locks of the next one with it.
-            *conn = None;
+            *open = None;
         }
-        if conn.is_none() {
-            *conn = Some(self.open()?);
+        if open.is_none() {
+            *open = Some(self.connect()?);
         }
-        Ok(Guard(conn))
+        Ok(Guard(open))
     }
 
-    fn open(&self) -> Result<Connection> {
+    fn connect(&self) -> Result<Open> {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| {
                 Error::Store(anyhow::anyhow!("couldn't create {}: {e}", dir.display()))
@@ -197,30 +210,86 @@ impl Shared {
             .map_err(|e| Error::Store(anyhow::anyhow!("couldn't open workflows.db: {e}")))?;
         conn.execute_batch(PRAGMAS)
             .map_err(|e| Error::Store(anyhow::anyhow!("couldn't configure workflows.db: {e}")))?;
+        // SQLite opens the other two files for the first read. The schema would be one, but on a new
+        // database it takes the longest, and what is deleted meanwhile is noticed only afterwards.
+        conn.execute_batch("SELECT count(*) FROM sqlite_schema")
+            .map_err(|e| Error::Store(anyhow::anyhow!("couldn't read workflows.db: {e}")))?;
+        let files = Files::of(&conn, &self.path);
         conn.execute_batch(SCHEMA).map_err(|e| {
             Error::Store(anyhow::anyhow!("couldn't create the workflows schema: {e}"))
         })?;
         migrate(&conn)?;
-        Ok(conn)
+        Ok(Open { conn, files })
     }
 }
 
+/// The files a connection has open: `workflows.db`, `workflows.db-wal` and `workflows.db-shm`.
+#[derive(Debug)]
+struct Files {
+    paths: [PathBuf; 3],
+    ids: [Option<FileId>; 3],
+}
+
+/// Device and inode, which tell a file from another one that has taken its path.
+type FileId = (u64, u64);
+
+impl Files {
+    /// Those of `conn`, which was opened at `path` and has read the database since.
+    fn of(conn: &Connection, path: &Path) -> Self {
+        // Where a link at `path` leads, SQLite has the other two beside that file.
+        let database = conn.path().map_or(path, Path::new);
+        let paths = ["", "-wal", "-shm"].map(|suffix| {
+            let mut path = database.as_os_str().to_owned();
+            path.push(suffix);
+            PathBuf::from(path)
+        });
+        let mut ids = paths.each_ref().map(|path| id_of(path));
+        // Without the other two on a filesystem that cannot share memory.
+        let mode = conn.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0));
+        let one_is_gone = ids.contains(&None) && mode.is_ok_and(|mode| mode == "wal");
+        if one_is_gone || has_moved(conn) {
+            // Deleted since it was opened. What is there now is not what `conn` has.
+            ids = [None; 3];
+        }
+        Self { paths, ids }
+    }
+
+    /// Whether they are still what anybody else would open.
+    fn are_the_database(&self) -> bool {
+        self.ids[0].is_some() && self.ids == self.paths.each_ref().map(|path| id_of(path))
+    }
+}
+
+/// Never by opening the file: to close it again would release every lock SQLite has on it.
+#[cfg(unix)]
+fn id_of(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt as _;
+    let file = std::fs::metadata(path).ok()?;
+    Some((file.dev(), file.ino()))
+}
+
+/// The same for all: SQLite opens its files on Windows without `FILE_SHARE_DELETE`, so nobody can
+/// delete or rename one while it is open.
+#[cfg(not(unix))]
+fn id_of(_: &Path) -> Option<FileId> {
+    Some((0, 0))
+}
+
 /// The connection while a caller holds it. [`Shared::lock`] says what must not happen then.
-struct Guard<'a>(MutexGuard<'a, Option<Connection>>);
+struct Guard<'a>(MutexGuard<'a, Option<Open>>);
 
 impl Deref for Guard<'_> {
     type Target = Connection;
 
     fn deref(&self) -> &Connection {
-        self.0
-            .as_ref()
+        let open = self.0.as_ref();
+        &open
             .expect("`Shared::lock` opens it before it returns a guard")
+            .conn
     }
 }
 
-/// Whether the database at `conn`'s path is no longer the file `conn` has open: it was deleted,
-/// renamed, or replaced by another. SQLite does not look before a write in WAL mode. It goes on
-/// committing to a file nobody else will ever open, and reports success.
+/// Whether the file at `conn`'s path is another one than `conn` has open, or none.
 #[cfg(unix)]
 fn has_moved(conn: &Connection) -> bool {
     let mut moved = 0;
@@ -232,8 +301,6 @@ fn has_moved(conn: &Connection) -> bool {
         && moved != 0
 }
 
-/// Never: SQLite opens its files on Windows without `FILE_SHARE_DELETE`, so nobody can delete or
-/// rename one while it is open.
 #[cfg(not(unix))]
 fn has_moved(_: &Connection) -> bool {
     false
@@ -1108,6 +1175,18 @@ mod tests {
             .expect("create a run");
     }
 
+    /// A handle on the same store with a connection of its own, as one in another process has.
+    #[cfg(unix)]
+    fn in_another_process(store: &WorkflowStore) -> WorkflowStore {
+        WorkflowStore {
+            config: store.config.clone(),
+            db: Arc::new(Shared {
+                path: store.db.path.clone(),
+                open: Mutex::new(None),
+            }),
+        }
+    }
+
     fn wal(store: &WorkflowStore) -> PathBuf {
         store.dir().join(format!("{DB_FILE}-wal"))
     }
@@ -1380,27 +1459,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// An `rm workflows.db*` deletes one file after the other, and a service polls every second. A
+    /// call that comes in between creates a database, which then loses its other files to the rest
+    /// of that `rm`.
     #[cfg(unix)]
     #[test]
     fn a_database_deleted_while_open_is_created_again() {
-        for only_the_database in [false, true] {
-            let store = scratch("deleted");
-            create(&store, "wf@before");
-            if only_the_database {
-                std::fs::remove_file(store.dir().join(DB_FILE)).expect("delete the database");
-            } else {
-                std::fs::remove_dir_all(store.dir()).expect("delete the directory");
-            }
+        let deletions: [&[&str]; 6] = [
+            &["", "-wal", "-shm"],
+            &["-shm", "-wal", ""],
+            &["-wal", "", "-shm"],
+            &[""],
+            &["-wal"],
+            &["-shm"],
+        ];
+        for deleted in deletions {
+            for polled in [false, true] {
+                let store = scratch("deleted");
+                create(&store, "wf@before");
+                for file in deleted {
+                    let path = store.dir().join(format!("{DB_FILE}{file}"));
+                    std::fs::remove_file(path).expect("delete");
+                    if polled {
+                        assert!(!store.is_enabled("wf").expect("is it enabled"));
+                    }
+                }
 
-            create(&store, "wf@after");
-            // Not through the store, which would find its own write in a deleted file as well.
-            let runs: String = Connection::open(store.dir().join(DB_FILE))
-                .expect("open what is there now")
-                .query_row("SELECT group_concat(run_key) FROM runs", [], |row| {
-                    row.get(0)
-                })
-                .expect("read the runs");
-            assert_eq!(runs, "wf@after");
+                create(&store, "wf@after");
+                let command = in_another_process(&store);
+                let found = command.list_runs(10).expect("list the runs").len();
+                let expected = if deleted.contains(&"") { 1 } else { 2 };
+                assert_eq!(found, expected, "{deleted:?}, polled: {polled}");
+                command.set_enabled("wf", true).expect("enable");
+                assert!(store.is_enabled("wf").expect("is it enabled"));
+                drop(command);
+                discard(store);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_database_deleted_with_its_directory_is_created_again() {
+        let store = scratch("deleted-directory");
+        create(&store, "wf@before");
+        std::fs::remove_dir_all(store.dir()).expect("delete the directory");
+        create(&store, "wf@after");
+        let runs = in_another_process(&store).list_runs(10);
+        assert_eq!(runs.expect("list the runs").len(), 1);
+        discard(store);
+    }
+
+    /// The same `rm`, quicker than the call that creates the database can look at what it has opened,
+    /// and a process that is quicker still to put another `workflows.db` in its place.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_deleted_before_it_was_looked_at_is_noticed_all_the_same() {
+        for (file, replaced) in [("", false), ("", true), ("-wal", false), ("-shm", false)] {
+            let store = scratch("missed");
+            create(&store, "wf@1");
+            let conn = store.db.lock().expect("the connection");
+            let path = store.dir().join(DB_FILE);
+            assert!(Files::of(&conn, &path).are_the_database());
+            std::fs::remove_file(format!("{}{file}", path.display())).expect("delete");
+            if replaced {
+                std::fs::write(&path, "").expect("put another in its place");
+            }
+            let files = Files::of(&conn, &path);
+            assert!(!files.are_the_database(), "workflows.db{file}, {replaced}");
+            drop(conn);
             discard(store);
         }
     }

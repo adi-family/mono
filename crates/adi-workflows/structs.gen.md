@@ -4,7 +4,7 @@
 
 > The WORKFLOWS engine (ADI-MONO-141 §E): discovers the TypeScript workflow files under `workflows/` and `projects/<id>/workflows/`, starts a run when their `on: schedule(cron, tz) | event(pattern, where?) | manual()` fires, pours its row + root task + `adi.workflows.run.started` event, and drives it — a fresh `bun` process per attempt, relaying each `ctx` checkpoint (step/task/run/waitFor/sleep/ask) over a line-delimited JSON pipe, journaling every resolution so replay is instant and an unresolved checkpoint just suspends the attempt cleanly — through to `adi.workflows.run.completed/failed`. See the crate docs.
 
-25 structs · 10 enums · 1 type alias across 14 files.
+27 structs · 10 enums · 2 type aliases across 14 files.
 
 ## Index
 
@@ -21,7 +21,7 @@
 - [`src/source.rs`](#srcsourcers) — `WorkflowScheduleSource`
 - [`src/starters.rs`](#srcstartersrs) — `Started`, `EventPattern`
 - [`src/status.rs`](#srcstatusrs) — `WaitingOn`
-- [`src/store.rs`](#srcstorers) — `Shared`, `Guard`, `RunRow`, `WorkflowStore`, `StepKind`, `StepOutcome`, `StepRecord`
+- [`src/store.rs`](#srcstorers) — `Shared`, `Open`, `Files`, `FileId`, `Guard`, `RunRow`, `WorkflowStore`, `StepKind`, `StepOutcome`, `StepRecord`
 
 ---
 
@@ -563,8 +563,38 @@ The one connection a process keeps to a `workflows.db`. Every `WorkflowStore` on
 #[derive(Debug)]
 struct Shared {
     path: PathBuf,
-    conn: Mutex<Option<Connection>>,
+    open: Mutex<Option<Open>>,
 }
+```
+
+### struct `Open`
+
+```rust
+#[derive(Debug)]
+struct Open {
+    conn: Connection,
+    files: Files,
+}
+```
+
+### struct `Files`
+
+The files a connection has open: `workflows.db`, `workflows.db-wal` and `workflows.db-shm`.
+
+```rust
+#[derive(Debug)]
+struct Files {
+    paths: [PathBuf; 3],
+    ids: [Option<FileId>; 3],
+}
+```
+
+### type `FileId`
+
+Device and inode, which tell a file from another one that has taken its path.
+
+```rust
+type FileId = (u64, u64);
 ```
 
 ### struct `Guard`
@@ -572,7 +602,7 @@ struct Shared {
 The connection while a caller holds it. `Shared::lock` says what must not happen then.
 
 ```rust
-struct Guard<'a>(MutexGuard<'a, Option<Connection>>);
+struct Guard<'a>(MutexGuard<'a, Option<Open>>);
 ```
 
 ### struct `RunRow`
