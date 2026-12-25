@@ -129,11 +129,6 @@ pub fn rename_project(config: &Config, from: &str, to: &str) -> Result<ProjectRe
         "MCP servers",
         adi_mcp::McpServers::with_config(config.clone()).rename_project(from, to),
     );
-    report.secrets = follow(
-        &mut report.warnings,
-        "secrets",
-        adi_secrets::Secrets::with_config(config.clone()).rename_project(from, to),
-    );
     report.knowledge = follow(
         &mut report.warnings,
         "knowledge bases",
@@ -143,6 +138,14 @@ pub fn rename_project(config: &Config, from: &str, to: &str) -> Result<ProjectRe
         &mut report.warnings,
         "the database",
         adi_db::Db::with_config(config.clone()).rename_project(from, to),
+    );
+    // Last, because this waits for a token refresh that is under way, for up to 20 seconds. A run
+    // that starts under the new id in that time creates the database there if it has not moved yet,
+    // and then it cannot move any more.
+    report.secrets = follow(
+        &mut report.warnings,
+        "secrets",
+        adi_secrets::Secrets::with_config(config.clone()).rename_project(from, to),
     );
     left_behind(config, from, to, &mut report.warnings);
     Ok(report)
@@ -594,6 +597,50 @@ mod tests {
         workflows.set_enabled("new/nightly", true).expect("enable");
         let again = rename_project(&config, "old", "new").expect("again");
         assert_eq!(again.warnings, report.warnings[..2]);
+        let _ = std::fs::remove_dir_all(config.root());
+    }
+
+    /// A login that is being refreshed holds the secrets up. A run that starts under the new id in
+    /// that time opens the project's database, and SQLite creates a file that is not there.
+    #[test]
+    fn the_database_does_not_wait_for_a_login_that_is_being_refreshed() {
+        let config = scratch("login");
+        Projects::with_config(config.clone())
+            .create_with_id("old", None, None, None)
+            .expect("project");
+        adi_db::Db::with_config(config.clone())
+            .exec(Some("old"), "create table t (body text)", &[])
+            .expect("table");
+        let secrets = adi_secrets::Secrets::with_config(config.clone());
+        let login = adi_secrets::OAuthToken {
+            provider: "x".into(),
+            access_token: "access".into(),
+            refresh_token: Some("refresh".into()),
+            expires_at: None,
+            scope: None,
+            via_relay: true,
+        };
+        secrets
+            .set_oauth(Some("old"), "TOKEN", &login, None)
+            .expect("log in");
+
+        let refresh = secrets.lock(Some("old"), "TOKEN").expect("lock");
+        let renaming = config.clone();
+        let rename = std::thread::spawn(move || rename_project(&renaming, "old", "new"));
+        let moved = config.db_path(Some("new")).expect("path");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !moved.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the database waits for the login"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(refresh);
+
+        let report = rename.join().expect("the rename panicked").expect("rename");
+        assert!(report.is_clean(), "{:?}", report.warnings);
+        assert_eq!((report.secrets, report.database), (1, true));
         let _ = std::fs::remove_dir_all(config.root());
     }
 
