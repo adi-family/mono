@@ -2000,6 +2000,13 @@ fn drift_note() -> String {
         .to_string()
 }
 
+/// What an update answers when it would replace the database at `path` of an app that is started.
+fn open_database_note(path: &str) -> String {
+    format!(
+        "{path} is a database that the running app may have open — stop the app and update again"
+    )
+}
+
 /// The note a successful reland carries when it overwrote a drifted element anyway, because
 /// `force` named it — `None` when there was nothing to overwrite in the first place.
 fn forced_note(was_dirty: bool) -> Option<String> {
@@ -2718,7 +2725,8 @@ fn hashes(
 /// when it was last landed ([`LedgerElement::files`]). A file that still holds that moves on to what
 /// the release has for it, or goes when the release has nothing. One that holds something else was
 /// edited, and so was a dashboard with a file of its own where the release adds one; a single edit
-/// holds the whole dashboard back.
+/// holds the whole dashboard back. So does a database that the release changes, as long as the app is
+/// started: nothing shows whether the app has it open, and what it wrote afterwards would be lost.
 ///
 /// Nothing else in the directory is looked at, because that is where the app keeps its data. That is
 /// also why this is not the mirror [`adi_dashboards::write_import`] makes, which starts by emptying
@@ -2761,11 +2769,19 @@ fn reland_dashboard(
         };
         landed && !has_log(&dest.join(path))
     };
+    let started = crate::install::is_started(&dest);
+    let may_be_open = |path: &str| started && is_database(&dest.join(path));
+    let mut open = None;
 
     let mut dropped = Vec::new();
     for path in shipped.keys().filter(|path| !files.contains_key(*path)) {
         match live_file(&dest, path) {
-            Ok(Live::File { sha, .. }) if as_shipped(path, &sha) => dropped.push(dest.join(path)),
+            Ok(Live::File { sha, .. }) if as_shipped(path, &sha) => {
+                if may_be_open(path) {
+                    open = Some(path);
+                }
+                dropped.push(dest.join(path));
+            }
             Ok(Live::Missing | Live::File { stamped: true, .. }) => {}
             Ok(Live::File { .. } | Live::Other) => edited = true,
             Err(e) => return Relanded::Failed(e),
@@ -2795,18 +2811,33 @@ fn reland_dashboard(
             Ok(Live::Other) => true,
             Err(e) => return Relanded::Failed(e),
         };
+        if may_be_open(path) {
+            open = Some(path);
+        }
         written.push((at, bytes));
     }
-    if (edited || lost) && !forced {
-        return Relanded::Skipped(drift_note());
+    if !forced {
+        if edited || lost {
+            return Relanded::Skipped(drift_note());
+        }
+        if let Some(path) = open {
+            return Relanded::Skipped(open_database_note(path));
+        }
     }
 
     if let Err(e) = replace_files(&dest, &dropped, &written) {
         return Relanded::Failed(e);
     }
+    let restart = open.map(|path| {
+        format!(
+            "the running app may still have the old {path} open — restart the app, or what it \
+             writes there is lost"
+        )
+    });
+    let notes: Vec<String> = forced_note(lost).into_iter().chain(restart).collect();
     Relanded::Ok {
         changed: !dropped.is_empty() || !written.is_empty(),
-        note: forced_note(lost),
+        note: (!notes.is_empty()).then(|| notes.join("; ")),
         fingerprint: fingerprint_dashboard_files(&new_files),
         files,
     }
@@ -2903,9 +2934,24 @@ fn live_file(dest: &Path, path: &str) -> std::result::Result<Live, String> {
 /// is how the client of `adi-db` opens one, they gather in a log beside it, and until that is full
 /// the file holds what was shipped.
 fn has_log(path: &Path) -> bool {
-    let mut log = path.as_os_str().to_owned();
-    log.push("-wal");
-    std::fs::metadata(&log).is_ok_and(|log| log.len() > 0)
+    std::fs::metadata(beside(path, "-wal")).is_ok_and(|log| log.len() > 0)
+}
+
+/// Whether there is a SQLite database at `path`.
+fn is_database(path: &Path) -> bool {
+    use std::io::Read as _;
+
+    let mut start = [0; 16];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut start))
+        .is_ok_and(|()| start == *b"SQLite format 3\0")
+}
+
+/// The file that SQLite keeps beside the database at `path` under this `suffix`.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 /// Whether the panel takes `contents`, at `path` of a dashboard, for a file it generated.
@@ -2954,9 +3000,35 @@ fn replace_files(
         if let Some(parent) = at.parent() {
             std::fs::create_dir_all(parent).map_err(failed)?;
         }
-        std::fs::write(at, bytes).map_err(failed)?;
+        replace_file(at, bytes).map_err(failed)?;
     }
     delete(&dropped)
+}
+
+/// Put a file with these `bytes` at `at`, whole or not at all: one that was cut off holds what no
+/// release has, and every later update would take it for an edit.
+///
+/// The log of a database goes with it. SQLite would play the old one back into the new file.
+fn replace_file(at: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let new = beside(at, ".adi-new");
+    let written = std::fs::write(&new, bytes)
+        .and_then(|()| match std::fs::metadata(at) {
+            Ok(old) => std::fs::set_permissions(&new, old.permissions()),
+            Err(_) => Ok(()),
+        })
+        .and_then(|()| {
+            for log in ["-wal", "-shm"] {
+                match std::fs::remove_file(beside(at, log)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+            }
+            std::fs::rename(&new, at)
+        });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    written
 }
 
 /// Install a dashboard template (ADI-MONO-199/202): copy its whole directory — the required
@@ -6060,6 +6132,65 @@ url = "/widget/chat"
             release_crm(&market, &slug, &repo, &[], &app);
             assert_landed(&update_crm(&market, &slug, false));
             assert_eq!(held(&live.join("data")), data, "{changed}");
+            let _ = std::fs::remove_dir_all(market.config().root());
+        }
+    }
+
+    /// A connection does not notice that its database has been overwritten: what it writes next is
+    /// lost, or damages the new file. In WAL mode a log lies beside a database that is only read; in
+    /// the others nothing shows that it is open.
+    #[test]
+    fn a_database_is_not_replaced_under_a_started_app() {
+        let database = |rows: &str| format!("SQLite format 3\0{rows}\n");
+        let [first, second, third] = ["one", "two", "three"].map(database);
+        let db = "data/city.db";
+        let open_in_wal_mode: &[_] = &[("data/city.db-wal", ""), ("data/city.db-shm", "index\n")];
+        for (mode, beside) in [("wal", open_in_wal_mode), ("other", &[])] {
+            let slug = format!("dash-open-{mode}");
+            let (market, repo, live) = installed_crm(&slug, &[(db, &first)]);
+            let hive = |name| live.join(".adi").join(name);
+            let [parked, started] =
+                [adi_dashboards::HIVE_ARCHIVED, adi_dashboards::HIVE_LIVE].map(hive);
+            std::fs::rename(&parked, &started).expect("start");
+            put(&live, beside);
+            let before = held(&live);
+            let refused = || {
+                let answer = update_crm(&market, &slug, false);
+                assert!(!answer.changed, "{mode}: {answer:?}");
+                assert_eq!(answer.note, Some(open_database_note(db)), "{mode}");
+                assert_eq!(held(&live), before, "{mode}: nothing is written or deleted");
+                assert!(outdated(&market, &slug), "{mode}");
+            };
+            let app = [("frontend/app.js", "two\n")];
+            release_crm(&market, &slug, &repo, &[db], &app);
+            refused();
+            release_crm(&market, &slug, &repo, &[], &[(db, &second)]);
+            refused();
+
+            std::fs::rename(&started, &parked).expect("stop");
+            assert_landed(&update_crm(&market, &slug, false));
+            let data = [(db.to_string(), second.clone())];
+            let landed = || {
+                held(&live)
+                    .into_iter()
+                    .filter(|(path, _)| path.starts_with("data/"))
+            };
+            assert!(landed().eq(data), "{mode}: {:?}", held(&live));
+
+            // Forced under the app, which then has the old file and not a mixture of the two.
+            std::fs::rename(&parked, &started).expect("start");
+            put(&live, beside);
+            let mut opened = std::fs::File::open(live.join(db)).expect("open");
+            release_crm(&market, &slug, &repo, &[], &[(db, &third)]);
+            let forced = update_crm(&market, &slug, true);
+            let note = forced.note.as_deref().unwrap_or_default();
+            assert!(
+                forced.changed && note.contains("restart the app"),
+                "{mode}: {forced:?}"
+            );
+            assert!(landed().eq([(db.to_string(), third.clone())]), "{mode}");
+            let read = std::io::read_to_string(&mut opened).expect("read");
+            assert_eq!(read, second, "{mode}");
             let _ = std::fs::remove_dir_all(market.config().root());
         }
     }
