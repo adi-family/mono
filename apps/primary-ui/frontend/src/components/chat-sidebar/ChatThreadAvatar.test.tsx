@@ -5,10 +5,13 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { ChatThreadAvatar } from "./ChatThreadAvatar";
 
 describe("ChatThreadAvatar", () => {
-  it("renders a chat icon container with a mini agent badge", () => {
+  it("renders a circular chat icon container with a centered icon and mini agent badge", () => {
     const html = renderToStaticMarkup(<ChatThreadAvatar agentAvatar="preset:cat_v1" />);
     assert.ok(html.includes('data-slot="app-chat-thread-avatar"'));
     assert.ok(html.includes('data-slot="app-chat-thread-agent-badge"'));
+    assert.ok(html.includes("rounded-full"));
+    assert.ok(!html.includes("-translate-x-"));
+    assert.ok(html.includes("-translate-y-0.5"));
     assert.ok(html.includes("<svg"));
     assert.ok(html.includes("<img"));
     assert.ok(html.includes("size-4"));

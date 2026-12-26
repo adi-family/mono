@@ -5,7 +5,7 @@ import { cn } from "@design-system/ui";
 
 import { AgentAvatar } from "../AgentAvatar";
 
-/** Chat icon tile with a mini agent avatar badged on its bottom-right corner so threads read distinctly from agent rows. */
+/** Circular chat icon with a mini agent avatar badged on its bottom-right corner so threads read distinctly from agent rows. */
 export const ChatThreadAvatar = memo(function ChatThreadAvatar({
   agentAvatar,
   source,
@@ -25,13 +25,13 @@ export const ChatThreadAvatar = memo(function ChatThreadAvatar({
     >
       <span
         className={cn(
-          "border-border/60 flex size-8 items-center justify-center rounded-lg border transition-colors",
+          "border-border/60 flex size-8 items-center justify-center rounded-full border transition-colors",
           active
             ? "bg-foreground/10 text-foreground"
             : "bg-foreground/5 text-muted-foreground group-hover:text-foreground",
         )}
       >
-        <MessageSquare className="size-4 -translate-x-0.5 -translate-y-0.5" strokeWidth={1.5} />
+        <MessageSquare className="size-4 -translate-y-0.5" strokeWidth={1.5} />
       </span>
       <AgentAvatar
         avatar={agentAvatar}
