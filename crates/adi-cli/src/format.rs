@@ -196,11 +196,21 @@ fn print_human(svc: &ServiceReport) {
     };
     println!("{} — {} [{state}]", svc.name, svc.detail);
     for action in &svc.actions {
-        println!(
-            "  {}: {}  (adi-mono {})",
-            action.id,
-            action.title,
-            action.args.join(" ")
+        // Only `dns` and `update` are top-level `adi-mono` subcommands; `app` and `dashboards`
+        // action args are panel-internal (`POST /api/system/action`) and fail if run on the CLI.
+        let is_cli_subcommand = matches!(
+            action.args.first().map(String::as_str),
+            Some("dns" | "update")
         );
+        if is_cli_subcommand {
+            println!(
+                "  {}: {}  (adi-mono {})",
+                action.id,
+                action.title,
+                action.args.join(" ")
+            );
+        } else {
+            println!("  {}: {}", action.id, action.title);
+        }
     }
 }
