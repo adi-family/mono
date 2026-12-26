@@ -450,9 +450,9 @@ pub(super) fn count(conn: &Connection, agent: &str, id: &str) -> usize {
     .unwrap_or(0)
 }
 
-/// All recorded assistant turns for non-hidden sessions strictly after `after_ms` (or all recorded
-/// assistant turns when `after_ms == 0`), returned as `(agent, session, seq, at)` using covering
-/// index `turns_role_at` without reading turn JSON blobs.
+/// All recorded assistant turns for non-hidden, non-machine-launched sessions strictly after
+/// `after_ms` (or all matching assistant turns when `after_ms == 0`), returned as
+/// `(agent, session, seq, at)` without reading turn JSON blobs.
 pub(super) fn assistant_turns_after(
     conn: &Connection,
     after_ms: u64,
@@ -489,7 +489,9 @@ pub(super) fn assistant_turns_after(
             "SELECT t.agent, t.session, t.seq, t.at \
              FROM turns t \
              JOIN sessions s ON s.agent = t.agent AND s.id = t.session \
-             WHERE t.role = 'assistant' AND t.at > ?1 AND s.hidden = 0",
+             WHERE t.role = 'assistant' AND t.at > ?1 AND s.hidden = 0 \
+               AND s.launched_by != 'automation' \
+               AND substr(s.launched_by, 1, 6) != 'agent:'",
         ) else {
             return Vec::new();
         };
@@ -499,7 +501,9 @@ pub(super) fn assistant_turns_after(
             "SELECT t.agent, t.session, t.seq, t.at \
              FROM turns t \
              JOIN sessions s ON s.agent = t.agent AND s.id = t.session \
-             WHERE t.role = 'assistant' AND s.hidden = 0",
+             WHERE t.role = 'assistant' AND s.hidden = 0 \
+               AND s.launched_by != 'automation' \
+               AND substr(s.launched_by, 1, 6) != 'agent:'",
         ) else {
             return Vec::new();
         };

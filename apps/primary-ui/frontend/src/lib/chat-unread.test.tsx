@@ -257,3 +257,128 @@ test("markRoomRead recovers after an initial 404 once a node upgrades and report
     Object.assign(globalThis, prev);
   }
 });
+
+test("totalUnread ignores unstarred agent conversations under default starred filter", async () => {
+  const storage = new Map<string, string>([
+    [sourcesPreferenceKey, JSON.stringify({ local: true, nodes: ["hetzner-nosh"] })],
+  ]);
+  const { container, doc } = makeDomContainer();
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    localStorage: globalThis.localStorage,
+    fetch: globalThis.fetch,
+    WebSocket: globalThis.WebSocket,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  };
+
+  const mockWindow = {
+    document: doc,
+    HTMLIFrameElement: class {},
+    location: { protocol: "https:", host: "app.adi", pathname: "/chats", search: "", hash: "" },
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => storage.set(k, v),
+      removeItem: (k: string) => storage.delete(k),
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  };
+
+  Object.assign(globalThis, {
+    window: mockWindow,
+    document: doc,
+    localStorage: mockWindow.localStorage,
+    WebSocket: undefined,
+    IS_REACT_ACT_ENVIRONMENT: true,
+    fetch: async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/fleet/nodes")) {
+        return Response.json({ nodes: [{ node: "hetzner-nosh", locked: false }] });
+      }
+      if (url.endsWith("/user/me/config")) {
+        return Response.json({
+          featured_agents: ["hetzner-nosh:ihor-base"],
+          featured_users: [],
+          chat_folders: [
+            {
+              id: "extra",
+              name: "Extra",
+              include_items: ["agent:hetzner-nosh:folder-agent"],
+            },
+          ],
+        });
+      }
+      if (url.includes("/node/hetzner-nosh/") && url.endsWith("/chats/unread")) {
+        return Response.json({
+          initialized: true,
+          rooms: { "cc-team": 2 },
+          conversations: {
+            "tochka-prod-read:1798275158070-0000": 1,
+            "ihor-base:1798275158071-0000": 3,
+            "folder-agent:1798275158072-0000": 4,
+          },
+          total: 10,
+          server_now: 2000,
+        });
+      }
+      if (url.endsWith("/chats/unread")) {
+        return Response.json({
+          initialized: true,
+          rooms: {},
+          conversations: { "unstarred-local:run-1": 5 },
+          total: 5,
+          server_now: 2000,
+        });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const holder: { ctx?: ChatUnreadContextValue } = {};
+  function Probe({ children }: { children?: ReactNode }) {
+    holder.ctx = useChatUnread();
+    return children ?? null;
+  }
+
+  const root = createRoot(container as unknown as HTMLElement);
+  try {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/chats"]}>
+            <AppChatProvider>
+              <ChatUnreadProvider>
+                <Probe />
+              </ChatUnreadProvider>
+            </AppChatProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      await flush();
+    });
+
+    assert.ok(holder.ctx, "context should be mounted");
+    // Counts room cc-team (2) + starred ihor-base (3) + folder-included folder-agent (4) = 9,
+    // excluding unstarred tochka-prod-read (1) and unstarred-local (5).
+    assert.equal(holder.ctx!.totalUnread, 9);
+    // Direct lookup still reflects server state when visiting a conversation explicitly.
+    assert.equal(
+      holder.ctx!.conversationUnread("tochka-prod-read", "1798275158070-0000", "hetzner-nosh"),
+      1,
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+      await flush();
+    });
+    queryClient.clear();
+    Object.assign(globalThis, prev);
+  }
+});

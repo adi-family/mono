@@ -71,6 +71,13 @@ describe("chat-unread-model", () => {
     assert.equal(agentUnreadFromStates(states, "coder"), 4);
     assert.equal(agentUnreadFromStates(states, "coder", "hetzner"), 2);
     assert.equal(totalUnreadFromStates(states), 17);
+    assert.equal(
+      totalUnreadFromStates(states, {
+        includeConversation: (srcKey, agent) => srcKey === "hetzner" && agent === "coder",
+      }),
+      // rooms (2 + 5) + hetzner coder:run-9 (2)
+      9,
+    );
   });
 
   test("optimistically clears room, conversation, and scoped read counts", () => {

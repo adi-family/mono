@@ -5,7 +5,7 @@
 //! peer `petname`) under `<config>/chat-reads/<viewer>.json`, so marking a chat read never
 //! mutates room files or disturbs other participants.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -218,7 +218,13 @@ fn compute_unread_state(
 ) -> Result<ChatUnreadState, String> {
     let config = store.config();
     let mut rooms = BTreeMap::new();
+    let mut linked_room_sessions: HashSet<(String, String)> = HashSet::new();
     for room in list_custom_chat_rooms(config)? {
+        for link in &room.agent_links {
+            if link.source.is_none() {
+                linked_room_sessions.insert((link.agent.to_ascii_lowercase(), link.run_id.clone()));
+            }
+        }
         if room.hidden || !custom_chat_sender_allowed(config, &room, sender) {
             continue;
         }
@@ -234,6 +240,9 @@ fn compute_unread_state(
 
     let mut by_conversation: HashMap<(String, String), Vec<(usize, u64)>> = HashMap::new();
     for (agent, session, seq, at) in assistant_turns {
+        if linked_room_sessions.contains(&(agent.to_ascii_lowercase(), session.clone())) {
+            continue;
+        }
         if !acl.can(adi_acl::perm::AGENTS_READ, Some(&agent)) {
             continue;
         }
@@ -765,5 +774,136 @@ mod tests {
                 .get(&chat_conversation_key("coder", &record.id)),
             Some(&1)
         );
+    }
+
+    #[test]
+    fn excludes_agent_spawned_automation_and_custom_chat_linked_sessions() {
+        let store = temp_agents("excluded-sessions");
+        let sessions = SessionStore::new(store.config().module("sessions").dir());
+
+        let human = sessions
+            .create_as(
+                "coder",
+                Backend::from("claude"),
+                None,
+                "/tmp",
+                "hi",
+                "human",
+            )
+            .expect("human session");
+        sessions
+            .append_turn("coder", &human.id, turn("assistant", "human reply", 2000))
+            .expect("human reply");
+
+        let spawned = sessions
+            .create_as(
+                "tochka-prod-read",
+                Backend::from("claude"),
+                None,
+                "/tmp",
+                "check bank",
+                "agent:ihor-base",
+            )
+            .expect("agent-spawned session");
+        sessions
+            .append_turn(
+                "tochka-prod-read",
+                &spawned.id,
+                turn("assistant", "bank report", 2100),
+            )
+            .expect("spawned reply");
+
+        let automated = sessions
+            .create_as(
+                "cron-worker",
+                Backend::from("claude"),
+                None,
+                "/tmp",
+                "nightly",
+                "automation",
+            )
+            .expect("automation session");
+        sessions
+            .append_turn(
+                "cron-worker",
+                &automated.id,
+                turn("assistant", "done", 2200),
+            )
+            .expect("automation reply");
+
+        let linked = sessions
+            .create_as(
+                "coder",
+                Backend::from("claude"),
+                None,
+                "/tmp",
+                "room prompt",
+                "human",
+            )
+            .expect("room-linked session");
+        sessions
+            .append_turn("coder", &linked.id, turn("assistant", "room reply", 2300))
+            .expect("linked reply");
+
+        let room = CustomChatRoom {
+            id: "cc-linked".to_string(),
+            title: "Group".to_string(),
+            participants: vec![CustomChatParticipant {
+                kind: CustomChatParticipantKind::Agent,
+                id: "coder".to_string(),
+                label: "Coder".to_string(),
+                source: None,
+            }],
+            messages: vec![msg("m1", CustomChatParticipantKind::Agent, "coder", 2300)],
+            agent_links: vec![crate::types::CustomChatAgentLink {
+                agent: "coder".to_string(),
+                source: None,
+                run_id: linked.id.clone(),
+                synced_turn_seq: 1,
+                last_prompted_msg_idx: 0,
+            }],
+            hidden: false,
+            created_at: 1000,
+            updated_at: 2300,
+        };
+        save_custom_chat_room(store.config(), &room).expect("save room");
+
+        let unread: ChatUnreadState =
+            serde_json::from_str(&chats_unread(&store, None).body).expect("json");
+        assert_eq!(unread.rooms.get("cc-linked"), Some(&1));
+        assert_eq!(
+            unread
+                .conversations
+                .get(&chat_conversation_key("coder", &human.id)),
+            Some(&1)
+        );
+        assert_eq!(
+            unread
+                .conversations
+                .get(&chat_conversation_key("tochka-prod-read", &spawned.id)),
+            None
+        );
+        assert_eq!(
+            unread
+                .conversations
+                .get(&chat_conversation_key("cron-worker", &automated.id)),
+            None
+        );
+        assert_eq!(
+            unread
+                .conversations
+                .get(&chat_conversation_key("coder", &linked.id)),
+            None
+        );
+        assert_eq!(unread.total, 2);
+
+        // Marking the room read leaves only the standalone human conversation unread.
+        let after_room_read: ChatUnreadState = serde_json::from_str(
+            &chats_mark_read(&store, br#"{"room_id":"cc-linked"}"#, None).body,
+        )
+        .expect("json");
+        assert!(after_room_read.rooms.is_empty());
+        assert_eq!(after_room_read.conversations.len(), 1);
+        assert_eq!(after_room_read.total, 1);
     }
 }

@@ -113,12 +113,34 @@ export function agentUnreadFromStates(
   return total;
 }
 
+export interface TotalUnreadFilter {
+  /** Whether to include a conversation (`agent`, `runId`) on `sourceKey` (`""` for local). */
+  includeConversation?: (sourceKey: string, agent: string, runId: string) => boolean;
+}
+
 export function totalUnreadFromStates(
   statesBySource: Readonly<Record<string, ChatUnreadState>>,
+  filter?: TotalUnreadFilter,
 ): number {
+  const includeConversation = filter?.includeConversation;
   let total = 0;
-  for (const state of Object.values(statesBySource)) {
-    total += state.total;
+  for (const [srcKey, state] of Object.entries(statesBySource)) {
+    if (!includeConversation) {
+      total += state.total;
+      continue;
+    }
+    for (const count of Object.values(state.rooms)) {
+      total += count;
+    }
+    for (const [convKey, count] of Object.entries(state.conversations)) {
+      const sep = convKey.indexOf(":");
+      if (sep <= 0) continue;
+      const agent = convKey.slice(0, sep);
+      const runId = convKey.slice(sep + 1);
+      if (includeConversation(srcKey, agent, runId)) {
+        total += count;
+      }
+    }
   }
   return total;
 }

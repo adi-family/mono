@@ -12,10 +12,12 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "react-router-dom";
 
 import { appApiBase, IS_PRIMARY_APP } from "./app-api";
+import { agentFeatureId } from "./app-chat/fleet";
 import { AppChatError } from "./app-chat/types";
 import { chatQueryKeys, customChatRouteId } from "./app-chat-queries";
 import { useChatSelection } from "./app-chat-selection";
 import { routeNode, sourceKey } from "./app-chat-sources";
+import { folderAgentItemKey, folderPinnedItemKey, folderThreadItemKey } from "./chat-folders";
 import type { CustomChatSummary } from "./custom-chats";
 import { liveHub } from "./live-ws";
 import {
@@ -32,6 +34,7 @@ import {
   totalUnreadFromStates,
   type ChatUnreadState,
   type MarkAllChatsReadScope,
+  type TotalUnreadFilter,
 } from "./chat-unread-model";
 
 const FALLBACK_POLL_MS = 10_000;
@@ -80,7 +83,8 @@ function isUnsupportedError(err: unknown): boolean {
 }
 
 export function ChatUnreadProvider({ children }: { children: ReactNode }) {
-  const { sources, fleetNodes, active } = useChatSelection();
+  const { sources, fleetNodes, active, filter, featuredAgents, chatFolders, hasUserConfig } =
+    useChatSelection();
   const { pathname, search } = useLocation();
   const queryClient = useQueryClient();
 
@@ -425,7 +429,38 @@ export function ChatUnreadProvider({ children }: { children: ReactNode }) {
     [statesBySource],
   );
 
-  const totalUnread = useMemo(() => totalUnreadFromStates(statesBySource), [statesBySource]);
+  const totalUnreadFilter = useMemo<TotalUnreadFilter>(() => {
+    const featuredSet = new Set(featuredAgents);
+    const folderIncludedItems = new Set(chatFolders.flatMap((folder) => folder.include_items));
+    const activeSrcKey = active ? sourceKey(active.source) : null;
+    return {
+      includeConversation: (srcKey, agent, runId) => {
+        if (
+          active !== null &&
+          activeSrcKey === srcKey &&
+          active.agent === agent &&
+          active.runId === runId
+        ) {
+          return true;
+        }
+        if (srcKey === "" && !sources.local) return false;
+        if (filter !== "starred" || !hasUserConfig) return true;
+        const src = srcKey || undefined;
+        if (featuredSet.has(agentFeatureId(agent, src))) return true;
+        if (folderIncludedItems.has(folderAgentItemKey(agent, src))) return true;
+        const ref = { agent, runId, ...(src ? { source: src } : {}) };
+        return (
+          folderIncludedItems.has(folderThreadItemKey(ref)) ||
+          folderIncludedItems.has(folderPinnedItemKey(ref))
+        );
+      },
+    };
+  }, [active, chatFolders, featuredAgents, filter, hasUserConfig, sources.local]);
+
+  const totalUnread = useMemo(
+    () => totalUnreadFromStates(statesBySource, totalUnreadFilter),
+    [statesBySource, totalUnreadFilter],
+  );
 
   const value = useMemo<ChatUnreadContextValue>(
     () => ({
