@@ -47,6 +47,10 @@ pub(crate) enum IndexerCommand {
         /// `--exclude-tests=false`).
         #[arg(long = "include-tests")]
         include_tests: bool,
+        /// Include import/use statements in results. They are left out by default: a widely used
+        /// name is imported in more places than any ranking has room for.
+        #[arg(long = "include-imports")]
+        include_imports: bool,
         #[arg(long)]
         path: Option<PathBuf>,
         #[arg(long)]
@@ -156,6 +160,7 @@ pub(crate) fn run_indexer(command: IndexerCommand) -> Result<(), String> {
             limit,
             exclude_tests,
             include_tests,
+            include_imports,
             path,
             json,
         } => search(
@@ -163,6 +168,7 @@ pub(crate) fn run_indexer(command: IndexerCommand) -> Result<(), String> {
             SearchOptions {
                 limit,
                 exclude_tests: exclude_tests && !include_tests,
+                exclude_imports: !include_imports,
             },
             path.as_deref(),
             json,
@@ -736,12 +742,14 @@ mod tests {
                 limit,
                 exclude_tests,
                 include_tests,
+                include_imports,
                 ..
             } => {
                 assert_eq!(query, "retry failed uploads");
                 assert_eq!(limit, 10);
                 assert!(exclude_tests);
                 assert!(!include_tests);
+                assert!(!include_imports);
             }
             other => panic!("got {other:?}"),
         }

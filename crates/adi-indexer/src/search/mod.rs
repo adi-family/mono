@@ -22,16 +22,25 @@ pub struct SearchOptions {
     /// Exclude unit test files, `mod tests` / `mod test` modules, and symbols nested inside them.
     /// Defaults to `true`.
     pub exclude_tests: bool,
+    /// Exclude import/use statements, which name a thing in every file that uses it and so
+    /// outrank the one place that defines it. Defaults to `true`.
+    pub exclude_imports: bool,
 }
 
 impl SearchOptions {
-    /// Default semantic search options for `limit` results (tests excluded).
+    /// Default semantic search options for `limit` results (tests and imports excluded).
     #[must_use]
     pub fn new(limit: usize) -> Self {
         Self {
             limit,
             exclude_tests: true,
+            exclude_imports: true,
         }
+    }
+
+    fn admits(self, symbol: &Symbol, storage: &dyn Storage) -> bool {
+        !(self.exclude_imports && symbol.kind == SymbolKind::Import
+            || self.exclude_tests && is_test_symbol(symbol, storage))
     }
 }
 
@@ -204,8 +213,8 @@ pub async fn search_with_options(
         return Ok(vec![]);
     }
 
-    // Over-fetch when filtering out test symbols so we still fill `options.limit`.
-    let fetch_limit = if options.exclude_tests {
+    // Over-fetch when filtering, so that one lookup is usually enough to fill `options.limit`.
+    let mut fetch_limit = if options.exclude_tests || options.exclude_imports {
         options
             .limit
             .saturating_mul(4)
@@ -214,28 +223,33 @@ pub async fn search_with_options(
         options.limit
     };
 
-    // Search vector index directly (handles typos, natural language, etc.)
-    let vector_results = index.search(&query_vec, fetch_limit)?;
+    loop {
+        // Search vector index directly (handles typos, natural language, etc.)
+        let vector_results = index.search(&query_vec, fetch_limit)?;
+        let exhausted = vector_results.len() < fetch_limit;
 
-    // Map vector results to symbols
-    let mut results = Vec::with_capacity(options.limit);
-    for (id, score) in vector_results {
-        if let Ok(symbol) = storage.get_symbol(SymbolId(id)) {
-            if options.exclude_tests && is_test_symbol(&symbol, storage.as_ref()) {
-                continue;
-            }
-            results.push(SearchResult {
-                symbol,
-                score,
-                context: None,
-            });
-            if results.len() >= options.limit {
-                break;
+        let mut results = Vec::with_capacity(options.limit);
+        for (id, score) in vector_results {
+            if let Ok(symbol) = storage.get_symbol(SymbolId(id))
+                && options.admits(&symbol, storage.as_ref())
+            {
+                results.push(SearchResult {
+                    symbol,
+                    score,
+                    context: None,
+                });
+                if results.len() >= options.limit {
+                    break;
+                }
             }
         }
-    }
 
-    Ok(results)
+        // A name imported by hundreds of files can fill any fixed over-fetch with its imports.
+        if exhausted || results.len() >= options.limit {
+            return Ok(results);
+        }
+        fetch_limit = fetch_limit.saturating_mul(4);
+    }
 }
 
 pub async fn search_symbols(

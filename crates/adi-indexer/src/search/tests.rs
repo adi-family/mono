@@ -456,6 +456,7 @@ mod tests {
                 SearchOptions {
                     limit: 10,
                     exclude_tests: false,
+                    exclude_imports: true,
                 },
                 storage,
                 embedder,
@@ -463,5 +464,106 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(unfiltered.len(), 4);
+    }
+
+    #[test]
+    fn a_definition_is_found_behind_more_imports_than_one_fetch_holds() {
+        use crate::embed::Embedder;
+        use crate::search::{SearchOptions, search_symbols, search_with_options};
+        use crate::storage::{Storage, sqlite::SqliteStorage};
+        use crate::types::{
+            File, FileId, Language, Location, Symbol, SymbolId, SymbolKind, Visibility,
+        };
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct FixedEmbedder;
+
+        impl Embedder for FixedEmbedder {
+            fn embed(&self, texts: &[&str]) -> crate::embed::Result<Vec<Vec<f32>>> {
+                Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+            }
+
+            fn dimensions(&self) -> u32 {
+                2
+            }
+
+            fn model_name(&self) -> &'static str {
+                "fixed"
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let storage: Arc<dyn Storage> =
+            Arc::new(SqliteStorage::open(&dir.path().join("index.db")).unwrap());
+        let index: Arc<dyn VectorIndex> =
+            Arc::new(UsearchIndex::with_config(dir.path(), 2, 16, 64, 256).unwrap());
+        let file_id = storage
+            .insert_file(&File {
+                id: FileId(0),
+                path: PathBuf::from("src/Avatar.tsx"),
+                language: Language::TypeScript,
+                hash: "a".into(),
+                size: 100,
+                description: None,
+            })
+            .unwrap();
+        let insert = |kind: SymbolKind, vector: [f32; 2]| {
+            let id = storage
+                .insert_symbol(&Symbol {
+                    id: SymbolId(0),
+                    name: "Avatar".into(),
+                    kind,
+                    file_id,
+                    file_path: PathBuf::from("src/Avatar.tsx"),
+                    location: Location::new(1, 0, 5, 0, 0, 10),
+                    parent_id: None,
+                    signature: None,
+                    description: None,
+                    doc_comment: None,
+                    visibility: Visibility::Public,
+                    is_entry_point: false,
+                    structure: None,
+                })
+                .unwrap();
+            index.add(id.0, &vector).unwrap();
+            id
+        };
+
+        // One result is asked for, so the first fetch holds 21: all of them imports, which sit
+        // nearer the query than the definition does.
+        for _ in 0..60 {
+            insert(SymbolKind::Import, [1.0, 0.0]);
+        }
+        let definition = insert(SymbolKind::Function, [1.0, 0.5]);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let search = |options: SearchOptions| {
+            rt.block_on(search_with_options(
+                "avatar",
+                options,
+                storage.clone(),
+                Arc::new(FixedEmbedder),
+                index.clone(),
+            ))
+            .unwrap()
+        };
+
+        let found = search(SearchOptions::new(1));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].symbol.id, definition);
+
+        let with_imports = search(SearchOptions {
+            exclude_imports: false,
+            ..SearchOptions::new(1)
+        });
+        assert_eq!(with_imports[0].symbol.kind, SymbolKind::Import);
+
+        let by_name = rt
+            .block_on(search_symbols("Avatar", 5, storage.clone()))
+            .unwrap();
+        assert_eq!(by_name[0].id, definition);
+        assert_eq!(by_name.len(), 5);
     }
 }

@@ -736,7 +736,7 @@ impl Storage for SqliteStorage {
             JOIN symbols_fts fts ON fts.rowid = s.id
             JOIN files f ON f.id = s.file_id
             WHERE symbols_fts MATCH ?1
-            ORDER BY rank
+            ORDER BY s.kind = 'import', rank
             LIMIT ?2
             ",
                 COLS = symbol_columns_as("s"),

@@ -768,6 +768,8 @@ pub(crate) enum IndexerCommand {
         exclude_tests: bool,
         #[arg(long = "include-tests")]
         include_tests: bool,
+        #[arg(long = "include-imports")]
+        include_imports: bool,
         #[arg(long)]
         path: Option<PathBuf>,
         #[arg(long)]

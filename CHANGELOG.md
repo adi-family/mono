@@ -20,6 +20,10 @@ extraction script cares about.
 
 ## Unreleased
 
+### Improved
+
+- **Code search shows definitions instead of imports**: `adi-mono indexer search` leaves import and use statements out of its results (`--include-imports` brings them back), and `adi-mono indexer symbols` lists the place that defines a name before the files that import it.
+
 ## 1.73.0 — 2026-12-26
 
 ### Added

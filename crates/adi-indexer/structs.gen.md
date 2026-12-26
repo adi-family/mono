@@ -944,6 +944,7 @@ Options controlling semantic `search_with_options`.
 pub struct SearchOptions {
     pub limit: usize,
     pub exclude_tests: bool,
+    pub exclude_imports: bool,
 }
 ```
 
