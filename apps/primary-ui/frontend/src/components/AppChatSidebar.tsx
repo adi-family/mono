@@ -1680,7 +1680,6 @@ export function AppChatSidebar() {
             activeHref={activeThreadHref}
             sourceCount={sourceCount}
             now={now}
-            showDragSpacer={canDragItems}
             showDivider={unifiedItems.length > 0 || folderStarredUsers.length > 0}
             conversationUnread={conversationUnread}
             hasMore={activeThreadsHasMore}

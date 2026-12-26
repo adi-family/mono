@@ -83,7 +83,7 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
             <div
               data-slot="app-agent-card"
               className={cn(
-                "group hover:bg-foreground/5 flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg py-1.5 pr-2 pl-1.5 transition-colors",
+                "group hover:bg-foreground/5 flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg py-1.5 pr-1.5 pl-2 transition-colors",
                 canDragAgent && "select-none",
                 isSelectedAgent && "bg-foreground/6",
               )}
@@ -115,7 +115,6 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
                 });
               }}
             >
-              {canDragAgent && <SidebarDragLines />}
               <button
                 type="button"
                 draggable={false}
@@ -143,6 +142,7 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
               >
                 <AgentCardContent agent={agentMeta} />
               </button>
+              {canDragAgent && <SidebarDragLines />}
             </div>
           )}
         </h3>

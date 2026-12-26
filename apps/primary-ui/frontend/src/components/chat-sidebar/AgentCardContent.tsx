@@ -106,12 +106,12 @@ export function AgentDragPreview({
         width: drag.rect.width,
         transform: `translate3d(${drag.rect.left + drag.dx}px, ${drag.rect.top + drag.dy}px, 0) scale(1.02)`,
       }}
-      className="bg-background/95 border-border/80 ring-ring/30 pointer-events-none fixed z-50 flex cursor-pointer items-center gap-1.5 rounded-lg border py-1.5 pr-2 pl-1.5 shadow-xl ring-1 backdrop-blur-sm select-none"
+      className="bg-background/95 border-border/80 ring-ring/30 pointer-events-none fixed z-50 flex cursor-pointer items-center gap-1.5 rounded-lg border py-1.5 pr-1.5 pl-2 shadow-xl ring-1 backdrop-blur-sm select-none"
     >
-      <SidebarDragLines active />
       <div className="flex min-w-0 flex-1 items-center gap-2">
         <AgentCardContent agent={agent} interactive={false} />
       </div>
+      <SidebarDragLines active />
     </div>,
     document.body,
   );

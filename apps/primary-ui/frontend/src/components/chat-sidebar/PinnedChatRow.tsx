@@ -107,7 +107,7 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
         <div
           data-slot="app-pinned-chat-card"
           className={cn(
-            "group hover:bg-foreground/5 flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg py-1.5 pr-1 pl-1.5 transition-colors",
+            "group hover:bg-foreground/5 flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg py-1.5 pr-1.5 pl-2 transition-colors",
             canDrag && "select-none",
             isActive && "bg-foreground/8",
             conversation.hidden && !isActive && "opacity-60",
@@ -124,7 +124,6 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
             });
           }}
         >
-          {canDrag && <SidebarDragLines />}
           <a
             href={href}
             draggable={false}
@@ -245,6 +244,7 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
           >
             <Pin aria-hidden="true" className="size-3.5 rotate-45 fill-current" />
           </button>
+          {canDrag && <SidebarDragLines />}
         </div>
       )}
     </section>
@@ -276,9 +276,8 @@ export function PinnedChatDragPreview({
         width: drag.rect.width,
         transform: `translate3d(${drag.rect.left + drag.dx}px, ${drag.rect.top + drag.dy}px, 0) scale(1.02)`,
       }}
-      className="bg-background/95 border-border/80 ring-ring/30 pointer-events-none fixed z-50 flex cursor-pointer items-center gap-1.5 rounded-lg border py-1.5 pr-1 pl-1.5 shadow-xl ring-1 backdrop-blur-sm select-none"
+      className="bg-background/95 border-border/80 ring-ring/30 pointer-events-none fixed z-50 flex cursor-pointer items-center gap-1.5 rounded-lg border py-1.5 pr-1.5 pl-2 shadow-xl ring-1 backdrop-blur-sm select-none"
     >
-      <SidebarDragLines active />
       <div className="flex min-w-0 flex-1 items-center gap-2">
         <ChatThreadAvatar agentAvatar={matchedAgent?.avatar} source={conversation.source} />
         <span className="min-w-0 flex-1">
@@ -302,6 +301,7 @@ export function PinnedChatDragPreview({
       <span className="flex size-6 shrink-0 items-center justify-center">
         <Pin className="text-muted-foreground/75 size-3.5 shrink-0 rotate-45 fill-current" />
       </span>
+      <SidebarDragLines active />
     </div>,
     document.body,
   );

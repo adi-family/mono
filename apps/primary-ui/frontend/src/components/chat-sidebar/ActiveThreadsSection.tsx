@@ -22,7 +22,6 @@ export interface ActiveThreadsSectionProps {
   activeHref: string | null;
   sourceCount: number;
   now: number;
-  showDragSpacer?: boolean;
   showDivider?: boolean;
   conversationUnread?: (agent: string, runId: string, source?: string) => number;
   hasMore?: boolean;
@@ -37,7 +36,6 @@ export const ActiveThreadsSection = memo(function ActiveThreadsSection({
   activeHref,
   sourceCount: _sourceCount,
   now,
-  showDragSpacer = false,
   showDivider = false,
   conversationUnread,
   hasMore,
@@ -116,7 +114,6 @@ export const ActiveThreadsSection = memo(function ActiveThreadsSection({
   return (
     <ActiveThreadsView
       items={items}
-      showDragSpacer={showDragSpacer}
       showDivider={showDivider}
       hasMore={hasMore}
       loadingMore={loadingMore}

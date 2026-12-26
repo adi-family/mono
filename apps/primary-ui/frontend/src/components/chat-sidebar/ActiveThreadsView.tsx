@@ -7,7 +7,6 @@ import { ActiveThreadRow, type ActiveThreadItem } from "./ActiveThreadRow";
 
 export interface ActiveThreadsViewProps {
   items: ActiveThreadItem[];
-  showDragSpacer?: boolean;
   showDivider?: boolean;
   hasMore?: boolean;
   loadingMore?: boolean;
@@ -19,7 +18,6 @@ export interface ActiveThreadsViewProps {
 
 export const ActiveThreadsView = memo(function ActiveThreadsView({
   items,
-  showDragSpacer = false,
   showDivider = false,
   hasMore = false,
   loadingMore = false,
@@ -90,7 +88,6 @@ export const ActiveThreadsView = memo(function ActiveThreadsView({
             key={item.key}
             item={item}
             index={index}
-            showDragSpacer={showDragSpacer}
             onOpen={onOpen}
             onHide={onHide}
             onContextMenu={onContextMenu}

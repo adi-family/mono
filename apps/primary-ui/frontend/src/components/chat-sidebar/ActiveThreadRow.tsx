@@ -34,7 +34,6 @@ export interface ActiveThreadItem {
 export interface ActiveThreadRowProps {
   item: ActiveThreadItem;
   index: number;
-  showDragSpacer?: boolean;
   onOpen: (index: number) => void;
   onHide: (index: number) => void;
   onContextMenu: (index: number, coords: { x: number; y: number; trigger: HTMLElement }) => void;
@@ -43,7 +42,6 @@ export interface ActiveThreadRowProps {
 export const ActiveThreadRow = memo(function ActiveThreadRow({
   item,
   index,
-  showDragSpacer = false,
   onOpen,
   onHide,
   onContextMenu,
@@ -65,7 +63,7 @@ export const ActiveThreadRow = memo(function ActiveThreadRow({
       <div
         data-slot="app-active-thread-card"
         className={cn(
-          "group hover:bg-foreground/5 flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg py-1.5 pr-1 pl-1.5 transition-colors",
+          "group hover:bg-foreground/5 flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg py-1.5 pr-1 pl-2 transition-colors",
           item.isActive && "bg-foreground/8",
           item.hidden && !item.isActive && "opacity-60",
         )}
@@ -78,7 +76,6 @@ export const ActiveThreadRow = memo(function ActiveThreadRow({
           });
         }}
       >
-        {showDragSpacer && <span aria-hidden="true" className="w-3 shrink-0" />}
         <a
           onKeyDown={(event) => {
             if (isContextMenuKey(event)) {

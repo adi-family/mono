@@ -259,7 +259,7 @@ export function CustomChatSidebarRow({
         <div
           data-slot="app-custom-chat-card"
           className={cn(
-            "group hover:bg-foreground/5 flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg py-1.5 pr-1 pl-1.5 transition-colors",
+            "group hover:bg-foreground/5 flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg py-1.5 pr-1.5 pl-2 transition-colors",
             canDrag && "select-none",
             isActive && "bg-foreground/6",
             room.hidden && "opacity-60",
@@ -276,7 +276,6 @@ export function CustomChatSidebarRow({
             });
           }}
         >
-          {canDrag && <SidebarDragLines />}
           <button
             type="button"
             draggable={false}
@@ -379,6 +378,7 @@ export function CustomChatSidebarRow({
           >
             <MoreHorizontal aria-hidden="true" className="size-3.5" />
           </button>
+          {canDrag && <SidebarDragLines />}
         </div>
       )}
     </section>
@@ -412,9 +412,8 @@ export function CustomChatDragPreview({
         width: drag.rect.width,
         transform: `translate3d(${drag.rect.left + drag.dx}px, ${drag.rect.top + drag.dy}px, 0) scale(1.02)`,
       }}
-      className="bg-background/95 border-border/80 ring-ring/30 pointer-events-none fixed z-50 flex cursor-pointer items-center gap-1.5 rounded-lg border py-1.5 pr-2 pl-1.5 shadow-xl ring-1 backdrop-blur-sm select-none"
+      className="bg-background/95 border-border/80 ring-ring/30 pointer-events-none fixed z-50 flex cursor-pointer items-center gap-1.5 rounded-lg border py-1.5 pr-1.5 pl-2 shadow-xl ring-1 backdrop-blur-sm select-none"
     >
-      <SidebarDragLines active />
       <div className="flex min-w-0 flex-1 items-center gap-2">
         <RoomIcon
           room={room}
@@ -434,6 +433,7 @@ export function CustomChatDragPreview({
           )}
         </span>
       </div>
+      <SidebarDragLines active />
     </div>,
     document.body,
   );
