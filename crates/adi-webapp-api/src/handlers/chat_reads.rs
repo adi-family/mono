@@ -574,6 +574,7 @@ mod tests {
             reply_to: None,
             edited_at: None,
             attachments: Vec::new(),
+            reactions: Vec::new(),
         }
     }
 

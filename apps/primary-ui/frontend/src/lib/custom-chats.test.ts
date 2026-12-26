@@ -26,6 +26,7 @@ import {
   roomReplyRuleHint,
   roomViewFromWire,
   savedCustomChats,
+  toggleMessageReactionOptimistically,
   type CustomChatParticipant,
   type CustomChatSummary,
 } from "./custom-chats";
@@ -348,6 +349,10 @@ describe("custom chat helpers", () => {
     assert.equal(initialsOf("Ihor Herasymovych"), "IH");
     assert.equal(initialsOf("teremec"), "TE");
     assert.equal(replyPreviewText("line 1\n\n  line 2"), "line 1 line 2");
+    assert.equal(
+      replyPreviewText("[[adi:chat:ihor-base/1798101483397-0038@hetzner-nosh|GigaAM test]]"),
+      "GigaAM test",
+    );
     assert.equal(replyPreviewText("a".repeat(20), 10), "aaaaaaaaa…");
 
     const k = senderAccentKey({ sender_kind: "user", sender_id: "Teremec" });
@@ -620,5 +625,54 @@ describe("custom chat helpers", () => {
       ),
       "Mr. Viacheslav: Ready?",
     );
+  });
+
+  it("parses message reactions from wire and toggles them optimistically", () => {
+    const view = roomViewFromWire({
+      room: {
+        id: "cc-react",
+        title: "Team",
+        participants: [{ kind: "user", id: "alice", label: "Alice" }],
+        messages: [
+          {
+            id: "m1",
+            sender_kind: "user",
+            sender_id: "alice",
+            sender_label: "Alice",
+            text: "Hello",
+            at: 1000,
+            reactions: [
+              { emoji: "👍", users: ["alice"] },
+              { emoji: "", users: ["alice"] },
+              { emoji: "🔥", users: [] },
+            ],
+          },
+        ],
+        created_at: 1000,
+        updated_at: 1000,
+      },
+      running_agents: [],
+    });
+
+    assert.deepEqual(view.room.messages[0]?.reactions, [{ emoji: "👍", users: ["alice"] }]);
+
+    // Local user adds 👍 alongside alice.
+    const added = toggleMessageReactionOptimistically(view, "m1", "👍", "local");
+    assert.deepEqual(added.room.messages[0]?.reactions, [
+      { emoji: "👍", users: ["alice", "local"] },
+    ]);
+
+    // Local user adds 🎉 as a new reaction.
+    const second = toggleMessageReactionOptimistically(added, "m1", "🎉", "local");
+    assert.deepEqual(second.room.messages[0]?.reactions, [
+      { emoji: "👍", users: ["alice", "local"] },
+      { emoji: "🎉", users: ["local"] },
+    ]);
+
+    // Local user toggles 🎉 off -> entry removed.
+    const removed = toggleMessageReactionOptimistically(second, "m1", "🎉", "local");
+    assert.deepEqual(removed.room.messages[0]?.reactions, [
+      { emoji: "👍", users: ["alice", "local"] },
+    ]);
   });
 });

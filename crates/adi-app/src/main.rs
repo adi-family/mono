@@ -822,6 +822,9 @@ async fn async_route(app: &Arc<App>, req: &http::Request) -> Option<Response> {
         ("POST", "/api/custom-chats/message/edit") => {
             custom_chats::edit_message(app, &req.body, fleet_sender(req)).await
         }
+        ("POST", "/api/custom-chats/message/react") => {
+            custom_chats::react_message(app, &req.body, fleet_sender(req)).await
+        }
         ("POST", "/api/custom-chats/update") => {
             custom_chats::update(app, &req.body, fleet_sender(req)).await
         }

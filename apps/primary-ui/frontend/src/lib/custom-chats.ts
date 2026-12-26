@@ -37,6 +37,11 @@ export interface CustomChatReplyRef {
   text: string;
 }
 
+export interface CustomChatReaction {
+  emoji: string;
+  users: string[];
+}
+
 export interface CustomChatMessage {
   id: string;
   sender_kind: CustomChatParticipantKind;
@@ -49,6 +54,7 @@ export interface CustomChatMessage {
   reply_to?: CustomChatReplyRef;
   edited_at?: number;
   attachments?: AgentAttachment[];
+  reactions?: CustomChatReaction[];
 }
 
 export interface CustomChatAgentLink {
@@ -448,6 +454,20 @@ function attachmentOf(value: unknown): AgentAttachment | null {
   };
 }
 
+function reactionOf(value: unknown): CustomChatReaction | null {
+  if (!isObject(value)) return null;
+  const emoji = optionalText(value.emoji)?.trim();
+  if (!emoji) return null;
+  const users = Array.isArray(value.users)
+    ? value.users
+        .filter((entry): entry is string => typeof entry === "string")
+        .map((entry) => entry.trim())
+        .filter(Boolean)
+    : [];
+  if (users.length === 0) return null;
+  return { emoji, users };
+}
+
 function messageOf(value: unknown): CustomChatMessage {
   const item = object(value);
   const runId = optionalText(item.run_id);
@@ -459,6 +479,9 @@ function messageOf(value: unknown): CustomChatMessage {
       : undefined;
   const attachments = Array.isArray(item.attachments)
     ? item.attachments.map(attachmentOf).filter((entry): entry is AgentAttachment => entry !== null)
+    : [];
+  const reactions = Array.isArray(item.reactions)
+    ? item.reactions.map(reactionOf).filter((entry): entry is CustomChatReaction => entry !== null)
     : [];
   return {
     id: requiredText(item.id),
@@ -472,6 +495,7 @@ function messageOf(value: unknown): CustomChatMessage {
     ...(replyTo ? { reply_to: replyTo } : {}),
     ...(editedAt ? { edited_at: editedAt } : {}),
     ...(attachments.length > 0 ? { attachments } : {}),
+    ...(reactions.length > 0 ? { reactions } : {}),
   };
 }
 
@@ -689,6 +713,61 @@ export async function editCustomChatMessage(
   const view = roomViewFromWire(raw);
   writeSaved(savedRoomKey(view.room.id, source), view);
   return view;
+}
+
+export async function reactToCustomChatMessage(
+  payload: { id: string; message_id: string; emoji: string },
+  source?: string,
+): Promise<CustomChatRoomView> {
+  const raw = await request("/custom-chats/message/react", undefined, payload, source);
+  const view = roomViewFromWire(raw);
+  writeSaved(savedRoomKey(view.room.id, source), view);
+  return view;
+}
+
+/**
+ * Apply an optimistic emoji reaction toggle to `messageId` in a cached `CustomChatRoomView` so
+ * clicking a reaction updates immediately before the network round trip settles.
+ */
+export function toggleMessageReactionOptimistically(
+  view: CustomChatRoomView,
+  messageId: string,
+  emoji: string,
+  viewerId: string,
+): CustomChatRoomView {
+  const trimmedEmoji = emoji.trim();
+  const normalizedViewer = viewerId.trim();
+  if (!trimmedEmoji || !normalizedViewer) return view;
+  const viewerLower = normalizedViewer.toLowerCase();
+  let changed = false;
+  const messages = view.room.messages.map((msg) => {
+    if (msg.id !== messageId) return msg;
+    changed = true;
+    const prev = msg.reactions ?? [];
+    const idx = prev.findIndex((r) => r.emoji === trimmedEmoji);
+    let next: CustomChatReaction[];
+    if (idx >= 0) {
+      const target = prev[idx]!;
+      const hasViewer = target.users.some((u) => u.trim().toLowerCase() === viewerLower);
+      const nextUsers = hasViewer
+        ? target.users.filter((u) => u.trim().toLowerCase() !== viewerLower)
+        : [...target.users, normalizedViewer];
+      if (nextUsers.length === 0) {
+        next = [...prev.slice(0, idx), ...prev.slice(idx + 1)];
+      } else {
+        next = [...prev.slice(0, idx), { ...target, users: nextUsers }, ...prev.slice(idx + 1)];
+      }
+    } else {
+      next = [...prev, { emoji: trimmedEmoji, users: [normalizedViewer] }];
+    }
+    if (next.length === 0) {
+      const { reactions: _removed, ...rest } = msg;
+      return rest;
+    }
+    return { ...msg, reactions: next };
+  });
+  if (!changed) return view;
+  return { ...view, room: { ...view.room, messages } };
 }
 
 export async function updateCustomChat(

@@ -630,9 +630,12 @@ pub fn http_route_requirement(
         ("GET", "/api/custom-chats" | "/api/custom-chats/get") => {
             RouteRequirement::require(perm::CHATS_READ)
         }
-        ("POST", "/api/custom-chats/message" | "/api/custom-chats/message/edit") => {
-            RouteRequirement::require_resource(perm::CHATS_MESSAGE, json_str(body, &["id"]))
-        }
+        (
+            "POST",
+            "/api/custom-chats/message"
+            | "/api/custom-chats/message/edit"
+            | "/api/custom-chats/message/react",
+        ) => RouteRequirement::require_resource(perm::CHATS_MESSAGE, json_str(body, &["id"])),
         (
             "POST",
             "/api/custom-chats/create" | "/api/custom-chats/update" | "/api/custom-chats/delete",

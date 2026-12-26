@@ -1,5 +1,5 @@
 //! Custom chat rooms (`GET /api/custom-chats`, `GET /api/custom-chats/get`,
-//! `POST /api/custom-chats/create`, `message`, `message/edit`, `update`, `delete`).
+//! `POST /api/custom-chats/create`, `message`, `message/edit`, `message/react`, `update`, `delete`).
 //!
 //! Rooms are persisted as atomic JSON files under `<config>/custom-chats/<id>.json`.
 //! Any mix of local agents, remote paired-node agents, and paired fleet users can participate:
@@ -20,9 +20,9 @@ use super::agents::{FleetSender, attribute_human};
 use super::response::{FromBody, Response, error, ok_json};
 use crate::types::{
     AgentAttachment, AgentTurn, CreateCustomChat, CustomChatAgentLink, CustomChatMessage,
-    CustomChatParticipant, CustomChatParticipantKind, CustomChatRef, CustomChatReplyRef,
-    CustomChatRoom, CustomChatRoomView, CustomChatSummary, CustomChatsState, EditCustomChatMessage,
-    SendCustomChatMessage, UpdateCustomChat,
+    CustomChatParticipant, CustomChatParticipantKind, CustomChatReaction, CustomChatRef,
+    CustomChatReplyRef, CustomChatRoom, CustomChatRoomView, CustomChatSummary, CustomChatsState,
+    EditCustomChatMessage, ReactCustomChatMessage, SendCustomChatMessage, UpdateCustomChat,
 };
 
 const MODULE_NAME: &str = "custom-chats";
@@ -99,6 +99,10 @@ impl FromBody for SendCustomChatMessage {
 
 impl FromBody for EditCustomChatMessage {
     const EXPECTED: &'static str = "expected { id, message_id, text }";
+}
+
+impl FromBody for ReactCustomChatMessage {
+    const EXPECTED: &'static str = "expected { id, message_id, emoji }";
 }
 
 impl FromBody for UpdateCustomChat {
@@ -227,6 +231,12 @@ pub fn merge_and_save_custom_chat_room(
                 .is_some_and(|b| b.reply_to != msg.reply_to)
             {
                 existing.reply_to = msg.reply_to.clone();
+            }
+            if base_by_id
+                .get(msg.id.as_str())
+                .is_some_and(|b| b.reactions != msg.reactions)
+            {
+                existing.reactions = msg.reactions.clone();
             }
         } else {
             disk_idx_by_id.insert(msg.id.clone(), disk.messages.len());
@@ -646,6 +656,7 @@ pub fn append_custom_chat_system_notice(room: &mut CustomChatRoom, text: &str) -
         reply_to: None,
         edited_at: None,
         attachments: Vec::new(),
+        reactions: Vec::new(),
     });
     if at > room.updated_at {
         room.updated_at = at;
@@ -1029,6 +1040,76 @@ pub fn apply_custom_chat_message_edit(
     Ok(true)
 }
 
+const MAX_REACTION_EMOJI_BYTES: usize = 32;
+const MAX_REACTIONS_PER_MESSAGE: usize = 24;
+
+fn valid_reaction_emoji(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_REACTION_EMOJI_BYTES {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Toggle an emoji reaction by `sender` on `message_id` inside `room`.
+///
+/// Returns `Ok(true)` when the message's reactions changed, or `Err((status, msg))`.
+pub fn apply_custom_chat_message_reaction(
+    room: &mut CustomChatRoom,
+    sender: Option<FleetSender<'_>>,
+    message_id: &str,
+    emoji: &str,
+) -> Result<bool, (u16, String)> {
+    let message_id = message_id.trim();
+    if message_id.is_empty() {
+        return Err((400, "message_id is required".to_string()));
+    }
+    let Some(emoji) = valid_reaction_emoji(emoji) else {
+        return Err((400, "valid reaction emoji is required".to_string()));
+    };
+    let Some(idx) = room.messages.iter().position(|m| m.id == message_id) else {
+        return Err((404, "message not found".to_string()));
+    };
+    if room.messages[idx].sender_id == CUSTOM_CHAT_SYSTEM_SENDER_ID {
+        return Err((400, "cannot react to system notices".to_string()));
+    }
+
+    let viewer_id = custom_chat_viewer_id(sender);
+    let reactions = &mut room.messages[idx].reactions;
+    if let Some(pos) = reactions.iter().position(|r| r.emoji == emoji) {
+        if let Some(user_pos) = reactions[pos]
+            .users
+            .iter()
+            .position(|u| u.eq_ignore_ascii_case(&viewer_id))
+        {
+            reactions[pos].users.remove(user_pos);
+            if reactions[pos].users.is_empty() {
+                reactions.remove(pos);
+            }
+        } else {
+            reactions[pos].users.push(viewer_id);
+        }
+    } else {
+        if reactions.len() >= MAX_REACTIONS_PER_MESSAGE {
+            return Err((
+                400,
+                "too many distinct reactions on this message".to_string(),
+            ));
+        }
+        reactions.push(CustomChatReaction {
+            emoji: emoji.to_string(),
+            users: vec![viewer_id],
+        });
+    }
+    Ok(true)
+}
+
 /// Resolve `(sender_id, sender_label)` applying the caller's server `UserProfile` when available.
 #[must_use]
 pub fn custom_chat_sender_info_for_config(
@@ -1142,6 +1223,7 @@ fn append_custom_chat_human_message_resolved(
         reply_to,
         edited_at: None,
         attachments,
+        reactions: Vec::new(),
     });
     room.updated_at = at;
 }
@@ -1209,6 +1291,7 @@ pub fn apply_custom_chat_remote_turns(
                     reply_to: None,
                     edited_at: None,
                     attachments: Vec::new(),
+                    reactions: Vec::new(),
                 });
                 if at > room.updated_at {
                     room.updated_at = at;
@@ -1293,6 +1376,7 @@ pub fn sync_local_room_agent_turns_detailed(
                         reply_to: None,
                         edited_at: None,
                         attachments: Vec::new(),
+                        reactions: Vec::new(),
                     });
                     if at > room.updated_at {
                         room.updated_at = at;
@@ -1820,6 +1904,56 @@ pub fn custom_chat_edit_message(
     let (synced, running_agents, pending_questions) =
         sync_local_room_agent_turns_detailed(store, &mut room);
     if (edited || synced)
+        && let Err(e) = save_room_unlocked(store.config(), &room)
+    {
+        return error(500, &e);
+    }
+
+    ok_json(&CustomChatRoomViewEnvelope {
+        view: CustomChatRoomView {
+            room,
+            running_agents,
+        },
+        dispatch_errors: Vec::new(),
+        sync_errors: Vec::new(),
+        pending_questions,
+        viewer_id: Some(custom_chat_viewer_id(sender)),
+    })
+}
+
+/// `POST /api/custom-chats/message/react` — toggle an emoji reaction on a message in `room`
+/// (local-only fallback handler for unit tests and direct calls).
+#[must_use]
+pub fn custom_chat_react_message(
+    store: &Agents,
+    body: &[u8],
+    sender: Option<FleetSender<'_>>,
+) -> Response {
+    let req = require!(body, ReactCustomChatMessage);
+    let id = req.id.trim();
+    if !valid_custom_chat_id(id) {
+        return error(400, "invalid custom chat id");
+    }
+
+    let _guard = room_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut room = match load_room_unlocked(store.config(), id) {
+        Ok(Some(room)) => room,
+        Ok(None) => return error(404, &format!("custom chat “{id}” not found")),
+        Err(e) => return error(500, &e),
+    };
+    if !custom_chat_sender_allowed(store.config(), &room, sender) {
+        return error(403, "you are not a participant in this custom chat");
+    }
+
+    let reacted =
+        match apply_custom_chat_message_reaction(&mut room, sender, &req.message_id, &req.emoji) {
+            Ok(reacted) => reacted,
+            Err((status, msg)) => return error(status, &msg),
+        };
+
+    let (synced, running_agents, pending_questions) =
+        sync_local_room_agent_turns_detailed(store, &mut room);
+    if (reacted || synced)
         && let Err(e) = save_room_unlocked(store.config(), &room)
     {
         return error(500, &e);
@@ -2498,6 +2632,7 @@ mod tests {
             reply_to: None,
             edited_at: None,
             attachments: Vec::new(),
+            reactions: Vec::new(),
         }];
         for i in 1..=8 {
             messages.push(CustomChatMessage {
@@ -2512,6 +2647,7 @@ mod tests {
                 reply_to: None,
                 edited_at: None,
                 attachments: Vec::new(),
+                reactions: Vec::new(),
             });
         }
         let mut room = CustomChatRoom {
@@ -2540,6 +2676,7 @@ mod tests {
             reply_to: None,
             edited_at: None,
             attachments: Vec::new(),
+            reactions: Vec::new(),
         });
         assert_eq!(relay_rounds_since_last_human(&room), 1);
     }
@@ -2749,5 +2886,187 @@ mod tests {
         assert_eq!(deleted.status, 200);
         assert!(store.attachment(&pdf.id).is_none());
         assert!(store.attachment(&img.id).is_none());
+    }
+
+    #[test]
+    fn custom_chat_message_reactions_toggle_merge_and_validate() {
+        let store = scratch_agents("reactions");
+        let created = custom_chat_create(
+            &store,
+            serde_json::to_vec(&CreateCustomChat {
+                title: "DM".to_string(),
+                participants: vec![CustomChatParticipant {
+                    kind: CustomChatParticipantKind::User,
+                    id: "alice".to_string(),
+                    label: "Alice".to_string(),
+                    source: None,
+                }],
+            })
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(created.status, 200);
+        let room_id = serde_json::from_str::<CustomChatRoomView>(&created.body)
+            .unwrap()
+            .room
+            .id;
+
+        let sent = custom_chat_message(
+            &store,
+            serde_json::to_vec(&SendCustomChatMessage {
+                id: room_id.clone(),
+                text: "Ship it!".to_string(),
+                sender_label: None,
+                reply_to_id: None,
+                attachments: Vec::new(),
+            })
+            .unwrap()
+            .as_slice(),
+            None,
+        );
+        assert_eq!(sent.status, 200);
+        let msg_id = serde_json::from_str::<CustomChatRoomView>(&sent.body)
+            .unwrap()
+            .room
+            .messages[0]
+            .id
+            .clone();
+
+        // Invalid emoji rejected.
+        let invalid = custom_chat_react_message(
+            &store,
+            serde_json::to_vec(&ReactCustomChatMessage {
+                id: room_id.clone(),
+                message_id: msg_id.clone(),
+                emoji: "   ".to_string(),
+            })
+            .unwrap()
+            .as_slice(),
+            None,
+        );
+        assert_eq!(invalid.status, 400);
+
+        // Local user reacts with 👍.
+        let r1 = custom_chat_react_message(
+            &store,
+            serde_json::to_vec(&ReactCustomChatMessage {
+                id: room_id.clone(),
+                message_id: msg_id.clone(),
+                emoji: "👍".to_string(),
+            })
+            .unwrap()
+            .as_slice(),
+            None,
+        );
+        assert_eq!(r1.status, 200, "{}", r1.body);
+        let v1: CustomChatRoomView = serde_json::from_str(&r1.body).unwrap();
+        assert_eq!(
+            v1.room.messages[0].reactions,
+            vec![CustomChatReaction {
+                emoji: "👍".to_string(),
+                users: vec!["local".to_string()],
+            }]
+        );
+
+        // Alice (fleet peer) also reacts with 👍 and 🔥.
+        let alice = FleetSender {
+            petname: "alice",
+            nickname: "Alice",
+            user: "alice",
+        };
+        let r2 = custom_chat_react_message(
+            &store,
+            serde_json::to_vec(&ReactCustomChatMessage {
+                id: room_id.clone(),
+                message_id: msg_id.clone(),
+                emoji: "👍".to_string(),
+            })
+            .unwrap()
+            .as_slice(),
+            Some(alice),
+        );
+        assert_eq!(r2.status, 200, "{}", r2.body);
+        let r3 = custom_chat_react_message(
+            &store,
+            serde_json::to_vec(&ReactCustomChatMessage {
+                id: room_id.clone(),
+                message_id: msg_id.clone(),
+                emoji: "🔥".to_string(),
+            })
+            .unwrap()
+            .as_slice(),
+            Some(alice),
+        );
+        assert_eq!(r3.status, 200, "{}", r3.body);
+        let v3: CustomChatRoomView = serde_json::from_str(&r3.body).unwrap();
+        assert_eq!(
+            v3.room.messages[0].reactions,
+            vec![
+                CustomChatReaction {
+                    emoji: "👍".to_string(),
+                    users: vec!["local".to_string(), "alice".to_string()],
+                },
+                CustomChatReaction {
+                    emoji: "🔥".to_string(),
+                    users: vec!["alice".to_string()],
+                },
+            ]
+        );
+
+        // Local user toggles 👍 off -> alice's 👍 remains.
+        let r4 = custom_chat_react_message(
+            &store,
+            serde_json::to_vec(&ReactCustomChatMessage {
+                id: room_id.clone(),
+                message_id: msg_id.clone(),
+                emoji: "👍".to_string(),
+            })
+            .unwrap()
+            .as_slice(),
+            None,
+        );
+        assert_eq!(r4.status, 200);
+        let v4: CustomChatRoomView = serde_json::from_str(&r4.body).unwrap();
+        assert_eq!(
+            v4.room.messages[0].reactions,
+            vec![
+                CustomChatReaction {
+                    emoji: "👍".to_string(),
+                    users: vec!["alice".to_string()],
+                },
+                CustomChatReaction {
+                    emoji: "🔥".to_string(),
+                    users: vec!["alice".to_string()],
+                },
+            ]
+        );
+
+        // Alice toggles 🔥 off -> entry is removed completely.
+        let r5 = custom_chat_react_message(
+            &store,
+            serde_json::to_vec(&ReactCustomChatMessage {
+                id: room_id.clone(),
+                message_id: msg_id.clone(),
+                emoji: "🔥".to_string(),
+            })
+            .unwrap()
+            .as_slice(),
+            Some(alice),
+        );
+        assert_eq!(r5.status, 200);
+        let v5: CustomChatRoomView = serde_json::from_str(&r5.body).unwrap();
+        assert_eq!(v5.room.messages[0].reactions.len(), 1);
+        assert_eq!(v5.room.messages[0].reactions[0].emoji, "👍");
+
+        // merge_and_save_custom_chat_room persists reaction updates cleanly.
+        let base = v5.room.clone();
+        let mut updated = base.clone();
+        assert!(apply_custom_chat_message_reaction(&mut updated, None, &msg_id, "🎉").unwrap());
+        assert!(merge_and_save_custom_chat_room(store.config(), &base, &updated).unwrap());
+        let reloaded = load_custom_chat_room(store.config(), &room_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded.messages[0].reactions.len(), 2);
+        assert_eq!(reloaded.messages[0].reactions[1].emoji, "🎉");
     }
 }

@@ -21,6 +21,7 @@ import {
   RefreshCw,
   Reply,
   Smile,
+  SmilePlus,
   Square,
   Trash2,
   User,
@@ -40,6 +41,7 @@ import { CallStage } from "../components/call/CallStage";
 import { ChatMarkdown, type ChatMentionTarget } from "../components/ChatMarkdown";
 import { ChatMicrophone } from "../components/ChatMicrophone";
 import { MessengerAttachments } from "../components/MessengerAttachments";
+import { MessageReactionPicker } from "../components/MessageReactionPicker";
 import { MessengerMediaPicker, MessengerStickerView } from "../components/MessengerMediaPicker";
 import { renderRoomMessagesContext } from "../lib/voice-realtime";
 import { RichComposerInput, serializeRichComposer } from "../components/RichComposerInput";
@@ -69,11 +71,13 @@ import {
   normalizeParticipantsForHub,
   participantKey,
   participantMentionHandle,
+  reactToCustomChatMessage,
   removeSavedCustomChat,
   resolveDirectUserChat,
   roomReplyRuleHint,
   roomViewFromWire,
   savedCustomChat,
+  toggleMessageReactionOptimistically,
   updateCustomChat,
   type CustomChatMessage,
   type CustomChatParticipant,
@@ -191,6 +195,7 @@ export function CustomChat() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [knownViewerId, setKnownViewerId] = useState<string | null>(null);
   const [flashedMessageId, setFlashedMessageId] = useState<string | null>(null);
+  const [reactingMessageId, setReactingMessageId] = useState<string | null>(null);
 
   const openRoomRef = useRef(roomId);
   openRoomRef.current = roomId;
@@ -223,6 +228,7 @@ export function CustomChat() {
     setStopping(false);
     setKnownViewerId(null);
     setFlashedMessageId(null);
+    setReactingMessageId(null);
   }, [roomId, source]);
 
   useEffect(() => {
@@ -794,6 +800,34 @@ export function CustomChat() {
       void queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
     } finally {
       setStopping(false);
+    }
+  }
+
+  async function handleToggleReaction(messageId: string, emoji: string) {
+    if (!room) return;
+    const trimmedEmoji = emoji.trim();
+    if (!trimmedEmoji) return;
+    const targetRoomId = room.id;
+    const targetSource = source;
+    const queryKey = chatQueryKeys.customChat(targetRoomId, targetSource);
+    const previous = queryClient.getQueryData<typeof view>(queryKey);
+    const viewer = effectiveViewerId || (targetSource ? "" : "local");
+    if (previous && viewer) {
+      queryClient.setQueryData(
+        queryKey,
+        toggleMessageReactionOptimistically(previous, messageId, trimmedEmoji, viewer),
+      );
+    }
+    setSendError(null);
+    try {
+      const updated = await reactToCustomChatMessage(
+        { id: targetRoomId, message_id: messageId, emoji: trimmedEmoji },
+        targetSource,
+      );
+      queryClient.setQueryData(queryKey, updated);
+    } catch (error) {
+      if (previous) queryClient.setQueryData(queryKey, previous);
+      setSendError(errorText(error));
     }
   }
 
@@ -1894,7 +1928,6 @@ export function CustomChat() {
               !isOwnUser &&
               (repliesToMe || messageMentionsAny(msg.text, highlightedMentionHandles));
             const accent = senderAccent(senderAccentKey(msg));
-            const replyAccent = msg.reply_to ? senderAccent(senderAccentKey(msg.reply_to)) : null;
             const replySenderLabel = msg.reply_to
               ? msg.reply_to.sender_kind === "user"
                 ? resolveUserDisplay(
@@ -2039,27 +2072,18 @@ export function CustomChat() {
                       </div>
                     )}
 
-                    {/* Telegram-style clickable reply quote block */}
-                    {msg.reply_to && replyAccent && (
+                    {/* Quiet clickable reply quote */}
+                    {msg.reply_to && (
                       <button
                         type="button"
                         data-slot="messenger-reply-quote"
                         onClick={() => scrollToMessage(msg.reply_to!.id)}
-                        className={cn(
-                          "mb-1.5 flex w-fit max-w-full flex-col rounded-md border-l-[3px] px-2.5 py-1 text-left transition-colors",
-                          replyAccent.quoteBg,
-                          replyAccent.border,
-                        )}
+                        className="border-muted-foreground/30 hover:bg-foreground/[0.04] mb-1 flex w-fit max-w-full flex-col rounded-r border-l-2 py-0.5 pr-2 pl-2 text-left transition-colors"
                       >
-                        <span
-                          className={cn(
-                            "truncate text-[12px] leading-4 font-semibold",
-                            replyAccent.text,
-                          )}
-                        >
+                        <span className="text-muted-foreground truncate text-[11px] leading-3.5 font-medium">
                           {replySenderLabel}
                         </span>
-                        <span className="text-muted-foreground line-clamp-2 text-[12px] leading-4">
+                        <span className="text-muted-foreground/70 line-clamp-1 text-[11.5px] leading-4">
                           {replyPreviewText(formatMessengerPreview(msg.reply_to.text))}
                         </span>
                       </button>
@@ -2101,13 +2125,123 @@ export function CustomChat() {
                         edited
                       </span>
                     )}
+                    {msg.reactions && msg.reactions.length > 0 && (
+                      <div
+                        data-slot="messenger-reactions"
+                        className="mt-1.5 flex flex-wrap items-center gap-1"
+                      >
+                        {msg.reactions.map((reaction) => {
+                          const viewerLower = (effectiveViewerId || (source ? "" : "local"))
+                            .trim()
+                            .toLowerCase();
+                          const reactedByMe =
+                            Boolean(viewerLower) &&
+                            reaction.users.some((u) => u.trim().toLowerCase() === viewerLower);
+                          const reactorNames = reaction.users
+                            .map((userId) => {
+                              const lower = userId.trim().toLowerCase();
+                              if (viewerLower && lower === viewerLower) return "You";
+                              const profile = profilesById.get(lower);
+                              const participant = room.participants.find(
+                                (p) => p.kind === "user" && p.id.trim().toLowerCase() === lower,
+                              );
+                              return resolveUserDisplay(
+                                userId,
+                                participant?.label || userId,
+                                profile,
+                              ).displayName;
+                            })
+                            .join(", ");
+                          return (
+                            <button
+                              key={reaction.emoji}
+                              type="button"
+                              data-slot="messenger-reaction-pill"
+                              data-reacted={reactedByMe ? "true" : undefined}
+                              aria-pressed={reactedByMe}
+                              aria-label={`${reaction.emoji} ${reaction.users.length} (${reactorNames})`}
+                              title={reactorNames}
+                              className={cn(
+                                "focus-visible:ring-ring inline-flex h-6 items-center gap-1 rounded-full border px-2 text-xs leading-none transition-colors outline-none focus-visible:ring-2",
+                                reactedByMe
+                                  ? "border-brand/50 bg-brand/12 text-foreground hover:bg-brand/18"
+                                  : "border-border/70 bg-muted/40 text-muted-foreground hover:bg-muted/80 hover:text-foreground",
+                              )}
+                              onClick={() => void handleToggleReaction(msg.id, reaction.emoji)}
+                            >
+                              <span aria-hidden="true" className="text-[13px] leading-none">
+                                {reaction.emoji}
+                              </span>
+                              <span className="text-[11px] font-medium tabular-nums">
+                                {reaction.users.length}
+                              </span>
+                            </button>
+                          );
+                        })}
+                        <button
+                          type="button"
+                          aria-label="Add reaction"
+                          title="Add reaction"
+                          className="border-border/60 text-muted-foreground hover:bg-muted/80 hover:text-foreground focus-visible:ring-ring inline-flex size-6 items-center justify-center rounded-full border opacity-0 transition-opacity outline-none group-focus-within/msg:opacity-100 group-hover/msg:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 pointer-coarse:opacity-100"
+                          onClick={() =>
+                            setReactingMessageId((cur) => (cur === msg.id ? null : msg.id))
+                          }
+                        >
+                          <SmilePlus aria-hidden="true" className="size-3.5" />
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   {/* Floating hover action toolbar (zero layout height at rest) */}
                   <div
                     data-slot="messenger-message-actions"
-                    className="bg-popover/95 border-border/80 pointer-events-none absolute top-1 right-2.5 z-10 flex items-center gap-0.5 rounded-lg border px-1 py-0.5 text-[11px] opacity-0 shadow-sm backdrop-blur-sm transition-opacity group-focus-within/msg:pointer-events-auto group-focus-within/msg:opacity-100 group-hover/msg:pointer-events-auto group-hover/msg:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100"
+                    className={cn(
+                      "bg-popover/95 border-border/80 absolute top-1 right-2.5 z-10 flex items-center gap-0.5 rounded-lg border px-1 py-0.5 text-[11px] shadow-sm backdrop-blur-sm transition-opacity",
+                      reactingMessageId === msg.id
+                        ? "pointer-events-auto z-30 opacity-100"
+                        : "pointer-events-none opacity-0 group-focus-within/msg:pointer-events-auto group-focus-within/msg:opacity-100 group-hover/msg:pointer-events-auto group-hover/msg:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100",
+                    )}
                   >
+                    <div className="relative">
+                      <button
+                        type="button"
+                        title="Add reaction"
+                        aria-label="Add reaction"
+                        aria-expanded={reactingMessageId === msg.id}
+                        data-slot="messenger-react-trigger"
+                        className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex size-6 items-center justify-center rounded transition-colors"
+                        onClick={() =>
+                          setReactingMessageId((cur) => (cur === msg.id ? null : msg.id))
+                        }
+                      >
+                        <SmilePlus aria-hidden="true" className="size-3.5" />
+                      </button>
+                      {reactingMessageId === msg.id && (
+                        <MessageReactionPicker
+                          placement={index < 2 ? "bottom" : "top"}
+                          activeEmojis={
+                            new Set(
+                              (msg.reactions ?? [])
+                                .filter((r) => {
+                                  const viewerLower = (effectiveViewerId || (source ? "" : "local"))
+                                    .trim()
+                                    .toLowerCase();
+                                  return (
+                                    Boolean(viewerLower) &&
+                                    r.users.some((u) => u.trim().toLowerCase() === viewerLower)
+                                  );
+                                })
+                                .map((r) => r.emoji),
+                            )
+                          }
+                          onSelect={(emoji) => void handleToggleReaction(msg.id, emoji)}
+                          onClose={() =>
+                            setReactingMessageId((cur) => (cur === msg.id ? null : cur))
+                          }
+                        />
+                      )}
+                    </div>
                     <button
                       type="button"
                       title="Reply"

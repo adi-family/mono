@@ -3999,6 +3999,15 @@ pub struct CustomChatReplyRef {
     pub text: String,
 }
 
+/// One emoji reaction entry on a custom chat message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatReaction {
+    pub emoji: String,
+    /// Viewer ids (`"local"` or mesh peer `petname`) who reacted with `emoji`.
+    #[serde(default)]
+    pub users: Vec<String>,
+}
+
 /// One persisted message inside a custom chat room.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomChatMessage {
@@ -4024,6 +4033,9 @@ pub struct CustomChatMessage {
     /// Files or images attached to this message (stored via `POST /api/agents/attachment`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AgentAttachment>,
+    /// Emoji reactions added to this message by room participants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<CustomChatReaction>,
 }
 
 /// Full persisted state of a custom chat room (`custom-chats/<id>.json`).
@@ -4111,6 +4123,14 @@ pub struct EditCustomChatMessage {
     pub id: String,
     pub message_id: String,
     pub text: String,
+}
+
+/// `POST /api/custom-chats/message/react` request — toggles an emoji reaction for the caller.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactCustomChatMessage {
+    pub id: String,
+    pub message_id: String,
+    pub emoji: String,
 }
 
 /// `POST /api/custom-chats/update` request.
