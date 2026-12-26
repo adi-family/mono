@@ -10,6 +10,7 @@ import {
 import { AppChatError } from "./app-chat/types";
 import {
   agentRunningKey,
+  customChatDisplayTitle,
   customChatHref,
   detectCustomChatAtMention,
   findDirectUserRoom,
@@ -21,17 +22,20 @@ import {
   participantMentionHandle,
   removeSavedCustomChat,
   resolveCustomChatTargetHub,
+  resolveDirectUserChat,
   roomReplyRuleHint,
   roomViewFromWire,
   savedCustomChats,
   type CustomChatParticipant,
   type CustomChatSummary,
 } from "./custom-chats";
+import { indexUserProfiles } from "./user-profiles";
 import {
   attachmentExtensionLabel,
   formatAttachmentBytes,
   isRenderableAttachmentImage,
 } from "../components/MessengerAttachments";
+import { customChatRoomSubtitle } from "../components/chat-sidebar/CustomChatsSection";
 import {
   customChatItemKey,
   customChatKeySource,
@@ -449,5 +453,172 @@ describe("custom chat helpers", () => {
       localAgent,
       noshAgent,
     ]);
+  });
+
+  it("resolves personal user chat title, avatar, and deterministic senderSource from profile and messages", () => {
+    const profiles = indexUserProfiles([
+      {
+        id: "teremec",
+        username: "teremok",
+        display_name: "Mr. Viacheslav",
+        avatar: "upload:abc.png",
+        updated_at: 2000,
+      },
+      {
+        id: "igors-macbook-pro",
+        username: "ihor",
+        display_name: "Ihor Herasymovych",
+        avatar: "upload:def.png",
+        updated_at: 2000,
+      },
+    ]);
+
+    const dmRoom = {
+      title: "teremec",
+      participants: [{ kind: "user" as const, id: "teremec", label: "teremec" }],
+      messages: [
+        {
+          id: "m1",
+          sender_kind: "user" as const,
+          sender_id: "igors-macbook-pro",
+          sender_label: "Ihor Herasymovych",
+          sender_source: "igors-macbook-pro",
+          text: "hello",
+          at: 1000,
+        },
+        {
+          id: "m2",
+          sender_kind: "user" as const,
+          sender_id: "teremec",
+          sender_label: "Mr. Viacheslav",
+          sender_source: "teremec",
+          text: "hi",
+          at: 2000,
+        },
+      ],
+    };
+
+    // Viewer is Ihor -> sees Mr. Viacheslav with matching avatar and senderSource.
+    const forIhor = resolveDirectUserChat(dmRoom, profiles, "igors-macbook-pro");
+    assert.equal(forIhor?.displayName, "Mr. Viacheslav");
+    assert.equal(forIhor?.username, "teremok");
+    assert.equal(forIhor?.avatar, "upload:abc.png");
+    assert.equal(forIhor?.senderSource, "teremec");
+    assert.equal(
+      senderAccent(
+        senderAccentKey({
+          sender_kind: "user",
+          sender_id: forIhor!.participant.id,
+          sender_source: forIhor!.senderSource,
+        }),
+      ).name,
+      senderAccent(senderAccentKey(dmRoom.messages[1]!)).name,
+    );
+    assert.equal(customChatDisplayTitle(dmRoom, profiles, "igors-macbook-pro"), "Mr. Viacheslav");
+
+    // Viewer is teremec (the sole listed participant) -> resolves to the other human sender (Ihor).
+    const forSlava = resolveDirectUserChat(dmRoom, profiles, "teremec");
+    assert.equal(forSlava?.displayName, "Ihor Herasymovych");
+    assert.equal(forSlava?.avatar, "upload:def.png");
+    assert.equal(forSlava?.senderSource, "igors-macbook-pro");
+
+    // Without profiles loaded yet, falls back to the user's latest message sender_label.
+    assert.equal(customChatDisplayTitle(dmRoom, undefined, "igors-macbook-pro"), "Mr. Viacheslav");
+
+    // Group/agent rooms keep their explicit room.title.
+    const groupRoom = {
+      title: "GigaAM",
+      participants: [
+        { kind: "user" as const, id: "teremec", label: "teremec" },
+        { kind: "agent" as const, id: "ihor-base", label: "ihor-base" },
+      ],
+    };
+    assert.equal(resolveDirectUserChat(groupRoom, profiles, "igors-macbook-pro"), undefined);
+    assert.equal(customChatDisplayTitle(groupRoom, profiles, "igors-macbook-pro"), "GigaAM");
+  });
+
+  it("formats 1x1 chat list previews without partner prefix and with Me: for own messages", () => {
+    const profiles = indexUserProfiles([
+      { id: "teremec", display_name: "Mr. Viacheslav", updated_at: 2000 },
+      { id: "igors-macbook-pro", display_name: "Ihor Herasymovych", updated_at: 2000 },
+    ]);
+    const baseRoom: CustomChatSummary = {
+      id: "cc-dm",
+      title: "teremec",
+      participants: [{ kind: "user", id: "teremec", label: "teremec" }],
+      message_count: 1,
+      running_agents: [],
+      hidden: false,
+      created_at: 1000,
+      updated_at: 2000,
+    };
+
+    // Partner sent last message -> just the message text, no sender name prefix.
+    assert.equal(
+      customChatRoomSubtitle(
+        {
+          ...baseRoom,
+          last_message: {
+            id: "m1",
+            sender_kind: "user",
+            sender_id: "teremec",
+            sender_label: "Mr. Viacheslav",
+            text: "УУУУАААААААА",
+            at: 2000,
+          },
+        },
+        profiles,
+        "igors-macbook-pro",
+      ),
+      "УУУУАААААААА",
+    );
+
+    // Current user sent last message -> "Me: ..."
+    assert.equal(
+      customChatRoomSubtitle(
+        {
+          ...baseRoom,
+          last_message: {
+            id: "m2",
+            sender_kind: "user",
+            sender_id: "igors-macbook-pro",
+            sender_label: "Ihor Herasymovych",
+            text: "On it",
+            at: 3000,
+          },
+        },
+        profiles,
+        "igors-macbook-pro",
+      ),
+      "Me: On it",
+    );
+
+    // No messages yet in 1x1 -> empty subtitle (doesn't repeat partner's name).
+    assert.equal(customChatRoomSubtitle(baseRoom, profiles, "igors-macbook-pro"), "");
+
+    // Group chat still prefixes sender name.
+    assert.equal(
+      customChatRoomSubtitle(
+        {
+          ...baseRoom,
+          title: "Team",
+          participants: [
+            { kind: "user", id: "teremec", label: "teremec" },
+            { kind: "agent", id: "ihor-base", label: "ihor-base" },
+          ],
+          last_message: {
+            id: "m3",
+            sender_kind: "user",
+            sender_id: "teremec",
+            sender_label: "teremec",
+            text: "Ready?",
+            at: 4000,
+          },
+        },
+        profiles,
+        "igors-macbook-pro",
+      ),
+      "Mr. Viacheslav: Ready?",
+    );
   });
 });

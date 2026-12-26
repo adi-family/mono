@@ -22,7 +22,7 @@ export function ConversationRow({
   compact,
   group: _group,
   isActive,
-  sourceCount,
+  sourceCount: _sourceCount,
   now,
   actionsRef,
 }: {
@@ -214,12 +214,6 @@ export function ConversationRow({
             <span className="text-muted-foreground flex min-w-0 items-center gap-2 text-[11px] leading-4">
               <span className="min-w-0 flex-1 truncate">
                 {conversation.agentDisplayName ?? conversation.agent}
-                {sourceCount > 1 && (
-                  <span data-slot="app-conversation-machine">
-                    {" "}
-                    · {conversation.source ?? "This machine"}
-                  </span>
-                )}
               </span>
               {age && (
                 <time

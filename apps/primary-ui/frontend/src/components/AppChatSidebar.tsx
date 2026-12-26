@@ -23,6 +23,7 @@ import { useLiveGraphqlMany } from "../lib/live-ws";
 import {
   agentRunningKey,
   createCustomChat,
+  customChatDisplayTitle,
   customChatHref,
   deleteCustomChat,
   findDirectUserRoom,
@@ -35,9 +36,11 @@ import {
 } from "../lib/custom-chats";
 import { useStableList } from "../lib/local-model-store";
 import {
+  getUserProfile,
   indexUserProfiles,
   listUserProfiles,
   resolveUserDisplay,
+  savedUserProfile,
   savedUserProfiles,
   type UserProfile,
 } from "../lib/user-profiles";
@@ -288,6 +291,26 @@ export function AppChatSidebar() {
     return map;
   }, [customChatSources, userProfilesResults]);
 
+  const viewerProfileResults = useQueries({
+    queries: customChatSources.map((source) => ({
+      queryKey: chatQueryKeys.userProfile(source),
+      queryFn: ({ signal }: { signal: AbortSignal }) => getUserProfile(signal, source),
+      staleTime: 60_000,
+      retry: false,
+      initialData: () => savedUserProfile(source)?.data,
+      initialDataUpdatedAt: () => savedUserProfile(source)?.savedAt,
+    })),
+    combine: (results) => results.map(({ data }) => data?.id),
+  });
+  const viewerIdBySource = useMemo(() => {
+    const map = new Map<string, string>();
+    customChatSources.forEach((source, index) => {
+      const id = viewerProfileResults[index];
+      if (id) map.set(sourceKey(source), id);
+    });
+    return map;
+  }, [customChatSources, viewerProfileResults]);
+
   const agentsByKey = useMemo(
     () => new Map(newChatAgents.map((a) => [agentRunningKey(a.name, a.source), a])),
     [newChatAgents],
@@ -300,8 +323,11 @@ export function AppChatSidebar() {
       return includeHidden || !room.hidden || isOpen;
     });
     if (!searchText) return rooms;
-    return rooms.filter((room) =>
-      [
+    return rooms.filter((room) => {
+      const profiles = userProfilesBySource.get(sourceKey(room.source));
+      const displayTitle = customChatDisplayTitle(room, profiles);
+      return [
+        displayTitle,
         room.title,
         room.source ?? "This machine",
         ...room.participants.map((p) => `${p.label} ${p.id}`),
@@ -309,9 +335,16 @@ export function AppChatSidebar() {
       ]
         .join(" ")
         .toLocaleLowerCase()
-        .includes(searchText),
-    );
-  }, [allCustomChats, includeHidden, activeCustomChatId, activeCustomChatSource, searchText]);
+        .includes(searchText);
+    });
+  }, [
+    allCustomChats,
+    includeHidden,
+    activeCustomChatId,
+    activeCustomChatSource,
+    searchText,
+    userProfilesBySource,
+  ]);
 
   const fleetUsersBySource = useMemo(() => {
     const map = new Map<string, FleetNode[]>();
@@ -727,13 +760,17 @@ export function AppChatSidebar() {
 
     for (const room of allCustomChats) {
       if (!includeHidden && room.hidden) continue;
+      const displayTitle = customChatDisplayTitle(
+        room,
+        userProfilesBySource.get(sourceKey(room.source)),
+      );
       pushUnique({
         folderKey: folderRoomItemKey(room.id, room.source),
         type: "rooms",
         source: room.source,
         running: room.running_agents.length > 0,
         unreadCount: roomUnread(room.id, room.source, room.unread_count),
-        label: room.title,
+        label: displayTitle,
         subtitle: room.source ?? "Custom chat",
       });
     }
@@ -1426,6 +1463,8 @@ export function AppChatSidebar() {
                   unreadCount={roomUnread(item.room.id, item.room.source, item.room.unread_count)}
                   agentsByKey={agentsByKey}
                   userProfiles={userProfilesBySource.get(sourceKey(item.room.source))}
+                  fleetUsers={fleetUsersBySource.get(sourceKey(item.room.source))}
+                  viewerId={viewerIdBySource.get(sourceKey(item.room.source))}
                   itemKey={item.key}
                   isActive={
                     activeCustomChatId === item.room.id &&
@@ -1661,6 +1700,11 @@ export function AppChatSidebar() {
               : `user:${customContextTarget.user.petname}`
           }
           target={customContextTarget}
+          userProfiles={
+            customContextTarget.kind === "room"
+              ? userProfilesBySource.get(sourceKey(customContextTarget.room.source))
+              : undefined
+          }
           onClose={() => setCustomContextTarget(null)}
           onOpenRoom={(roomId, source) => navigate(customChatHref(roomId, source))}
           onRenameRoom={renameCustomRoom}
@@ -1719,6 +1763,8 @@ export function AppChatSidebar() {
           room={draggedRoom}
           agentsByKey={agentsByKey}
           userProfiles={userProfilesBySource.get(sourceKey(draggedRoom.source))}
+          fleetUsers={fleetUsersBySource.get(sourceKey(draggedRoom.source))}
+          viewerId={viewerIdBySource.get(sourceKey(draggedRoom.source))}
         />
       )}
       {agentDrag && draggedPinned && (

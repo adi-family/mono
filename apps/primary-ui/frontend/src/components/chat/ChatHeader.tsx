@@ -82,16 +82,9 @@ export function ChatHeader({
           onStar={onStar}
         />
         {active ? (
-          <p className="text-muted-foreground mt-0.5 truncate text-xs">
-            {active.agent}
-            {active.source ? ` · ${active.source}` : ""}
-          </p>
+          <p className="text-muted-foreground mt-0.5 truncate text-xs">{active.agent}</p>
         ) : (
-          selected && (
-            <p className="text-muted-foreground mt-0.5 truncate text-xs">
-              New thread{selected.source ? ` · ${selected.source}` : ""}
-            </p>
-          )
+          selected && <p className="text-muted-foreground mt-0.5 truncate text-xs">New thread</p>
         )}
       </div>
       <div className="flex shrink-0 items-center gap-1">

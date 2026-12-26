@@ -70,6 +70,7 @@ import {
   participantKey,
   participantMentionHandle,
   removeSavedCustomChat,
+  resolveDirectUserChat,
   roomReplyRuleHint,
   roomViewFromWire,
   savedCustomChat,
@@ -328,8 +329,10 @@ export function CustomChat() {
   }, [isNotFound, roomId, source]);
 
   const isSingleUserRoom =
-    roomQuery.data?.room.participants.length === 1 &&
-    roomQuery.data.room.participants[0]?.kind === "user";
+    (roomQuery.data?.room.participants.length === 1 &&
+      roomQuery.data.room.participants[0]?.kind === "user") ||
+    (roomQuery.data?.room.participants.length === 2 &&
+      roomQuery.data.room.participants.every((p) => p.kind === "user"));
 
   const memberUserSources = useMemo<Array<string | undefined>>(() => {
     if (source) return [source];
@@ -413,13 +416,19 @@ export function CustomChat() {
   const syncErrors = view?.sync_errors ?? [];
   const effectiveViewerId = view?.viewer_id ?? knownViewerId;
 
+  const directUserInfo = useMemo(
+    () => resolveDirectUserChat(room, profilesById, effectiveViewerId),
+    [room, profilesById, effectiveViewerId],
+  );
+  const roomDisplayTitle = directUserInfo?.displayName || room?.title || "";
+
   useEffect(() => {
     if (view?.viewer_id) setKnownViewerId(view.viewer_id);
   }, [view?.viewer_id]);
 
   useEffect(() => {
-    if (room?.title) document.title = `${room.title} — ADI`;
-  }, [room?.title]);
+    if (roomDisplayTitle) document.title = `${roomDisplayTitle} — ADI`;
+  }, [roomDisplayTitle]);
 
   const latestRoomMessage = room?.messages[room.messages.length - 1];
   const currentRoomUnread = room ? roomUnread(room.id, source) : 0;
@@ -438,6 +447,10 @@ export function CustomChat() {
       void markRoomRead(room.id, source, {
         ...(latestId ? { messageId: latestId } : {}),
         ...(latestAt ? { readAt: latestAt } : {}),
+      }).then((marked) => {
+        if (!marked && lastMarkedRoomRef.current === marker) {
+          lastMarkedRoomRef.current = "";
+        }
       });
     };
 
@@ -521,15 +534,16 @@ export function CustomChat() {
         continue;
       }
       const handle = participantMentionHandle(p, room.participants);
+      const label = p.label || p.id;
       options.push({
         handle,
-        label: p.label || p.id,
+        label,
         kind: p.kind,
-        subtitle: `${p.label || p.id}${p.source ? ` · ${p.source}` : source ? ` · ${source}` : " · This machine"}`,
+        ...(label.toLowerCase() !== handle.toLowerCase() ? { subtitle: label } : {}),
       });
     }
     return options;
-  }, [room, source, profilesById]);
+  }, [room, profilesById]);
 
   const mentionTargets = useMemo<ChatMentionTarget[]>(() => {
     if (!room) return [];
@@ -1071,12 +1085,9 @@ export function CustomChat() {
     pendingQuestions.map((pq) => [agentRunningKey(pq.agent, pq.source).toLowerCase(), pq]),
   );
   const roomAgents = room.participants.filter((p) => p.kind === "agent");
-  const isDirectUserChat = room.participants.length === 1 && room.participants[0]?.kind === "user";
-  const directUser = isDirectUserChat ? room.participants[0] : undefined;
-  const directUserProfile = directUser ? profilesById.get(directUser.id.toLowerCase()) : undefined;
-  const directUserDisplay = directUser
-    ? resolveUserDisplay(directUser.id, directUser.label, directUserProfile)
-    : undefined;
+  const isDirectUserChat = Boolean(directUserInfo);
+  const directUser = directUserInfo?.participant;
+  const directUserDisplay = directUserInfo;
   const directUserNode = directUser
     ? (fleetUsersQuery.data?.nodes ?? []).find(
         (node) => node.petname.toLowerCase() === directUser.id.toLowerCase(),
@@ -1102,17 +1113,11 @@ export function CustomChat() {
       : "";
 
   const headerSubtitle = isDirectUserChat
-    ? [
-        directUserNode?.active
-          ? "Online"
-          : `@${directUserDisplay?.username || directUser?.id || ""}`,
-        source ? source : null,
-      ]
-        .filter(Boolean)
-        .join(" · ")
+    ? directUserNode?.active
+      ? "Online"
+      : `@${directUserDisplay?.username || directUser?.id || ""}`
     : [
         `${room.participants.length} ${room.participants.length === 1 ? "member" : "members"}`,
-        source ? source : null,
         runningAgents.length > 0
           ? `${runningAgents.map((a) => `@${a}`).join(", ")} thinking…`
           : null,
@@ -1126,7 +1131,7 @@ export function CustomChat() {
   return (
     <main
       data-slot="custom-chat"
-      aria-label={room.title}
+      aria-label={roomDisplayTitle}
       className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col"
       onDragEnter={(event) => {
         if (
@@ -1209,6 +1214,7 @@ export function CustomChat() {
               label={directUserDisplay.displayName}
               avatar={directUserDisplay.avatar}
               source={source}
+              senderSource={directUserDisplay.senderSource}
               size="md"
               online={Boolean(directUserNode?.active)}
             />
@@ -1257,17 +1263,11 @@ export function CustomChat() {
               </form>
             ) : (
               <div className="flex items-center gap-1.5">
-                <h1 className="truncate text-[14px] leading-5 font-semibold">{room.title}</h1>
+                <h1 className="truncate text-[14px] leading-5 font-semibold">{roomDisplayTitle}</h1>
               </div>
             )}
-            <p className="text-muted-foreground mt-0.5 flex items-center gap-1.5 truncate text-xs leading-4">
-              {directUserNode?.active && (
-                <span
-                  className="size-1.5 shrink-0 rounded-full bg-emerald-500"
-                  aria-hidden="true"
-                />
-              )}
-              <span className="truncate">{headerSubtitle}</span>
+            <p className="text-muted-foreground mt-0.5 truncate text-xs leading-4">
+              {headerSubtitle}
             </p>
           </div>
 
@@ -1287,7 +1287,12 @@ export function CustomChat() {
               </Button>
             )}
 
-            <CallButton roomKey={callRoomKey} source={source} title={room.title} href={roomPath} />
+            <CallButton
+              roomKey={callRoomKey}
+              source={source}
+              title={roomDisplayTitle}
+              href={roomPath}
+            />
 
             <Button
               type="button"
@@ -1372,19 +1377,21 @@ export function CustomChat() {
                         <UserCircle aria-hidden="true" className="size-3.5" />
                         Edit my profile
                       </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className={menuItemClass}
-                        onClick={() => {
-                          setTitleDraft(room.title);
-                          setEditingTitle(true);
-                          setActionsMenuOpen(false);
-                        }}
-                      >
-                        <Pencil aria-hidden="true" className="size-3.5" />
-                        Rename chat
-                      </button>
+                      {!isDirectUserChat && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={menuItemClass}
+                          onClick={() => {
+                            setTitleDraft(room.title);
+                            setEditingTitle(true);
+                            setActionsMenuOpen(false);
+                          }}
+                        >
+                          <Pencil aria-hidden="true" className="size-3.5" />
+                          Rename chat
+                        </button>
+                      )}
                       <button
                         type="button"
                         role="menuitem"
@@ -1735,7 +1742,7 @@ export function CustomChat() {
         </div>
       )}
 
-      <CallStage roomKey={callRoomKey} source={source} title={room.title} href={roomPath} />
+      <CallStage roomKey={callRoomKey} source={source} title={roomDisplayTitle} href={roomPath} />
 
       {/* Telegram-inspired messenger thread */}
       <ChatThread
@@ -1747,11 +1754,24 @@ export function CustomChat() {
       >
         {room.messages.length === 0 ? (
           <div className="border-border/70 bg-muted/20 mx-3 my-8 rounded-xl border border-dashed p-6 text-center">
-            <Users
-              aria-hidden="true"
-              className="text-muted-foreground mx-auto mb-2 size-6 opacity-70"
-            />
-            <p className="text-sm font-medium">{room.title}</p>
+            {directUser && directUserDisplay ? (
+              <UserAvatar
+                id={directUser.id}
+                label={directUserDisplay.displayName}
+                avatar={directUserDisplay.avatar}
+                source={source}
+                senderSource={directUserDisplay.senderSource}
+                size="lg"
+                online={Boolean(directUserNode?.active)}
+                className="mx-auto mb-2"
+              />
+            ) : (
+              <Users
+                aria-hidden="true"
+                className="text-muted-foreground mx-auto mb-2 size-6 opacity-70"
+              />
+            )}
+            <p className="text-sm font-medium">{roomDisplayTitle}</p>
             <p className="text-muted-foreground mt-1 text-xs">
               {roomAgents.length > 0
                 ? roomReplyRuleHint(room.participants)
@@ -2167,7 +2187,7 @@ export function CustomChat() {
                             agent: msg.sender_id,
                             runId: msg.run_id!,
                             ...(effectiveAgentSource ? { source: effectiveAgentSource } : {}),
-                            label: `${msg.sender_label} · ${room.title}`,
+                            label: `${msg.sender_label} · ${roomDisplayTitle}`,
                           });
                           flashCopied(`ref:${msg.id}`);
                         }}
@@ -2415,7 +2435,7 @@ export function CustomChat() {
                 ? "Edit your message…"
                 : roomAgents.length > 1
                   ? "Write a message… use @agent or @all to trigger replies"
-                  : `Write a message to ${room.title}…`
+                  : `Write a message to ${roomDisplayTitle}…`
             }
             sendLabel={editingMessage ? "Save edit" : "Send message"}
             sendingLabel={editingMessage ? "Saving edit…" : "Sending message…"}
@@ -2507,7 +2527,7 @@ export function CustomChat() {
               key={`${source ?? ""}:${room.id}`}
               onText={appendDraftText}
               chat={{
-                agent: room.title,
+                agent: roomDisplayTitle,
                 context: () => renderRoomMessagesContext(room.messages),
                 onCommit: handleSnippetSend,
               }}

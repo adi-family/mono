@@ -10,7 +10,9 @@ import { callRoomKeyForCustomChat } from "../../lib/call-protocol";
 import { formatUnreadBadge, unreadMessagesAriaLabel } from "../../lib/chat-unread-model";
 import {
   agentRunningKey,
+  customChatDisplayTitle,
   formatAttachmentsPreview,
+  resolveDirectUserChat,
   type CustomChatSummary,
 } from "../../lib/custom-chats";
 import { sourceKey } from "../../lib/app-chat-sources";
@@ -52,40 +54,98 @@ export function customChatKeySource(key: string): string | undefined {
   return sep === -1 ? undefined : rest.slice(0, sep) || undefined;
 }
 
-function roomSubtitle(room: CustomChatSummary): string {
+export function customChatRoomSubtitle(
+  room: CustomChatSummary,
+  userProfiles?: ReadonlyMap<string, UserProfile>,
+  viewerId?: string | null,
+): string {
   if (room.running_agents.length > 0) {
     return `${room.running_agents.map((a) => `@${a}`).join(", ")} thinking…`;
   }
+  const directUser = resolveDirectUserChat(room, userProfiles, viewerId);
+  const singleAgent =
+    !directUser && room.participants.length === 1 && room.participants[0]?.kind === "agent"
+      ? room.participants[0]
+      : undefined;
+
   if (room.last_message) {
-    const snippet = formatMessengerPreview(room.last_message.text).replace(/\s+/g, " ").trim();
-    const attachmentSnippet = formatAttachmentsPreview(room.last_message.attachments);
+    const msg = room.last_message;
+    const snippet = formatMessengerPreview(msg.text).replace(/\s+/g, " ").trim();
+    const attachmentSnippet = formatAttachmentsPreview(msg.attachments);
     const preview = snippet || attachmentSnippet;
-    const who = room.last_message.sender_label;
+    const senderLower = msg.sender_id.trim().toLowerCase();
+    const viewerLower = viewerId?.trim().toLowerCase() || "";
+
+    if (directUser) {
+      const partnerLower = directUser.participant.id.trim().toLowerCase();
+      const isMe =
+        msg.sender_kind === "user" &&
+        senderLower !== "system" &&
+        (viewerLower ? senderLower === viewerLower : senderLower !== partnerLower);
+      if (isMe) {
+        return preview ? `Me: ${preview}` : "Me";
+      }
+      if (msg.sender_kind === "user" && senderLower === partnerLower) {
+        return preview;
+      }
+      return preview || msg.sender_label;
+    }
+
+    if (singleAgent) {
+      if (msg.sender_kind === "user" && senderLower !== "system") {
+        return preview ? `Me: ${preview}` : "Me";
+      }
+      if (msg.sender_kind === "agent" && senderLower === singleAgent.id.trim().toLowerCase()) {
+        return preview;
+      }
+      return preview || msg.sender_label;
+    }
+
+    const who =
+      msg.sender_kind === "user"
+        ? viewerLower && senderLower === viewerLower
+          ? "Me"
+          : resolveUserDisplay(msg.sender_id, msg.sender_label, userProfiles?.get(senderLower))
+              .displayName
+        : msg.sender_label;
     return preview ? `${who}: ${preview}` : who;
   }
-  return room.participants.map((p) => p.label || p.id).join(", ");
+  if (directUser || singleAgent) {
+    return "";
+  }
+  return room.participants
+    .map((p) =>
+      p.kind === "user"
+        ? resolveUserDisplay(p.id, p.label, userProfiles?.get(p.id.toLowerCase())).displayName
+        : p.label || p.id,
+    )
+    .join(", ");
 }
 
 function RoomIcon({
   room,
   agentsByKey,
   userProfiles,
+  fleetUsers,
+  viewerId,
 }: {
   room: CustomChatSummary;
   agentsByKey?: ReadonlyMap<string, Agent>;
   userProfiles?: ReadonlyMap<string, UserProfile>;
+  fleetUsers?: readonly FleetNode[];
+  viewerId?: string | null;
 }) {
   const isRunning = room.running_agents.length > 0;
-  const isSingleUser = room.participants.length === 1 && room.participants[0]?.kind === "user";
+  const directUser = resolveDirectUserChat(room, userProfiles, viewerId);
+  const isSingleUser = Boolean(directUser);
   const isSingleAgent = room.participants.length === 1 && room.participants[0]?.kind === "agent";
-  const singleUser = isSingleUser ? room.participants[0] : undefined;
-  const singleUserDisplay = singleUser
-    ? resolveUserDisplay(
-        singleUser.id,
-        singleUser.label,
-        userProfiles?.get(singleUser.id.toLowerCase()),
+  const singleUserOnline = directUser
+    ? Boolean(
+        fleetUsers?.find(
+          (node) => node.petname.toLowerCase() === directUser.participant.id.toLowerCase(),
+        )?.active,
       )
-    : undefined;
+    : false;
   const singleAgent = isSingleAgent ? room.participants[0] : undefined;
   const singleAgentSource = singleAgent?.source ?? room.source;
   const matchedAgent =
@@ -97,13 +157,15 @@ function RoomIcon({
     <span className="relative flex size-8 shrink-0 items-center justify-center">
       {matchedAgent ? (
         <AgentAvatar avatar={matchedAgent.avatar} source={matchedAgent.source} size="xs" />
-      ) : singleUser && singleUserDisplay ? (
+      ) : directUser ? (
         <UserAvatar
-          id={singleUser.id}
-          label={singleUserDisplay.displayName}
-          avatar={singleUserDisplay.avatar}
+          id={directUser.participant.id}
+          label={directUser.displayName}
+          avatar={directUser.avatar}
           source={room.source}
+          senderSource={directUser.senderSource}
           size="sm"
+          online={singleUserOnline}
         />
       ) : (
         <span
@@ -134,6 +196,8 @@ export function CustomChatSidebarRow({
   unreadCount,
   agentsByKey,
   userProfiles,
+  fleetUsers,
+  viewerId,
   itemKey,
   isActive,
   isDragging,
@@ -149,6 +213,8 @@ export function CustomChatSidebarRow({
   unreadCount?: number;
   agentsByKey?: ReadonlyMap<string, Agent>;
   userProfiles?: ReadonlyMap<string, UserProfile>;
+  fleetUsers?: readonly FleetNode[];
+  viewerId?: string | null;
   itemKey: string;
   isActive: boolean;
   isDragging: boolean;
@@ -165,8 +231,8 @@ export function CustomChatSidebarRow({
   const inActiveCall = isCallActiveFor(callKey, room.source);
   const isRunning = room.running_agents.length > 0;
   const unread = unreadCount ?? room.unread_count ?? 0;
-  const subtitle = roomSubtitle(room);
-  const machineLabel = room.source ?? null;
+  const displayTitle = customChatDisplayTitle(room, userProfiles, viewerId);
+  const subtitle = customChatRoomSubtitle(room, userProfiles, viewerId);
   const lastAt = room.last_message?.at ?? room.updated_at;
   const timestamp = lastAt > 0 ? formatSidebarTimestamp(lastAt) : "";
 
@@ -180,7 +246,7 @@ export function CustomChatSidebarRow({
       data-room-id={room.id}
       data-source={room.source ?? ""}
       className="relative mb-0 transition-transform duration-150 ease-out"
-      aria-label={room.title}
+      aria-label={displayTitle}
     >
       {isDragging ? (
         <div
@@ -232,7 +298,13 @@ export function CustomChatSidebarRow({
               }
             }}
           >
-            <RoomIcon room={room} agentsByKey={agentsByKey} userProfiles={userProfiles} />
+            <RoomIcon
+              room={room}
+              agentsByKey={agentsByKey}
+              userProfiles={userProfiles}
+              fleetUsers={fleetUsers}
+              viewerId={viewerId}
+            />
             <span className="min-w-0 flex-1">
               <span className="flex items-center gap-1">
                 <span
@@ -240,9 +312,9 @@ export function CustomChatSidebarRow({
                     "text-foreground min-w-0 flex-1 truncate text-[13px] leading-5",
                     isRunning || unread > 0 ? "font-semibold" : "font-normal",
                   )}
-                  title={room.title}
+                  title={displayTitle}
                 >
-                  {room.title}
+                  {displayTitle}
                 </span>
                 {inActiveCall && (
                   <PhoneCall
@@ -258,7 +330,7 @@ export function CustomChatSidebarRow({
                     {timestamp}
                   </span>
                 )}
-                {unread > 0 && !machineLabel && !subtitle && (
+                {unread > 0 && !subtitle && (
                   <span
                     data-slot="app-custom-chat-unread-badge"
                     title={unreadMessagesAriaLabel(unread)}
@@ -269,15 +341,9 @@ export function CustomChatSidebarRow({
                   </span>
                 )}
               </span>
-              {(machineLabel || subtitle) && (
+              {subtitle && (
                 <span className="mt-0.5 flex items-center gap-1.5">
                   <span className="text-muted-foreground min-w-0 flex-1 truncate text-[11px] leading-4">
-                    {machineLabel && (
-                      <span data-slot="app-custom-chat-machine">
-                        {machineLabel}
-                        {subtitle ? " · " : ""}
-                      </span>
-                    )}
                     {subtitle}
                   </span>
                   {unread > 0 && (
@@ -297,7 +363,7 @@ export function CustomChatSidebarRow({
           <button
             type="button"
             draggable={false}
-            aria-label={`Actions for ${room.title}`}
+            aria-label={`Actions for ${displayTitle}`}
             title="Chat actions"
             className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:ring-ring flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md opacity-0 outline-none transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 pointer-coarse:opacity-100"
             onPointerDown={(event) => event.stopPropagation()}
@@ -324,14 +390,18 @@ export function CustomChatDragPreview({
   room,
   agentsByKey,
   userProfiles,
+  fleetUsers,
+  viewerId,
 }: {
   drag: AgentDragState;
   room: CustomChatSummary;
   agentsByKey?: ReadonlyMap<string, Agent>;
   userProfiles?: ReadonlyMap<string, UserProfile>;
+  fleetUsers?: readonly FleetNode[];
+  viewerId?: string | null;
 }) {
-  const subtitle = roomSubtitle(room);
-  const machineLabel = room.source ?? null;
+  const displayTitle = customChatDisplayTitle(room, userProfiles, viewerId);
+  const subtitle = customChatRoomSubtitle(room, userProfiles, viewerId);
   return createPortal(
     <div
       aria-hidden="true"
@@ -346,14 +416,19 @@ export function CustomChatDragPreview({
     >
       <SidebarDragLines active />
       <div className="flex min-w-0 flex-1 items-center gap-2">
-        <RoomIcon room={room} agentsByKey={agentsByKey} userProfiles={userProfiles} />
+        <RoomIcon
+          room={room}
+          agentsByKey={agentsByKey}
+          userProfiles={userProfiles}
+          fleetUsers={fleetUsers}
+          viewerId={viewerId}
+        />
         <span className="min-w-0 flex-1">
           <span className="text-foreground block truncate text-[13px] leading-5 font-medium">
-            {room.title}
+            {displayTitle}
           </span>
-          {(machineLabel || subtitle) && (
+          {subtitle && (
             <span className="text-muted-foreground mt-0.5 block truncate text-[11px] leading-4">
-              {machineLabel ? `${machineLabel}${subtitle ? " · " : ""}` : ""}
               {subtitle}
             </span>
           )}

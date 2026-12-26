@@ -11,7 +11,6 @@ export interface ActiveThreadItem {
   href: string;
   title: string;
   agentLabel: string;
-  machineLabel: string | null;
   statusLabel: string | null;
   statusDotClass: string;
   age: string | null;
@@ -128,9 +127,6 @@ export const ActiveThreadRow = memo(function ActiveThreadRow({
         <span className="text-muted-foreground mt-0.5 flex min-w-0 items-center gap-2 pl-4 text-[11px] leading-4">
           <span className="min-w-0 flex-1 truncate">
             {item.agentLabel}
-            {item.machineLabel && (
-              <span data-slot="app-conversation-machine"> · {item.machineLabel}</span>
-            )}
             {item.statusLabel && <> · {item.statusLabel}</>}
           </span>
           {item.age && (

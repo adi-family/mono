@@ -2,6 +2,7 @@ import { findAdiRefMatches } from "./adi-refs";
 import { AppChatError, type AgentAttachment } from "./app-chat/types";
 import { browserStorage, readSaved, writeSaved, type Saved } from "./saved-results";
 import { sourceKey } from "./app-chat-sources";
+import { resolveUserDisplay, type UserProfile } from "./user-profiles";
 import {
   array,
   fromSaved,
@@ -178,6 +179,135 @@ export function findDirectUserRoom(
       room.participants[0]?.kind === "user" &&
       room.participants[0].id.toLowerCase() === target,
   );
+}
+
+export interface DirectUserChatDisplay {
+  participant: CustomChatParticipant;
+  displayName: string;
+  username?: string;
+  avatar?: string;
+  senderSource?: string;
+}
+
+type CustomChatRoomLike = {
+  title: string;
+  participants: readonly CustomChatParticipant[];
+  messages?: readonly CustomChatMessage[];
+  last_message?: CustomChatMessage;
+};
+
+/**
+ * Resolve the peer user and display details (name, avatar, deterministic senderSource) for a
+ * 1-on-1 personal user chat, matching how messages render that user in the transcript.
+ *
+ * Returns `undefined` for agent chats or multi-member group rooms.
+ */
+export function resolveDirectUserChat(
+  room: CustomChatRoomLike | undefined,
+  userProfiles?: ReadonlyMap<string, UserProfile>,
+  viewerId?: string | null,
+): DirectUserChatDisplay | undefined {
+  if (!room || room.participants.length === 0) return undefined;
+  const normalizedViewer = viewerId?.trim().toLowerCase() || "";
+
+  let participant: CustomChatParticipant | undefined;
+  if (room.participants.length === 1 && room.participants[0]?.kind === "user") {
+    participant = room.participants[0];
+    // If the viewer is the sole listed participant (e.g. a peer viewing a DM created for them on
+    // a shared hub), check whether a single other human authored messages in the room and show
+    // that peer instead of the viewer's own name.
+    if (normalizedViewer && participant.id.trim().toLowerCase() === normalizedViewer) {
+      if (room.messages && room.messages.length > 0) {
+        const otherUsers = new Map<string, CustomChatMessage>();
+        for (const msg of room.messages) {
+          if (msg.sender_kind !== "user" || msg.sender_id === "system") continue;
+          const key = msg.sender_id.trim().toLowerCase();
+          if (!key || key === normalizedViewer) continue;
+          otherUsers.set(key, msg);
+        }
+        if (otherUsers.size === 1) {
+          const [otherMsg] = Array.from(otherUsers.values());
+          participant = {
+            kind: "user",
+            id: otherMsg.sender_id,
+            label: otherMsg.sender_label || otherMsg.sender_id,
+            ...(otherMsg.sender_source ? { source: otherMsg.sender_source } : {}),
+          };
+        }
+      } else if (
+        room.last_message &&
+        room.last_message.sender_kind === "user" &&
+        room.last_message.sender_id !== "system" &&
+        room.last_message.sender_id.trim().toLowerCase() !== normalizedViewer
+      ) {
+        participant = {
+          kind: "user",
+          id: room.last_message.sender_id,
+          label: room.last_message.sender_label || room.last_message.sender_id,
+          ...(room.last_message.sender_source ? { source: room.last_message.sender_source } : {}),
+        };
+      }
+    }
+  } else if (
+    room.participants.length === 2 &&
+    room.participants.every((p) => p.kind === "user") &&
+    normalizedViewer
+  ) {
+    const others = room.participants.filter((p) => p.id.trim().toLowerCase() !== normalizedViewer);
+    if (others.length === 1) {
+      participant = others[0];
+    }
+  }
+
+  if (!participant) return undefined;
+
+  const targetLower = participant.id.trim().toLowerCase();
+  let latestUserMsg: CustomChatMessage | undefined;
+  if (room.messages && room.messages.length > 0) {
+    for (let i = room.messages.length - 1; i >= 0; i -= 1) {
+      const msg = room.messages[i];
+      if (msg && msg.sender_kind === "user" && msg.sender_id.trim().toLowerCase() === targetLower) {
+        latestUserMsg = msg;
+        break;
+      }
+    }
+  } else if (
+    room.last_message &&
+    room.last_message.sender_kind === "user" &&
+    room.last_message.sender_id.trim().toLowerCase() === targetLower
+  ) {
+    latestUserMsg = room.last_message;
+  }
+
+  const profile = userProfiles?.get(targetLower);
+  const fallbackLabel = latestUserMsg?.sender_label?.trim() || participant.label || participant.id;
+  const resolved = resolveUserDisplay(participant.id, fallbackLabel, profile);
+  const senderSource =
+    latestUserMsg?.sender_source ??
+    participant.source ??
+    (targetLower && targetLower !== "local" ? participant.id : undefined);
+
+  return {
+    participant,
+    displayName: resolved.displayName,
+    ...(resolved.username ? { username: resolved.username } : {}),
+    ...(resolved.avatar ? { avatar: resolved.avatar } : {}),
+    ...(senderSource ? { senderSource } : {}),
+  };
+}
+
+/**
+ * Display title for a custom chat room: uses the peer user's resolved chat display name for
+ * personal 1-on-1 user chats, and `room.title` for group/agent rooms.
+ */
+export function customChatDisplayTitle(
+  room: CustomChatRoomLike | undefined,
+  userProfiles?: ReadonlyMap<string, UserProfile>,
+  viewerId?: string | null,
+): string {
+  if (!room) return "";
+  const direct = resolveDirectUserChat(room, userProfiles, viewerId);
+  return direct?.displayName || room.title;
 }
 
 export function agentRunningKey(id: string, source?: string): string {

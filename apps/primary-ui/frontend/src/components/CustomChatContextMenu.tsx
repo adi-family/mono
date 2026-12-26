@@ -19,7 +19,13 @@ import { useChatSelection } from "../lib/app-chat-selection";
 import { useChatUnread } from "../lib/chat-unread";
 import { folderRoomItemKey, folderUserItemKey } from "../lib/chat-folders";
 import { copyText } from "../lib/copy-text";
-import { customChatHref, type CustomChatSummary } from "../lib/custom-chats";
+import {
+  customChatDisplayTitle,
+  customChatHref,
+  resolveDirectUserChat,
+  type CustomChatSummary,
+} from "../lib/custom-chats";
+import type { UserProfile } from "../lib/user-profiles";
 import type { ChatFolderPickableItem } from "./chat-sidebar/ChatFoldersDialog";
 import type { StarredUserItem } from "./chat-sidebar/CustomChatsSection";
 import { FolderMembershipMenuSection } from "./chat-sidebar/FolderMembershipMenuSection";
@@ -42,6 +48,7 @@ export type CustomChatContextTarget =
 
 export function CustomChatContextMenu({
   target,
+  userProfiles,
   onClose,
   onOpenRoom,
   onRenameRoom,
@@ -53,6 +60,7 @@ export function CustomChatContextMenu({
   onCreateFolderWithItem,
 }: {
   target: CustomChatContextTarget;
+  userProfiles?: ReadonlyMap<string, UserProfile>;
   onClose: () => void;
   onOpenRoom: (roomId: string, source?: string) => void;
   onRenameRoom: (roomId: string, title: string, source?: string) => Promise<void>;
@@ -65,6 +73,10 @@ export function CustomChatContextMenu({
 }) {
   const { chatFolders, saveChatFolder } = useChatSelection();
   const { roomUnread, markRoomRead } = useChatUnread();
+  const isDirectUserRoom =
+    target.kind === "room" && Boolean(resolveDirectUserChat(target.room, userProfiles));
+  const roomDisplayTitle =
+    target.kind === "room" ? customChatDisplayTitle(target.room, userProfiles) : target.user.label;
   const roomUnreadCount =
     target.kind === "room"
       ? roomUnread(target.room.id, target.room.source, target.room.unread_count)
@@ -74,9 +86,7 @@ export function CustomChatContextMenu({
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [nameDraft, setNameDraft] = useState(
-    target.kind === "room" ? target.room.title : target.user.label,
-  );
+  const [nameDraft, setNameDraft] = useState(roomDisplayTitle);
   const [position, setPosition] = useState({ left: target.x, top: target.y });
 
   function close(restore = true) {
@@ -215,7 +225,7 @@ export function CustomChatContextMenu({
           </form>
         ) : confirmingDelete ? (
           <div className="space-y-2 p-2">
-            <p className="text-xs font-medium">Delete “{target.room.title}”?</p>
+            <p className="text-xs font-medium">Delete “{roomDisplayTitle}”?</p>
             <p className="text-muted-foreground text-[11px]">
               This removes the custom chat room and its saved messages.
             </p>
@@ -321,19 +331,21 @@ export function CustomChatContextMenu({
               Copy chat ID
             </button>
             <div className="bg-border my-1 h-px" role="separator" />
-            <button
-              role="menuitem"
-              type="button"
-              className={itemClass}
-              onClick={() => {
-                setActionError(null);
-                setNameDraft(target.room.title);
-                setEditing(true);
-              }}
-            >
-              <Pencil aria-hidden="true" className="size-3.5" />
-              Rename
-            </button>
+            {!isDirectUserRoom && (
+              <button
+                role="menuitem"
+                type="button"
+                className={itemClass}
+                onClick={() => {
+                  setActionError(null);
+                  setNameDraft(target.room.title);
+                  setEditing(true);
+                }}
+              >
+                <Pencil aria-hidden="true" className="size-3.5" />
+                Rename
+              </button>
+            )}
             {target.room.hidden ? (
               <button
                 role="menuitem"
@@ -396,7 +408,7 @@ export function CustomChatContextMenu({
                         folderKey: folderRoomItemKey(target.room.id, target.room.source),
                         type: "rooms",
                         source: target.room.source,
-                        label: target.room.title,
+                        label: roomDisplayTitle,
                         subtitle: target.room.source ?? "Custom chat",
                       })
                   : undefined

@@ -9,12 +9,13 @@ import {
   type ReactNode,
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { useLocation } from "react-router-dom";
 
 import { appApiBase, IS_PRIMARY_APP } from "./app-api";
 import { AppChatError } from "./app-chat/types";
-import { chatQueryKeys } from "./app-chat-queries";
+import { chatQueryKeys, customChatRouteId } from "./app-chat-queries";
 import { useChatSelection } from "./app-chat-selection";
-import { sourceKey } from "./app-chat-sources";
+import { routeNode, sourceKey } from "./app-chat-sources";
 import type { CustomChatSummary } from "./custom-chats";
 import { liveHub } from "./live-ws";
 import {
@@ -34,6 +35,7 @@ import {
 } from "./chat-unread-model";
 
 const FALLBACK_POLL_MS = 10_000;
+const UNSUPPORTED_RETRY_MS = 60_000;
 
 export interface ChatUnreadContextValue {
   statesBySource: Readonly<Record<string, ChatUnreadState>>;
@@ -45,13 +47,13 @@ export interface ChatUnreadContextValue {
     roomId: string,
     source?: string,
     opts?: { messageId?: string; readAt?: number },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   markConversationRead: (
     agent: string,
     runId: string,
     source?: string,
     opts?: { seq?: number; readAt?: number },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   markAllRead: (scope?: MarkAllChatsReadScope) => Promise<void>;
 }
 
@@ -64,8 +66,8 @@ const DEFAULT_CONTEXT: ChatUnreadContextValue = {
       : 0,
   conversationUnread: () => 0,
   agentUnread: () => 0,
-  markRoomRead: async () => {},
-  markConversationRead: async () => {},
+  markRoomRead: async () => false,
+  markConversationRead: async () => false,
   markAllRead: async () => {},
 };
 
@@ -79,11 +81,36 @@ function isUnsupportedError(err: unknown): boolean {
 
 export function ChatUnreadProvider({ children }: { children: ReactNode }) {
   const { sources, fleetNodes, active } = useChatSelection();
+  const { pathname, search } = useLocation();
   const queryClient = useQueryClient();
 
   const [statesBySource, setStatesBySource] = useState<Record<string, ChatUnreadState>>({});
-  const unsupportedRef = useRef(new Set<string>());
+  // Timed backoff per source after 404/405/501 so nodes upgraded mid-session recover automatically.
+  const unsupportedUntilRef = useRef(new Map<string, number>());
   const initializedRequestRef = useRef(new Set<string>());
+
+  const isSourceUnsupported = useCallback((key: string, now = Date.now()) => {
+    const until = unsupportedUntilRef.current.get(key);
+    if (until === undefined) return false;
+    if (now >= until) {
+      unsupportedUntilRef.current.delete(key);
+      return false;
+    }
+    return true;
+  }, []);
+
+  const markSourceUnsupported = useCallback((key: string, now = Date.now()) => {
+    unsupportedUntilRef.current.set(key, now + UNSUPPORTED_RETRY_MS);
+  }, []);
+
+  const clearSourceUnsupported = useCallback((key: string) => {
+    unsupportedUntilRef.current.delete(key);
+  }, []);
+
+  const activeCustomChatSource = useMemo(() => {
+    if (!customChatRouteId(pathname)) return undefined;
+    return routeNode(new URLSearchParams(search).get("node"));
+  }, [pathname, search]);
 
   const activeSources = useMemo<Array<string | undefined>>(() => {
     const locked = new Set(fleetNodes.filter((n) => n.locked).map((n) => n.node));
@@ -97,31 +124,36 @@ export function ChatUnreadProvider({ children }: { children: ReactNode }) {
     };
     for (const node of sources.nodes) addNode(node);
     addNode(active?.source);
+    addNode(activeCustomChatSource);
     return list;
-  }, [fleetNodes, sources.nodes, active?.source]);
+  }, [fleetNodes, sources.nodes, active?.source, activeCustomChatSource]);
 
   const activeSourcesKey = useMemo(
     () => activeSources.map((s) => sourceKey(s)).join(","),
     [activeSources],
   );
 
-  const ingestState = useCallback((source: string | undefined, next: ChatUnreadState) => {
-    const key = sourceKey(source);
-    setStatesBySource((prev) => ({ ...prev, [key]: next }));
+  const ingestState = useCallback(
+    (source: string | undefined, next: ChatUnreadState) => {
+      const key = sourceKey(source);
+      clearSourceUnsupported(key);
+      setStatesBySource((prev) => ({ ...prev, [key]: next }));
 
-    // Seed the agent-conversation unread baseline once per server so historical sessions do not
-    // flood the sidebar on first upgrade, while preserving any unread custom-chat messages.
-    if (!next.initialized && !initializedRequestRef.current.has(key)) {
-      initializedRequestRef.current.add(key);
-      void markAllChatsReadRequest("init_conversations", source)
-        .then((seeded) => {
-          setStatesBySource((prev) => ({ ...prev, [key]: seeded }));
-        })
-        .catch(() => {
-          initializedRequestRef.current.delete(key);
-        });
-    }
-  }, []);
+      // Seed the agent-conversation unread baseline once per server so historical sessions do not
+      // flood the sidebar on first upgrade, while preserving any unread custom-chat messages.
+      if (!next.initialized && !initializedRequestRef.current.has(key)) {
+        initializedRequestRef.current.add(key);
+        void markAllChatsReadRequest("init_conversations", source)
+          .then((seeded) => {
+            setStatesBySource((prev) => ({ ...prev, [key]: seeded }));
+          })
+          .catch(() => {
+            initializedRequestRef.current.delete(key);
+          });
+      }
+    },
+    [clearSourceUnsupported],
+  );
 
   // Drop state for sources that are no longer selected/unlocked.
   useEffect(() => {
@@ -142,25 +174,44 @@ export function ChatUnreadProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const controller = new AbortController();
     const unsubs: Array<() => void> = [];
-    const polledSources: Array<string | undefined> = [];
+    const polledSources = new Map<string, string | undefined>();
+    let timer: number | null = null;
+
+    const ensurePollTimer = () => {
+      if (timer !== null || controller.signal.aborted) return;
+      timer = window.setInterval(() => {
+        for (const source of polledSources.values()) {
+          void pollOne(source);
+        }
+      }, FALLBACK_POLL_MS);
+    };
+
+    const scheduleFallbackPoll = (source: string | undefined) => {
+      polledSources.set(sourceKey(source), source);
+      ensurePollTimer();
+    };
 
     const pollOne = async (source: string | undefined) => {
       const key = sourceKey(source);
-      if (unsupportedRef.current.has(key)) return;
+      if (isSourceUnsupported(key)) return;
       try {
         const state = await fetchChatUnread(source, controller.signal);
         if (!controller.signal.aborted) ingestState(source, state);
       } catch (err) {
         if (controller.signal.aborted) return;
         if (isUnsupportedError(err)) {
-          unsupportedRef.current.add(key);
+          markSourceUnsupported(key);
+          scheduleFallbackPoll(source);
         }
       }
     };
 
     for (const source of activeSources) {
       const key = sourceKey(source);
-      if (unsupportedRef.current.has(key)) continue;
+      if (isSourceUnsupported(key)) {
+        scheduleFallbackPoll(source);
+        continue;
+      }
 
       if (IS_PRIMARY_APP && typeof WebSocket !== "undefined") {
         let path: string | null = null;
@@ -172,28 +223,27 @@ export function ChatUnreadProvider({ children }: { children: ReactNode }) {
         if (path) {
           const unsub = liveHub.subscribe({ method: "GET", path }, (frame) => {
             if (frame.status === 200) {
+              polledSources.delete(key);
               ingestState(source, normalizeChatUnreadState(frame.data));
+            } else if (frame.status === 400) {
+              // Local WS does not watch /chats/unread (e.g. older local adi-app proxying to a
+              // newer remote node); fall back to HTTP polling for this source.
+              scheduleFallbackPoll(source);
             } else if (frame.status === 404 || frame.status === 405 || frame.status === 501) {
-              unsupportedRef.current.add(key);
+              markSourceUnsupported(key);
+              scheduleFallbackPoll(source);
             }
           });
           unsubs.push(unsub);
         } else {
-          polledSources.push(source);
+          scheduleFallbackPoll(source);
         }
       } else {
-        polledSources.push(source);
+        scheduleFallbackPoll(source);
       }
 
       void pollOne(source);
     }
-
-    const timer =
-      polledSources.length > 0
-        ? window.setInterval(() => {
-            for (const source of polledSources) void pollOne(source);
-          }, FALLBACK_POLL_MS)
-        : null;
 
     return () => {
       controller.abort();
@@ -201,7 +251,7 @@ export function ChatUnreadProvider({ children }: { children: ReactNode }) {
       if (timer !== null) window.clearInterval(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeSourcesKey, ingestState]);
+  }, [activeSourcesKey, ingestState, isSourceUnsupported, markSourceUnsupported]);
 
   const patchCustomChatSummaryUnread = useCallback(
     (source: string | undefined, roomId?: string) => {
@@ -220,12 +270,29 @@ export function ChatUnreadProvider({ children }: { children: ReactNode }) {
     [queryClient],
   );
 
+  const cachedRoomSummaryUnread = useCallback(
+    (source: string | undefined, roomId?: string): number => {
+      const rooms = queryClient.getQueryData<CustomChatSummary[]>(
+        chatQueryKeys.customChats(source),
+      );
+      if (!rooms) return 0;
+      if (roomId) {
+        return rooms.find((room) => room.id === roomId)?.unread_count ?? 0;
+      }
+      return rooms.reduce((sum, room) => sum + (room.unread_count ?? 0), 0);
+    },
+    [queryClient],
+  );
+
   const markRoomRead = useCallback(
     async (roomId: string, source?: string, opts?: { messageId?: string; readAt?: number }) => {
       const trimmed = roomId.trim();
-      if (!trimmed) return;
+      if (!trimmed) return false;
       const key = sourceKey(source);
-      if (unsupportedRef.current.has(key)) return;
+      const summaryUnread = cachedRoomSummaryUnread(source, trimmed);
+      // If the room summary already reports unread_count > 0, the node supports chat reads even if
+      // an earlier probe returned 404 before it upgraded.
+      if (isSourceUnsupported(key) && summaryUnread <= 0) return false;
 
       setStatesBySource((prev) => {
         const updated = applyOptimisticRoomRead(prev[key], trimmed);
@@ -242,14 +309,22 @@ export function ChatUnreadProvider({ children }: { children: ReactNode }) {
           },
           source,
         );
-        setStatesBySource((prev) => ({ ...prev, [key]: next }));
+        ingestState(source, next);
+        return true;
       } catch (err) {
         if (isUnsupportedError(err)) {
-          unsupportedRef.current.add(key);
+          markSourceUnsupported(key);
         }
+        return false;
       }
     },
-    [patchCustomChatSummaryUnread],
+    [
+      cachedRoomSummaryUnread,
+      ingestState,
+      isSourceUnsupported,
+      markSourceUnsupported,
+      patchCustomChatSummaryUnread,
+    ],
   );
 
   const markConversationRead = useCallback(
@@ -261,9 +336,9 @@ export function ChatUnreadProvider({ children }: { children: ReactNode }) {
     ) => {
       const trimmedAgent = agent.trim();
       const trimmedRun = runId.trim();
-      if (!trimmedAgent || !trimmedRun) return;
+      if (!trimmedAgent || !trimmedRun) return false;
       const key = sourceKey(source);
-      if (unsupportedRef.current.has(key)) return;
+      if (isSourceUnsupported(key)) return false;
 
       setStatesBySource((prev) => {
         const updated = applyOptimisticConversationRead(prev[key], trimmedAgent, trimmedRun);
@@ -280,14 +355,16 @@ export function ChatUnreadProvider({ children }: { children: ReactNode }) {
           },
           source,
         );
-        setStatesBySource((prev) => ({ ...prev, [key]: next }));
+        ingestState(source, next);
+        return true;
       } catch (err) {
         if (isUnsupportedError(err)) {
-          unsupportedRef.current.add(key);
+          markSourceUnsupported(key);
         }
+        return false;
       }
     },
-    [],
+    [ingestState, isSourceUnsupported, markSourceUnsupported],
   );
 
   const markAllRead = useCallback(
@@ -307,19 +384,28 @@ export function ChatUnreadProvider({ children }: { children: ReactNode }) {
       await Promise.all(
         activeSources.map(async (source) => {
           const key = sourceKey(source);
-          if (unsupportedRef.current.has(key)) return;
+          const hasSummaryUnread =
+            (scope === "all" || scope === "rooms") && cachedRoomSummaryUnread(source) > 0;
+          if (isSourceUnsupported(key) && !hasSummaryUnread) return;
           try {
             const next = await markAllChatsReadRequest(scope, source);
-            setStatesBySource((prev) => ({ ...prev, [key]: next }));
+            ingestState(source, next);
           } catch (err) {
             if (isUnsupportedError(err)) {
-              unsupportedRef.current.add(key);
+              markSourceUnsupported(key);
             }
           }
         }),
       );
     },
-    [activeSources, patchCustomChatSummaryUnread],
+    [
+      activeSources,
+      cachedRoomSummaryUnread,
+      ingestState,
+      isSourceUnsupported,
+      markSourceUnsupported,
+      patchCustomChatSummaryUnread,
+    ],
   );
 
   const roomUnread = useCallback(

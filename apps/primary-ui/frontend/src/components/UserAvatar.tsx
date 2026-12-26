@@ -47,11 +47,18 @@ export const UserAvatar = memo(function UserAvatar({
 
   const showImage = Boolean(url) && failedUrl !== url;
   const dims = SIZE_CLASSES[size];
+  const normalizedId = id.trim();
+  const effectiveSenderSource =
+    senderSource !== undefined
+      ? senderSource
+      : normalizedId && normalizedId.toLowerCase() !== "local"
+        ? normalizedId
+        : undefined;
   const accent = senderAccent(
     senderAccentKey({
       sender_kind: "user",
       sender_id: id,
-      ...(senderSource ? { sender_source: senderSource } : {}),
+      ...(effectiveSenderSource ? { sender_source: effectiveSenderSource } : {}),
     }),
   );
 

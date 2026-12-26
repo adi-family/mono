@@ -538,11 +538,6 @@ export function NotificationsInbox() {
                               {item.title}
                             </span>
                             <div className="flex shrink-0 items-center gap-1.5">
-                              {item.source && (
-                                <span className="bg-muted text-muted-foreground rounded px-1.5 py-0.5 font-mono text-[10px]">
-                                  {item.source}
-                                </span>
-                              )}
                               <time
                                 className="text-muted-foreground text-[11px] tabular-nums"
                                 dateTime={new Date(item.created_at).toISOString()}

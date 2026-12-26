@@ -216,6 +216,10 @@ export function Interface() {
       void markConversationRead(active.agent, active.runId, active.source, {
         ...(typeof seq === "number" ? { seq } : {}),
         ...(typeof readAt === "number" && readAt > 0 ? { readAt } : {}),
+      }).then((marked) => {
+        if (!marked && lastMarkedConvRef.current === marker) {
+          lastMarkedConvRef.current = "";
+        }
       });
     };
 

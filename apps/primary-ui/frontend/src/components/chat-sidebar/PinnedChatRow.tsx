@@ -41,7 +41,7 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
   isDragging,
   dragHeight,
   canDrag,
-  sourceCount,
+  sourceCount: _sourceCount,
   sectionRefs,
   suppressClickKeyRef,
   onBeginDrag,
@@ -73,7 +73,6 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
   const href = conversationHref(conversation);
   const matchedAgent = agentsByKey.get(agentRunningKey(conversation.agent, conversation.source));
   const agentLabel = conversation.agentDisplayName ?? conversation.agent;
-  const machineLabel = sourceCount > 1 ? (conversation.source ?? "This machine") : null;
   const statusLabel = pinnedChatStatusLabel(conversation);
   const emphasized = Boolean(
     conversation.pendingQuestion || conversation.running || unreadCount > 0,
@@ -205,9 +204,6 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
                 />
                 <span className="min-w-0 flex-1 truncate">
                   {agentLabel}
-                  {machineLabel && (
-                    <span data-slot="app-conversation-machine"> · {machineLabel}</span>
-                  )}
                   {statusLabel && <> · {statusLabel}</>}
                 </span>
               </span>
@@ -239,7 +235,7 @@ export function PinnedChatDragPreview({
   drag,
   conversation,
   agentsByKey,
-  sourceCount,
+  sourceCount: _sourceCount,
 }: {
   drag: AgentDragState;
   conversation: Conversation;
@@ -248,7 +244,6 @@ export function PinnedChatDragPreview({
 }) {
   const matchedAgent = agentsByKey.get(agentRunningKey(conversation.agent, conversation.source));
   const agentLabel = conversation.agentDisplayName ?? conversation.agent;
-  const machineLabel = sourceCount > 1 ? (conversation.source ?? "This machine") : null;
   const statusLabel = pinnedChatStatusLabel(conversation);
 
   return createPortal(
@@ -279,7 +274,6 @@ export function PinnedChatDragPreview({
             />
             <span className="min-w-0 flex-1 truncate">
               {agentLabel}
-              {machineLabel && <> · {machineLabel}</>}
               {statusLabel && <> · {statusLabel}</>}
             </span>
           </span>

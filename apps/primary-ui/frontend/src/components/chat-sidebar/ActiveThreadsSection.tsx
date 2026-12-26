@@ -30,7 +30,7 @@ export interface ActiveThreadsSectionProps {
 export const ActiveThreadsSection = memo(function ActiveThreadsSection({
   activeThreads,
   activeHref,
-  sourceCount,
+  sourceCount: _sourceCount,
   now,
   conversationUnread,
   hasMore,
@@ -53,7 +53,6 @@ export const ActiveThreadsSection = memo(function ActiveThreadsSection({
           href,
           title: conversation.title,
           agentLabel: conversation.agentDisplayName ?? conversation.agent,
-          machineLabel: sourceCount > 1 ? (conversation.source ?? "This machine") : null,
           statusLabel: activeThreadStatusLabel(conversation),
           statusDotClass: conversationStatusDotClass(conversation),
           age: conversationAge(conversation.lastActivity, now),
@@ -71,7 +70,7 @@ export const ActiveThreadsSection = memo(function ActiveThreadsSection({
           runId: conversation.runId,
         };
       }),
-    [activeThreads, activeHref, sourceCount, now, conversationUnread],
+    [activeThreads, activeHref, now, conversationUnread],
   );
   const items = useStableList(rawItems, (item) => item.key);
 
