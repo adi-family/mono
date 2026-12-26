@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+#
+# post-merge — refresh the code index in the background, if this checkout has one
+# (scripts/refresh-index.sh). Never fails or delays the merge.
+"$(git rev-parse --show-toplevel)/scripts/refresh-index.sh" || true
