@@ -20,6 +20,20 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.73.0 — 2026-12-26
+
+### Added
+
+- **Emoji reactions on custom chat messages**: toggle quick reactions or search the full emoji catalog on any message in custom chats (`POST /api/custom-chats/message/react`), with live reaction counts, participant attribution, ACL routing, and refined reply quotes.
+
+### Improved
+
+- **Keyboard focus, tab order, and media picker scrolling**: added shared focus trapping and restoration across modals, drawers, context menus, and popovers (Command Palette, Find Agent, Notifications Inbox, Chat Folders, Timeline Task drawer, Conversation Tools drawer, avatar/reaction pickers), refined logical tab order in the sidebar and chat views, and improved scrolling inside the emoji and sticker media picker.
+
+### Fixed
+
+- **Unread read-state recovery after node upgrades & personal chat polish**: timed retry backoff lets nodes upgraded mid-session automatically recover unread read tracking without reloading, and polished personal/DM chat display and unread counts in the sidebar and chat headers.
+
 ## 1.72.0 — 2026-12-25
 
 ### Added
