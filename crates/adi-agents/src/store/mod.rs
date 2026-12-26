@@ -115,6 +115,100 @@ const RUNS_LISTING: &str = "\
     FROM sessions AS i JOIN sessions AS s ON s.rowid = i.rowid \
     WHERE i.agent = +?1 ORDER BY i.started_at DESC, i.id DESC";
 
+/// Projection shared by `sessions_recent_activity` and `sessions_starred` index-driven run
+/// queries — matches [`RECORD_COLUMNS`] position for position while keeping `tool_help`, `chain`,
+/// and `lease` unread.
+const RECENT_RUNS_SELECT: &str = "\
+    SELECT s.agent, s.id, s.backend, s.cwd, s.message, s.started_at, s.last_activity, s.hidden, \
+           s.runner_state, s.outcome, i.runner, i.starred, i.launched_by, i.overrides, i.title, \
+           NULL, 0, NULL, i.launching, i.agent_title";
+
+/// SQL-pushed launcher filter matching [`crate::launcher::is_human`] and
+/// [`crate::launcher::human_user`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherSqlFilter<'a> {
+    /// Any human launch (`human`, `human:<user>`, `human@<machine>`, `human:<user>@<machine>`).
+    Human,
+    /// Launches by a specific named person (`Some(user)`), or unnamed human launches (`None`).
+    HumanUser(Option<&'a str>),
+}
+
+/// Filter predicates pushed directly into SQL for cross-agent recent/active thread queries.
+#[derive(Debug, Clone, Default)]
+pub struct RecentRunsFilter<'a> {
+    /// Allowed agent names (`None` = any agent; `Some(&[])` = match nothing).
+    pub agents: Option<&'a [String]>,
+    /// `Some(false)` -> `hidden = 0`, `Some(true)` -> `hidden = 1`, `None` -> both.
+    pub hidden: Option<bool>,
+    /// `Some(true)` -> `starred = 1`, `Some(false)` -> `starred = 0`, `None` -> both.
+    pub starred: Option<bool>,
+    /// Optional launcher narrowing (`mine` / `me`).
+    pub launcher: Option<LauncherSqlFilter<'a>>,
+}
+
+fn append_recent_runs_filter(
+    sql: &mut String,
+    params: &mut Vec<rusqlite::types::Value>,
+    filter: &RecentRunsFilter<'_>,
+) -> bool {
+    if let Some(agents) = filter.agents {
+        if agents.is_empty() {
+            return false;
+        }
+        sql.push_str(" AND i.agent IN (");
+        for (idx, agent) in agents.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            params.push(rusqlite::types::Value::Text(agent.clone()));
+            sql.push('?');
+            sql.push_str(&params.len().to_string());
+        }
+        sql.push(')');
+    }
+    if let Some(hidden) = filter.hidden {
+        params.push(rusqlite::types::Value::Integer(i64::from(hidden)));
+        sql.push_str(&format!(" AND i.hidden = ?{}", params.len()));
+    }
+    if let Some(starred) = filter.starred {
+        params.push(rusqlite::types::Value::Integer(i64::from(starred)));
+        sql.push_str(&format!(" AND i.starred = ?{}", params.len()));
+    }
+    if let Some(launcher) = filter.launcher {
+        match launcher {
+            LauncherSqlFilter::Human => {
+                sql.push_str(
+                    " AND (i.launched_by = 'human' \
+                     OR substr(i.launched_by, 1, 6) = 'human:' \
+                     OR substr(i.launched_by, 1, 6) = 'human@')",
+                );
+            }
+            LauncherSqlFilter::HumanUser(Some(user)) => {
+                let exact = format!("human:{user}");
+                let prefix = format!("human:{user}@");
+                let prefix_len = i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX);
+                params.push(rusqlite::types::Value::Text(exact));
+                let exact_idx = params.len();
+                params.push(rusqlite::types::Value::Integer(prefix_len));
+                let len_idx = params.len();
+                params.push(rusqlite::types::Value::Text(prefix));
+                let prefix_idx = params.len();
+                sql.push_str(&format!(
+                    " AND (i.launched_by = ?{exact_idx} OR substr(i.launched_by, 1, ?{len_idx}) = ?{prefix_idx})"
+                ));
+            }
+            LauncherSqlFilter::HumanUser(None) => {
+                sql.push_str(
+                    " AND (i.launched_by IN ('human', 'human:') \
+                     OR substr(i.launched_by, 1, 6) = 'human@' \
+                     OR substr(i.launched_by, 1, 7) = 'human:@')",
+                );
+            }
+        }
+    }
+    true
+}
+
 /// The sessions under one root.
 ///
 /// Cheap to clone and safe to hold: it owns a path and no cached state, so two of them over the
@@ -599,6 +693,153 @@ impl SessionStore {
         stmt.query_map([], record::from_row)
             .map(|rows| rows.flatten().collect())
             .unwrap_or_default()
+    }
+
+    /// Fetch specific `(agent, id)` sessions with the run-listing projection (skipping `chain`,
+    /// `lease`, and `tool_help`). Used to hydrate a small set of pending-question / awaiting
+    /// sessions without scanning whole agent histories.
+    #[must_use]
+    pub fn list_for_runs_by_keys(&self, keys: &[(String, String)]) -> Vec<SessionRecord> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        self.read(|conn| {
+            let Ok(mut stmt) = conn.prepare_cached(&format!(
+                "SELECT {RECORD_COLUMNS_LIGHT} FROM sessions WHERE agent = ?1 AND id = ?2",
+                RECORD_COLUMNS_LIGHT = "agent, id, backend, cwd, message, started_at, last_activity, \
+                                        hidden, runner_state, outcome, runner, starred, launched_by, \
+                                        overrides, title, NULL, 0, NULL, launching, agent_title"
+            )) else {
+                return Vec::new();
+            };
+            let mut out = Vec::with_capacity(keys.len());
+            for (agent, id) in keys {
+                if let Ok(record) = stmt.query_row(rusqlite::params![agent, id], record::from_row) {
+                    out.push(record);
+                }
+            }
+            out
+        })
+    }
+
+    /// Fetch starred sessions across `agents` (or all agents if `None`) using the partial
+    /// `sessions_starred` index, ordered by `(last_activity DESC, id DESC)`.
+    #[must_use]
+    pub fn list_starred_for_runs(&self, agents: Option<&[String]>) -> Vec<SessionRecord> {
+        let filter = RecentRunsFilter {
+            agents,
+            ..Default::default()
+        };
+        let mut sql = format!(
+            "{RECENT_RUNS_SELECT} \
+             FROM sessions AS i INDEXED BY sessions_starred \
+             JOIN sessions AS s ON s.rowid = i.rowid \
+             WHERE i.starred = 1"
+        );
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
+        if !append_recent_runs_filter(&mut sql, &mut params, &filter) {
+            return Vec::new();
+        }
+        sql.push_str(" ORDER BY i.last_activity DESC, i.id DESC");
+        self.read(|conn| {
+            conn.prepare(&sql)
+                .and_then(|mut stmt| {
+                    stmt.query_map(rusqlite::params_from_iter(params.iter()), record::from_row)
+                        .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    /// Fetch recent sessions (`last_activity >= cutoff_ms`) ordered by `(last_activity DESC, id DESC)`
+    /// using the covering `sessions_recent_activity` index.
+    #[must_use]
+    pub fn list_recent_for_runs(
+        &self,
+        cutoff_ms: u64,
+        filter: &RecentRunsFilter<'_>,
+        limit: Option<usize>,
+    ) -> Vec<SessionRecord> {
+        let mut sql = format!(
+            "{RECENT_RUNS_SELECT} \
+             FROM sessions AS i INDEXED BY sessions_recent_activity \
+             JOIN sessions AS s ON s.rowid = i.rowid \
+             WHERE i.last_activity >= ?1"
+        );
+        let mut params = vec![rusqlite::types::Value::Integer(
+            i64::try_from(cutoff_ms).unwrap_or(i64::MAX),
+        )];
+        if !append_recent_runs_filter(&mut sql, &mut params, filter) {
+            return Vec::new();
+        }
+        sql.push_str(" ORDER BY i.last_activity DESC, i.id DESC");
+        if let Some(max) = limit {
+            if max == 0 {
+                return Vec::new();
+            }
+            params.push(rusqlite::types::Value::Integer(
+                i64::try_from(max).unwrap_or(i64::MAX),
+            ));
+            sql.push_str(&format!(" LIMIT ?{}", params.len()));
+        }
+        self.read(|conn| {
+            conn.prepare(&sql)
+                .and_then(|mut stmt| {
+                    stmt.query_map(rusqlite::params_from_iter(params.iter()), record::from_row)
+                        .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    /// Fetch a keyset-paginated slice of older sessions strictly before `(before_last_activity,
+    /// before_id)` (or `last_activity < before_last_activity` when `before_id` is empty/`None`),
+    /// ordered by `(last_activity DESC, id DESC)` using `sessions_recent_activity` with SQL `LIMIT`.
+    #[must_use]
+    pub fn list_older_for_runs(
+        &self,
+        before_last_activity: u64,
+        before_id: Option<&str>,
+        filter: &RecentRunsFilter<'_>,
+        limit: usize,
+    ) -> Vec<SessionRecord> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let before_ts = i64::try_from(before_last_activity).unwrap_or(i64::MAX);
+        let mut sql = format!(
+            "{RECENT_RUNS_SELECT} \
+             FROM sessions AS i INDEXED BY sessions_recent_activity \
+             JOIN sessions AS s ON s.rowid = i.rowid \
+             WHERE "
+        );
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(id) = before_id.filter(|s| !s.is_empty()) {
+            params.push(rusqlite::types::Value::Integer(before_ts));
+            params.push(rusqlite::types::Value::Text(id.to_string()));
+            sql.push_str("(i.last_activity, i.id) < (?1, ?2)");
+        } else {
+            params.push(rusqlite::types::Value::Integer(before_ts));
+            sql.push_str("i.last_activity < ?1");
+        }
+        if !append_recent_runs_filter(&mut sql, &mut params, filter) {
+            return Vec::new();
+        }
+        params.push(rusqlite::types::Value::Integer(
+            i64::try_from(limit).unwrap_or(i64::MAX),
+        ));
+        sql.push_str(&format!(
+            " ORDER BY i.last_activity DESC, i.id DESC LIMIT ?{}",
+            params.len()
+        ));
+        self.read(|conn| {
+            conn.prepare(&sql)
+                .and_then(|mut stmt| {
+                    stmt.query_map(rusqlite::params_from_iter(params.iter()), record::from_row)
+                        .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default()
+        })
     }
 
     /// Hide (or unhide) a session: a flag on its row, so the choice outlives the tab that made it.
@@ -1584,6 +1825,23 @@ impl SessionStore {
         stmt.query_map([agent], |row| row.get::<_, String>(0))
             .map(|rows| rows.flatten().collect())
             .unwrap_or_default()
+    }
+
+    /// Every `(agent, session)` that currently has at least one queued message — one query for
+    /// cross-agent run hydration instead of one `sessions_with_queue` query per agent.
+    #[must_use]
+    pub fn all_sessions_with_queue(&self) -> std::collections::HashSet<(String, String)> {
+        let Ok(conn) = self.conn() else {
+            return std::collections::HashSet::new();
+        };
+        let Ok(mut stmt) = conn.prepare_cached("SELECT DISTINCT agent, session FROM queue") else {
+            return std::collections::HashSet::new();
+        };
+        stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
     }
 
     /// Every agent that currently has at least one queued message — one query for the whole fleet
@@ -4191,6 +4449,145 @@ mod tests {
             !store
                 .set_agent_title("solver", "missing-id", Some("x"))
                 .expect("missing")
+        );
+
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    #[test]
+    fn recent_and_older_runs_queries_use_index_and_keyset_pagination() {
+        let store = scratch("recent-older-keyset");
+        let conn = store.conn().expect("conn");
+        for (agent, id, ts, hidden, starred, launcher) in [
+            ("alpha", "r-5", 5000_i64, 0_i64, 0_i64, "human:alice@mac"),
+            ("alpha", "r-4b", 4000, 0, 0, "human:alice"),
+            ("alpha", "r-4a", 4000, 0, 0, "human"),
+            ("beta", "r-3", 3000, 0, 1, "human:bob"),
+            ("alpha", "r-2", 2000, 1, 0, "human:alice"),
+            ("alpha", "r-1", 1000, 0, 0, "automation"),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (agent, id, backend, cwd, message, started_at, last_activity, \
+                 hidden, starred, launched_by) VALUES (?1, ?2, 'harness:adi', '/tmp', 'msg', ?3, ?3, ?4, ?5, ?6)",
+                rusqlite::params![agent, id, ts, hidden, starred, launcher],
+            )
+            .expect("insert session");
+        }
+
+        // Starred query uses partial index and returns only beta/r-3.
+        let starred = store.list_starred_for_runs(None);
+        assert_eq!(
+            starred.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r-3"]
+        );
+
+        // Recent query (>= 4000) returns r-5, r-4b, r-4a in exact (last_activity DESC, id DESC) order.
+        let recent = store.list_recent_for_runs(
+            4000,
+            &RecentRunsFilter {
+                hidden: Some(false),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(
+            recent.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r-5", "r-4b", "r-4a"]
+        );
+
+        // Keyset pagination across equal timestamps: page 1 (limit 2) before 5001 -> r-5, r-4b.
+        let base_filter = RecentRunsFilter {
+            hidden: Some(false),
+            starred: Some(false),
+            ..Default::default()
+        };
+        let p1 = store.list_older_for_runs(5001, None, &base_filter, 2);
+        assert_eq!(
+            p1.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r-5", "r-4b"]
+        );
+
+        // Page 2 using cursor from last item of p1 (4000, "r-4b") -> r-4a, r-1 (skips starred r-3 & hidden r-2).
+        let last = p1.last().expect("last");
+        let p2 = store.list_older_for_runs(last.last_activity, Some(&last.id), &base_filter, 2);
+        assert_eq!(
+            p2.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r-4a", "r-1"]
+        );
+
+        // Page 3 using cursor from last item of p2 -> empty.
+        let last2 = p2.last().expect("last2");
+        let p3 = store.list_older_for_runs(last2.last_activity, Some(&last2.id), &base_filter, 2);
+        assert!(p3.is_empty());
+
+        // Launcher filters match Rust semantics exactly (case-sensitive, named vs unnamed).
+        let mine = store.list_older_for_runs(
+            9999,
+            None,
+            &RecentRunsFilter {
+                launcher: Some(LauncherSqlFilter::Human),
+                ..Default::default()
+            },
+            10,
+        );
+        assert_eq!(
+            mine.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r-5", "r-4b", "r-4a", "r-3", "r-2"]
+        );
+
+        let alice = store.list_older_for_runs(
+            9999,
+            None,
+            &RecentRunsFilter {
+                launcher: Some(LauncherSqlFilter::HumanUser(Some("alice"))),
+                ..Default::default()
+            },
+            10,
+        );
+        assert_eq!(
+            alice.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r-5", "r-4b", "r-2"]
+        );
+
+        let unnamed = store.list_older_for_runs(
+            9999,
+            None,
+            &RecentRunsFilter {
+                launcher: Some(LauncherSqlFilter::HumanUser(None)),
+                ..Default::default()
+            },
+            10,
+        );
+        assert_eq!(
+            unnamed.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r-4a"]
+        );
+
+        // Verify EXPLAIN QUERY PLAN uses `sessions_recent_activity` without a temp B-tree sort.
+        let mut plan_stmt = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {RECENT_RUNS_SELECT} \
+                 FROM sessions AS i INDEXED BY sessions_recent_activity \
+                 JOIN sessions AS s ON s.rowid = i.rowid \
+                 WHERE (i.last_activity, i.id) < (?1, ?2) AND i.starred = 0 \
+                 ORDER BY i.last_activity DESC, i.id DESC LIMIT ?3"
+            ))
+            .expect("explain");
+        let details: Vec<String> = plan_stmt
+            .query_map(rusqlite::params![4000_i64, "r-4b", 20_i64], |row| {
+                row.get::<_, String>(3)
+            })
+            .expect("query plan")
+            .flatten()
+            .collect();
+        let joined = details.join(" | ");
+        assert!(
+            joined.contains("sessions_recent_activity"),
+            "expected sessions_recent_activity index in plan: {joined}"
+        );
+        assert!(
+            !joined.contains("TEMP B-TREE"),
+            "unexpected temp B-tree sort in plan: {joined}"
         );
 
         let _ = std::fs::remove_dir_all(store.dir());

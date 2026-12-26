@@ -279,6 +279,8 @@ export interface ActiveThreadsOptions {
   agents?: string[];
   minCount?: number;
   limit?: number;
+  beforeLastActivity?: number;
+  beforeId?: string;
 }
 
 export interface StartConversationOptions {

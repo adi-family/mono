@@ -154,9 +154,15 @@ function activity(conversation: Conversation): number {
   return conversation.starred ? 3 : 4;
 }
 
+function compareRecency(left: Conversation, right: Conversation): number {
+  if (right.lastActivity !== left.lastActivity) return right.lastActivity - left.lastActivity;
+  if (right.runId !== left.runId) return right.runId < left.runId ? -1 : 1;
+  return 0;
+}
+
 function sorted(conversations: Conversation[]): Conversation[] {
   return [...conversations].sort(
-    (left, right) => activity(left) - activity(right) || right.lastActivity - left.lastActivity,
+    (left, right) => activity(left) - activity(right) || compareRecency(left, right),
   );
 }
 
@@ -164,6 +170,79 @@ export const ACTIVE_THREAD_RECENT_MS = 12 * 60 * 60 * 1000;
 export const ACTIVE_THREADS_MIN_COUNT = 10;
 export const ACTIVE_THREADS_PAGE_SIZE = 20;
 export const PINNED_CHAT_KEY_PREFIX = "pinned:";
+
+export interface ThreadPageCursor {
+  beforeLastActivity: number;
+  beforeId?: string;
+}
+
+/**
+ * Compute the keyset cursor `(beforeLastActivity, beforeId)` for fetching the next delta page of
+ * older inactive unstarred threads for a single source.
+ */
+export function nextOlderThreadsCursor(
+  headRows: readonly Conversation[],
+  olderRows: readonly Conversation[] = [],
+  now = Date.now(),
+): ThreadPageCursor {
+  const pool =
+    olderRows.length > 0
+      ? olderRows
+      : headRows.filter(
+          (row) => !row.starred && !row.pendingQuestion && !row.running && !row.awaiting,
+        );
+  if (pool.length === 0) {
+    return { beforeLastActivity: Math.floor(now) + 60_000 };
+  }
+  let oldest = pool[0];
+  for (let i = 1; i < pool.length; i += 1) {
+    const row = pool[i];
+    if (
+      row.lastActivity < oldest.lastActivity ||
+      (row.lastActivity === oldest.lastActivity && row.runId < oldest.runId)
+    ) {
+      oldest = row;
+    }
+  }
+  return { beforeLastActivity: oldest.lastActivity, beforeId: oldest.runId };
+}
+
+/**
+ * Merge live Page 0 (`headRows`) with appended delta pages (`olderRows`), deduplicating by
+ * `conversationKey` so live updates in `headRows` always win over older copies.
+ */
+export function mergeThreadPages(
+  headRows: readonly Conversation[],
+  olderRows: readonly Conversation[],
+): Conversation[] {
+  if (olderRows.length === 0) return [...headRows];
+  const seen = new Set<string>();
+  const out: Conversation[] = [];
+  for (const row of headRows) {
+    const key = conversationKey(row);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(row);
+  }
+  for (const row of olderRows) {
+    const key = conversationKey(row);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(row);
+  }
+  return out;
+}
+
+/** Whether a single source may still have older threads beyond its currently loaded pages. */
+export function sourceHasMoreOlderThreads(
+  headRows: readonly Conversation[] | undefined,
+  exhausted: boolean,
+  minCount = ACTIVE_THREADS_MIN_COUNT,
+): boolean {
+  if (exhausted || !headRows) return false;
+  const unstarredCount = headRows.filter((row) => !row.starred).length;
+  return unstarredCount >= minCount;
+}
 
 export function pinnedChatItemKey(ref: ConversationRef): string {
   return `${PINNED_CHAT_KEY_PREFIX}${conversationKey(ref)}`;
@@ -241,7 +320,7 @@ export function activeThreadConversations(
   if (minCount <= orderedActive.length || older.length === 0) {
     return orderedActive;
   }
-  const orderedOlder = [...older].sort((left, right) => right.lastActivity - left.lastActivity);
+  const orderedOlder = [...older].sort(compareRecency);
   const needed = minCount - orderedActive.length;
   return [...orderedActive, ...orderedOlder.slice(0, needed)];
 }

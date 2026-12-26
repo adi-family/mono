@@ -89,7 +89,7 @@ export const ActiveThreadRow = memo(function ActiveThreadRow({
           onHide(index);
         }}
       >
-        <span className="flex min-w-0 items-center gap-2">
+        <span className="flex min-h-5 min-w-0 items-center gap-2">
           <span
             aria-hidden="true"
             className={cn("size-2 shrink-0 rounded-full", item.statusDotClass)}
@@ -124,7 +124,7 @@ export const ActiveThreadRow = memo(function ActiveThreadRow({
             </span>
           )}
         </span>
-        <span className="text-muted-foreground mt-0.5 flex min-w-0 items-center gap-2 pl-4 text-[11px] leading-4">
+        <span className="text-muted-foreground mt-0.5 flex min-h-4 min-w-0 items-center gap-2 pl-4 text-[11px] leading-4">
           <span className="min-w-0 flex-1 truncate">
             {item.agentLabel}
             {item.statusLabel && <> · {item.statusLabel}</>}

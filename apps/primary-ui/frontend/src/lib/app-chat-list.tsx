@@ -37,6 +37,9 @@ import {
   ACTIVE_THREADS_MIN_COUNT,
   ACTIVE_THREADS_PAGE_SIZE,
   matchesConversationFilter,
+  mergeThreadPages,
+  nextOlderThreadsCursor,
+  sourceHasMoreOlderThreads,
 } from "./app-chat-sidebar";
 import { useLiveEndpoints, useLiveGraphqlMany } from "./live-ws";
 import { persistedEndpointOptions, useStableList } from "./local-model-store";
@@ -121,7 +124,14 @@ function useListState() {
   const client = useQueryClient();
   const [indexLimits, setIndexLimits] = useState<Record<string, number>>({});
   const [agentMore, setAgentMore] = useState<Record<string, Record<string, number>>>({});
-  const [activeThreadsMinCount, setActiveThreadsMinCount] = useState(ACTIVE_THREADS_MIN_COUNT);
+  const [olderActiveThreadsBySource, setOlderActiveThreadsBySource] = useState<
+    Record<string, Conversation[]>
+  >({});
+  const [exhaustedActiveThreadSources, setExhaustedActiveThreadSources] = useState<
+    Record<string, boolean>
+  >({});
+  const [loadingMoreActiveThreads, setLoadingMoreActiveThreads] = useState(false);
+  const loadMoreActiveThreadsAbort = useRef<AbortController | null>(null);
   const [overlays, setOverlays] = useState<ChatOverlays>({});
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [hiddenUndoStack, setHiddenUndoStack] = useState<HiddenChatUndo[]>([]);
@@ -130,24 +140,33 @@ function useListState() {
   const pendingEdits = useRef(new Set<string>());
   /** What each list had last, by `listId`. */
   const lastIndexes = useRef(new Map<string, ConversationIndex>());
-  /** Previous active threads page per source view so infinite-scroll loads never flash empty. */
+  /** Previous active threads page per source view so scope changes never flash empty. */
   const lastActiveThreads = useRef(new Map<string, Conversation[]>());
   const nextUndoId = useRef(0);
 
   // Agent starring is client-side (including personal overrides), so don't let the server drop
-  // chats belonging to locally starred agents.
+  // chats belonging to locally starred agents — instead, pass the resolved starred agent names
+  // explicitly via `agents` so unstarred high-volume agents (e.g. cron agents) never starve the
+  // Recent threads pages or cause filtered-out infinite-scroll loops.
   const serverFilter = filter === "starred" ? "all" : filter;
 
-  const activeThreadsScopeKey = JSON.stringify([serverFilter, includeHidden, sourceList]);
-  useEffect(() => {
-    setActiveThreadsMinCount(ACTIVE_THREADS_MIN_COUNT);
-  }, [activeThreadsScopeKey]);
-
-  const sourceSpecs = sourceList.map((source) => {
+  const sourceSpecs = sourceList.map((source, position) => {
     const key = sourceKey(source);
     const limit = indexLimits[key] ?? indexPageSize;
     const groupMoreForSource = agentMore[key];
     const agentsForSource = starredOnly ? featuredAgentsForSource(featuredAgents, source) : [];
+    const starredFromCatalog = (agentsBySource[position] ?? [])
+      .filter((agent) => agent.starred)
+      .map((agent) => agent.name);
+    const activeThreadsAgents =
+      filter === "starred"
+        ? Array.from(
+            new Set([
+              ...(starredFromCatalog.length > 0 ? starredFromCatalog : agentsForSource),
+              ...(active?.agent && active.source === source ? [active.agent] : []),
+            ]),
+          ).sort()
+        : undefined;
     const extraPerGroup = Object.values(groupMoreForSource ?? {}).reduce(
       (max, n) => (Number.isSafeInteger(n) && n > max ? n : max),
       0,
@@ -189,11 +208,13 @@ function useListState() {
       source,
       serverFilter,
       includeHidden,
-      activeThreadsMinCount,
+      ACTIVE_THREADS_MIN_COUNT,
+      activeThreadsAgents,
     );
     const activeThreadsVars = {
       recentMs: ACTIVE_THREAD_RECENT_MS,
-      minCount: activeThreadsMinCount,
+      minCount: ACTIVE_THREADS_MIN_COUNT,
+      ...(activeThreadsAgents !== undefined ? { agents: activeThreadsAgents } : {}),
       ...(includeHidden ? {} : { hidden: false }),
       ...(serverFilter !== "all" ? { filter: serverFilter } : {}),
     };
@@ -206,11 +227,30 @@ function useListState() {
       indexOptions,
       perAgent: isReadPerAgent(indexOptions),
       activeSavedOptions,
+      activeThreadsAgents,
       activeThreadsKey,
       activeThreadsVars,
       activeThreadsView,
     };
   });
+
+  const activeThreadsScopeKey = JSON.stringify([
+    serverFilter,
+    includeHidden,
+    sourceSpecs.map((spec) => [sourceKey(spec.source), spec.activeThreadsAgents ?? null]),
+  ]);
+  const activeThreadsScopeRef = useRef(activeThreadsScopeKey);
+  activeThreadsScopeRef.current = activeThreadsScopeKey;
+  useEffect(() => {
+    loadMoreActiveThreadsAbort.current?.abort();
+    loadMoreActiveThreadsAbort.current = null;
+    setOlderActiveThreadsBySource({});
+    setExhaustedActiveThreadSources({});
+    setLoadingMoreActiveThreads(false);
+    return () => {
+      loadMoreActiveThreadsAbort.current?.abort();
+    };
+  }, [activeThreadsScopeKey]);
 
   const liveAgentIndexes = useLiveGraphqlMany(
     ConversationsDocument,
@@ -258,7 +298,8 @@ function useListState() {
         fetchFn: ({ signal }) =>
           getActiveThreads(signal, spec.source, {
             recentMs: ACTIVE_THREAD_RECENT_MS,
-            minCount: activeThreadsMinCount,
+            minCount: ACTIVE_THREADS_MIN_COUNT,
+            ...(spec.activeThreadsAgents !== undefined ? { agents: spec.activeThreadsAgents } : {}),
             ...spec.activeSavedOptions,
           }),
         enabled,
@@ -304,6 +345,7 @@ function useListState() {
     const rows = [
       ...indexResults.flatMap((result) => indexRows(result.data)),
       ...activeThreadsResults.flatMap((result) => result.data ?? []),
+      ...Object.values(olderActiveThreadsBySource).flat(),
     ];
     setRemembered((current) => rememberRows(current, rows));
     if (active && !active.agent) {
@@ -319,7 +361,15 @@ function useListState() {
       if (!agentsInfo || agentsInfo.length === 0) return;
       mergeAgentsInfo(client, chatQueryKeys.agents(source), agentsInfo);
     });
-  }, [indexResults, activeThreadsResults, sourceList, client, active, rememberRunAgent]);
+  }, [
+    indexResults,
+    activeThreadsResults,
+    olderActiveThreadsBySource,
+    sourceList,
+    client,
+    active,
+    rememberRunAgent,
+  ]);
 
   const sourceStates = sourceList.map((source, position) => {
     const result = indexResults[position];
@@ -362,11 +412,13 @@ function useListState() {
         .flatMap((_, position) => {
           const result = activeThreadsResults[position];
           const spec = sourceSpecs[position];
-          const rows = result?.data ?? lastActiveThreads.current.get(spec.activeThreadsView);
+          const headRows = result?.data ?? lastActiveThreads.current.get(spec.activeThreadsView);
           // Fall back to the source's loaded conversations if an older remote node does not support activeThreads.
-          if (!rows) {
+          if (!headRows) {
             return result?.error ? sourceStates[position].conversations : [];
           }
+          const olderRows = olderActiveThreadsBySource[sourceKey(spec.source)] ?? [];
+          const rows = mergeThreadPages(headRows, olderRows);
           const agents = agentsBySource[position] ?? [];
           return rows
             .map((row): Conversation => {
@@ -404,6 +456,7 @@ function useListState() {
       sourceList,
       sourceSpecs,
       activeThreadsResults,
+      olderActiveThreadsBySource,
       sourceStates,
       agentsBySource,
       hasSnapshot,
@@ -418,21 +471,88 @@ function useListState() {
   );
   const activeThreads = useStableList(rawActiveThreads, conversationKey);
 
-  const loadingMoreActiveThreads =
-    activeThreadsMinCount > ACTIVE_THREADS_MIN_COUNT &&
-    activeThreadsResults.some((result) => result.isPending);
-  const hasMoreActiveThreads = activeThreadsResults.some((result) => {
-    const rows = result.data;
-    if (!rows) return false;
-    const unstarredCount = rows.filter((row) => !row.starred).length;
-    return unstarredCount >= activeThreadsMinCount;
-  });
+  const olderLoadedCount = useMemo(
+    () => Object.values(olderActiveThreadsBySource).reduce((sum, list) => sum + list.length, 0),
+    [olderActiveThreadsBySource],
+  );
+  const activeThreadsMinCount = ACTIVE_THREADS_MIN_COUNT + olderLoadedCount;
+
+  const hasMoreActiveThreads = sourceSpecs.some((spec, position) =>
+    sourceHasMoreOlderThreads(
+      activeThreadsResults[position]?.data,
+      Boolean(exhaustedActiveThreadSources[sourceKey(spec.source)]),
+    ),
+  );
 
   function loadMoreActiveThreads() {
     if (loadingMoreActiveThreads) return;
-    setActiveThreadsMinCount((current) => {
-      const visibleUnstarred = activeThreads.filter((row) => !row.starred).length;
-      return Math.max(current, visibleUnstarred) + ACTIVE_THREADS_PAGE_SIZE;
+    const targets = sourceSpecs
+      .map((spec, position) => {
+        const key = sourceKey(spec.source);
+        const headRows = activeThreadsResults[position]?.data;
+        if (!sourceHasMoreOlderThreads(headRows, Boolean(exhaustedActiveThreadSources[key]))) {
+          return null;
+        }
+        const cursor = nextOlderThreadsCursor(
+          headRows ?? [],
+          olderActiveThreadsBySource[key] ?? [],
+        );
+        return { spec, key, cursor };
+      })
+      .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+    if (targets.length === 0) return;
+
+    loadMoreActiveThreadsAbort.current?.abort();
+    const controller = new AbortController();
+    loadMoreActiveThreadsAbort.current = controller;
+    const requestScope = activeThreadsScopeKey;
+    setLoadingMoreActiveThreads(true);
+
+    void Promise.allSettled(
+      targets.map(async ({ spec, key, cursor }) => {
+        const fetched = await getActiveThreads(controller.signal, spec.source, {
+          recentMs: ACTIVE_THREAD_RECENT_MS,
+          beforeLastActivity: cursor.beforeLastActivity,
+          beforeId: cursor.beforeId,
+          limit: ACTIVE_THREADS_PAGE_SIZE + 1,
+          ...(spec.activeThreadsAgents !== undefined ? { agents: spec.activeThreadsAgents } : {}),
+          ...spec.activeSavedOptions,
+        });
+        return { key, fetched };
+      }),
+    ).then((outcomes) => {
+      if (controller.signal.aborted || activeThreadsScopeRef.current !== requestScope) return;
+      const nextOlder: Record<string, Conversation[]> = {};
+      const nextExhausted: Record<string, boolean> = {};
+      let anyNewRows = false;
+      let anyExhaustedChange = false;
+      for (const outcome of outcomes) {
+        if (outcome.status !== "fulfilled") continue;
+        const { key, fetched } = outcome.value;
+        const hasMore = fetched.length > ACTIVE_THREADS_PAGE_SIZE;
+        const pageRows = hasMore ? fetched.slice(0, ACTIVE_THREADS_PAGE_SIZE) : fetched;
+        if (pageRows.length > 0) {
+          nextOlder[key] = pageRows;
+          anyNewRows = true;
+        }
+        if (!hasMore || pageRows.length === 0) {
+          nextExhausted[key] = true;
+          anyExhaustedChange = true;
+        }
+      }
+      if (anyNewRows) {
+        setOlderActiveThreadsBySource((current) => {
+          const updated = { ...current };
+          for (const [key, pageRows] of Object.entries(nextOlder)) {
+            updated[key] = mergeThreadPages(current[key] ?? [], pageRows);
+          }
+          return updated;
+        });
+      }
+      if (anyExhaustedChange) {
+        setExhaustedActiveThreadSources((current) => ({ ...current, ...nextExhausted }));
+      }
+      setLoadingMoreActiveThreads(false);
     });
   }
 

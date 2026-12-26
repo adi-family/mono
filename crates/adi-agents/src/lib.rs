@@ -1308,7 +1308,8 @@ impl Agents {
     /// `/api/agents/runs/all` paid for it four hundred times over — and it could never finish
     /// anyway, because a legacy directory holding a session the new layout already has is left
     /// standing on purpose, and so is rescanned for ever.
-    pub(crate) fn sessions(&self) -> SessionStore {
+    #[must_use]
+    pub fn sessions(&self) -> SessionStore {
         SessionStore::new(self.config.module(SESSIONS_MODULE).dir())
     }
 
@@ -4418,6 +4419,79 @@ impl Agents {
         runs
     }
 
+    /// Whether `agent` uses a headless (non-terminal) runner with persisted session run history.
+    #[must_use]
+    pub fn has_run_history(agent: &StoredAgent) -> bool {
+        runner_for(agent.manifest.runtime()).is_some_and(|r| r.as_terminal().is_none())
+    }
+
+    /// Hydrate a pre-selected subset of [`store::SessionRecord`]s for `agent` into [`RunInfo`]
+    /// rows using the same liveness, finish-noticing, queue-advancing, and idle-noticing logic as
+    /// [`Self::runs`], without reading the rest of the agent's session history.
+    #[must_use]
+    pub fn hydrate_runs(
+        &self,
+        agent: &StoredAgent,
+        records: Vec<store::SessionRecord>,
+        awaiting: &std::collections::HashSet<String>,
+        asked: &std::collections::HashSet<String>,
+        queued: &std::collections::HashSet<String>,
+    ) -> Vec<RunInfo> {
+        if records.is_empty() {
+            return Vec::new();
+        }
+        let Some(runner) = runner_for(agent.manifest.runtime()) else {
+            return Vec::new();
+        };
+        if runner.as_terminal().is_some() {
+            return Vec::new();
+        }
+        let store = self.sessions();
+        let keys: Vec<(String, String)> = records
+            .iter()
+            .map(|r| (r.agent.clone(), r.id.clone()))
+            .collect();
+        let mut runs: Vec<RunInfo> = records
+            .into_iter()
+            .map(|record| Self::record_to_run_info(&store, runner.as_ref(), record))
+            .collect();
+        let mut pending = Pending {
+            awaiting: awaiting.clone(),
+            asked: asked.clone(),
+            queued: queued.clone(),
+        };
+        self.note_finished(agent, &mut runs, &pending);
+        let idle: Vec<String> = runs
+            .iter()
+            .filter(|r| !r.running && pending.queued.contains(&r.run_id))
+            .map(|r| r.run_id.clone())
+            .collect();
+        let mut started = false;
+        let mut busy = std::collections::HashSet::new();
+        for conv_id in idle {
+            match self.advance_queue(agent, &conv_id) {
+                Advanced::Started => started = true,
+                Advanced::Nothing => {}
+                Advanced::Busy => {
+                    busy.insert(conv_id);
+                }
+            }
+        }
+        if started {
+            let refreshed = store.list_for_runs_by_keys(&keys);
+            runs = refreshed
+                .into_iter()
+                .map(|record| Self::record_to_run_info(&store, runner.as_ref(), record))
+                .collect();
+            pending = Pending::of(&self.config, &store, &agent.name);
+        }
+        for run in &mut runs {
+            run.state = pending.state_of(run.running, &run.run_id);
+        }
+        self.note_idle_runs(agent, &store, &runs, &busy);
+        runs
+    }
+
     /// One agent's sessions as run history, newest first — the store's records with each one's
     /// liveness asked of the runner.
     ///
@@ -4429,40 +4503,46 @@ impl Agents {
         store
             .list_for_runs(&agent.name)
             .into_iter()
-            .map(|record| {
-                // Still within its grace to get a pid written (ADI-MONO-218) reads as running
-                // whatever the runner below would otherwise say — there is nothing for it to have
-                // an opinion about yet. Otherwise liveness reads the runner's state slot, which is
-                // a column the record just listed already carried — and it is asked of the runner
-                // that started *this* session, which is not always the one the listing was opened
-                // with.
-                let running = Self::still_launching(&record)
-                    || runner_of(&record)
-                        .as_deref()
-                        .unwrap_or(runner)
-                        .is_alive(&store.session_as_listed(&record));
-                RunInfo {
-                    capabilities: session_capabilities(&record),
-                    running,
-                    state: RunLifecycle::Running,
-                    run_id: record.id,
-                    started_at: record.started_at,
-                    last_activity: record.last_activity,
-                    message: record.message,
-                    title: record.title,
-                    agent_title: record.agent_title,
-                    hidden: record.hidden,
-                    starred: record.starred,
-                    launched_by: record.launched_by,
-                    overrides: record
-                        .overrides
-                        .as_ref()
-                        .map(RunOverrides::summary)
-                        .unwrap_or_default(),
-                    outcome: record.outcome,
-                }
-            })
+            .map(|record| Self::record_to_run_info(store, runner, record))
             .collect()
+    }
+
+    fn record_to_run_info(
+        store: &SessionStore,
+        runner: &dyn Runner,
+        record: store::SessionRecord,
+    ) -> RunInfo {
+        // Still within its grace to get a pid written (ADI-MONO-218) reads as running
+        // whatever the runner below would otherwise say — there is nothing for it to have
+        // an opinion about yet. Otherwise liveness reads the runner's state slot, which is
+        // a column the record just listed already carried — and it is asked of the runner
+        // that started *this* session, which is not always the one the listing was opened
+        // with.
+        let running = Self::still_launching(&record)
+            || runner_of(&record)
+                .as_deref()
+                .unwrap_or(runner)
+                .is_alive(&store.session_as_listed(&record));
+        RunInfo {
+            capabilities: session_capabilities(&record),
+            running,
+            state: RunLifecycle::Running,
+            run_id: record.id,
+            started_at: record.started_at,
+            last_activity: record.last_activity,
+            message: record.message,
+            title: record.title,
+            agent_title: record.agent_title,
+            hidden: record.hidden,
+            starred: record.starred,
+            launched_by: record.launched_by,
+            overrides: record
+                .overrides
+                .as_ref()
+                .map(RunOverrides::summary)
+                .unwrap_or_default(),
+            outcome: record.outcome,
+        }
     }
 
     /// Write down — and announce — the ending of every listed run that has stopped without one.

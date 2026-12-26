@@ -3,10 +3,10 @@
 use async_graphql::{Context, Error as GqlError, InputObject, Json, Object, SimpleObject};
 
 use crate::handlers::{
-    RunFilter, agent_runs, agents_state, agents_state_among, all_agent_runs_among, answer_run,
-    delete_agent, delete_run, hide_run, ignore_await, peek_run, rename_run, reply_run,
-    rewind_conversation, run_agent, run_steps, save_agent, set_agent_avatar, star_run, stop_run,
-    unqueue_run,
+    ActiveThreadCursor, RunFilter, active_thread_runs_among, agent_runs, agents_state,
+    agents_state_among, all_agent_runs_among, answer_run, delete_agent, delete_run, hide_run,
+    ignore_await, peek_run, rename_run, reply_run, rewind_conversation, run_agent, run_steps,
+    save_agent, set_agent_avatar, star_run, stop_run, unqueue_run,
 };
 use crate::types::{AgentDto, AgentPeek, AgentRunInfo, AgentRuns, AgentTurn, AgentsState};
 
@@ -484,28 +484,6 @@ pub struct ChatSummaryGql {
 
 const DEFAULT_ACTIVE_THREAD_RECENT_MS: u64 = 12 * 60 * 60 * 1000;
 
-fn active_thread_priority(r: &AgentRunInfo) -> u8 {
-    if r.pending_question.is_some() {
-        0
-    } else if r.running {
-        1
-    } else if !r.awaits.is_empty() {
-        2
-    } else if r.starred {
-        3
-    } else {
-        4
-    }
-}
-
-fn is_active_thread(r: &AgentRunInfo, cutoff_ms: u64) -> bool {
-    r.pending_question.is_some()
-        || r.running
-        || !r.awaits.is_empty()
-        || r.starred
-        || r.last_activity >= cutoff_ms
-}
-
 impl ChatSummaryGql {
     fn from_run(group_caps: &crate::types::AgentCapabilities, r: AgentRunInfo) -> Self {
         let state = state_to_string(&r.state);
@@ -928,12 +906,13 @@ impl AgentsQuery {
             .collect())
     }
 
-    /// Active conversation threads across agents (needing answer, running, awaiting, starred, or recent).
+    /// Active/recent conversation threads across agents (needing answer, running, awaiting,
+    /// starred, or recent).
     ///
     /// Pass `agents` to restrict results to a specific set of agents (e.g. a chat folder filter).
-    /// Pass `min_count` to backfill older threads (newest first) when fewer than `min_count`
-    /// unstarred active/recent threads exist — also powering infinite lazy loading as `min_count`
-    /// grows.
+    /// Pass `min_count` on the head page to backfill older unstarred threads up to `min_count`.
+    /// Pass `before_last_activity` (and optional `before_id`) with `limit` to fetch only the next
+    /// keyset-paginated delta page of older unstarred threads directly from SQLite.
     #[allow(clippy::too_many_arguments)]
     async fn active_threads(
         &self,
@@ -944,6 +923,8 @@ impl AgentsQuery {
         agents: Option<Vec<String>>,
         min_count: Option<usize>,
         limit: Option<usize>,
+        before_last_activity: Option<u64>,
+        before_id: Option<String>,
     ) -> async_graphql::Result<Vec<ConversationGql>> {
         super::require_acl(ctx, false, "activeThreads", None)?;
         let store = app_ctx(ctx)?.agents.clone();
@@ -976,66 +957,45 @@ impl AgentsQuery {
 
             let run_filter = filter.as_deref().and_then(RunFilter::from_query);
             let sender = caller.as_ref().map(super::GraphqlCaller::as_fleet_sender);
-            let all =
-                all_agent_runs_among(&store, &definitions, None, hidden, run_filter, None, sender);
-
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
             let cutoff_ms = now_ms.saturating_sub(window_ms);
-            let asking_user = all.asking_user;
+            let cursor = before_last_activity.map(|ts| ActiveThreadCursor {
+                before_last_activity: ts,
+                before_id: before_id.as_deref(),
+            });
 
-            let mut entries: Vec<(u8, u64, bool, bool, ConversationGql)> = Vec::new();
-            for group in all.agents {
-                let agent = agents_by_name
-                    .get(&group.name)
-                    .cloned()
-                    .unwrap_or_else(|| AgentGql::fallback(&group.name));
-                let group_caps = group.caps;
-                for run in group.runs {
-                    let is_active = is_active_thread(&run, cutoff_ms);
-                    if !is_active && min_count.is_none() {
-                        continue;
-                    }
-                    let priority = if is_active {
-                        active_thread_priority(&run)
-                    } else {
-                        5
-                    };
-                    let last_activity = run.last_activity;
-                    let is_starred = run.starred;
-                    let thread = ConversationGql::from_run(
-                        agent.clone(),
-                        group.interactive,
-                        group.answerable,
+            let result = active_thread_runs_among(
+                &store,
+                &definitions,
+                cutoff_ms,
+                hidden,
+                run_filter,
+                min_count,
+                cursor,
+                limit,
+                sender,
+            );
+            let asking_user = result.asking_user;
+            let selected = result
+                .rows
+                .into_iter()
+                .map(|row| {
+                    let agent = agents_by_name
+                        .get(&row.agent)
+                        .cloned()
+                        .unwrap_or_else(|| AgentGql::fallback(&row.agent));
+                    ConversationGql::from_run(
+                        agent,
+                        row.interactive,
+                        row.answerable,
                         asking_user.clone(),
-                        &group_caps,
-                        run,
-                    );
-                    entries.push((priority, last_activity, is_active, is_starred, thread));
-                }
-            }
-            entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-
-            let mut selected: Vec<ConversationGql> = if let Some(min_unstarred) = min_count {
-                let mut unstarred_kept = 0usize;
-                let mut out = Vec::new();
-                for (_, _, is_active, is_starred, thread) in entries {
-                    if is_active || unstarred_kept < min_unstarred {
-                        if !is_starred {
-                            unstarred_kept += 1;
-                        }
-                        out.push(thread);
-                    }
-                }
-                out
-            } else {
-                entries.into_iter().map(|(_, _, _, _, t)| t).collect()
-            };
-
-            if let Some(max) = limit {
-                selected.truncate(max);
-            }
+                        &row.caps,
+                        row.run,
+                    )
+                })
+                .collect();
             Ok::<_, String>(selected)
         })
         .await?;
@@ -2033,5 +1993,113 @@ mod tests {
         )
         .await;
         assert_eq!(empty["activeThreads"].as_array().expect("arr").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn active_threads_cursor_delta_pagination_skips_unfetched_history() {
+        let (dir, schema) = test_schema();
+        let store = store_in(&dir);
+        let saved = save_agent(
+            &store,
+            serde_json::to_vec(&serde_json::json!({
+                "name": "worker",
+                "backend": "harness:adi",
+            }))
+            .expect("json")
+            .as_slice(),
+            None,
+        );
+        assert_eq!(saved.status, 200, "{}", saved.body);
+
+        let sessions = SessionStore::new(store.config().module("sessions").dir());
+        let mut created_ids = Vec::new();
+        for i in 0..5 {
+            let rec = sessions
+                .create_as(
+                    "worker",
+                    Backend::from("harness:adi"),
+                    None,
+                    store.dir(),
+                    &format!("thread {i}"),
+                    "human",
+                )
+                .expect("create run");
+            created_ids.push(rec.id);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+        // Page 0: request only 2 older backfill threads.
+        let page0 = data(
+            &schema,
+            r#"{ activeThreads(recentMs: 0, minCount: 2) { id lastActivity } }"#,
+        )
+        .await;
+        let rows0 = page0["activeThreads"].as_array().expect("arr");
+        assert_eq!(rows0.len(), 2);
+        let ids0: Vec<String> = rows0
+            .iter()
+            .map(|r| r["id"].as_str().expect("id").to_string())
+            .collect();
+
+        // Proof that older runs were NOT scanned/hydrated: runs outside page 0 still have no outcome.
+        for id in &created_ids {
+            let rec = sessions.get("worker", id).expect("session");
+            if ids0.contains(id) {
+                assert!(rec.outcome.is_some(), "page 0 row {id} should be hydrated");
+            } else {
+                assert!(
+                    rec.outcome.is_none(),
+                    "unfetched row {id} must remain unread on page 0"
+                );
+            }
+        }
+
+        // Page 1: cursor delta fetch strictly after the last item of page 0 (limit 2).
+        let last0 = rows0.last().expect("last0");
+        let cursor0_ts = last0["lastActivity"].as_u64().expect("ts");
+        let cursor0_id = last0["id"].as_str().expect("id");
+        let page1 = data(
+            &schema,
+            &format!(
+                r#"{{ activeThreads(recentMs: 0, beforeLastActivity: {cursor0_ts}, beforeId: "{cursor0_id}", limit: 2) {{ id lastActivity }} }}"#
+            ),
+        )
+        .await;
+        let rows1 = page1["activeThreads"].as_array().expect("arr");
+        assert_eq!(rows1.len(), 2);
+        let ids1: Vec<String> = rows1
+            .iter()
+            .map(|r| r["id"].as_str().expect("id").to_string())
+            .collect();
+        for id in &ids1 {
+            assert!(!ids0.contains(id), "page 1 duplicated page 0 id {id}");
+        }
+
+        // Page 2: remaining 1 thread.
+        let last1 = rows1.last().expect("last1");
+        let cursor1_ts = last1["lastActivity"].as_u64().expect("ts");
+        let cursor1_id = last1["id"].as_str().expect("id");
+        let page2 = data(
+            &schema,
+            &format!(
+                r#"{{ activeThreads(recentMs: 0, beforeLastActivity: {cursor1_ts}, beforeId: "{cursor1_id}", limit: 2) {{ id lastActivity }} }}"#
+            ),
+        )
+        .await;
+        let rows2 = page2["activeThreads"].as_array().expect("arr");
+        assert_eq!(rows2.len(), 1);
+        let id2 = rows2[0]["id"].as_str().expect("id").to_string();
+        assert!(!ids0.contains(&id2) && !ids1.contains(&id2));
+
+        // Page 3: exhausted -> empty.
+        let cursor2_ts = rows2[0]["lastActivity"].as_u64().expect("ts");
+        let page3 = data(
+            &schema,
+            &format!(
+                r#"{{ activeThreads(recentMs: 0, beforeLastActivity: {cursor2_ts}, beforeId: "{id2}", limit: 2) {{ id }} }}"#
+            ),
+        )
+        .await;
+        assert_eq!(page3["activeThreads"].as_array().expect("arr").len(), 0);
     }
 }

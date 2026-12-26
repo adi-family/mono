@@ -639,14 +639,15 @@ type QueryRoot {
 	"""
 	agents(ids: [String!]): [Agent!]!
 	"""
-	Active conversation threads across agents (needing answer, running, awaiting, starred, or recent).
+	Active/recent conversation threads across agents (needing answer, running, awaiting,
+	starred, or recent).
 	
 	Pass `agents` to restrict results to a specific set of agents (e.g. a chat folder filter).
-	Pass `min_count` to backfill older threads (newest first) when fewer than `min_count`
-	unstarred active/recent threads exist — also powering infinite lazy loading as `min_count`
-	grows.
+	Pass `min_count` on the head page to backfill older unstarred threads up to `min_count`.
+	Pass `before_last_activity` (and optional `before_id`) with `limit` to fetch only the next
+	keyset-paginated delta page of older unstarred threads directly from SQLite.
 	"""
-	activeThreads(recentMs: Int, hidden: Boolean, filter: String, agents: [String!], minCount: Int, limit: Int): [Conversation!]!
+	activeThreads(recentMs: Int, hidden: Boolean, filter: String, agents: [String!], minCount: Int, limit: Int, beforeLastActivity: Int, beforeId: String): [Conversation!]!
 	"""
 	Look up one agent by name.
 	"""

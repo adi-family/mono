@@ -593,6 +593,10 @@ export async function getActiveThreads(
       ...(options.agents !== undefined ? { agents: options.agents } : {}),
       ...(options.minCount !== undefined ? { minCount: options.minCount } : {}),
       ...(options.limit !== undefined ? { limit: options.limit } : {}),
+      ...(options.beforeLastActivity !== undefined
+        ? { beforeLastActivity: options.beforeLastActivity }
+        : {}),
+      ...(options.beforeId !== undefined ? { beforeId: options.beforeId } : {}),
     },
     signal,
   );

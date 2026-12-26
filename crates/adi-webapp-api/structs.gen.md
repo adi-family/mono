@@ -4,14 +4,14 @@
 
 > The wire contract and server handlers for the adi webapp: serde DTO types (compiled everywhere, incl. wasm) plus the /api/* logic over adi-ports-manager behind the `server` feature.
 
-547 structs · 28 enums · 3 type aliases across 23 files.
+550 structs · 28 enums · 3 type aliases across 23 files.
 
 ## Index
 
 - [`src/graphql/agents.rs`](#srcgraphqlagentsrs) — `AgentGql`, `AgentsStateGql`, `ConversationPageGql`, `ChatSummaryGql`, `MessageGql`, `ConversationGql`, `StartedConversationGql`, `ConversationViewInput`, `StartConversationInput`, `SendMessageInput`, `AgentsQuery`, `AgentsMutation`
 - [`src/graphql/knowledge.rs`](#srcgraphqlknowledgers) — `KnowledgeBaseGql`, `KnowledgeProviderGql`, `KnowledgeStateGql`, `KnowledgeNoteGql`, `KnowledgeNotesGql`, `KnowledgeHitGql`, `KnowledgeResultsGql`, `KnowledgeSavedGql`, `KnowledgeReembedGql`, `KnowledgeSimilarResponseGql`, `KnowledgeSimilarPairGql`, `KnowledgeSimilarPairsResponseGql`, `KnowledgeSimilarityPointGql`, `KnowledgeSimilarityEdgeGql`, `KnowledgeSimilarityMapResponseGql`, `CreateKnowledgeBaseInput`, `AddKnowledgeNoteInput`, `EditKnowledgeNoteInput`, `SearchKnowledgeInput`, `SimilarKnowledgeNotesInput`, `SimilarKnowledgePairsInput`, `KnowledgeSimilarityMapInput`, `KnowledgeQuery`, `KnowledgeMutation`
 - [`src/graphql/mod.rs`](#srcgraphqlmodrs) — `AppSchema`, `QueryRoot`, `MutationRoot`, `GraphqlContext`, `GraphqlCaller`, `LiveQueryCadence`, `HealthGql`, `ProjectGql`, `TaskGql`, `TaskConversationCountGql`, `TaskConversationGql`, `TaskActivityGql`, `TaskCommentGql`, `TaskDetailGql`, `CreateProjectInput`, `CreateTaskInput`, `UpdateTaskInput`, `CoreQuery`, `CoreMutation`
-- [`src/handlers/agents.rs`](#srchandlersagentsrs) — `FleetSender`, `RunCaps`, `Counted`, `RunFilter`, `RunGroupKind`, `ProjectGrouping`, `Waiting`, `Awaiting`
+- [`src/handlers/agents.rs`](#srchandlersagentsrs) — `FleetSender`, `RunCaps`, `Counted`, `RunFilter`, `ActiveThreadCursor`, `ActiveThreadRun`, `ActiveThreadRunsResult`, `RunGroupKind`, `ProjectGrouping`, `Waiting`, `Awaiting`
 - [`src/handlers/chat_reads.rs`](#srchandlerschat_readsrs) — `ChatReadCursor`, `ChatReadState`
 - [`src/handlers/custom_chats.rs`](#srchandlerscustom_chatsrs) — `CustomChatPendingQuestion`, `CustomChatRoomViewEnvelope`
 - [`src/handlers/embedding_backends.rs`](#srchandlersembedding_backendsrs) — `InFlightGuard`
@@ -983,6 +983,42 @@ pub enum RunFilter {
     Mine,
     Me,
     Starred,
+}
+```
+
+### struct `ActiveThreadCursor`
+
+Cursor for keyset-paginated older thread delta queries (`(last_activity, id) < cursor`).
+
+```rust
+pub(crate) struct ActiveThreadCursor<'a> {
+    pub before_last_activity: u64,
+    pub before_id: Option<&'a str>,
+}
+```
+
+### struct `ActiveThreadRun`
+
+One row produced by `active_thread_runs_among`.
+
+```rust
+pub(crate) struct ActiveThreadRun {
+    pub agent: String,
+    pub interactive: bool,
+    pub answerable: bool,
+    pub caps: AgentCapabilities,
+    pub run: AgentRunInfo,
+}
+```
+
+### struct `ActiveThreadRunsResult`
+
+Result of `active_thread_runs_among`.
+
+```rust
+pub(crate) struct ActiveThreadRunsResult {
+    pub asking_user: Option<String>,
+    pub rows: Vec<ActiveThreadRun>,
 }
 ```
 

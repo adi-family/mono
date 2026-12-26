@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-211 structs · 64 enums · 9 type aliases across 74 files.
+212 structs · 65 enums · 9 type aliases across 74 files.
 
 ## Index
 
@@ -74,7 +74,7 @@
 - [`src/store/attachments.rs`](#srcstoreattachmentsrs) — `Attachment`
 - [`src/store/dispatch.rs`](#srcstoredispatchrs) — `DispatchRow`
 - [`src/store/goals.rs`](#srcstoregoalsrs) — `GoalState`, `SetBy`, `Goal`, `Closed`
-- [`src/store/mod.rs`](#srcstoremodrs) — `Opening`, `SessionStore`
+- [`src/store/mod.rs`](#srcstoremodrs) — `Opening`, `LauncherSqlFilter`, `RecentRunsFilter`, `SessionStore`
 - [`src/store/prompts.rs`](#srcstorepromptsrs) — `RecentPrompt`
 - [`src/store/questions.rs`](#srcstorequestionsrs) — `Question`, `Choice`, `AnsweredBy`, `Answer`, `Ask`, `Request`
 - [`src/store/queue.rs`](#srcstorequeuers) — `QueueMode`, `QueuedMessage`
@@ -4196,6 +4196,32 @@ What the turn that is about to start is asked — see `SessionStore::begin_turn`
 pub(crate) enum Opening<'a> {
     Queue,
     Own(&'a QueuedMessage),
+}
+```
+
+### enum `LauncherSqlFilter`
+
+SQL-pushed launcher filter matching `crate::launcher::is_human` and `crate::launcher::human_user`.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherSqlFilter<'a> {
+    Human,
+    HumanUser(Option<&'a str>),
+}
+```
+
+### struct `RecentRunsFilter`
+
+Filter predicates pushed directly into SQL for cross-agent recent/active thread queries.
+
+```rust
+#[derive(Debug, Clone, Default)]
+pub struct RecentRunsFilter<'a> {
+    pub agents: Option<&'a [String]>,
+    pub hidden: Option<bool>,
+    pub starred: Option<bool>,
+    pub launcher: Option<LauncherSqlFilter<'a>>,
 }
 ```
 

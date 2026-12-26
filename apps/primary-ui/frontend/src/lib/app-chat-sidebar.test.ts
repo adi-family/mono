@@ -9,11 +9,14 @@ import {
   conversationAge,
   conversationSections,
   matchesConversationFilter,
+  mergeThreadPages,
+  nextOlderThreadsCursor,
   orderUnifiedSidebarItems,
   paginationTokens,
   pinnedChatItemKey,
   pinnedConversations,
   reorderAgentKeys,
+  sourceHasMoreOlderThreads,
   type SidebarSourceState,
 } from "./app-chat-sidebar";
 
@@ -450,4 +453,51 @@ test("paginationTokens produces compact page lists with ellipses for long histor
   assert.deepEqual(paginationTokens(5, 10), [1, "ellipsis-left", 4, 5, 6, "ellipsis-right", 10]);
   assert.deepEqual(paginationTokens(8, 10), [1, "ellipsis-left", 7, 8, 9, 10]);
   assert.deepEqual(paginationTokens(10, 10), [1, "ellipsis-left", 7, 8, 9, 10]);
+});
+
+test("nextOlderThreadsCursor, mergeThreadPages, and sourceHasMoreOlderThreads support keyset delta paging", () => {
+  const now = Date.UTC(2026, 10, 5, 12, 0, 0);
+  const head = [
+    // Hot running chat that is very old must NOT pull the cursor backward.
+    conversation("old-running", { running: true, lastActivity: now - 5 * 86_400_000 }),
+    // Starred chat must NOT affect cursor or unstarred count.
+    conversation("old-starred", { starred: true, lastActivity: now - 4 * 86_400_000 }),
+    conversation("r-3", { lastActivity: now - 10_000 }),
+    conversation("r-2b", { lastActivity: now - 20_000 }),
+    conversation("r-2a", { lastActivity: now - 20_000 }),
+  ];
+
+  // Cursor from Page 0 picks the minimum (lastActivity, runId) among inactive unstarred rows.
+  assert.deepEqual(nextOlderThreadsCursor(head, [], now), {
+    beforeLastActivity: now - 20_000,
+    beforeId: "r-2a",
+  });
+
+  // Once older delta pages exist, cursor advances from the oldest appended delta row.
+  const older = [
+    conversation("r-1", { lastActivity: now - 50_000 }),
+    conversation("r-0", { lastActivity: now - 90_000 }),
+  ];
+  assert.deepEqual(nextOlderThreadsCursor(head, older, now), {
+    beforeLastActivity: now - 90_000,
+    beforeId: "r-0",
+  });
+
+  // When Page 0 contains only hot/starred rows, cursor starts at now + 60s with no beforeId.
+  assert.deepEqual(nextOlderThreadsCursor(head.slice(0, 2), [], now), {
+    beforeLastActivity: now + 60_000,
+  });
+
+  // mergeThreadPages keeps live head copy when a previously-older thread wakes up into head.
+  const wokenHead = [conversation("r-1", { running: true, lastActivity: now }), ...head];
+  const merged = mergeThreadPages(wokenHead, older);
+  assert.equal(merged.filter((c) => c.runId === "r-1").length, 1);
+  assert.equal(merged[0]?.running, true);
+  assert.equal(merged[merged.length - 1]?.runId, "r-0");
+
+  // sourceHasMoreOlderThreads respects exhausted flag and minCount threshold (excluding starred).
+  assert.equal(sourceHasMoreOlderThreads(head, false, 4), true); // 4 unstarred in head
+  assert.equal(sourceHasMoreOlderThreads(head, false, 5), false);
+  assert.equal(sourceHasMoreOlderThreads(head, true, 4), false);
+  assert.equal(sourceHasMoreOlderThreads(undefined, false, 4), false);
 });

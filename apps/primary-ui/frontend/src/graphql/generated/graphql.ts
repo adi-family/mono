@@ -611,6 +611,8 @@ export type ActiveThreadsQueryVariables = Exact<{
   agents?: Array<string> | string | null | undefined;
   minCount?: number | null | undefined;
   limit?: number | null | undefined;
+  beforeLastActivity?: number | null | undefined;
+  beforeId?: string | null | undefined;
 }>;
 
 export type ActiveThreadsQuery = {
@@ -2493,7 +2495,7 @@ export const ConversationsDocument = new TypedDocumentString(`
   caps
 }`) as unknown as TypedDocumentString<ConversationsQuery, ConversationsQueryVariables>;
 export const ActiveThreadsDocument = new TypedDocumentString(`
-    query ActiveThreads($recentMs: Int, $hidden: Boolean, $filter: String, $agents: [String!], $minCount: Int, $limit: Int) {
+    query ActiveThreads($recentMs: Int, $hidden: Boolean, $filter: String, $agents: [String!], $minCount: Int, $limit: Int, $beforeLastActivity: Int, $beforeId: String) {
   activeThreads(
     recentMs: $recentMs
     hidden: $hidden
@@ -2501,6 +2503,8 @@ export const ActiveThreadsDocument = new TypedDocumentString(`
     agents: $agents
     minCount: $minCount
     limit: $limit
+    beforeLastActivity: $beforeLastActivity
+    beforeId: $beforeId
   ) {
     id
     agent {

@@ -70,9 +70,12 @@ import {
   activeThreadConversations,
   conversationSections,
   matchesConversationFilter,
+  mergeThreadPages,
+  nextOlderThreadsCursor,
   orderUnifiedSidebarItems,
   pinnedChatItemKey,
   pinnedConversations,
+  sourceHasMoreOlderThreads,
   type ConversationSection,
 } from "../lib/app-chat-sidebar";
 import {
@@ -601,11 +604,15 @@ export function AppChatSidebar() {
   );
 
   const serverFilter = filter === "starred" ? "all" : filter;
-  const [folderThreadsMinCount, setFolderThreadsMinCount] = useState(ACTIVE_THREADS_MIN_COUNT);
+  const [olderFolderThreadsBySource, setOlderFolderThreadsBySource] = useState<
+    Record<string, Conversation[]>
+  >({});
+  const [exhaustedFolderThreadSources, setExhaustedFolderThreadSources] = useState<
+    Record<string, boolean>
+  >({});
+  const [loadingMoreFolderThreads, setLoadingMoreFolderThreads] = useState(false);
+  const folderLoadMoreAbortRef = useRef<AbortController | null>(null);
   const lastFolderThreadsRef = useRef(new Map<string, Conversation[]>());
-  useEffect(() => {
-    setFolderThreadsMinCount(ACTIVE_THREADS_MIN_COUNT);
-  }, [activeFolderId, serverFilter, includeHidden]);
 
   const folderThreadSpecs = useMemo(
     () =>
@@ -631,28 +638,34 @@ export function AppChatSidebar() {
             source,
             serverFilter,
             includeHidden,
-            folderThreadsMinCount,
+            ACTIVE_THREADS_MIN_COUNT,
             plan.agents,
           ),
           vars: {
             recentMs: ACTIVE_THREAD_RECENT_MS,
-            minCount: folderThreadsMinCount,
+            minCount: ACTIVE_THREADS_MIN_COUNT,
             ...(plan.agents !== undefined ? { agents: plan.agents } : {}),
             ...(includeHidden ? {} : { hidden: false }),
             ...(serverFilter !== "all" ? { filter: serverFilter } : {}),
           },
         };
       }),
-    [
-      sourceList,
-      activeFolder,
-      activeFolderId,
-      agentsBySource,
-      serverFilter,
-      includeHidden,
-      folderThreadsMinCount,
-    ],
+    [sourceList, activeFolder, activeFolderId, agentsBySource, serverFilter, includeHidden],
   );
+
+  const folderThreadsScopeKey = folderThreadSpecs.map((spec) => spec.scopeKey).join("|");
+  const folderThreadsScopeRef = useRef(folderThreadsScopeKey);
+  folderThreadsScopeRef.current = folderThreadsScopeKey;
+  useEffect(() => {
+    folderLoadMoreAbortRef.current?.abort();
+    folderLoadMoreAbortRef.current = null;
+    setOlderFolderThreadsBySource({});
+    setExhaustedFolderThreadSources({});
+    setLoadingMoreFolderThreads(false);
+    return () => {
+      folderLoadMoreAbortRef.current?.abort();
+    };
+  }, [folderThreadsScopeKey]);
 
   const usesDedicatedFolderThreads =
     Boolean(activeFolder) &&
@@ -676,7 +689,7 @@ export function AppChatSidebar() {
       queryFn: ({ signal }: { signal: AbortSignal }) =>
         getActiveThreads(signal, spec.source, {
           recentMs: ACTIVE_THREAD_RECENT_MS,
-          minCount: folderThreadsMinCount,
+          minCount: ACTIVE_THREADS_MIN_COUNT,
           ...(spec.plan.agents !== undefined ? { agents: spec.plan.agents } : {}),
           filter: serverFilter,
           ...(includeHidden ? { hidden: "include" as const } : {}),
@@ -696,16 +709,24 @@ export function AppChatSidebar() {
     });
   });
 
+  const olderFolderLoadedCount = useMemo(
+    () => Object.values(olderFolderThreadsBySource).reduce((sum, list) => sum + list.length, 0),
+    [olderFolderThreadsBySource],
+  );
+  const folderThreadsMinCount = ACTIVE_THREADS_MIN_COUNT + olderFolderLoadedCount;
+
   const dedicatedFolderThreads = useMemo(() => {
     if (!usesDedicatedFolderThreads) return [];
     const merged = folderThreadSpecs
       .flatMap((spec, idx) => {
         if (!spec.plan.enabled) return [];
         const result = folderThreadsResults[idx];
-        const rows = result?.data ?? lastFolderThreadsRef.current.get(spec.scopeKey);
-        if (!rows) {
+        const headRows = result?.data ?? lastFolderThreadsRef.current.get(spec.scopeKey);
+        if (!headRows) {
           return result?.error ? (sourceStates[spec.position]?.conversations ?? []) : [];
         }
+        const olderRows = olderFolderThreadsBySource[sourceKey(spec.source)] ?? [];
+        const rows = mergeThreadPages(headRows, olderRows);
         const agents = agentsBySource[spec.position] ?? [];
         return rows
           .map((row): Conversation => {
@@ -737,6 +758,7 @@ export function AppChatSidebar() {
     usesDedicatedFolderThreads,
     folderThreadSpecs,
     folderThreadsResults,
+    olderFolderThreadsBySource,
     sourceStates,
     agentsBySource,
     filter,
@@ -839,7 +861,7 @@ export function AppChatSidebar() {
         needsAnswer: Boolean(conv.pendingQuestion),
         running: conv.running,
         unreadCount: conversationUnread(conv.agent, conv.runId, conv.source),
-        label: conv.title || "Active thread",
+        label: conv.title || "Recent thread",
         subtitle: conv.agentDisplayName ?? conv.agent,
       });
     }
@@ -1065,22 +1087,89 @@ export function AppChatSidebar() {
     );
   }, [activeFolder, usesDedicatedFolderThreads, dedicatedFolderThreads, activeThreads]);
 
-  const loadingMoreFolderThreads =
-    usesDedicatedFolderThreads &&
-    folderThreadsMinCount > ACTIVE_THREADS_MIN_COUNT &&
-    folderThreadSpecs.some(
-      (spec, idx) => spec.plan.enabled && folderThreadsResults[idx]?.isPending,
-    );
-
   const hasMoreFolderThreads =
     usesDedicatedFolderThreads &&
     folderThreadSpecs.some((spec, idx) => {
       if (!spec.plan.enabled) return false;
-      const rows = folderThreadsResults[idx]?.data;
-      if (!rows) return false;
-      const unstarredCount = rows.filter((row) => !row.starred).length;
-      return unstarredCount >= folderThreadsMinCount;
+      return sourceHasMoreOlderThreads(
+        folderThreadsResults[idx]?.data,
+        Boolean(exhaustedFolderThreadSources[sourceKey(spec.source)]),
+      );
     });
+
+  const loadMoreFolderThreads = () => {
+    if (loadingMoreFolderThreads) return;
+    const targets = folderThreadSpecs
+      .map((spec, idx) => {
+        if (!spec.plan.enabled) return null;
+        const key = sourceKey(spec.source);
+        const headRows = folderThreadsResults[idx]?.data;
+        if (!sourceHasMoreOlderThreads(headRows, Boolean(exhaustedFolderThreadSources[key]))) {
+          return null;
+        }
+        const cursor = nextOlderThreadsCursor(
+          headRows ?? [],
+          olderFolderThreadsBySource[key] ?? [],
+        );
+        return { spec, key, cursor };
+      })
+      .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+    if (targets.length === 0) return;
+
+    folderLoadMoreAbortRef.current?.abort();
+    const controller = new AbortController();
+    folderLoadMoreAbortRef.current = controller;
+    const requestScope = folderThreadsScopeKey;
+    setLoadingMoreFolderThreads(true);
+
+    void Promise.allSettled(
+      targets.map(async ({ spec, key, cursor }) => {
+        const fetched = await getActiveThreads(controller.signal, spec.source, {
+          recentMs: ACTIVE_THREAD_RECENT_MS,
+          beforeLastActivity: cursor.beforeLastActivity,
+          beforeId: cursor.beforeId,
+          limit: ACTIVE_THREADS_PAGE_SIZE + 1,
+          ...(spec.plan.agents !== undefined ? { agents: spec.plan.agents } : {}),
+          filter: serverFilter,
+          ...(includeHidden ? { hidden: "include" as const } : {}),
+        });
+        return { key, fetched };
+      }),
+    ).then((outcomes) => {
+      if (controller.signal.aborted || folderThreadsScopeRef.current !== requestScope) return;
+      const nextOlder: Record<string, Conversation[]> = {};
+      const nextExhausted: Record<string, boolean> = {};
+      let anyNewRows = false;
+      let anyExhaustedChange = false;
+      for (const outcome of outcomes) {
+        if (outcome.status !== "fulfilled") continue;
+        const { key, fetched } = outcome.value;
+        const hasMore = fetched.length > ACTIVE_THREADS_PAGE_SIZE;
+        const pageRows = hasMore ? fetched.slice(0, ACTIVE_THREADS_PAGE_SIZE) : fetched;
+        if (pageRows.length > 0) {
+          nextOlder[key] = pageRows;
+          anyNewRows = true;
+        }
+        if (!hasMore || pageRows.length === 0) {
+          nextExhausted[key] = true;
+          anyExhaustedChange = true;
+        }
+      }
+      if (anyNewRows) {
+        setOlderFolderThreadsBySource((current) => {
+          const updated = { ...current };
+          for (const [key, pageRows] of Object.entries(nextOlder)) {
+            updated[key] = mergeThreadPages(current[key] ?? [], pageRows);
+          }
+          return updated;
+        });
+      }
+      if (anyExhaustedChange) {
+        setExhaustedFolderThreadSources((current) => ({ ...current, ...nextExhausted }));
+      }
+      setLoadingMoreFolderThreads(false);
+    });
+  };
 
   const activeThreadsHasMore = usesDedicatedFolderThreads
     ? hasMoreFolderThreads
@@ -1089,12 +1178,7 @@ export function AppChatSidebar() {
     ? loadingMoreFolderThreads
     : loadingMoreActiveThreads;
   const handleLoadMoreActiveThreads = usesDedicatedFolderThreads
-    ? () => {
-        if (loadingMoreFolderThreads) return;
-        setFolderThreadsMinCount(
-          (current) => Math.max(current, folderActiveThreads.length) + ACTIVE_THREADS_PAGE_SIZE,
-        );
-      }
+    ? loadMoreFolderThreads
     : loadMoreActiveThreads;
 
   type UnifiedSidebarItem =
@@ -1450,7 +1534,7 @@ export function AppChatSidebar() {
         <nav
           aria-label="Conversations"
           aria-busy={isLoading}
-          className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
+          className="min-h-0 flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]"
         >
           {unifiedItems.map((item) => {
             if (item.kind === "room") {

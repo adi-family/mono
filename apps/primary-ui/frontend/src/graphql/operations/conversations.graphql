@@ -99,6 +99,8 @@ query ActiveThreads(
   $agents: [String!]
   $minCount: Int
   $limit: Int
+  $beforeLastActivity: Int
+  $beforeId: String
 ) {
   activeThreads(
     recentMs: $recentMs
@@ -107,6 +109,8 @@ query ActiveThreads(
     agents: $agents
     minCount: $minCount
     limit: $limit
+    beforeLastActivity: $beforeLastActivity
+    beforeId: $beforeId
   ) {
     id
     agent {

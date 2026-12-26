@@ -27,7 +27,7 @@ export const CHAT_FOLDER_TYPE_OPTIONS: ReadonlyArray<{
   { value: "rooms", label: "Custom chats", description: "Multi-agent and group rooms" },
   { value: "users", label: "People", description: "Starred paired fleet users" },
   { value: "pinned", label: "Pinned chats", description: "Starred conversation threads" },
-  { value: "threads", label: "Active threads", description: "Running and recent 12h chats" },
+  { value: "threads", label: "Recent threads", description: "Running and recent 12h chats" },
 ];
 
 export const CHAT_FOLDER_ICON_KEYS = [
@@ -422,7 +422,7 @@ export function recommendedChatFolders(
   const candidates: RecommendedChatFolder[] = [
     {
       key: "preset:agents",
-      description: "Starred agents, pinned chats, and active threads",
+      description: "Starred agents, pinned chats, and recent threads",
       folder: {
         name: "Agents",
         icon: "bot",

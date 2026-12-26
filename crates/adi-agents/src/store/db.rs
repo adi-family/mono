@@ -313,6 +313,17 @@ const MIGRATIONS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS sessions_listing
          ON sessions (agent, started_at DESC, id DESC, runner, starred, launched_by, overrides,
                       title, agent_title, launching)",
+    // Covering index for cross-agent recent/active thread pagination (`ORDER BY last_activity DESC,
+    // id DESC` with SQL-pushed agent/hidden/starred/launcher filters and keyset cursor seeking,
+    // avoiding `tool_help` page reads).
+    "CREATE INDEX IF NOT EXISTS sessions_recent_activity
+         ON sessions (last_activity DESC, id DESC, agent, hidden, starred, launched_by, runner,
+                      overrides, title, agent_title, launching)",
+    // Partial covering index so fetching starred sessions never scans unstarred history.
+    "CREATE INDEX IF NOT EXISTS sessions_starred
+         ON sessions (last_activity DESC, id DESC, agent, hidden, launched_by, runner,
+                      overrides, title, agent_title, launching)
+         WHERE starred = 1",
     // Covering indexes for fast per-conversation unread counting without reading `turns.json`.
     "CREATE INDEX IF NOT EXISTS turns_role_at
          ON turns (role, at, agent, session, seq)",

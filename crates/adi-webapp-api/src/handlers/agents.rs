@@ -1588,6 +1588,428 @@ pub fn all_agent_runs(
     }
 }
 
+/// Cursor for keyset-paginated older thread delta queries (`(last_activity, id) < cursor`).
+pub(crate) struct ActiveThreadCursor<'a> {
+    pub before_last_activity: u64,
+    pub before_id: Option<&'a str>,
+}
+
+/// One row produced by [`active_thread_runs_among`].
+pub(crate) struct ActiveThreadRun {
+    pub agent: String,
+    pub interactive: bool,
+    pub answerable: bool,
+    pub caps: AgentCapabilities,
+    pub run: AgentRunInfo,
+}
+
+/// Result of [`active_thread_runs_among`].
+pub(crate) struct ActiveThreadRunsResult {
+    pub asking_user: Option<String>,
+    pub rows: Vec<ActiveThreadRun>,
+}
+
+fn active_thread_priority(r: &AgentRunInfo) -> u8 {
+    if r.pending_question.is_some() {
+        0
+    } else if r.running {
+        1
+    } else if !r.awaits.is_empty() {
+        2
+    } else if r.starred {
+        3
+    } else {
+        4
+    }
+}
+
+fn is_active_thread_run(r: &AgentRunInfo, cutoff_ms: u64) -> bool {
+    r.pending_question.is_some()
+        || r.running
+        || !r.awaits.is_empty()
+        || r.starred
+        || r.last_activity >= cutoff_ms
+}
+
+fn matches_hidden_run(r: &AgentRunInfo, hidden: Option<bool>) -> bool {
+    match hidden {
+        Some(true) => r.hidden && r.pending_question.is_none(),
+        Some(false) => r.pending_question.is_some() || !r.hidden,
+        None => true,
+    }
+}
+
+fn matches_run_filter_one(
+    r: &AgentRunInfo,
+    agent_name: &str,
+    filter: Option<RunFilter>,
+    starred: &std::collections::HashSet<&str>,
+    asking_user: Option<&str>,
+) -> bool {
+    let Some(filter) = filter else {
+        return true;
+    };
+    r.pending_question.is_some()
+        || match filter {
+            RunFilter::Mine => adi_agents::launcher::is_human(&r.launched_by),
+            RunFilter::Me => {
+                adi_agents::launcher::is_human(&r.launched_by)
+                    && adi_agents::launcher::human_user(&r.launched_by) == asking_user
+            }
+            RunFilter::Starred => starred.contains(agent_name),
+        }
+}
+
+fn run_info_to_wire(
+    agent_name: &str,
+    r: adi_agents::RunInfo,
+    waiting: &Waiting,
+    awaiting: &Awaiting,
+) -> AgentRunInfo {
+    let title = r.effective_title().map(ToString::to_string);
+    AgentRunInfo {
+        caps: Some(wire_caps(r.capabilities)),
+        pending_question: waiting.get(agent_name, &r.run_id),
+        awaits: awaiting.get(agent_name, &r.run_id),
+        run_id: r.run_id,
+        started_at: r.started_at,
+        last_activity: r.last_activity,
+        message: title_of(&r.message),
+        title,
+        agent_title: r.agent_title,
+        running: r.running,
+        state: Some(wire_run_state(r.state)),
+        hidden: r.hidden,
+        starred: r.starred,
+        launched_by: r.launched_by,
+        overrides: r.overrides,
+        outcome: r.outcome.map(agent_run_outcome),
+    }
+}
+
+/// SQL-pushed query for GraphQL `activeThreads` — replaces scanning every session of every agent
+/// in memory with targeted index scans (`sessions_starred`, `sessions_recent_activity`,
+/// `list_potentially_live`) and keyset cursor delta paging (`before_last_activity`, `before_id`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn active_thread_runs_among(
+    store: &Agents,
+    agents: &[StoredAgent],
+    cutoff_ms: u64,
+    hidden: Option<bool>,
+    filter: Option<RunFilter>,
+    min_count: Option<usize>,
+    cursor: Option<ActiveThreadCursor<'_>>,
+    limit: Option<usize>,
+    sender: Option<FleetSender<'_>>,
+) -> ActiveThreadRunsResult {
+    let who = asking_user(sender);
+    let asking_user_owned = who.map(ToString::to_string);
+    // Read pending questions and awaits once right after `store.list()` (matching
+    // `all_agent_runs_among` ordering).
+    let waiting = Waiting::of(store);
+    let awaiting = Awaiting::of(store);
+
+    let headless: Vec<&StoredAgent> = agents
+        .iter()
+        .filter(|a| Agents::has_run_history(a))
+        .collect();
+    if headless.is_empty() {
+        return ActiveThreadRunsResult {
+            asking_user: asking_user_owned,
+            rows: Vec::new(),
+        };
+    }
+
+    let by_name: std::collections::HashMap<&str, &StoredAgent> =
+        headless.iter().map(|a| (a.name.as_str(), *a)).collect();
+    let starred_agents: std::collections::HashSet<&str> = headless
+        .iter()
+        .filter(|a| a.manifest.starred)
+        .map(|a| a.name.as_str())
+        .collect();
+    let filtered_agent_names: Vec<String> = headless
+        .iter()
+        .filter(|a| filter != Some(RunFilter::Starred) || starred_agents.contains(a.name.as_str()))
+        .map(|a| a.name.clone())
+        .collect();
+    let launcher_sql = match filter {
+        Some(RunFilter::Mine) => Some(adi_agents::store::LauncherSqlFilter::Human),
+        Some(RunFilter::Me) => Some(adi_agents::store::LauncherSqlFilter::HumanUser(who)),
+        Some(RunFilter::Starred) | None => None,
+    };
+
+    let sessions = store.sessions();
+    let all_queued = sessions.all_sessions_with_queue();
+    let caps_by_agent: std::collections::HashMap<&str, AgentCapabilities> = headless
+        .iter()
+        .map(|a| (a.name.as_str(), agent_caps(a)))
+        .collect();
+
+    let hydrate_records =
+        |records: Vec<adi_agents::store::SessionRecord>| -> Vec<(String, AgentRunInfo)> {
+            let mut grouped: std::collections::HashMap<
+                String,
+                Vec<adi_agents::store::SessionRecord>,
+            > = std::collections::HashMap::new();
+            for rec in records {
+                if by_name.contains_key(rec.agent.as_str()) {
+                    grouped.entry(rec.agent.clone()).or_default().push(rec);
+                }
+            }
+            let mut out = Vec::new();
+            for (agent_name, agent_records) in grouped {
+                let Some(&stored_agent) = by_name.get(agent_name.as_str()) else {
+                    continue;
+                };
+                let awaiting_ids: std::collections::HashSet<String> = awaiting
+                    .0
+                    .keys()
+                    .filter(|(a, _)| a == &agent_name)
+                    .map(|(_, c)| c.clone())
+                    .collect();
+                let asked_ids: std::collections::HashSet<String> = waiting
+                    .0
+                    .keys()
+                    .filter(|(a, _)| a == &agent_name)
+                    .map(|(_, c)| c.clone())
+                    .collect();
+                let queued_ids: std::collections::HashSet<String> = all_queued
+                    .iter()
+                    .filter(|(a, _)| a == &agent_name)
+                    .map(|(_, c)| c.clone())
+                    .collect();
+                for run in store.hydrate_runs(
+                    stored_agent,
+                    agent_records,
+                    &awaiting_ids,
+                    &asked_ids,
+                    &queued_ids,
+                ) {
+                    let wire = run_info_to_wire(&agent_name, run, &waiting, &awaiting);
+                    if matches_hidden_run(&wire, hidden)
+                        && matches_run_filter_one(&wire, &agent_name, filter, &starred_agents, who)
+                    {
+                        out.push((agent_name.clone(), wire));
+                    }
+                }
+            }
+            out
+        };
+
+    // Branch A: Keyset cursor delta page — fetch ONLY the next `page_limit` older inactive
+    // unstarred rows strictly before `(before_last_activity, before_id)`.
+    if let Some(cursor) = cursor {
+        let page_limit = limit.unwrap_or(20);
+        if page_limit == 0 || filtered_agent_names.is_empty() {
+            return ActiveThreadRunsResult {
+                asking_user: asking_user_owned,
+                rows: Vec::new(),
+            };
+        }
+        // Buffer for hot (pending_question / awaiting / live) sessions that might sit inside the
+        // requested time range so excluding them never under-fills a page.
+        let hot_buffer = waiting
+            .0
+            .keys()
+            .filter(|(a, _)| by_name.contains_key(a.as_str()))
+            .count()
+            + awaiting
+                .0
+                .keys()
+                .filter(|(a, _)| by_name.contains_key(a.as_str()))
+                .count()
+            + sessions
+                .list_potentially_live()
+                .iter()
+                .filter(|r| by_name.contains_key(r.agent.as_str()))
+                .count();
+
+        let delta_filter = adi_agents::store::RecentRunsFilter {
+            agents: Some(&filtered_agent_names),
+            hidden,
+            starred: Some(false),
+            launcher: launcher_sql,
+        };
+        let raw = sessions.list_older_for_runs(
+            cursor.before_last_activity,
+            cursor.before_id,
+            &delta_filter,
+            page_limit.saturating_add(hot_buffer),
+        );
+        let mut hydrated: Vec<(String, AgentRunInfo)> = hydrate_records(raw)
+            .into_iter()
+            .filter(|(_, run)| {
+                !run.starred
+                    && !run.running
+                    && run.pending_question.is_none()
+                    && run.awaits.is_empty()
+            })
+            .collect();
+        hydrated.sort_by(|a, b| {
+            b.1.last_activity
+                .cmp(&a.1.last_activity)
+                .then_with(|| b.1.run_id.cmp(&a.1.run_id))
+        });
+        hydrated.truncate(page_limit);
+        let rows = hydrated
+            .into_iter()
+            .filter_map(|(agent, run)| {
+                let caps = caps_by_agent.get(agent.as_str())?.clone();
+                Some(ActiveThreadRun {
+                    agent,
+                    interactive: caps.interactive,
+                    answerable: caps.answerable,
+                    caps,
+                    run,
+                })
+            })
+            .collect();
+        return ActiveThreadRunsResult {
+            asking_user: asking_user_owned,
+            rows,
+        };
+    }
+
+    // Branch B: Head page (Page 0) — targeted SQL reads for hot/active threads plus optional
+    // bounded SQL backfill up to `min_count` unstarred rows.
+    let mut candidate_map: std::collections::HashMap<
+        (String, String),
+        adi_agents::store::SessionRecord,
+    > = std::collections::HashMap::new();
+
+    // 1. Sessions with pending questions or pending awaits (tiny set, bypasses hidden/filter so
+    //    pending-question exemptions match `filter_by_hidden` and `filter_by_run`).
+    let mut hot_explicit_keys: Vec<(String, String)> = Vec::new();
+    let mut explicit_seen: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    for (agent, conv) in waiting.0.keys().chain(awaiting.0.keys()) {
+        if by_name.contains_key(agent.as_str()) {
+            let key = (agent.clone(), conv.clone());
+            if explicit_seen.insert(key.clone()) {
+                hot_explicit_keys.push(key);
+            }
+        }
+    }
+    for rec in sessions.list_for_runs_by_keys(&hot_explicit_keys) {
+        candidate_map.insert((rec.agent.clone(), rec.id.clone()), rec);
+    }
+
+    // 2. Potentially live sessions (tiny set from SQL predicate).
+    for rec in sessions.list_potentially_live() {
+        if by_name.contains_key(rec.agent.as_str()) {
+            candidate_map
+                .entry((rec.agent.clone(), rec.id.clone()))
+                .or_insert(rec);
+        }
+    }
+
+    // 3. Starred sessions (partial index `sessions_starred`).
+    if !filtered_agent_names.is_empty() {
+        for rec in sessions.list_starred_for_runs(Some(&filtered_agent_names)) {
+            candidate_map
+                .entry((rec.agent.clone(), rec.id.clone()))
+                .or_insert(rec);
+        }
+    }
+
+    // 4. Recent sessions within `cutoff_ms` (index range scan on `sessions_recent_activity`).
+    if !filtered_agent_names.is_empty() {
+        let recent_filter = adi_agents::store::RecentRunsFilter {
+            agents: Some(&filtered_agent_names),
+            hidden,
+            starred: None,
+            launcher: launcher_sql,
+        };
+        for rec in sessions.list_recent_for_runs(cutoff_ms, &recent_filter, None) {
+            candidate_map
+                .entry((rec.agent.clone(), rec.id.clone()))
+                .or_insert(rec);
+        }
+    }
+
+    let mut entries: Vec<(u8, u64, String, String, AgentRunInfo)> = Vec::new();
+    let mut included_active_keys: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut active_old_count = 0usize;
+
+    for (agent, run) in hydrate_records(candidate_map.into_values().collect()) {
+        if !is_active_thread_run(&run, cutoff_ms) {
+            continue;
+        }
+        let priority = active_thread_priority(&run);
+        let last_activity = run.last_activity;
+        let run_id = run.run_id.clone();
+        if last_activity < cutoff_ms {
+            active_old_count += 1;
+        }
+        included_active_keys.insert((agent.clone(), run_id.clone()));
+        entries.push((priority, last_activity, run_id, agent, run));
+    }
+
+    let active_unstarred = entries.iter().filter(|e| !e.4.starred).count();
+    if let Some(min_unstarred) = min_count
+        && active_unstarred < min_unstarred
+        && !filtered_agent_names.is_empty()
+    {
+        let needed = min_unstarred - active_unstarred;
+        let backfill_filter = adi_agents::store::RecentRunsFilter {
+            agents: Some(&filtered_agent_names),
+            hidden,
+            starred: Some(false),
+            launcher: launcher_sql,
+        };
+        let older_raw: Vec<adi_agents::store::SessionRecord> = sessions
+            .list_older_for_runs(
+                cutoff_ms,
+                None,
+                &backfill_filter,
+                needed.saturating_add(active_old_count),
+            )
+            .into_iter()
+            .filter(|rec| !included_active_keys.contains(&(rec.agent.clone(), rec.id.clone())))
+            .collect();
+        let mut older_hydrated = hydrate_records(older_raw);
+        older_hydrated.sort_by(|a, b| {
+            b.1.last_activity
+                .cmp(&a.1.last_activity)
+                .then_with(|| b.1.run_id.cmp(&a.1.run_id))
+        });
+        for (agent, run) in older_hydrated.into_iter().take(needed) {
+            let last_activity = run.last_activity;
+            let run_id = run.run_id.clone();
+            entries.push((5, last_activity, run_id, agent, run));
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    if let Some(max) = limit {
+        entries.truncate(max);
+    }
+
+    let rows = entries
+        .into_iter()
+        .filter_map(|(_, _, _, agent, run)| {
+            let caps = caps_by_agent.get(agent.as_str())?.clone();
+            Some(ActiveThreadRun {
+                agent,
+                interactive: caps.interactive,
+                answerable: caps.answerable,
+                caps,
+                run,
+            })
+        })
+        .collect();
+
+    ActiveThreadRunsResult {
+        asking_user: asking_user_owned,
+        rows,
+    }
+}
+
 /// [`all_agent_runs`] as a value, for a caller that already holds [`Agents::list`]'s result — the
 /// counterpart of [`agents_state_among`]. Covers the agents it is handed, which may be a selection.
 pub(crate) fn all_agent_runs_among(
@@ -2161,27 +2583,7 @@ fn runs_response_with(
         runs: store
             .runs(agent)
             .into_iter()
-            .map(|r| {
-                let title = r.effective_title().map(ToString::to_string);
-                AgentRunInfo {
-                    caps: Some(wire_caps(r.capabilities)),
-                    pending_question: waiting.get(&agent.name, &r.run_id),
-                    awaits: awaiting.get(&agent.name, &r.run_id),
-                    run_id: r.run_id,
-                    started_at: r.started_at,
-                    last_activity: r.last_activity,
-                    message: title_of(&r.message),
-                    title,
-                    agent_title: r.agent_title,
-                    running: r.running,
-                    state: Some(wire_run_state(r.state)),
-                    hidden: r.hidden,
-                    starred: r.starred,
-                    launched_by: r.launched_by,
-                    overrides: r.overrides,
-                    outcome: r.outcome.map(agent_run_outcome),
-                }
-            })
+            .map(|r| run_info_to_wire(&agent.name, r, waiting, awaiting))
             .collect(),
     }
 }

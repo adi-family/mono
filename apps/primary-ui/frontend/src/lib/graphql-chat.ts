@@ -277,6 +277,8 @@ export async function graphqlActiveThreads(
     agents?: string[];
     minCount?: number;
     limit?: number;
+    beforeLastActivity?: number;
+    beforeId?: string;
   },
   signal?: AbortSignal,
 ): Promise<ActiveThreadsQuery["activeThreads"]> {
@@ -284,8 +286,12 @@ export async function graphqlActiveThreads(
     const { activeThreads } = await graphqlRequest(source, ActiveThreadsDocument, vars, signal);
     return activeThreads;
   } catch (error) {
-    // Older remote nodes lack `agents` / `minCount` arguments on `activeThreads`.
+    // Older remote nodes lack `agents` / `minCount` / `beforeLastActivity` / `beforeId` arguments on `activeThreads`.
     if (source !== undefined && error instanceof Error && /unknown argument/i.test(error.message)) {
+      // Legacy nodes cannot serve keyset-paginated older thread deltas; return empty so paging stops cleanly.
+      if (vars.beforeLastActivity !== undefined) {
+        return [];
+      }
       const { activeThreads } = await graphqlRequest(
         source,
         LegacyActiveThreadsDocument,
