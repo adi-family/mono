@@ -93,6 +93,20 @@ describe("ChatHeader expert mode gating", () => {
     });
   });
 
+  it("renders Pin chat / Unpin chat controls instead of star controls", () => {
+    withMockStorage(() => {
+      const unpinned = renderHeader({ starred: false });
+      assert.ok(unpinned.includes('aria-label="Pin chat"'));
+      assert.ok(unpinned.includes('aria-pressed="false"'));
+      assert.ok(!unpinned.includes('aria-label="Star chat"'));
+
+      const pinned = renderHeader({ starred: true });
+      assert.ok(pinned.includes('aria-label="Unpin chat"'));
+      assert.ok(pinned.includes('aria-pressed="true"'));
+      assert.ok(!pinned.includes('aria-label="Unstar chat"'));
+    });
+  });
+
   it("does not render call, refresh, or open-in-ADI controls in agent chats", () => {
     withMockStorage(() => {
       for (const enabled of [false, true]) {

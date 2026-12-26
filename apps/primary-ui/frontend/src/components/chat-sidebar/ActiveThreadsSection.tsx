@@ -1,8 +1,9 @@
-import { memo, useCallback, useMemo, useRef, useState, type RefObject } from "react";
+import { memo, useCallback, useMemo, useRef, type RefObject } from "react";
 
-import type { Conversation } from "../../lib/app-chat";
+import type { Agent, Conversation } from "../../lib/app-chat";
 import { conversationAge } from "../../lib/app-chat-sidebar";
 import { conversationHref } from "../../lib/app-chat-transcript";
+import { agentRunningKey } from "../../lib/custom-chats";
 import { useStableList } from "../../lib/local-model-store";
 import type { ActiveThreadItem } from "./ActiveThreadRow";
 import { ActiveThreadsView } from "./ActiveThreadsView";
@@ -17,9 +18,12 @@ function activeThreadStatusLabel(conversation: Conversation): string | null {
 
 export interface ActiveThreadsSectionProps {
   activeThreads: Conversation[];
+  agentsByKey: ReadonlyMap<string, Agent>;
   activeHref: string | null;
   sourceCount: number;
   now: number;
+  showDragSpacer?: boolean;
+  showDivider?: boolean;
   conversationUnread?: (agent: string, runId: string, source?: string) => number;
   hasMore?: boolean;
   loadingMore?: boolean;
@@ -29,17 +33,18 @@ export interface ActiveThreadsSectionProps {
 
 export const ActiveThreadsSection = memo(function ActiveThreadsSection({
   activeThreads,
+  agentsByKey,
   activeHref,
   sourceCount: _sourceCount,
   now,
+  showDragSpacer = false,
+  showDivider = false,
   conversationUnread,
   hasMore,
   loadingMore,
   onLoadMore,
   actionsRef,
 }: ActiveThreadsSectionProps) {
-  const [collapsed, setCollapsed] = useState(false);
-
   const activeThreadsRef = useRef(activeThreads);
   activeThreadsRef.current = activeThreads;
 
@@ -48,11 +53,15 @@ export const ActiveThreadsSection = memo(function ActiveThreadsSection({
       activeThreads.map((conversation) => {
         const href = conversationHref(conversation);
         const lastActivityDate = new Date(conversation.lastActivity);
+        const matchedAgent = agentsByKey.get(
+          agentRunningKey(conversation.agent, conversation.source),
+        );
         return {
           key: `active:${href}`,
           href,
           title: conversation.title,
           agentLabel: conversation.agentDisplayName ?? conversation.agent,
+          agentAvatar: matchedAgent?.avatar ?? null,
           statusLabel: activeThreadStatusLabel(conversation),
           statusDotClass: conversationStatusDotClass(conversation),
           age: conversationAge(conversation.lastActivity, now),
@@ -60,6 +69,7 @@ export const ActiveThreadsSection = memo(function ActiveThreadsSection({
           lastActivityTitle: `Last activity: ${lastActivityDate.toLocaleString()}`,
           isActive: activeHref !== null && href === activeHref,
           starred: Boolean(conversation.starred),
+          running: Boolean(conversation.running),
           pendingQuestion: Boolean(conversation.pendingQuestion),
           hidden: Boolean(conversation.hidden),
           unreadCount: conversationUnread
@@ -70,13 +80,9 @@ export const ActiveThreadsSection = memo(function ActiveThreadsSection({
           runId: conversation.runId,
         };
       }),
-    [activeThreads, activeHref, now, conversationUnread],
+    [activeThreads, agentsByKey, activeHref, now, conversationUnread],
   );
   const items = useStableList(rawItems, (item) => item.key);
-
-  const handleToggleCollapse = useCallback(() => {
-    setCollapsed((current) => !current);
-  }, []);
 
   const handleOpen = useCallback(
     (index: number) => {
@@ -110,11 +116,11 @@ export const ActiveThreadsSection = memo(function ActiveThreadsSection({
   return (
     <ActiveThreadsView
       items={items}
-      collapsed={collapsed}
+      showDragSpacer={showDragSpacer}
+      showDivider={showDivider}
       hasMore={hasMore}
       loadingMore={loadingMore}
       onLoadMore={onLoadMore}
-      onToggleCollapse={handleToggleCollapse}
       onOpen={handleOpen}
       onHide={handleHide}
       onContextMenu={handleContextMenu}

@@ -1597,6 +1597,7 @@ export function AppChatSidebar() {
                   dragHeight={isDragging ? agentDrag.rect.height : undefined}
                   canDrag={canDragPinned}
                   sourceCount={sourceCount}
+                  now={now}
                   sectionRefs={sectionRefs}
                   suppressClickKeyRef={suppressClickKeyRef}
                   onBeginDrag={beginAgentDrag}
@@ -1621,6 +1622,7 @@ export function AppChatSidebar() {
             const isSelectedAgent =
               !activeCustomChatId &&
               !activeIsPinned &&
+              !activeThreadHref &&
               agentMeta !== undefined &&
               (active
                 ? active.agent === agentMeta.name && active.source === agentMeta.source
@@ -1674,9 +1676,12 @@ export function AppChatSidebar() {
 
           <ActiveThreadsSection
             activeThreads={folderActiveThreads}
+            agentsByKey={agentsByKey}
             activeHref={activeThreadHref}
             sourceCount={sourceCount}
             now={now}
+            showDragSpacer={canDragItems}
+            showDivider={unifiedItems.length > 0 || folderStarredUsers.length > 0}
             conversationUnread={conversationUnread}
             hasMore={activeThreadsHasMore}
             loadingMore={activeThreadsLoadingMore}

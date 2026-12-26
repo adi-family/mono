@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Copy, LoaderCircle, Pencil, Star, X } from "lucide-react";
+import { Check, Copy, LoaderCircle, Pencil, Pin, X } from "lucide-react";
 import { useForm } from "react-hook-form";
-import { Button, useStateWithDeps } from "@design-system/ui";
+import { Button, cn, useStateWithDeps } from "@design-system/ui";
 import { copyAdiRef, formatAdiRef, type ChatAdiRef } from "../lib/adi-refs";
 import type { ConversationRef } from "../lib/app-chat";
 
@@ -165,8 +165,9 @@ export function ChatTitle({
           type="button"
           size="icon"
           variant="ghost"
-          className="text-muted-foreground size-6 shrink-0"
-          aria-label={starred ? "Unstar chat" : "Star chat"}
+          className={cn("size-6 shrink-0", starred ? "text-foreground" : "text-muted-foreground")}
+          aria-label={starred ? "Unpin chat" : "Pin chat"}
+          title={starred ? "Unpin chat" : "Pin chat"}
           aria-pressed={starred}
           disabled={saving}
           disabledReason="The chat is being updated."
@@ -187,7 +188,7 @@ export function ChatTitle({
             }
           }}
         >
-          <Star aria-hidden="true" className={starred ? "size-3 fill-current" : "size-3"} />
+          <Pin aria-hidden="true" className={cn("size-3 rotate-45", starred && "fill-current")} />
         </Button>
       )}
       {conversation && chatRef && (

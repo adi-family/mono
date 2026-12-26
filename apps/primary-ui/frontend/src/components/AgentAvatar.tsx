@@ -3,9 +3,10 @@ import { Bot } from "lucide-react";
 import { cn } from "@design-system/ui";
 import { resolveAgentAvatarUrl } from "../lib/agent-avatars";
 
-type AvatarSize = "xs" | "sm" | "md" | "lg" | "xl";
+type AvatarSize = "2xs" | "xs" | "sm" | "md" | "lg" | "xl";
 
 const SIZE_CLASSES: Record<AvatarSize, { box: string; icon: string }> = {
+  "2xs": { box: "size-4", icon: "size-2.5" },
   xs: { box: "size-8", icon: "size-4" },
   sm: { box: "size-9", icon: "size-4.5" },
   md: { box: "size-10", icon: "size-5" },

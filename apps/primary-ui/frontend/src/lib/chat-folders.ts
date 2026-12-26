@@ -26,7 +26,7 @@ export const CHAT_FOLDER_TYPE_OPTIONS: ReadonlyArray<{
   { value: "agents", label: "Agents", description: "Starred and active agents" },
   { value: "rooms", label: "Custom chats", description: "Multi-agent and group rooms" },
   { value: "users", label: "People", description: "Starred paired fleet users" },
-  { value: "pinned", label: "Pinned chats", description: "Starred conversation threads" },
+  { value: "pinned", label: "Pinned chats", description: "Pinned conversation threads" },
   { value: "threads", label: "Recent threads", description: "Running and recent 12h chats" },
 ];
 

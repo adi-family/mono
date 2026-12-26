@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
-import { ChevronLeft, ChevronRight, MessageSquare, Sparkles, Star } from "lucide-react";
+import { ChevronLeft, ChevronRight, MessageSquare, Pin, Sparkles, Star } from "lucide-react";
 import { Select, cn } from "@design-system/ui";
 import { AgentAvatar } from "./AgentAvatar";
 import { AgentContextMenu, type AgentContextTarget } from "./AgentContextMenu";
@@ -351,9 +351,9 @@ export function NewChatSetup() {
                               </span>
                             ) : null}
                             {thread.starred && (
-                              <Star
-                                aria-label="Starred thread"
-                                className="size-3 shrink-0 fill-amber-400 text-amber-500"
+                              <Pin
+                                aria-label="Pinned thread"
+                                className="text-muted-foreground/75 size-3 shrink-0 rotate-45 fill-current"
                               />
                             )}
                           </span>

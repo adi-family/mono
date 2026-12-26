@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, Copy, Eye, EyeOff, Pencil, Star } from "lucide-react";
+import { Check, Copy, Eye, EyeOff, Pencil, Pin, PinOff } from "lucide-react";
 import { useForm } from "react-hook-form";
 import { Button } from "@design-system/ui";
 import { copyAdiRef } from "../lib/adi-refs";
@@ -221,11 +221,12 @@ export function ChatContextMenu({
               void save(() => starChat(target.conversation, !target.conversation.starred))
             }
           >
-            <Star
-              aria-hidden="true"
-              className={target.conversation.starred ? "size-3.5 fill-current" : "size-3.5"}
-            />
-            {target.conversation.starred ? "Unstar" : "Star"}
+            {target.conversation.starred ? (
+              <PinOff aria-hidden="true" className="size-3.5" />
+            ) : (
+              <Pin aria-hidden="true" className="size-3.5 rotate-45" />
+            )}
+            {target.conversation.starred ? "Unpin" : "Pin"}
           </button>
           {target.conversation.hidden ? (
             <button

@@ -1761,9 +1761,9 @@ addEventListener("message", ({ data }) => {
     await rightClick();
     await until(() => evaluate(`!!document.querySelector('${menu}')`), "context menu opens");
     holdNextEdit = true;
-    await option("menuitem", "Star");
+    await option("menuitem", "Pin");
     await until(() => heldEdit !== null, "star request held");
-    await until(() => evaluate(`${q(listLink(other))}?.querySelector('[aria-label="Starred chat"]') !== null`), "star updates before response");
+    await until(() => evaluate(`${q(listLink(other))}?.querySelector('[aria-label="Pinned chat"]') !== null`), "star updates before response");
     const indexReadsBeforeStar = requests.filter((request) => request.method === "GET" && request.path === "/api/app/agents/runs/all").length;
     heldEdit();
     await until(() => evaluate(`!document.querySelector('${menu}')`), "star saved");
@@ -1774,7 +1774,7 @@ addEventListener("message", ({ data }) => {
     await until(() => requests.filter((request) => request.method === "GET" && request.path === "/api/app/agents/runs/all").length > indexReadsBeforeStar, "star refresh read");
     await pause(100);
     await rightClick();
-    await option("menuitem", "Unstar");
+    await option("menuitem", "Unpin");
     await until(() => mutations("run/star").length === 2, "unstar request sent");
     await until(() => evaluate(`!document.querySelector('${menu}')`), "unstar saved");
     await rightClick();
@@ -1803,7 +1803,7 @@ addEventListener("message", ({ data }) => {
   await check("Hide persists, removes an inactive chat and preserves the current chat", async () => {
     const menu = '[data-slot="chat-context-menu"]';
     await evaluate(`${q(listLink(other))}.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true,cancelable:true,clientX:220,clientY:300}))`);
-    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('${menu} [role="menuitem"]'), item => item.textContent)`), ['Copy chat reference', 'Copy raw chat ID', 'Rename', 'Star', 'Hide']);
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('${menu} [role="menuitem"]'), item => item.textContent)`), ['Copy chat reference', 'Copy raw chat ID', 'Rename', 'Pin', 'Hide']);
     failNextHide = true;
     holdNextEdit = true;
     await option("menuitem", "Hide");
@@ -1886,25 +1886,25 @@ addEventListener("message", ({ data }) => {
     await open(main, "Mock main answer");
     failNextStar = true;
     holdNextEdit = true;
-    await click('[aria-label="Star chat"]');
+    await click('[aria-label="Pin chat"]');
     await until(() => heldEdit !== null, "failed star request held");
-    await until(() => evaluate(`!!document.querySelector('[aria-label="Unstar chat"]')`), "optimistic header star");
+    await until(() => evaluate(`!!document.querySelector('[aria-label="Unpin chat"]')`), "optimistic header star");
     heldEdit();
     await until(() => evaluate(`document.querySelector('[data-slot="chat-mutation-error"]')?.textContent.includes('Fixture star refused')`), "star failure notification");
-    await until(() => evaluate(`!!document.querySelector('[aria-label="Star chat"]') && !${q(listLink(main))}?.querySelector('[aria-label="Starred chat"]')`), "failed star rolled back");
+    await until(() => evaluate(`!!document.querySelector('[aria-label="Pin chat"]') && !${q(listLink(main))}?.querySelector('[aria-label="Pinned chat"]')`), "failed star rolled back");
     await click('[aria-label="Dismiss chat error"]');
     assert.equal(await evaluate(`!!document.querySelector('[data-slot="chat-mutation-error"]')`), false);
   });
 
   await check("chat stars persist across navigation and can be removed", async () => {
     await open(main, "Mock main answer");
-    await click('[aria-label="Star chat"]');
-    await until(() => evaluate(`document.querySelector('[aria-label="Unstar chat"]')?.getAttribute('aria-pressed')==='true'`), "chat starred");
-    assert.ok(await evaluate(`${q(listLink(main))}.querySelector('[aria-label="Starred chat"]') !== null`));
+    await click('[aria-label="Pin chat"]');
+    await until(() => evaluate(`document.querySelector('[aria-label="Unpin chat"]')?.getAttribute('aria-pressed')==='true'`), "chat starred");
+    assert.ok(await evaluate(`${q(listLink(main))}.querySelector('[aria-label="Pinned chat"]') !== null`));
     await open(other, "Mock other answer");
     await open(main, "Mock main answer");
-    await click('[aria-label="Unstar chat"]');
-    await until(() => evaluate(`!!document.querySelector('[aria-label="Star chat"]:not(:disabled)')`), "chat unstarred");
+    await click('[aria-label="Unpin chat"]');
+    await until(() => evaluate(`!!document.querySelector('[aria-label="Pin chat"]:not(:disabled)')`), "chat unstarred");
     assert.equal(stars.size, 0);
   });
 

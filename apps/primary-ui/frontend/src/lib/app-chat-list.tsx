@@ -737,7 +737,7 @@ function useListState() {
       field: "starred",
       value: starred,
       write: () => starConversation(ref, starred),
-      failure: "Could not update the chat star.",
+      failure: "Could not update the pinned chat.",
     });
   }
 

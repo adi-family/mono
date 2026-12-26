@@ -9,10 +9,10 @@ import {
   FolderPlus,
   MessageSquare,
   Pencil,
+  Pin,
   Plus,
   Search,
   Sparkles,
-  Star,
   Trash2,
   User,
   Users,
@@ -716,7 +716,9 @@ function ItemKindIcon({ type }: { type: ChatFolderItemType }) {
     case "users":
       return <User aria-hidden="true" className="text-muted-foreground size-3.5 shrink-0" />;
     case "pinned":
-      return <Star aria-hidden="true" className="text-muted-foreground size-3.5 shrink-0" />;
+      return (
+        <Pin aria-hidden="true" className="text-muted-foreground size-3.5 shrink-0 rotate-45" />
+      );
     default:
       return (
         <MessageSquare aria-hidden="true" className="text-muted-foreground size-3.5 shrink-0" />

@@ -1,16 +1,17 @@
 import { memo, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { EyeOff, PhoneCall, Star } from "lucide-react";
+import { EyeOff, PhoneCall, Pin } from "lucide-react";
 
 import { cn } from "@design-system/ui";
 
 import type { Agent, Conversation } from "../../lib/app-chat";
+import { conversationAge } from "../../lib/app-chat-sidebar";
 import { conversationHref } from "../../lib/app-chat-transcript";
 import { useCall } from "../../lib/call-context";
 import { callRoomKeyForConversation } from "../../lib/call-protocol";
 import { formatUnreadBadge, unreadMessagesAriaLabel } from "../../lib/chat-unread-model";
 import { agentRunningKey } from "../../lib/custom-chats";
-import { AgentAvatar } from "../AgentAvatar";
+import { ChatThreadAvatar } from "./ChatThreadAvatar";
 import { SidebarDragLines } from "./SidebarDragLines";
 import {
   conversationStatusDotClass,
@@ -42,6 +43,7 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
   dragHeight,
   canDrag,
   sourceCount: _sourceCount,
+  now,
   sectionRefs,
   suppressClickKeyRef,
   onBeginDrag,
@@ -58,6 +60,7 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
   dragHeight: number | undefined;
   canDrag: boolean;
   sourceCount: number;
+  now: number;
   sectionRefs: RefObject<Map<string, HTMLElement>>;
   suppressClickKeyRef: RefObject<string | null>;
   onBeginDrag: (event: ReactPointerEvent<HTMLElement>, key: string, isCollapsed: boolean) => void;
@@ -74,6 +77,8 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
   const matchedAgent = agentsByKey.get(agentRunningKey(conversation.agent, conversation.source));
   const agentLabel = conversation.agentDisplayName ?? conversation.agent;
   const statusLabel = pinnedChatStatusLabel(conversation);
+  const age = conversationAge(conversation.lastActivity, now);
+  const lastActivityDate = age ? new Date(conversation.lastActivity) : null;
   const emphasized = Boolean(
     conversation.pendingQuestion || conversation.running || unreadCount > 0,
   );
@@ -152,7 +157,11 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
               }
             }}
           >
-            <AgentAvatar avatar={matchedAgent?.avatar} source={conversation.source} size="xs" />
+            <ChatThreadAvatar
+              agentAvatar={matchedAgent?.avatar}
+              source={conversation.source}
+              active={isActive}
+            />
             <span className="min-w-0 flex-1">
               <span className="flex min-w-0 items-center gap-1.5">
                 <span
@@ -206,16 +215,27 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
                   {agentLabel}
                   {statusLabel && <> · {statusLabel}</>}
                 </span>
+                {age && lastActivityDate && (
+                  <time
+                    data-slot="app-conversation-time"
+                    className="text-muted-foreground/75 shrink-0 font-mono text-[10px] leading-4 whitespace-nowrap"
+                    dateTime={lastActivityDate.toISOString()}
+                    title={`Last activity: ${lastActivityDate.toLocaleString()}`}
+                    aria-label={`Last activity: ${age}`}
+                  >
+                    {age}
+                  </time>
+                )}
               </span>
             </span>
           </a>
           <button
             type="button"
             draggable={false}
-            data-slot="app-pinned-chat-unstar"
-            aria-label={`Unstar ${conversation.title}`}
-            title="Unstar chat"
-            className="text-amber-500/80 hover:bg-foreground/10 hover:text-amber-500 focus-visible:ring-ring flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md outline-none transition-colors focus-visible:ring-2"
+            data-slot="app-pinned-chat-unpin"
+            aria-label={`Unpin ${conversation.title}`}
+            title="Unpin chat"
+            className="text-muted-foreground/75 hover:bg-foreground/10 hover:text-foreground focus-visible:ring-ring flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md outline-none transition-colors focus-visible:ring-2"
             onPointerDown={(event) => event.stopPropagation()}
             onClick={(event) => {
               event.preventDefault();
@@ -223,7 +243,7 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
               onUnstar(conversation);
             }}
           >
-            <Star aria-hidden="true" className="size-3.5 fill-current" />
+            <Pin aria-hidden="true" className="size-3.5 rotate-45 fill-current" />
           </button>
         </div>
       )}
@@ -260,7 +280,7 @@ export function PinnedChatDragPreview({
     >
       <SidebarDragLines active />
       <div className="flex min-w-0 flex-1 items-center gap-2">
-        <AgentAvatar avatar={matchedAgent?.avatar} source={conversation.source} size="xs" />
+        <ChatThreadAvatar agentAvatar={matchedAgent?.avatar} source={conversation.source} />
         <span className="min-w-0 flex-1">
           <span className="text-foreground block truncate text-[13px] leading-5 font-medium">
             {conversation.title}
@@ -280,7 +300,7 @@ export function PinnedChatDragPreview({
         </span>
       </div>
       <span className="flex size-6 shrink-0 items-center justify-center">
-        <Star className="size-3.5 shrink-0 fill-current text-amber-500/80" />
+        <Pin className="text-muted-foreground/75 size-3.5 shrink-0 rotate-45 fill-current" />
       </span>
     </div>,
     document.body,

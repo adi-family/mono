@@ -1,5 +1,5 @@
 import type { RefObject } from "react";
-import { Eye, EyeOff, MessageCircle, PhoneCall, Star } from "lucide-react";
+import { Eye, EyeOff, MessageCircle, PhoneCall, Pin } from "lucide-react";
 
 import { cn } from "@design-system/ui";
 
@@ -127,7 +127,10 @@ export function ConversationRow({
             )}
             {conversation.hidden && <EyeOff aria-label="Hidden chat" className="size-3 shrink-0" />}
             {conversation.starred && (
-              <Star aria-label="Starred chat" className="size-3 shrink-0 fill-current" />
+              <Pin
+                aria-label="Pinned chat"
+                className="text-muted-foreground/75 size-3 shrink-0 rotate-45 fill-current"
+              />
             )}
             {unreadCount > 0 && (
               <span
@@ -189,7 +192,10 @@ export function ConversationRow({
                 <EyeOff aria-label="Hidden chat" className="size-3 shrink-0" />
               )}
               {conversation.starred && (
-                <Star aria-label="Starred chat" className="size-3 shrink-0 fill-current" />
+                <Pin
+                  aria-label="Pinned chat"
+                  className="text-muted-foreground/75 size-3 shrink-0 rotate-45 fill-current"
+                />
               )}
               {unreadCount > 0 && (
                 <span
