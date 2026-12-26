@@ -7,6 +7,7 @@ import { Button, cn } from "@design-system/ui";
 import { conversationAge } from "../lib/app-chat-sidebar";
 import { notificationKey, type NotificationItem } from "../lib/notifications-api";
 import { useNotifications } from "../lib/notifications-context";
+import { useFocusTrap } from "../lib/focus";
 
 type InboxTab = "attention" | "all";
 
@@ -153,6 +154,14 @@ export function NotificationsInbox() {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [now, setNow] = useState(Date.now);
   const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const navigatingAwayRef = useRef(false);
+
+  useFocusTrap(dialogRef, inboxOpen, {
+    restoreFocusTo: triggerRef,
+    shouldRestoreFocus: () => !navigatingAwayRef.current,
+  });
 
   const hasUnreadError = useMemo(
     () => items.some((i) => !i.read && !i.snoozed_until && i.tier === "error"),
@@ -176,6 +185,7 @@ export function NotificationsInbox() {
       setMuteMenuOpen(false);
       return;
     }
+    navigatingAwayRef.current = false;
     setNow(Date.now());
     setSelectedIndex(0);
     if (attentionCount === 0 && items.some((i) => !i.snoozed_until)) {
@@ -202,6 +212,10 @@ export function NotificationsInbox() {
         (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
       if (event.key === "Escape") {
         event.preventDefault();
+        if (muteMenuOpen) {
+          setMuteMenuOpen(false);
+          return;
+        }
         setInboxOpen(false);
         return;
       }
@@ -232,9 +246,10 @@ export function NotificationsInbox() {
       document.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [inboxOpen, visibleItems, selectedIndex, dismiss, setInboxOpen]);
+  }, [inboxOpen, muteMenuOpen, visibleItems, selectedIndex, dismiss, setInboxOpen]);
 
   async function openItem(item: NotificationItem) {
+    navigatingAwayRef.current = true;
     setInboxOpen(false);
     navigate(item.href);
     if (!item.read) {
@@ -255,6 +270,7 @@ export function NotificationsInbox() {
   return (
     <div ref={containerRef} className="relative flex items-center">
       <Button
+        ref={triggerRef}
         type="button"
         variant="ghost"
         size="sm"
@@ -299,6 +315,7 @@ export function NotificationsInbox() {
 
       {inboxOpen && (
         <div
+          ref={dialogRef}
           role="dialog"
           aria-label="Notifications inbox"
           data-slot="notifications-inbox"

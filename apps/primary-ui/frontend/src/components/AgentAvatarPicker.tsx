@@ -11,6 +11,7 @@ import {
 } from "../lib/agent-avatars";
 import { agentsKey } from "../lib/agents";
 import { chatQueryKeys } from "../lib/app-chat-queries";
+import { useFocusTrap } from "../lib/focus";
 
 export function AgentAvatarPicker({
   value,
@@ -291,9 +292,24 @@ export function AgentAvatarDialog({
   onClose: () => void;
 }) {
   const queryClient = useQueryClient();
+  const dialogPanelRef = useRef<HTMLDivElement>(null);
   const [draft, setDraft] = useState(initialAvatar ?? "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+
+  useFocusTrap(dialogPanelRef, true);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
 
   async function save(nextValue: string) {
     setDraft(nextValue);
@@ -329,7 +345,10 @@ export function AgentAvatarDialog({
         }
       }}
     >
-      <div className="bg-popover text-popover-foreground border-border w-full max-w-md rounded-xl border p-4 shadow-lg">
+      <div
+        ref={dialogPanelRef}
+        className="bg-popover text-popover-foreground border-border w-full max-w-md rounded-xl border p-4 shadow-lg"
+      >
         <div className="mb-3 flex items-center justify-between gap-2">
           <div className="min-w-0">
             <h2 className="truncate text-sm font-semibold">Avatar for {displayName}</h2>

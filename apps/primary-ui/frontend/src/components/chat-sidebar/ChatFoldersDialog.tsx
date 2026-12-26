@@ -36,6 +36,7 @@ import {
   type ChatFolderMatchCandidate,
 } from "../../lib/chat-folders";
 import { ChatFolderIcon } from "./ChatFolderIcon";
+import { useFocusTrap } from "../../lib/focus";
 
 export interface ChatFolderPickableItem extends ChatFolderMatchCandidate {
   label: string;
@@ -91,7 +92,12 @@ export function ChatFoldersDialog({
   const [draft, setDraft] = useState<ChatFolder | null>(initialDraft);
   const [isNewDraft, setIsNewDraft] = useState<boolean>(Boolean(initialCreateWithItem));
   const [itemSearch, setItemSearch] = useState("");
+  const dialogPanelRef = useRef<HTMLDivElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
+
+  useFocusTrap(dialogPanelRef, true, {
+    initialFocusRef: draft ? nameInputRef : undefined,
+  });
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -258,7 +264,10 @@ export function ChatFoldersDialog({
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div className="bg-popover text-popover-foreground border-border flex max-h-[85svh] w-full max-w-md flex-col overflow-hidden rounded-xl border shadow-xl">
+      <div
+        ref={dialogPanelRef}
+        className="bg-popover text-popover-foreground border-border flex max-h-[85svh] w-full max-w-md flex-col overflow-hidden rounded-xl border shadow-xl"
+      >
         {/* Header */}
         <div className="border-border/70 flex shrink-0 items-center gap-2 border-b px-4 py-3">
           {draft && !initialEditFolderId && !initialCreateWithItem && (

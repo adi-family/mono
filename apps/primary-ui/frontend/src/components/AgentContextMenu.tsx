@@ -6,6 +6,7 @@ import { copyAdiRef } from "../lib/adi-refs";
 import type { Agent } from "../lib/app-chat";
 import { useChatSelection } from "../lib/app-chat-selection";
 import { folderAgentItemKey } from "../lib/chat-folders";
+import { getFocusableElements } from "../lib/focus";
 import { AgentAvatarDialog } from "./AgentAvatarPicker";
 import type { ChatFolderPickableItem } from "./chat-sidebar/ChatFoldersDialog";
 import { FolderMembershipMenuSection } from "./chat-sidebar/FolderMembershipMenuSection";
@@ -89,6 +90,17 @@ export function AgentContextMenu({
           event.preventDefault();
           event.stopPropagation();
           close();
+          return;
+        }
+        if (renaming && event.key === "Tab") {
+          const items = getFocusableElements(element.current);
+          if (items.length > 0) {
+            const current = items.indexOf(document.activeElement as HTMLElement);
+            const next = (current + (event.shiftKey ? -1 : 1) + items.length) % items.length;
+            event.preventDefault();
+            items[next]?.focus({ preventScroll: true });
+          }
+          return;
         }
         if (!renaming && ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
           event.preventDefault();

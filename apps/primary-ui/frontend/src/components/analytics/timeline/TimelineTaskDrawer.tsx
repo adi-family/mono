@@ -1,4 +1,5 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
+import { useFocusTrap } from "../../../lib/focus";
 import { useQuery } from "@tanstack/react-query";
 import {
   Activity,
@@ -57,6 +58,9 @@ export function TimelineTaskDrawer({
 }: TimelineTaskDrawerProps) {
   const selected = taskId ? enrichedById.get(taskId) : undefined;
   const { body, loading, error, onRetry } = useWholeTask(source, selected?.row);
+  const panelRef = useRef<HTMLElement>(null);
+
+  useFocusTrap(panelRef, Boolean(taskId && selected));
 
   useEffect(() => {
     if (!taskId) return;
@@ -113,7 +117,10 @@ export function TimelineTaskDrawer({
       />
 
       {/* Drawer panel */}
-      <aside className="bg-background relative z-10 flex h-full w-full max-w-xl flex-col border-l shadow-xl">
+      <aside
+        ref={panelRef}
+        className="bg-background relative z-10 flex h-full w-full max-w-xl flex-col border-l shadow-xl"
+      >
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b px-5 py-4">
           <div className="min-w-0 flex-1">

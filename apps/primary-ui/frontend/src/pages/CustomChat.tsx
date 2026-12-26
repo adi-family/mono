@@ -60,6 +60,13 @@ import { copyText } from "../lib/copy-text";
 import { useChatUnread } from "../lib/chat-unread";
 import { useCustomChatComposer, useMessageMentions } from "../lib/custom-chat-composer";
 import {
+  focusComposerInput,
+  getFocusableElements,
+  handleRovingFocusKeyDown,
+  scheduleFocusFrame,
+  shouldAutoFocusComposer,
+} from "../lib/focus";
+import {
   agentRunningKey,
   createCustomChat,
   customChatHref,
@@ -202,6 +209,10 @@ export function CustomChat() {
   const composerRef = useRef<HTMLDivElement>(null);
   const mediaPickerTriggerRef = useRef<HTMLButtonElement>(null);
   const actionsMenuRef = useRef<HTMLDivElement>(null);
+  const actionsButtonRef = useRef<HTMLButtonElement>(null);
+  const actionsMenuPanelRef = useRef<HTMLDivElement>(null);
+  const membersButtonRef = useRef<HTMLButtonElement>(null);
+  const memberSearchInputRef = useRef<HTMLInputElement>(null);
   const copyTimerRef = useRef<number | null>(null);
   const flashTimerRef = useRef<number | null>(null);
   const highlightedMessageId = hash.startsWith("#") ? hash.slice(1) : "";
@@ -233,6 +244,14 @@ export function CustomChat() {
 
   useEffect(() => {
     if (!actionsMenuOpen) return;
+    const cancelFrame = scheduleFocusFrame(() => {
+      const panel = actionsMenuPanelRef.current;
+      if (!panel) return;
+      const first =
+        panel.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)') ??
+        getFocusableElements(panel)[0];
+      first?.focus({ preventScroll: true });
+    });
     const onPointerDown = (event: PointerEvent) => {
       if (event.target instanceof Node && !actionsMenuRef.current?.contains(event.target)) {
         setActionsMenuOpen(false);
@@ -241,17 +260,41 @@ export function CustomChat() {
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
         setActionsMenuOpen(false);
         setConfirmDelete(false);
+        actionsButtonRef.current?.focus({ preventScroll: true });
       }
     };
     document.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
     return () => {
+      cancelFrame();
       document.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [actionsMenuOpen]);
+  }, [actionsMenuOpen, confirmDelete]);
+
+  useEffect(() => {
+    if (!managingParticipants) return;
+    const cancelFrame = scheduleFocusFrame(() => {
+      memberSearchInputRef.current?.focus({ preventScroll: true });
+    });
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        event.preventDefault();
+        event.stopPropagation();
+        setManagingParticipants(false);
+        membersButtonRef.current?.focus({ preventScroll: true });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      cancelFrame();
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [managingParticipants]);
 
   function flashCopied(key: string) {
     setCopiedKey(key);
@@ -435,6 +478,21 @@ export function CustomChat() {
   useEffect(() => {
     if (roomDisplayTitle) document.title = `${roomDisplayTitle} — ADI`;
   }, [roomDisplayTitle]);
+
+  // Focus the composer automatically when opening or switching rooms on desktop (unless jumping
+  // to a linked message hash or while another dialog/input holds focus).
+  const lastAutofocusedRoomRef = useRef<string>("");
+  useEffect(() => {
+    if (!room || highlightedMessageId) return;
+    const roomFocusKey = `${source ?? ""}:${room.id}`;
+    if (lastAutofocusedRoomRef.current === roomFocusKey) return;
+    if (!shouldAutoFocusComposer(composerRef.current)) return;
+    return scheduleFocusFrame(() => {
+      if (focusComposerInput(composerRef.current)) {
+        lastAutofocusedRoomRef.current = roomFocusKey;
+      }
+    });
+  }, [room?.id, source, highlightedMessageId]);
 
   const latestRoomMessage = room?.messages[room.messages.length - 1];
   const currentRoomUnread = room ? roomUnread(room.id, source) : 0;
@@ -686,32 +744,12 @@ export function CustomChat() {
   }, [activeMention?.query]);
 
   function focusComposer() {
-    const editable = composerRef.current?.querySelector<HTMLElement>(
-      "[data-slot=chat-composer-input]",
-    );
-    editable?.focus();
+    focusComposerInput(composerRef.current, { force: true });
   }
 
   function focusComposerEnd() {
     window.requestAnimationFrame(() => {
-      const editable = composerRef.current?.querySelector<HTMLElement>(
-        "[data-slot=chat-composer-input]",
-      );
-      if (!editable) return;
-      editable.focus();
-      if (editable instanceof HTMLTextAreaElement || editable instanceof HTMLInputElement) {
-        const len = editable.value.length;
-        editable.setSelectionRange(len, len);
-      } else if (editable.isContentEditable) {
-        const selection = window.getSelection();
-        if (selection) {
-          const range = document.createRange();
-          range.selectNodeContents(editable);
-          range.collapse(false);
-          selection.removeAllRanges();
-          selection.addRange(range);
-        }
-      }
+      focusComposerInput(composerRef.current, { toEnd: true, force: true });
     });
   }
 
@@ -1329,10 +1367,12 @@ export function CustomChat() {
             />
 
             <Button
+              ref={membersButtonRef}
               type="button"
               variant={managingParticipants ? "secondary" : "ghost"}
               size="sm"
               className="h-8 gap-1.5 px-2.5 text-xs"
+              aria-expanded={managingParticipants}
               onClick={() => {
                 setManagingParticipants((v) => !v);
                 setActionsMenuOpen(false);
@@ -1345,6 +1385,7 @@ export function CustomChat() {
 
             <div ref={actionsMenuRef} className="relative">
               <Button
+                ref={actionsButtonRef}
                 type="button"
                 variant={actionsMenuOpen ? "secondary" : "ghost"}
                 size="icon"
@@ -1363,9 +1404,36 @@ export function CustomChat() {
 
               {actionsMenuOpen && (
                 <div
-                  role="menu"
+                  ref={actionsMenuPanelRef}
+                  role={confirmDelete ? "dialog" : "menu"}
                   aria-label="Chat options"
                   className="bg-popover text-popover-foreground border-border absolute top-full right-0 z-40 mt-1 w-48 rounded-lg border p-1 shadow-lg"
+                  onKeyDown={(event) => {
+                    const panel = actionsMenuPanelRef.current;
+                    if (!panel) return;
+                    if (event.key === "Tab") {
+                      if (confirmDelete) {
+                        const items = getFocusableElements(panel);
+                        if (items.length > 0) {
+                          const current = items.indexOf(document.activeElement as HTMLElement);
+                          const next =
+                            (current + (event.shiftKey ? -1 : 1) + items.length) % items.length;
+                          event.preventDefault();
+                          items[next]?.focus({ preventScroll: true });
+                        }
+                      } else {
+                        setActionsMenuOpen(false);
+                        setConfirmDelete(false);
+                      }
+                      return;
+                    }
+                    if (!confirmDelete) {
+                      const items = Array.from(
+                        panel.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)'),
+                      );
+                      handleRovingFocusKeyDown(event, items, { orientation: "vertical" });
+                    }
+                  }}
                 >
                   {confirmDelete ? (
                     <div className="space-y-2 p-2">
@@ -1560,6 +1628,7 @@ export function CustomChat() {
           <div className="border-border bg-muted/30 mt-2.5 rounded-lg border p-2.5">
             <div className="mb-2 flex items-center gap-2">
               <input
+                ref={memberSearchInputRef}
                 type="search"
                 value={participantSearch}
                 onChange={(event) => setParticipantSearch(event.target.value)}
@@ -1571,7 +1640,10 @@ export function CustomChat() {
                 variant="ghost"
                 size="sm"
                 className="h-7 px-2 text-xs"
-                onClick={() => setManagingParticipants(false)}
+                onClick={() => {
+                  setManagingParticipants(false);
+                  membersButtonRef.current?.focus({ preventScroll: true });
+                }}
               >
                 Done
               </Button>

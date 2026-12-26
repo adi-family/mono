@@ -22,6 +22,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
+import { handleRovingFocusKeyDown, useFocusTrap } from "../../lib/focus";
 
 import {
   Autocomplete,
@@ -1176,6 +1177,9 @@ export function ConversationToolsDrawer({
   const navigate = useNavigate();
   const isPty = Boolean(agent?.caps?.interactive || agent?.backend?.startsWith("pty:"));
   const [tab, setTab] = useState<ConversationToolTab>(initialTab);
+  const panelRef = useRef<HTMLElement>(null);
+
+  useFocusTrap(panelRef, open);
 
   useEffect(() => {
     if (open) {
@@ -1234,6 +1238,7 @@ export function ConversationToolsDrawer({
 
       {/* Drawer panel */}
       <aside
+        ref={panelRef}
         data-slot="conversation-tools-panel"
         className={cn(
           "bg-background relative z-10 flex h-full w-full flex-col border-l shadow-2xl transition-[max-width] duration-200",
@@ -1266,6 +1271,18 @@ export function ConversationToolsDrawer({
           role="tablist"
           aria-label="Conversation tools"
           className="flex items-center gap-1 overflow-x-auto border-b px-3 py-2"
+          onKeyDown={(event) => {
+            const buttons = Array.from(
+              event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]'),
+            );
+            handleRovingFocusKeyDown(event, buttons, {
+              orientation: "horizontal",
+              onSelectIndex: (idx) => {
+                const next = tabs[idx];
+                if (next) setTab(next.id);
+              },
+            });
+          }}
         >
           {tabs.map((item) => {
             const Icon = item.icon;
@@ -1275,12 +1292,13 @@ export function ConversationToolsDrawer({
                 key={item.id}
                 type="button"
                 role="tab"
+                tabIndex={active ? 0 : -1}
                 data-tab={item.id}
                 title={"title" in item ? item.title : undefined}
                 aria-selected={active}
                 onClick={() => setTab(item.id)}
                 className={cn(
-                  "inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors",
+                  "focus-visible:ring-ring inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2",
                   active
                     ? "bg-secondary text-secondary-foreground"
                     : "text-muted-foreground hover:bg-muted/50 hover:text-foreground",

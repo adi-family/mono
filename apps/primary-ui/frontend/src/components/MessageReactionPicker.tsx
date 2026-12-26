@@ -3,6 +3,7 @@ import { Plus, Search, X } from "lucide-react";
 
 import { cn } from "@design-system/ui";
 
+import { handleRovingFocusKeyDown, useFocusTrap } from "../lib/focus";
 import {
   EMOJI_CATALOG,
   EMOJI_CATEGORIES,
@@ -34,10 +35,13 @@ export function MessageReactionPicker({
   onClose: () => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const quickStripRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [query, setQuery] = useState("");
   const [recentEmojis] = useState<string[]>(() => loadRecentEmojis());
+
+  useFocusTrap(containerRef, true);
 
   const quickStrip = useMemo(() => {
     const out: string[] = [];
@@ -96,7 +100,16 @@ export function MessageReactionPicker({
         expanded ? "w-72 p-2" : "p-1",
       )}
     >
-      <div className="flex items-center gap-0.5">
+      <div
+        ref={quickStripRef}
+        className="flex items-center gap-0.5"
+        onKeyDown={(event) => {
+          const buttons = Array.from(
+            quickStripRef.current?.querySelectorAll<HTMLElement>("button:not(:disabled)") ?? [],
+          );
+          handleRovingFocusKeyDown(event, buttons, { orientation: "horizontal" });
+        }}
+      >
         {quickStrip.map((emoji) => {
           const active = activeEmojis.has(emoji);
           return (

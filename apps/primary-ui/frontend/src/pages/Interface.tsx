@@ -19,6 +19,7 @@ import { useChatThread } from "../lib/app-chat-thread";
 import { callRoomKeyForConversation } from "../lib/call-protocol";
 import { useChatUnread } from "../lib/chat-unread";
 import { useExpertMode } from "../lib/expert-mode";
+import { focusComposerInput, scheduleFocusFrame, shouldAutoFocusComposer } from "../lib/focus";
 import { isConversationStartedByMe } from "../lib/notifications-api";
 import { useChatPreferences } from "../lib/chat-preferences";
 import {
@@ -190,6 +191,21 @@ export function Interface() {
     if (!openingRecent) document.title = `${title} — ADI`;
   }, [title, openingRecent]);
 
+  // Move focus into the composer when opening or switching to a conversation on desktop, without
+  // interrupting open dialogs or other active text inputs (e.g. sidebar search, inline rename).
+  const composerReady = !disabledReason && !openingRecent;
+  const lastAutofocusedKeyRef = useRef<string>("");
+  useEffect(() => {
+    if (!composerReady) return;
+    if (lastAutofocusedKeyRef.current === selectionKey) return;
+    if (!shouldAutoFocusComposer(composerArea.current)) return;
+    return scheduleFocusFrame(() => {
+      if (focusComposerInput(composerArea.current)) {
+        lastAutofocusedKeyRef.current = selectionKey;
+      }
+    });
+  }, [selectionKey, composerReady]);
+
   const latestCommittedTurn = (() => {
     const turns = snapshot?.turns;
     if (!turns || turns.length === 0) return undefined;
@@ -252,23 +268,7 @@ export function Interface() {
 
   async function edit(turn: AgentTurn) {
     if (!(await editMessage(turn))) return;
-    const input = composerArea.current?.querySelector<HTMLElement>(
-      "[data-slot=chat-composer-input]",
-    );
-    if (!input) return;
-    input.focus();
-    if (input instanceof HTMLTextAreaElement) {
-      input.setSelectionRange(input.value.length, input.value.length);
-    } else if (input.isContentEditable) {
-      const selection = window.getSelection();
-      if (selection) {
-        const range = document.createRange();
-        range.selectNodeContents(input);
-        range.collapse(false);
-        selection.removeAllRanges();
-        selection.addRange(range);
-      }
-    }
+    focusComposerInput(composerArea.current, { toEnd: true, force: true });
   }
 
   const showNoStarredAgents =

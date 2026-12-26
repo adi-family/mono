@@ -309,6 +309,12 @@ const ShowcaseLayoutFrame = memo(function ShowcaseLayoutFrame({
           <a
             href="#page-content"
             className="bg-background focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50 focus:rounded-md focus:border focus:p-3 sr-only"
+            onClick={(event) => {
+              const target = document.getElementById("page-content");
+              if (!target) return;
+              event.preventDefault();
+              target.focus({ preventScroll: false });
+            }}
           >
             Skip to content
           </a>

@@ -14,6 +14,7 @@ import { isLaunchable } from "../lib/app-chat-model";
 import { chatQueryKeys } from "../lib/app-chat-queries";
 import { useChatSelection } from "../lib/app-chat-selection";
 import { sourceKey, sourceName } from "../lib/app-chat-sources";
+import { handleRovingFocusKeyDown, useFocusTrap } from "../lib/focus";
 import {
   createCustomChat,
   customChatHref,
@@ -107,7 +108,15 @@ export function FindAgentDialog({
   const [selected, setSelected] = useState<CustomChatParticipant[]>(() => initialSelected ?? []);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const shouldRestoreFocusRef = useRef(true);
+
+  useFocusTrap(dialogRef, true, {
+    initialFocusRef: inputRef,
+    restoreFocusTo: anchor,
+    shouldRestoreFocus: () => shouldRestoreFocusRef.current,
+  });
 
   // Query paired users, profiles, and custom chats across this machine plus every unlocked
   // paired hub so teammates paired with team servers (e.g. hetzner-nosh) are always discoverable.
@@ -208,8 +217,8 @@ export function FindAgentDialog({
   const firstUsersError = usersResults.find((result) => result.isError)?.error;
 
   function close(restoreFocus = true) {
+    shouldRestoreFocusRef.current = restoreFocus;
     onClose();
-    if (restoreFocus) anchor.current?.focus();
   }
 
   useLayoutEffect(() => {
@@ -388,6 +397,7 @@ export function FindAgentDialog({
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label={customMode ? "Create custom chat" : "Find agent or user"}
@@ -419,7 +429,24 @@ export function FindAgentDialog({
 
         {/* Filter tabs + Custom Chat mode toggle */}
         <div className="border-border/70 flex items-center justify-between gap-2 border-b px-3 py-1.5">
-          <div className="flex items-center gap-1" role="tablist" aria-label="Filter people">
+          <div
+            className="flex items-center gap-1"
+            role="tablist"
+            aria-label="Filter people"
+            onKeyDown={(event) => {
+              const tabs = Array.from(
+                event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]'),
+              );
+              const values: readonly FilterTab[] = ["all", "agents", "users"];
+              handleRovingFocusKeyDown(event, tabs, {
+                orientation: "horizontal",
+                onSelectIndex: (idx) => {
+                  const next = values[idx];
+                  if (next) setTab(next);
+                },
+              });
+            }}
+          >
             {(
               [
                 ["all", "All", matchingAgents.length + matchingUsers.length],
@@ -431,9 +458,10 @@ export function FindAgentDialog({
                 key={value}
                 type="button"
                 role="tab"
+                tabIndex={tab === value ? 0 : -1}
                 aria-selected={tab === value}
                 className={cn(
-                  "rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+                  "focus-visible:ring-ring rounded-md px-2 py-1 text-[11px] font-medium transition-colors outline-none focus-visible:ring-2",
                   tab === value
                     ? "bg-foreground/10 text-foreground"
                     : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",

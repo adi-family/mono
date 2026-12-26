@@ -49,6 +49,7 @@ import { cn } from "@design-system/ui";
 import { useChatSelection } from "../lib/app-chat-selection";
 import { startElementCapture } from "../lib/element-capture";
 import { useExpertMode } from "../lib/expert-mode";
+import { useFocusTrap } from "../lib/focus";
 import { getLocalApps, savedLocalApps } from "../lib/home-apps";
 import { usePwaInstall } from "../lib/pwa";
 import { useTheme } from "../lib/theme";
@@ -112,14 +113,21 @@ export function CommandPalette() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const skipRestoreFocusRef = useRef(false);
+
+  useFocusTrap(dialogRef, open, {
+    initialFocusRef: inputRef,
+    shouldRestoreFocus: () => !skipRestoreFocusRef.current,
+  });
+
   useEffect(() => {
-    if (open) {
-      requestAnimationFrame(() => inputRef.current?.focus());
-    }
+    if (open) skipRestoreFocusRef.current = false;
   }, [open]);
 
   const items = useMemo<PaletteItem[]>(() => {
     const go = (to: string) => {
+      skipRestoreFocusRef.current = true;
       setOpen(false);
       navigate(to);
     };
@@ -133,6 +141,7 @@ export function CommandPalette() {
         icon: MessageSquarePlus,
         keywords: "conversation talk message",
         run: () => {
+          skipRestoreFocusRef.current = true;
           setOpen(false);
           newConversation();
         },
@@ -477,12 +486,16 @@ export function CommandPalette() {
         hint: app.host || app.description || app.id,
         icon: LayoutGrid,
         run: () => {
-          setOpen(false);
           if (app.href?.startsWith("/")) {
+            skipRestoreFocusRef.current = true;
+            setOpen(false);
             navigate(app.href);
           } else if (app.href) {
+            setOpen(false);
             window.open(app.href, "_blank", "noopener,noreferrer");
           } else {
+            skipRestoreFocusRef.current = true;
+            setOpen(false);
             navigate(`/apps/${encodeURIComponent(app.id)}`);
           }
         },
@@ -514,6 +527,7 @@ export function CommandPalette() {
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="Command palette"

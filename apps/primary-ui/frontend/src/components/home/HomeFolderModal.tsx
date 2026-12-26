@@ -5,6 +5,7 @@ import { Button } from "@design-system/ui";
 
 import type { HomeApp } from "../../lib/home-apps";
 import type { HomeFolder } from "../../lib/home-layout";
+import { useFocusTrap } from "../../lib/focus";
 import { AppTile } from "./AppTile";
 
 export function HomeFolderModal({
@@ -32,10 +33,15 @@ export function HomeFolderModal({
   onRemoveApp: (folderId: string, appKey: string) => void;
   onAppContextMenu: (event: React.MouseEvent, app: HomeApp, folderId: string) => void;
 }) {
+  const dialogRef = useRef<HTMLDivElement>(null);
   const folderNameRef = useRef<HTMLInputElement>(null);
   // A stored name is never blank and has no spaces around it, so until the field is left it shows
   // its own text. `before` is the name that an emptied field goes back to.
   const [edit, setEdit] = useState<{ text: string; before: string } | null>(null);
+
+  useFocusTrap(dialogRef, !hasContextMenu, {
+    initialFocusRef: autoFocusName ? folderNameRef : undefined,
+  });
 
   // Close the folder modal on Escape (unless a context menu is open on top of it).
   useEffect(() => {
@@ -66,6 +72,7 @@ export function HomeFolderModal({
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label={`${folder.name} folder`}

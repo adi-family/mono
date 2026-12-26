@@ -105,17 +105,6 @@ function AppLayout({
       {...props}
       style={{ ...style, "--app-sidebar-width": `${width}px` } as React.CSSProperties}
     >
-      {workspaceControls && (
-        <div
-          data-slot="app-workspace-controls"
-          className={cn(
-            "pointer-events-none absolute top-11 left-12 z-50",
-            focusMode && "top-0 left-0",
-          )}
-        >
-          {workspaceControls}
-        </div>
-      )}
       <AppSidebar
         {...primaryNavigationProps}
         className={cn(
@@ -138,6 +127,17 @@ function AppLayout({
       >
         {topbar}
       </AppTopbar>
+      {workspaceControls && (
+        <div
+          data-slot="app-workspace-controls"
+          className={cn(
+            "pointer-events-none absolute top-11 left-12 z-50",
+            focusMode && "top-0 left-0",
+          )}
+        >
+          {workspaceControls}
+        </div>
+      )}
       <div
         data-slot="app-layout-surface"
         {...surfaceProps}

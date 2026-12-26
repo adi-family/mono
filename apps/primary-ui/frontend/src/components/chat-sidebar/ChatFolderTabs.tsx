@@ -15,6 +15,7 @@ import { cn } from "@design-system/ui";
 import type { ChatFolder } from "../../lib/app-chat";
 import { ALL_FOLDER_ID, type ChatFolderBadge } from "../../lib/chat-folders";
 import { formatUnreadBadge, unreadMessagesAriaLabel } from "../../lib/chat-unread-model";
+import { handleRovingFocusKeyDown } from "../../lib/focus";
 import { ChatFolderIcon } from "./ChatFolderIcon";
 
 interface TabContextTarget {
@@ -70,11 +71,24 @@ export const ChatFolderTabs = memo(function ChatFolderTabs({
           role="tablist"
           aria-label="Chat folders"
           onWheel={handleWheel}
+          onKeyDown={(event) => {
+            const tabs = Array.from(
+              scrollerRef.current?.querySelectorAll<HTMLElement>('[role="tab"]') ?? [],
+            );
+            handleRovingFocusKeyDown(event, tabs, {
+              orientation: "horizontal",
+              onSelectIndex: (idx) => {
+                const nextId = tabs[idx]?.getAttribute("data-folder-id");
+                if (nextId) onSelectFolder(nextId);
+              },
+            });
+          }}
           className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
           <button
             type="button"
             role="tab"
+            tabIndex={activeFolderId === ALL_FOLDER_ID ? 0 : -1}
             aria-selected={activeFolderId === ALL_FOLDER_ID}
             data-folder-id={ALL_FOLDER_ID}
             onClick={() => onSelectFolder(ALL_FOLDER_ID)}
@@ -119,6 +133,7 @@ export const ChatFolderTabs = memo(function ChatFolderTabs({
                 }}
                 type="button"
                 role="tab"
+                tabIndex={isActive ? 0 : -1}
                 aria-selected={isActive}
                 data-folder-id={folder.id}
                 title={folder.name}

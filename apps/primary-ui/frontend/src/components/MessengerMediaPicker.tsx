@@ -1,7 +1,9 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Clock, Search, Smile, Sticker as StickerIcon, X } from "lucide-react";
 
 import { cn } from "@design-system/ui";
+
+import { handleRovingFocusKeyDown, useFocusTrap } from "../lib/focus";
 
 import {
   EMOJI_CATEGORIES,
@@ -165,11 +167,29 @@ export function MessengerMediaPicker({
   const panelRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
+  // Convert vertical mouse-wheel scrolling into horizontal scrolling on category/pack strips
+  // using a non-passive listener so the underlying chat doesn't scroll along with it.
+  const bindHorizontalWheel = useCallback((el: HTMLDivElement | null) => {
+    if (!el) return;
+    const onWheel = (event: WheelEvent) => {
+      if (Math.abs(event.deltaY) > Math.abs(event.deltaX) && el.scrollWidth > el.clientWidth) {
+        event.preventDefault();
+        el.scrollLeft += event.deltaY;
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
+
+  useFocusTrap(panelRef, open, {
+    initialFocusRef: searchRef,
+    restoreFocusTo: triggerRef,
+  });
+
   useEffect(() => {
     if (!open) return;
     setRecentEmojis(loadRecentEmojis());
     setRecentStickerIds(loadRecentStickerIds());
-    window.requestAnimationFrame(() => searchRef.current?.focus());
   }, [open]);
 
   useEffect(() => {
@@ -230,13 +250,34 @@ export function MessengerMediaPicker({
     >
       {/* Top tab switcher */}
       <div className="border-border/70 flex items-center justify-between gap-2 border-b px-2.5 py-2">
-        <div role="tablist" aria-label="Media kind" className="bg-muted/70 flex rounded-lg p-0.5">
+        <div
+          role="tablist"
+          aria-label="Media kind"
+          className="bg-muted/70 flex rounded-lg p-0.5"
+          onKeyDown={(event) => {
+            const tabs = Array.from(
+              event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]'),
+            );
+            const kinds: readonly ("emoji" | "stickers")[] = ["emoji", "stickers"];
+            handleRovingFocusKeyDown(event, tabs, {
+              orientation: "horizontal",
+              onSelectIndex: (idx) => {
+                const next = kinds[idx];
+                if (next) {
+                  setTab(next);
+                  setQuery("");
+                }
+              },
+            });
+          }}
+        >
           <button
             type="button"
             role="tab"
+            tabIndex={tab === "emoji" ? 0 : -1}
             aria-selected={tab === "emoji"}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+              "focus-visible:ring-ring inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors outline-none focus-visible:ring-2",
               tab === "emoji"
                 ? "bg-background text-foreground shadow-xs"
                 : "text-muted-foreground hover:text-foreground",
@@ -252,9 +293,10 @@ export function MessengerMediaPicker({
           <button
             type="button"
             role="tab"
+            tabIndex={tab === "stickers" ? 0 : -1}
             aria-selected={tab === "stickers"}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+              "focus-visible:ring-ring inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors outline-none focus-visible:ring-2",
               tab === "stickers"
                 ? "bg-background text-foreground shadow-xs"
                 : "text-muted-foreground hover:text-foreground",
@@ -300,20 +342,47 @@ export function MessengerMediaPicker({
 
       {/* Category / pack strip (hidden while searching) */}
       {!query.trim() && tab === "emoji" && (
-        <div className="border-border/60 flex items-center gap-1 border-b px-2 py-1">
+        <div
+          ref={bindHorizontalWheel}
+          role="tablist"
+          aria-label="Emoji categories"
+          className="border-border/60 flex min-w-0 items-center gap-1 overflow-x-auto overscroll-x-contain border-b px-2 py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          onKeyDown={(event) => {
+            const tabs = Array.from(
+              event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]'),
+            );
+            const ids: Array<EmojiCategoryId | "recent"> = [
+              ...(recentEmojis.length > 0 ? (["recent"] as const) : []),
+              ...EMOJI_CATEGORIES.map((c) => c.id),
+            ];
+            handleRovingFocusKeyDown(event, tabs, {
+              orientation: "horizontal",
+              onSelectIndex: (idx) => {
+                const next = ids[idx];
+                if (next) setEmojiCategory(next);
+                tabs[idx]?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+              },
+            });
+          }}
+        >
           {recentEmojis.length > 0 && (
             <button
               type="button"
+              role="tab"
+              tabIndex={emojiCategory === "recent" ? 0 : -1}
               title="Recent"
               aria-label="Recent emoji"
-              aria-pressed={emojiCategory === "recent"}
+              aria-selected={emojiCategory === "recent"}
               className={cn(
-                "flex h-7 items-center justify-center rounded-md px-2 text-xs transition-colors",
+                "focus-visible:ring-ring flex h-7 shrink-0 items-center justify-center rounded-md px-2 text-xs whitespace-nowrap transition-colors outline-none focus-visible:ring-2",
                 emojiCategory === "recent"
                   ? "bg-accent text-foreground"
                   : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
               )}
-              onClick={() => setEmojiCategory("recent")}
+              onClick={(event) => {
+                setEmojiCategory("recent");
+                event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+              }}
             >
               <Clock aria-hidden="true" className="size-3.5" />
             </button>
@@ -322,55 +391,93 @@ export function MessengerMediaPicker({
             <button
               key={cat.id}
               type="button"
+              role="tab"
+              tabIndex={emojiCategory === cat.id ? 0 : -1}
               title={cat.label}
               aria-label={cat.label}
-              aria-pressed={emojiCategory === cat.id}
+              aria-selected={emojiCategory === cat.id}
               className={cn(
-                "flex h-7 flex-1 items-center justify-center gap-1 rounded-md px-1.5 text-xs transition-colors",
+                "focus-visible:ring-ring flex h-7 shrink-0 items-center justify-center gap-1 rounded-md px-2 text-xs whitespace-nowrap transition-colors outline-none focus-visible:ring-2",
                 emojiCategory === cat.id
                   ? "bg-accent text-foreground font-medium"
                   : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
               )}
-              onClick={() => setEmojiCategory(cat.id)}
+              onClick={(event) => {
+                setEmojiCategory(cat.id);
+                event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+              }}
             >
               <span aria-hidden="true" className="text-sm leading-none">
                 {cat.icon}
               </span>
-              <span className="hidden truncate text-[11px] sm:inline">{cat.label}</span>
+              <span className="hidden text-[11px] sm:inline">{cat.label}</span>
             </button>
           ))}
         </div>
       )}
 
       {!query.trim() && tab === "stickers" && (
-        <div className="border-border/60 flex items-center gap-1 border-b px-2 py-1">
+        <div
+          ref={bindHorizontalWheel}
+          role="tablist"
+          aria-label="Sticker packs"
+          className="border-border/60 flex min-w-0 items-center gap-1 overflow-x-auto overscroll-x-contain border-b px-2 py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          onKeyDown={(event) => {
+            const tabs = Array.from(
+              event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]'),
+            );
+            const ids: Array<StickerPackId | "all" | "recent"> = [
+              ...(recentStickerIds.length > 0 ? (["recent"] as const) : []),
+              "all",
+              ...STICKER_PACKS.map((p) => p.id),
+            ];
+            handleRovingFocusKeyDown(event, tabs, {
+              orientation: "horizontal",
+              onSelectIndex: (idx) => {
+                const next = ids[idx];
+                if (next) setStickerPack(next);
+                tabs[idx]?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+              },
+            });
+          }}
+        >
           {recentStickerIds.length > 0 && (
             <button
               type="button"
+              role="tab"
+              tabIndex={stickerPack === "recent" ? 0 : -1}
               title="Recent stickers"
               aria-label="Recent stickers"
-              aria-pressed={stickerPack === "recent"}
+              aria-selected={stickerPack === "recent"}
               className={cn(
-                "flex h-7 items-center justify-center rounded-md px-2 text-xs transition-colors",
+                "focus-visible:ring-ring flex h-7 shrink-0 items-center justify-center rounded-md px-2 text-xs whitespace-nowrap transition-colors outline-none focus-visible:ring-2",
                 stickerPack === "recent"
                   ? "bg-accent text-foreground"
                   : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
               )}
-              onClick={() => setStickerPack("recent")}
+              onClick={(event) => {
+                setStickerPack("recent");
+                event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+              }}
             >
               <Clock aria-hidden="true" className="size-3.5" />
             </button>
           )}
           <button
             type="button"
-            aria-pressed={stickerPack === "all"}
+            role="tab"
+            tabIndex={stickerPack === "all" ? 0 : -1}
+            aria-selected={stickerPack === "all"}
             className={cn(
-              "h-7 rounded-md px-2 text-[11px] font-medium transition-colors",
+              "focus-visible:ring-ring h-7 shrink-0 rounded-md px-2 text-[11px] font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2",
               stickerPack === "all"
                 ? "bg-accent text-foreground"
                 : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
             )}
-            onClick={() => setStickerPack("all")}
+            onClick={(event) => {
+              setStickerPack("all");
+              event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+            }}
           >
             All
           </button>
@@ -378,14 +485,19 @@ export function MessengerMediaPicker({
             <button
               key={pack.id}
               type="button"
-              aria-pressed={stickerPack === pack.id}
+              role="tab"
+              tabIndex={stickerPack === pack.id ? 0 : -1}
+              aria-selected={stickerPack === pack.id}
               className={cn(
-                "flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition-colors",
+                "focus-visible:ring-ring flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2",
                 stickerPack === pack.id
                   ? "bg-accent text-foreground"
                   : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
               )}
-              onClick={() => setStickerPack(pack.id)}
+              onClick={(event) => {
+                setStickerPack(pack.id);
+                event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+              }}
             >
               <span aria-hidden="true">{pack.icon}</span>
               <span>{pack.label}</span>
