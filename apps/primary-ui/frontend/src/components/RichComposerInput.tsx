@@ -704,12 +704,22 @@ function detectActiveEmojiTrigger(root: HTMLElement): ActiveEmojiTrigger | null 
   const anchorRect = anchorRange.getBoundingClientRect();
   const caretRect = range.getBoundingClientRect();
   const fallbackRect = root.getBoundingClientRect();
-  const rect =
+  const composerEl = root.closest<HTMLElement>("[data-slot='chat-composer']") ?? root;
+  const composerRect = composerEl.getBoundingClientRect();
+  const rawRect =
     anchorRect.width > 0 || anchorRect.height > 0
       ? { left: anchorRect.left, top: anchorRect.top, bottom: anchorRect.bottom }
       : caretRect.width > 0 || caretRect.height > 0
         ? { left: caretRect.left, top: caretRect.top, bottom: caretRect.bottom }
         : { left: fallbackRect.left, top: fallbackRect.top, bottom: fallbackRect.bottom };
+  const rect =
+    composerRect.height > 0
+      ? {
+          left: rawRect.left,
+          top: Math.min(rawRect.top, composerRect.top),
+          bottom: Math.max(rawRect.bottom, composerRect.bottom),
+        }
+      : rawRect;
 
   return {
     node: startContainer as Text,
