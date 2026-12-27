@@ -16,6 +16,7 @@
 		0976FE606622E4266C65EACF /* Geist[wght].ttf in Resources */ = {isa = PBXBuildFile; fileRef = B08E124653CDC54E36FC7FEB /* Geist[wght].ttf */; };
 		09AA841D3AD581213D843097 /* GeistMono[wght].ttf in Resources */ = {isa = PBXBuildFile; fileRef = B0DEA0B4D7062D5708F038D4 /* GeistMono[wght].ttf */; };
 		09C38A92D48F0F5AE353A350 /* AdiRef.swift in Sources */ = {isa = PBXBuildFile; fileRef = A564B87DEF9C708034F80F4D /* AdiRef.swift */; };
+		0C3D9D570BCB5E242BBBCFDC /* agent-avatars in Resources */ = {isa = PBXBuildFile; fileRef = 791A0236E5D32D6DC014F85E /* agent-avatars */; };
 		109C92C93EF710F6B6A57AA1 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74132D97B81E97ABFDDE8B0F /* RootView.swift */; };
 		125C54B8F1D94F157CAEF24F /* ChatModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 144FCDDE93FBC904B0A7FA6B /* ChatModel.swift */; };
 		18D206692F525D7732ADAB4C /* NewTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = A66E1344A794A23B0DFE10F7 /* NewTab.swift */; };
@@ -67,6 +68,7 @@
 		BD50D57F114B6725BD9B7304 /* TasksView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55FC5D690FB973FF0AE91B96 /* TasksView.swift */; };
 		C04C6C35E9222B54CF3E05D3 /* ScanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B79D8C3479F11081A748B93 /* ScanView.swift */; };
 		C0A95E97B5CDEC0975F38134 /* NodeAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A4B68D5D65C35C2F43388E4 /* NodeAPI.swift */; };
+		C26B5173C524D276F7F2325A /* agent-avatars in Resources */ = {isa = PBXBuildFile; fileRef = 791A0236E5D32D6DC014F85E /* agent-avatars */; };
 		C2F84E8E6BE86A307B442A33 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 135E1D5460ED7431969EB180 /* Security.framework */; };
 		C811A4995BB1ABDCE2AA4A82 /* FleetModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B455AF868E08BF351E128AE /* FleetModel.swift */; };
 		C8FA70D2A53A2AC1536BC006 /* NetworkChange.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB1E9402B2B4DF0D961C68A7 /* NetworkChange.swift */; };
@@ -130,6 +132,7 @@
 		74132D97B81E97ABFDDE8B0F /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
 		74AB47C0B6791E8F7657B6C8 /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
 		77DD2F87D343DBA3317EC8D8 /* ServiceWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServiceWebView.swift; sourceTree = "<group>"; };
+		791A0236E5D32D6DC014F85E /* agent-avatars */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "agent-avatars"; path = "../primary-ui/frontend/src/assets/agent-avatars"; sourceTree = SOURCE_ROOT; };
 		7BCEFBC3A1A68DF5CDCF4ECB /* ChatTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatTests.swift; sourceTree = "<group>"; };
 		7D95749CEC0FE4822660AD37 /* Platform.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform.swift; sourceTree = "<group>"; };
 		9022E6221D9CC1870992A9F6 /* Mesh.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Mesh.swift; sourceTree = "<group>"; };
@@ -176,6 +179,30 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		0A3B3379EE6713E48E6BEE84 /* primary-ui */ = {
+			isa = PBXGroup;
+			children = (
+				29442B7BCB6306A68368A540 /* frontend */,
+			);
+			path = "primary-ui";
+			sourceTree = "<group>";
+		};
+		249218A879687BCF066D907B /* assets */ = {
+			isa = PBXGroup;
+			children = (
+				791A0236E5D32D6DC014F85E /* agent-avatars */,
+			);
+			path = assets;
+			sourceTree = "<group>";
+		};
+		29442B7BCB6306A68368A540 /* frontend */ = {
+			isa = PBXGroup;
+			children = (
+				6E8D1BD2CE1D1FE16B13C4F7 /* src */,
+			);
+			path = frontend;
+			sourceTree = "<group>";
+		};
 		3925E4B8E8361E4AF8228D38 /* Fonts */ = {
 			isa = PBXGroup;
 			children = (
@@ -198,14 +225,32 @@
 			path = AdiFleetUITests;
 			sourceTree = "<group>";
 		};
+		65309695E0C9DFE104B35F79 /* apps */ = {
+			isa = PBXGroup;
+			children = (
+				0A3B3379EE6713E48E6BEE84 /* primary-ui */,
+			);
+			name = apps;
+			path = ..;
+			sourceTree = "<group>";
+		};
 		686099E9265896403ABF1821 = {
 			isa = PBXGroup;
 			children = (
 				888659CA6CB142B50F620654 /* AdiFleet */,
 				4AF0E43F657C769849323974 /* AdiFleetUITests */,
+				65309695E0C9DFE104B35F79 /* apps */,
 				FB4789299EC95ABC0D76C47B /* Frameworks */,
 				816A2B67D83BE78512F7F04F /* Products */,
 			);
+			sourceTree = "<group>";
+		};
+		6E8D1BD2CE1D1FE16B13C4F7 /* src */ = {
+			isa = PBXGroup;
+			children = (
+				249218A879687BCF066D907B /* assets */,
+			);
+			path = src;
 			sourceTree = "<group>";
 		};
 		816A2B67D83BE78512F7F04F /* Products */ = {
@@ -384,6 +429,7 @@
 				3923397D0A9DB2204EFCAC38 /* GeistMono-OFL.txt in Resources */,
 				DA6F97E6A3917BCA367F63A6 /* GeistMono[wght].ttf in Resources */,
 				0976FE606622E4266C65EACF /* Geist[wght].ttf in Resources */,
+				C26B5173C524D276F7F2325A /* agent-avatars in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -395,6 +441,7 @@
 				C9D980BBE9FAD2EBD91F7D8D /* GeistMono-OFL.txt in Resources */,
 				09AA841D3AD581213D843097 /* GeistMono[wght].ttf in Resources */,
 				6DBF1D59BCBDED4382A96AB0 /* Geist[wght].ttf in Resources */,
+				0C3D9D570BCB5E242BBBCFDC /* agent-avatars in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
