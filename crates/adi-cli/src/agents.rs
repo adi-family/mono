@@ -862,17 +862,24 @@ pub(crate) fn run_agents(adi: Adi, command: AgentsCommand) -> Result<(), String>
                 })?;
                 return run_leased(
                     &store,
-                    &lease_url,
-                    &capability,
-                    &name,
-                    &message,
-                    dir.as_deref(),
-                    force,
-                    &pre_run,
-                    (!overrides.is_empty()).then_some(&overrides),
-                    no_task_given,
-                    wait,
-                    no_await,
+                    &LeasedRunArgs {
+                        lease_url: &lease_url,
+                        capability: &capability,
+                        name: &name,
+                        message: &message,
+                        dir: dir.as_deref(),
+                        force,
+                        pre_run: &pre_run,
+                        overrides: (!overrides.is_empty()).then_some(&overrides),
+                        no_task_given,
+                        follow: if wait {
+                            LeasedFollow::Wait
+                        } else if no_await {
+                            LeasedFollow::Detach
+                        } else {
+                            LeasedFollow::Await
+                        },
+                    },
                 );
             }
 
@@ -1737,25 +1744,45 @@ fn follow_the_run(
 /// (§11: "the CLI prints the answer exactly as it prints a local launch today, and
 /// `follow_the_run` registers the wake locally as before").
 ///
+/// How the CLI behaves after a leased launch succeeds.
+#[derive(Clone, Copy)]
+enum LeasedFollow {
+    Wait,
+    Await,
+    Detach,
+}
+
+/// Parameters for launching an agent through a leased capability against `adi-app`.
+struct LeasedRunArgs<'a> {
+    lease_url: &'a str,
+    capability: &'a str,
+    name: &'a str,
+    message: &'a str,
+    dir: Option<&'a str>,
+    force: bool,
+    pre_run: &'a [String],
+    overrides: Option<&'a RunOverrides>,
+    no_task_given: bool,
+    follow: LeasedFollow,
+}
+
 /// Refuses, rather than falling back to an in-process launch, the moment anything about reaching
 /// `adi-app` goes wrong — an unreachable app, a non-2xx answer, or an answer that isn't JSON —
 /// settling §15 Q3 as the body already does: moving credentials without `adi-app` ever seeing the
 /// launch is the one thing this must never do.
-#[allow(clippy::too_many_arguments)]
-fn run_leased(
-    store: &Agents,
-    lease_url: &str,
-    capability: &str,
-    name: &str,
-    message: &str,
-    dir: Option<&str>,
-    force: bool,
-    pre_run: &[String],
-    overrides: Option<&RunOverrides>,
-    no_task_given: bool,
-    wait: bool,
-    no_await: bool,
-) -> Result<(), String> {
+fn run_leased(store: &Agents, args: &LeasedRunArgs<'_>) -> Result<(), String> {
+    let LeasedRunArgs {
+        lease_url,
+        capability,
+        name,
+        message,
+        dir,
+        force,
+        pre_run,
+        overrides,
+        no_task_given,
+        follow,
+    } = *args;
     let mut body = serde_json::json!({ "name": name, "message": message, "force": force });
     if let Some(dir) = dir {
         body["working_dir"] = serde_json::Value::String(dir.to_string());
@@ -1800,7 +1827,7 @@ fn run_leased(
     let run_id = answer["run_id"].as_str().unwrap_or_default();
     if run_id.is_empty() {
         // A pty launch: no run to follow or wait on, same as a local one.
-        if wait {
+        if matches!(follow, LeasedFollow::Wait) {
             return Err(
                 "--wait needs a run that ends; a pty agent opens a pane instead".to_string(),
             );
@@ -1808,12 +1835,14 @@ fn run_leased(
         println!("{}", answer["message"].as_str().unwrap_or_default());
         return Ok(());
     }
-    if wait {
+    if matches!(follow, LeasedFollow::Wait) {
         return await_run(store, name, run_id);
     }
     println!("Started agent {name} through its lease at {lease_url}.");
     println!("  run:     {run_id}");
-    if !no_await && let Some(note) = follow_the_run(store, name, run_id, message, baseline_seq) {
+    if matches!(follow, LeasedFollow::Await)
+        && let Some(note) = follow_the_run(store, name, run_id, message, baseline_seq)
+    {
         println!();
         println!("{note}");
     }
@@ -2179,17 +2208,18 @@ pub(crate) mod tests {
         )));
         let err = run_leased(
             &store,
-            &format!("http://127.0.0.1:{port}"),
-            "whatever-capability",
-            "solver",
-            "go",
-            None,
-            false,
-            &[],
-            None,
-            false,
-            false,
-            true,
+            &LeasedRunArgs {
+                lease_url: &format!("http://127.0.0.1:{port}"),
+                capability: "whatever-capability",
+                name: "solver",
+                message: "go",
+                dir: None,
+                force: false,
+                pre_run: &[],
+                overrides: None,
+                no_task_given: false,
+                follow: LeasedFollow::Detach,
+            },
         )
         .expect_err("nothing listens there any more");
         assert!(err.contains("adi-app"), "{err}");

@@ -340,10 +340,10 @@ async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, opcode: u8, payload: &[u8
     Ok(())
 }
 
-/// SHA-1, needed by the handshake and nowhere else here — see `adi-app/src/ws.rs`'s copy of the
-/// same forty lines for why this isn't a dependency.
+/// SHA-1 (FIPS 180-4) for the WebSocket handshake, not for cryptographic security.
 #[allow(clippy::many_single_char_names)]
-fn sha1(data: &[u8]) -> [u8; 20] {
+#[must_use]
+pub fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [
         0x6745_2301,
         0xEFCD_AB89,

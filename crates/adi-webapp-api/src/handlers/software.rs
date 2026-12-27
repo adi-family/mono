@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
-use std::sync::{LazyLock, Mutex, mpsc};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -201,6 +201,10 @@ struct AuthSessionState {
 static AUTH_SESSIONS: LazyLock<Mutex<BTreeMap<String, AuthSessionState>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
+fn lock_auth_sessions() -> MutexGuard<'static, BTreeMap<String, AuthSessionState>> {
+    AUTH_SESSIONS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn auth_session_name(category: &str) -> String {
     format!("setup-auth:{category}")
 }
@@ -250,10 +254,7 @@ pub fn start_software_auth(config: &Config, secrets: &Secrets, body: &[u8]) -> R
             error: Some(format!("{category} is not installed on this machine.")),
             ..Default::default()
         };
-        AUTH_SESSIONS
-            .lock()
-            .unwrap()
-            .insert(category.clone(), failed.clone());
+        lock_auth_sessions().insert(category.clone(), failed.clone());
         return ok_json(&auth_dto(&category, &failed));
     };
 
@@ -302,14 +303,11 @@ pub fn start_software_auth(config: &Config, secrets: &Secrets, body: &[u8]) -> R
             error: Some(format!("Could not start sign-in command: {err}")),
             ..Default::default()
         };
-        AUTH_SESSIONS
-            .lock()
-            .unwrap()
-            .insert(category.clone(), failed.clone());
+        lock_auth_sessions().insert(category.clone(), failed.clone());
         return ok_json(&auth_dto(&category, &failed));
     }
 
-    AUTH_SESSIONS.lock().unwrap().insert(
+    lock_auth_sessions().insert(
         category.clone(),
         AuthSessionState {
             status: "starting".to_string(),
@@ -370,10 +368,7 @@ pub fn submit_software_auth(config: &Config, secrets: &Secrets, body: &[u8]) -> 
             error: Some("Sign-in session is no longer running. Start it again.".to_string()),
             ..existing
         };
-        AUTH_SESSIONS
-            .lock()
-            .unwrap()
-            .insert(category.clone(), failed.clone());
+        lock_auth_sessions().insert(category.clone(), failed.clone());
         return ok_json(&auth_dto(&category, &failed));
     }
 
@@ -383,10 +378,7 @@ pub fn submit_software_auth(config: &Config, secrets: &Secrets, body: &[u8]) -> 
             error: Some(format!("Could not send authorization code: {err}")),
             ..existing
         };
-        AUTH_SESSIONS
-            .lock()
-            .unwrap()
-            .insert(category.clone(), failed.clone());
+        lock_auth_sessions().insert(category.clone(), failed.clone());
         return ok_json(&auth_dto(&category, &failed));
     }
 
@@ -413,14 +405,12 @@ pub fn cancel_software_auth(body: &[u8]) -> Response {
     }
     let session_name = auth_session_name(&category);
     let _ = adi_pty::stop(&session_name);
-    AUTH_SESSIONS.lock().unwrap().remove(&category);
+    lock_auth_sessions().remove(&category);
     ok_json(&auth_dto(&category, &AuthSessionState::default()))
 }
 
 fn inspect_auth_session(config: &Config, secrets: &Secrets, category: &str) -> AuthSessionState {
-    let mut state = AUTH_SESSIONS
-        .lock()
-        .unwrap()
+    let mut state = lock_auth_sessions()
         .get(category)
         .cloned()
         .unwrap_or_default();
@@ -469,10 +459,7 @@ fn inspect_auth_session(config: &Config, secrets: &Secrets, category: &str) -> A
                     state.error = Some(format!("Captured token, but could not save it: {err}"));
                 }
             }
-            AUTH_SESSIONS
-                .lock()
-                .unwrap()
-                .insert(category.to_string(), state.clone());
+            lock_auth_sessions().insert(category.to_string(), state.clone());
             return state;
         }
     }
@@ -482,10 +469,7 @@ fn inspect_auth_session(config: &Config, secrets: &Secrets, category: &str) -> A
         state.status = "completed".to_string();
         state.needs_code = false;
         state.error = None;
-        AUTH_SESSIONS
-            .lock()
-            .unwrap()
-            .insert(category.to_string(), state.clone());
+        lock_auth_sessions().insert(category.to_string(), state.clone());
         return state;
     }
 
@@ -495,10 +479,7 @@ fn inspect_auth_session(config: &Config, secrets: &Secrets, category: &str) -> A
         state.status = "completed".to_string();
         state.needs_code = false;
         state.error = None;
-        AUTH_SESSIONS
-            .lock()
-            .unwrap()
-            .insert(category.to_string(), state.clone());
+        lock_auth_sessions().insert(category.to_string(), state.clone());
         return state;
     }
 
@@ -543,10 +524,7 @@ fn inspect_auth_session(config: &Config, secrets: &Secrets, category: &str) -> A
         }
     }
 
-    AUTH_SESSIONS
-        .lock()
-        .unwrap()
-        .insert(category.to_string(), state.clone());
+    lock_auth_sessions().insert(category.to_string(), state.clone());
     state
 }
 
@@ -775,6 +753,10 @@ const LOGIN_FRESH_FOR: Duration = Duration::from_secs(60);
 /// What `agy` last said about its login, by store. A process serves one store, its tests many.
 static AGY_LOGINS: Mutex<BTreeMap<PathBuf, AgyLogin>> = Mutex::new(BTreeMap::new());
 
+fn lock_agy_logins() -> MutexGuard<'static, BTreeMap<PathBuf, AgyLogin>> {
+    AGY_LOGINS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[derive(Default)]
 struct AgyLogin {
     /// How often this has been forgotten. An answer is kept only if that has not happened since the
@@ -805,7 +787,7 @@ impl KeptAnswer {
 /// again for the requests to come.
 pub(super) fn last_agy_login(config: &Config) -> Option<Output> {
     let install = SoftwareRegistry::with_config(config.clone()).resolve("antigravity")?;
-    let mut logins = AGY_LOGINS.lock().unwrap();
+    let mut logins = lock_agy_logins();
     let login = logins.entry(config.root().to_path_buf()).or_default();
     login.kept.take_if(|kept| !kept.is_from(&install));
     let generation = login.generation;
@@ -831,7 +813,7 @@ pub(super) fn last_agy_login(config: &Config) -> Option<Output> {
 fn ask_agy(config: &Config, install: SoftwareInstall, generation: u64) -> Option<Output> {
     let asked_at = Instant::now();
     let said = agy_login_status(&install, LOGIN_STATUS_LIMIT);
-    let mut logins = AGY_LOGINS.lock().unwrap();
+    let mut logins = lock_agy_logins();
     let login = logins.entry(config.root().to_path_buf()).or_default();
     // No answer says nothing about the login, so it does not replace one.
     if login.generation == generation && (said.is_some() || login.kept.is_none()) {
@@ -847,7 +829,7 @@ fn ask_agy(config: &Config, install: SoftwareInstall, generation: u64) -> Option
 /// Have the next request ask `agy` about its login, if it is `agy` that `category` is for.
 fn forget_agy_login(config: &Config, category: &str) {
     if normalize_slug(category) == "antigravity" {
-        let mut logins = AGY_LOGINS.lock().unwrap();
+        let mut logins = lock_agy_logins();
         let login = logins.entry(config.root().to_path_buf()).or_default();
         login.generation += 1;
         login.kept = None;
@@ -1469,7 +1451,7 @@ echo "Signed in as $account (Google OAuth)."
         }
 
         fn login<T>(&self, look: impl FnOnce(&mut AgyLogin) -> T) -> T {
-            let mut logins = AGY_LOGINS.lock().unwrap();
+            let mut logins = lock_agy_logins();
             look(logins.get_mut(self.config.root()).unwrap())
         }
     }

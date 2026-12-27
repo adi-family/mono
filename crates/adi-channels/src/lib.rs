@@ -28,7 +28,7 @@ mod tls;
 pub mod token;
 pub mod tool;
 pub mod turn;
-mod ws;
+pub mod ws;
 
 pub use client::RouterClient;
 pub use connect::Connected;

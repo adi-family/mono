@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
@@ -47,6 +47,10 @@ struct Session {
 
 static SESSIONS: LazyLock<Mutex<BTreeMap<String, Session>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn lock_sessions() -> MutexGuard<'static, BTreeMap<String, Session>> {
+    SESSIONS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Launch `argv` under a fresh pty as session `name`, in `cwd`, with `env` overlaid on the
 /// inherited environment. `strip` names additional inherited variables to remove before `env` is
@@ -128,7 +132,7 @@ pub fn launch(
             alive.store(false, Ordering::Relaxed);
         });
     }
-    let replaced = SESSIONS.lock().unwrap().insert(
+    let replaced = lock_sessions().insert(
         name.to_string(),
         Session {
             _master: pair.master,
@@ -147,18 +151,14 @@ pub fn launch(
 
 #[must_use]
 pub fn is_running(name: &str) -> bool {
-    SESSIONS
-        .lock()
-        .unwrap()
+    lock_sessions()
         .get(name)
         .is_some_and(|s| s.alive.load(Ordering::Relaxed))
 }
 
 #[must_use]
 pub fn running(prefix: &str) -> BTreeSet<String> {
-    SESSIONS
-        .lock()
-        .unwrap()
+    lock_sessions()
         .iter()
         .filter(|(n, s)| n.starts_with(prefix) && s.alive.load(Ordering::Relaxed))
         .map(|(n, _)| n.clone())
@@ -167,7 +167,7 @@ pub fn running(prefix: &str) -> BTreeSet<String> {
 
 #[must_use]
 pub fn capture(name: &str) -> Option<String> {
-    let reg = SESSIONS.lock().unwrap();
+    let reg = lock_sessions();
     let session = reg.get(name)?;
     let parser = session.parser.lock().ok()?;
     Some(parser.screen().contents().trim_end().to_string())
@@ -190,9 +190,7 @@ pub fn send_keys(name: &str, text: &str, key: &str) -> Result<(), Error> {
     };
     // The registry is let go before the write, not after: a write that blocks while holding it
     // would park every pty call in the process, including the `stop` that takes the child away.
-    let Some(writer) = SESSIONS
-        .lock()
-        .unwrap()
+    let Some(writer) = lock_sessions()
         .get(name)
         .map(|session| Arc::clone(&session.writer))
     else {
@@ -212,9 +210,8 @@ pub fn send_keys(name: &str, text: &str, key: &str) -> Result<(), Error> {
 }
 
 pub fn stop(name: &str) -> Result<bool, Error> {
-    let mut session = match SESSIONS.lock().unwrap().remove(name) {
-        Some(s) => s,
-        None => return Ok(false),
+    let Some(mut session) = lock_sessions().remove(name) else {
+        return Ok(false);
     };
     let was_live = session.alive.load(Ordering::Relaxed);
     let _ = session.killer.kill();

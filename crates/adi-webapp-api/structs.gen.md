@@ -4,7 +4,7 @@
 
 > The wire contract and server handlers for the adi webapp: serde DTO types (compiled everywhere, incl. wasm) plus the /api/* logic over adi-ports-manager behind the `server` feature.
 
-559 structs · 28 enums · 3 type aliases across 23 files.
+559 structs · 28 enums · 3 type aliases across 39 files.
 
 ## Index
 
@@ -30,7 +30,23 @@
 - [`src/handlers/voice.rs`](#srchandlersvoicers) — `Wire`, `Engine`, `AgentProvider`
 - [`src/http.rs`](#srchttprs) — `Request`
 - [`src/origin.rs`](#srcoriginrs) — `Refusal`
-- [`src/types.rs`](#srctypesrs) — `Health`, `UpdateState`, `ChangelogEntry`, `ChangelogPage`, `SystemStatus`, `SystemService`, `SystemAction`, `SystemSetup`, `RunSystemAction`, `SetSystemPower`, `Accepted`, `DiagnosticReport`, `SharedAssetsMode`, `SharedAssetsState`, `SetSharedAssets`, `UsageEventsState`, `SetUsageEvents`, `SetAgentReports`, `Range`, `Lease`, `PortsState`, `ProcessUsage`, `UsedPort`, `UsedPorts`, `LeaseRef`, `ReserveResponse`, `ReleaseResponse`, `MeshState`, `MeshForward`, `MeshPortRef`, `MeshPeerRef`, `MeshForwardRef`, `MeshListenRef`, `FleetState`, `SiblingRequestDto`, `SiblingCandidateDto`, `SiblingsMe`, `SiblingRequestInput`, `SiblingConfirmInput`, `SiblingCancelInput`, `SiblingUnlinkInput`, `FleetNode`, `FleetRef`, `FleetRename`, `FleetGrantRef`, `FleetInstructions`, `FleetRoleUpdate`, `FleetAclUpdate`, `AclMe`, `FleetInvite`, `FleetJoinRef`, `FleetInviteRequest`, `FleetInvites`, `FleetPendingInvite`, `FleetInviteCancel`, `FleetJoined`, `Project`, `ProjectsState`, `NewProject`, `ProjectRef`, `RenameProject`, `ProjectRenamed`, `StartService`, `StartResult`, `StopResult`, `NewService`, `NewServiceDocker`, `ServiceState`, `ServicePort`, `ProjectService`, `ProjectDetail`, `TaskRow`, `TasksState`, `NewTask`, `UpdateTask`, `TaskConversationsState`, `TaskConversationDto`, `TaskActivityDto`, `TaskCommentDto`, `TaskCommentsState`, `AddTaskComment`, `DeleteTaskComment`, `TaskDetailState`, `TaskRef`, `CompleteTask`, `GiveUpTask`, `ToolDto`, `ToolsState`, `NewTool`, `LinkTool`, `ToolRef`, `ToolScript`, `WriteToolScript`, `ToolUi`, `WriteToolUi`, `RunTool`, `ToolRunResult`, `McpValueDto`, `McpTransportDto`, `McpOAuthStatusDto`, `McpOAuthStarted`, `McpServerDto`, `McpServersState`, `SaveMcpServer`, `McpServerRef`, `McpOAuthRef`, `McpAppToolsReq`, `McpAppToolDto`, `McpAppToolsResp`, `McpAppAgentCatalogReq`, `McpAppServerCatalogDto`, `McpAppAgentCatalogResp`, `McpAppResourceReq`, `McpAppCspDto`, `McpAppResourceResp`, `McpAppCallReq`, `McpAppRpcResp`, `AgentFormSpec`, `AgentSetupPreset`, `AgentSetupSecret`, `AgentBackendOption`, `AgentFormField`, `AgentFieldOwner`, `AgentFormOption`, `AgentFormFieldKind`, `AgentBackendRowDto`, `AgentDto`, `AgentsState`, `CanSpawnRuleDto`, `SpawnedByDto`, `SpawnRefusalDto`, `ProjectRunLimit`, `SetRunLimit`, `SetSpawnPolicy`, `SpawnRuleEdit`, `SetAutoTitle`, `SaveAgent`, `AgentRef`, `SetAgentAvatar`, `RunAgent`, `AgentRunOverrides`, `TranscriptView`, `RunRef`, `RunSteps`, `AgentSteps`, `ReactToRunMessage`, `HideRun`, `StarRun`, `RenameRun`, `ReplyToRun`, `QueueMode`, `AgentAttachment`, `AnswerRun`, `AgentQuestion`, `AgentChoice`, `AgentAsk`, `PendingAsk`, `PendingAsks`, `AgentGoal`, `PromptsOf`, `AgentPrompt`, `AgentPrompts`, `GoalsOf`, `SetGoal`, `CloseGoal`, `AgentGoals`, `AgentAwaitMcpAuth`, `AgentAwaitAdiReport`, `AgentAwait`, `ResolveAdiReport`, `IgnoreAwait`, `AgentAwaits`, `UnqueueFromRun`, `RewindConversation`, `AgentTurn`, `TurnMarker`, `AgentToolStatus`, `AgentStep`, `EventVisibility`, `AgentTurnMetrics`, `AgentCapabilities`, `RunState`, `AgentRunInfo`, `AgentRunOutcome`, `AgentRuns`, `AllAgentRuns`, `ChatFolder`, `UserConfig`, `UserProfile`, `UserProfilesState`, `UpdateUserProfile`, `CustomChatParticipantKind`, `CustomChatParticipant`, `CustomChatAgentLink`, `CustomChatReplyRef`, `CustomChatReaction`, `CustomChatMessage`, `CustomChatRoom`, `CustomChatSummary`, `CustomChatsState`, `CustomChatRoomView`, `CreateCustomChat`, `SendCustomChatMessage`, `EditCustomChatMessage`, `ReactCustomChatMessage`, `UpdateCustomChat`, `CustomChatRef`, `RunGroup`, `AgentRunResult`, `ReviewRun`, `AgentReviewStarted`, `AgentKeys`, `AgentPeek`, `AgentStepRef`, `AgentToolUse`, `AgentChatStats`, `AgentTokenSource`, `AgentRepeatShape`, `AgentTokenSite`, `AgentTokenSplit`, `AgentRepeat`, `AgentNearDup`, `AgentTokens`, `RunTraceRequest`, `SimulateAgent`, `AgentToken`, `AgentSimSection`, `AgentSimField`, `AgentSimFieldKind`, `AgentSimTool`, `AgentSimState`, `AgentSimBlock`, `SimulateTurn`, `AgentSimResult`, `AgentSimTurn`, `DetectedAccountDto`, `DetectedMigrationSourceDto`, `MetaState`, `TriggerKindOption`, `TriggerRuntimeOption`, `TriggerPresetField`, `TriggerPreset`, `HookSecretStatus`, `TriggerDto`, `TriggersState`, `EventTypeDto`, `SaveTrigger`, `EmitEvent`, `EmitAck`, `TriggerRef`, `TriggerFireResult`, `TriggerLog`, `RelayKey`, `HookAck`, `WorkflowsState`, `WorkflowDto`, `WorkflowRef`, `RunWorkflow`, `WorkflowStarted`, `RunsQuery`, `RunsState`, `RunDto`, `WorkflowRunRef`, `RunDetailDto`, `StepDto`, `RewindRun`, `FileEntry`, `FilesRef`, `DirListing`, `FileContent`, `WriteFile`, `FsRef`, `FsListing`, `FsContent`, `FsGitBaseRef`, `FsGitBaseContent`, `FsGitLogRef`, `FsGitCommit`, `FsGitLog`, `FsWrite`, `FsCreate`, `FsBinaryContent`, `FsWriteBinary`, `FsSqliteRef`, `FsSqliteTables`, `FsSqliteSchema`, `FsSqliteQuery`, `ProjectHookDto`, `WorkspaceDto`, `WorkspacesState`, `WorkspacesRef`, `NewWorkspace`, `WorkspaceRef`, `ProjectHookRef`, `NewProjectHook`, `WorkspaceCreateResult`, `ProjectHookRunResult`, `WorkspaceTermRef`, `WorkspaceTermKeys`, `WorkspaceTerm`, `ProjectHookLog`, `HiveService`, `HiveState`, `FrontDoorStatus`, `Dashboard`, `NewDashboard`, `DashboardsState`, `DashboardCreated`, `DashboardTemplate`, `DashboardTemplatesState`, `DashboardRef`, `SetDashboardProject`, `TransferMode`, `TransferDashboard`, `DashboardTransferred`, `MarketplaceState`, `MarketplaceSource`, `MarketplaceApp`, `MarketplaceQuestion`, `MarketplaceRelease`, `MarketplacePublisher`, `MarketplaceElementPreview`, `MarketplaceBundleStatus`, `MarketplaceBundleInstall`, `MarketplaceBundleElement`, `MarketplaceMedia`, `MarketplaceMediaKind`, `MarketplaceInstall`, `InstallMarketplaceApp`, `UninstallMarketplaceElement`, `StartMarketplaceApp`, `StartMarketplaceService`, `UpdateMarketplaceApp`, `UpdateMarketplaceBundle`, `AddMarketplaceSource`, `MarketplaceDone`, `FleetDashboards`, `NodeDashboards`, `NodeDashboard`, `UnlockNode`, `FleetNodes`, `FleetNodeAccess`, `FleetReach`, `NodeReach`, `Reach`, `NodeServiceRef`, `SecretDto`, `OAuthInfoDto`, `SetOAuthSecret`, `SecretsState`, `SetSecret`, `SecretRef`, `RevealedSecret`, `OAuthCallbackUrlRequest`, `OAuthCallbackUrlResponse`, `StartOAuthFlow`, `StartedOAuthFlow`, `OAuthFlowStatusDto`, `MySecretDto`, `MySecretsState`, `SetMySecret`, `WrapDto`, `RemoveMySecret`, `SetMySettings`, `SetSecretsPolicy`, `SecretsPolicyState`, `DbInfoDto`, `DbState`, `DbScope`, `DbColumnDto`, `DbTableDto`, `DbTablesState`, `DbSchema`, `DbQuery`, `DbQueryResult`, `DbExecResult`, `LimitRuleDto`, `ProbeDto`, `LlmBackendDto`, `HoldDto`, `LlmBackendsDto`, `ContextWarningDto`, `DanglingRowDto`, `LlmSettingsDto`, `SaveLlmBackend`, `LlmBackendRef`, `SaveLlmSettings`, `TestLlmBackend`, `TestResultDto`, `ListBackendModelsRequest`, `BackendModelOptionDto`, `BackendModelsDto`, `EmbeddingBackendDto`, `EmbeddingBackendsDto`, `ConsumerIndexStatusDto`, `ConsumerAssignmentDto`, `SaveEmbeddingBackend`, `EmbeddingBackendRef`, `SaveEmbeddingSettings`, `TestEmbeddingBackend`, `ReembedConsumerRequest`, `ReembedConsumerDto`, `LlmQuery`, `LlmCallRef`, `LlmTokens`, `LlmCallDto`, `LlmGroupDto`, `LlmSummary`, `LlmBucketDto`, `LlmCalls`, `LlmHeaderDto`, `LlmBlockDto`, `LlmCallDetail`, `LlmEventCountDto`, `ApiError`, `KnowledgeBaseDto`, `KnowledgeProviderDto`, `KnowledgeState`, `KnowledgeNoteDto`, `KnowledgeNotes`, `KnowledgeHitDto`, `KnowledgeResults`, `KnowledgeSearch`, `KnowledgeBaseRef`, `NewKnowledgeBase`, `NewKnowledgeNote`, `KnowledgeNoteRef`, `KnowledgeSaved`, `KnowledgeReembed`, `KnowledgeSimilarRequest`, `KnowledgeSimilarResponse`, `KnowledgeSimilarPairsRequest`, `KnowledgeSimilarPairDto`, `KnowledgeSimilarPairsResponse`, `KnowledgeSimilarityMapRequest`, `KnowledgeSimilarityPointDto`, `KnowledgeSimilarityEdgeDto`, `KnowledgeSimilarityMapResponse`, `VoiceEngineDto`, `VoiceState`, `VoiceAgentDto`, `Transcript`, `RealtimeSessionRequest`, `RealtimeSessionDto`, `ChannelTargetDto`, `ChannelAllowlistDto`, `ChannelConnectionDto`, `ChannelsState`, `ConnectChannel`, `ChannelConnected`, `ChannelRef`, `RouteChannel`, `PauseChannel`, `AllowChannel`, `ChannelReplyRequest`, `ChannelProviderStatus`, `SoftwareCategoryDto`, `SoftwareInstallDto`, `SoftwareStateDto`, `SaveSoftwareRequest`, `SoftwareRef`, `SetSoftwareDefaultRequest`, `ProbeSoftwareRequest`, `InstallSoftwareRequest`, `InstallSoftwareResponseDto`, `StartSoftwareAuthRequest`, `SubmitSoftwareAuthRequest`, `SoftwareAuthStatusDto`, `SoftwareProbeDto`, `NotificationRule`, `TaggedInChatsSettings`, `StartedByMeSettings`, `NotificationSettings`, `NotificationItem`, `NotificationsState`, `NotificationAckRequest`, `ChatUnreadState`, `MarkChatReadRequest`, `MarkAllChatsReadRequest`
+- [`src/types/agents.rs`](#srctypesagentsrs) — `AgentFormSpec`, `AgentSetupPreset`, `AgentSetupSecret`, `AgentBackendOption`, `AgentFormField`, `AgentFieldOwner`, `AgentFormOption`, `AgentFormFieldKind`, `AgentBackendRowDto`, `AgentDto`, `AgentsState`, `CanSpawnRuleDto`, `SpawnedByDto`, `SpawnRefusalDto`, `ProjectRunLimit`, `SetRunLimit`, `SetSpawnPolicy`, `SpawnRuleEdit`, `SetAutoTitle`, `SaveAgent`, `AgentRef`, `SetAgentAvatar`, `RunAgent`, `AgentRunOverrides`, `RunGroup`, `AgentRunResult`, `ReviewRun`, `AgentReviewStarted`, `AgentKeys`, `AgentPeek`, `AgentStepRef`, `AgentToolUse`, `AgentChatStats`, `AgentTokenSource`, `AgentRepeatShape`, `AgentTokenSite`, `AgentTokenSplit`, `AgentRepeat`, `AgentNearDup`, `AgentTokens`, `RunTraceRequest`, `SimulateAgent`, `AgentToken`, `AgentSimSection`, `AgentSimField`, `AgentSimFieldKind`, `AgentSimTool`, `AgentSimState`, `AgentSimBlock`, `SimulateTurn`, `AgentSimResult`, `AgentSimTurn`, `DetectedAccountDto`, `DetectedMigrationSourceDto`, `MetaState`
+- [`src/types/automation.rs`](#srctypesautomationrs) — `TriggerKindOption`, `TriggerRuntimeOption`, `TriggerPresetField`, `TriggerPreset`, `HookSecretStatus`, `TriggerDto`, `TriggersState`, `EventTypeDto`, `SaveTrigger`, `EmitEvent`, `EmitAck`, `TriggerRef`, `TriggerFireResult`, `TriggerLog`, `RelayKey`, `HookAck`, `WorkflowsState`, `WorkflowDto`, `WorkflowRef`, `RunWorkflow`, `WorkflowStarted`, `RunsQuery`, `RunsState`, `RunDto`, `WorkflowRunRef`, `RunDetailDto`, `StepDto`, `RewindRun`
+- [`src/types/channels.rs`](#srctypeschannelsrs) — `ChannelTargetDto`, `ChannelAllowlistDto`, `ChannelConnectionDto`, `ChannelsState`, `ConnectChannel`, `ChannelConnected`, `ChannelRef`, `RouteChannel`, `PauseChannel`, `AllowChannel`, `ChannelReplyRequest`, `ChannelProviderStatus`
+- [`src/types/custom_chats.rs`](#srctypescustom_chatsrs) — `ChatFolder`, `UserConfig`, `UserProfile`, `UserProfilesState`, `UpdateUserProfile`, `CustomChatParticipantKind`, `CustomChatParticipant`, `CustomChatAgentLink`, `CustomChatReplyRef`, `CustomChatReaction`, `CustomChatMessage`, `CustomChatRoom`, `CustomChatSummary`, `CustomChatsState`, `CustomChatRoomView`, `CreateCustomChat`, `SendCustomChatMessage`, `EditCustomChatMessage`, `ReactCustomChatMessage`, `UpdateCustomChat`, `CustomChatRef`
+- [`src/types/files.rs`](#srctypesfilesrs) — `FileEntry`, `FilesRef`, `DirListing`, `FileContent`, `WriteFile`, `FsRef`, `FsListing`, `FsContent`, `FsGitBaseRef`, `FsGitBaseContent`, `FsGitLogRef`, `FsGitCommit`, `FsGitLog`, `FsWrite`, `FsCreate`, `FsBinaryContent`, `FsWriteBinary`, `FsSqliteRef`, `FsSqliteTables`, `FsSqliteSchema`, `FsSqliteQuery`, `ProjectHookDto`, `WorkspaceDto`, `WorkspacesState`, `WorkspacesRef`, `NewWorkspace`, `WorkspaceRef`, `ProjectHookRef`, `NewProjectHook`, `WorkspaceCreateResult`, `ProjectHookRunResult`, `WorkspaceTermRef`, `WorkspaceTermKeys`, `WorkspaceTerm`, `ProjectHookLog`
+- [`src/types/fleet.rs`](#srctypesfleetrs) — `MeshState`, `MeshForward`, `MeshPortRef`, `MeshPeerRef`, `MeshForwardRef`, `MeshListenRef`, `FleetState`, `SiblingRequestDto`, `SiblingCandidateDto`, `SiblingsMe`, `SiblingRequestInput`, `SiblingConfirmInput`, `SiblingCancelInput`, `SiblingUnlinkInput`, `FleetNode`, `FleetRef`, `FleetRename`, `FleetGrantRef`, `FleetInstructions`, `FleetRoleUpdate`, `FleetAclUpdate`, `AclMe`, `FleetInvite`, `FleetJoinRef`, `FleetInviteRequest`, `FleetInvites`, `FleetPendingInvite`, `FleetInviteCancel`, `FleetJoined`
+- [`src/types/hive.rs`](#srctypeshivers) — `HiveService`, `HiveState`, `FrontDoorStatus`, `Dashboard`, `NewDashboard`, `DashboardsState`, `DashboardCreated`, `DashboardTemplate`, `DashboardTemplatesState`, `DashboardRef`, `SetDashboardProject`, `TransferMode`, `TransferDashboard`, `DashboardTransferred`, `FleetDashboards`, `NodeDashboards`, `NodeDashboard`, `UnlockNode`, `FleetNodes`, `FleetNodeAccess`, `FleetReach`, `NodeReach`, `Reach`, `NodeServiceRef`, `SecretDto`, `OAuthInfoDto`, `SetOAuthSecret`, `SecretsState`, `SetSecret`, `SecretRef`, `RevealedSecret`, `OAuthCallbackUrlRequest`, `OAuthCallbackUrlResponse`, `StartOAuthFlow`, `StartedOAuthFlow`, `OAuthFlowStatusDto`, `MySecretDto`, `MySecretsState`, `SetMySecret`, `WrapDto`, `RemoveMySecret`, `SetMySettings`, `SetSecretsPolicy`, `SecretsPolicyState`, `DbInfoDto`, `DbState`, `DbScope`, `DbColumnDto`, `DbTableDto`, `DbTablesState`, `DbSchema`, `DbQuery`, `DbQueryResult`, `DbExecResult`
+- [`src/types/knowledge.rs`](#srctypesknowledgers) — `KnowledgeBaseDto`, `KnowledgeProviderDto`, `KnowledgeState`, `KnowledgeNoteDto`, `KnowledgeNotes`, `KnowledgeHitDto`, `KnowledgeResults`, `KnowledgeSearch`, `KnowledgeBaseRef`, `NewKnowledgeBase`, `NewKnowledgeNote`, `KnowledgeNoteRef`, `KnowledgeSaved`, `KnowledgeReembed`, `KnowledgeSimilarRequest`, `KnowledgeSimilarResponse`, `KnowledgeSimilarPairsRequest`, `KnowledgeSimilarPairDto`, `KnowledgeSimilarPairsResponse`, `KnowledgeSimilarityMapRequest`, `KnowledgeSimilarityPointDto`, `KnowledgeSimilarityEdgeDto`, `KnowledgeSimilarityMapResponse`, `VoiceEngineDto`, `VoiceState`, `VoiceAgentDto`, `Transcript`, `RealtimeSessionRequest`, `RealtimeSessionDto`
+- [`src/types/llm.rs`](#srctypesllmrs) — `LimitRuleDto`, `ProbeDto`, `LlmBackendDto`, `HoldDto`, `LlmBackendsDto`, `ContextWarningDto`, `DanglingRowDto`, `LlmSettingsDto`, `SaveLlmBackend`, `LlmBackendRef`, `SaveLlmSettings`, `TestLlmBackend`, `TestResultDto`, `ListBackendModelsRequest`, `BackendModelOptionDto`, `BackendModelsDto`, `EmbeddingBackendDto`, `EmbeddingBackendsDto`, `ConsumerIndexStatusDto`, `ConsumerAssignmentDto`, `SaveEmbeddingBackend`, `EmbeddingBackendRef`, `SaveEmbeddingSettings`, `TestEmbeddingBackend`, `ReembedConsumerRequest`, `ReembedConsumerDto`, `LlmQuery`, `LlmCallRef`, `LlmTokens`, `LlmCallDto`, `LlmGroupDto`, `LlmSummary`, `LlmBucketDto`, `LlmCalls`, `LlmHeaderDto`, `LlmBlockDto`, `LlmCallDetail`, `LlmEventCountDto`, `ApiError`
+- [`src/types/marketplace.rs`](#srctypesmarketplacers) — `MarketplaceState`, `MarketplaceSource`, `MarketplaceApp`, `MarketplaceQuestion`, `MarketplaceRelease`, `MarketplacePublisher`, `MarketplaceElementPreview`, `MarketplaceBundleStatus`, `MarketplaceBundleInstall`, `MarketplaceBundleElement`, `MarketplaceMedia`, `MarketplaceMediaKind`, `MarketplaceInstall`, `InstallMarketplaceApp`, `UninstallMarketplaceElement`, `StartMarketplaceApp`, `StartMarketplaceService`, `UpdateMarketplaceApp`, `UpdateMarketplaceBundle`, `AddMarketplaceSource`, `MarketplaceDone`
+- [`src/types/notifications.rs`](#srctypesnotificationsrs) — `NotificationRule`, `TaggedInChatsSettings`, `StartedByMeSettings`, `NotificationSettings`, `NotificationItem`, `NotificationsState`, `NotificationAckRequest`, `ChatUnreadState`, `MarkChatReadRequest`, `MarkAllChatsReadRequest`
+- [`src/types/projects.rs`](#srctypesprojectsrs) — `Project`, `ProjectsState`, `NewProject`, `ProjectRef`, `RenameProject`, `ProjectRenamed`, `StartService`, `StartResult`, `StopResult`, `NewService`, `NewServiceDocker`, `ServiceState`, `ServicePort`, `ProjectService`, `ProjectDetail`
+- [`src/types/software.rs`](#srctypessoftwarers) — `SoftwareCategoryDto`, `SoftwareInstallDto`, `SoftwareStateDto`, `SaveSoftwareRequest`, `SoftwareRef`, `SetSoftwareDefaultRequest`, `ProbeSoftwareRequest`, `InstallSoftwareRequest`, `InstallSoftwareResponseDto`, `StartSoftwareAuthRequest`, `SubmitSoftwareAuthRequest`, `SoftwareAuthStatusDto`, `SoftwareProbeDto`
+- [`src/types/system.rs`](#srctypessystemrs) — `Health`, `UpdateState`, `ChangelogEntry`, `ChangelogPage`, `SystemStatus`, `SystemService`, `SystemAction`, `SystemSetup`, `RunSystemAction`, `SetSystemPower`, `Accepted`, `DiagnosticReport`, `SharedAssetsMode`, `SharedAssetsState`, `SetSharedAssets`, `UsageEventsState`, `SetUsageEvents`, `SetAgentReports`, `Range`, `Lease`, `PortsState`, `ProcessUsage`, `UsedPort`, `UsedPorts`, `LeaseRef`, `ReserveResponse`, `ReleaseResponse`
+- [`src/types/tasks.rs`](#srctypestasksrs) — `TaskRow`, `TasksState`, `NewTask`, `UpdateTask`, `TaskConversationsState`, `TaskConversationDto`, `TaskActivityDto`, `TaskCommentDto`, `TaskCommentsState`, `AddTaskComment`, `DeleteTaskComment`, `TaskDetailState`, `TaskRef`, `CompleteTask`, `GiveUpTask`
+- [`src/types/tools.rs`](#srctypestoolsrs) — `ToolDto`, `ToolsState`, `NewTool`, `LinkTool`, `ToolRef`, `ToolScript`, `WriteToolScript`, `ToolUi`, `WriteToolUi`, `RunTool`, `ToolRunResult`, `McpValueDto`, `McpTransportDto`, `McpOAuthStatusDto`, `McpOAuthStarted`, `McpServerDto`, `McpServersState`, `SaveMcpServer`, `McpServerRef`, `McpOAuthRef`, `McpAppToolsReq`, `McpAppToolDto`, `McpAppToolsResp`, `McpAppAgentCatalogReq`, `McpAppServerCatalogDto`, `McpAppAgentCatalogResp`, `McpAppResourceReq`, `McpAppCspDto`, `McpAppResourceResp`, `McpAppCallReq`, `McpAppRpcResp`
+- [`src/types/transcript.rs`](#srctypestranscriptrs) — `TranscriptView`, `RunRef`, `RunSteps`, `AgentSteps`, `ReactToRunMessage`, `HideRun`, `StarRun`, `RenameRun`, `ReplyToRun`, `QueueMode`, `AgentAttachment`, `AnswerRun`, `AgentQuestion`, `AgentChoice`, `AgentAsk`, `PendingAsk`, `PendingAsks`, `AgentGoal`, `PromptsOf`, `AgentPrompt`, `AgentPrompts`, `GoalsOf`, `SetGoal`, `CloseGoal`, `AgentGoals`, `AgentAwaitMcpAuth`, `AgentAwaitAdiReport`, `AgentAwait`, `ResolveAdiReport`, `IgnoreAwait`, `AgentAwaits`, `UnqueueFromRun`, `RewindConversation`, `AgentTurn`, `TurnMarker`, `AgentToolStatus`, `AgentStep`, `EventVisibility`, `AgentTurnMetrics`, `AgentCapabilities`, `RunState`, `AgentRunInfo`, `AgentRunOutcome`, `AgentRuns`, `AllAgentRuns`
 
 ---
 
@@ -1736,1815 +1752,7 @@ pub struct Refusal {
 
 ---
 
-## `src/types.rs`
-
-### struct `Health`
-
-`GET /api/health` — liveness plus identity and uptime.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Health {
-    pub ok: bool,
-    pub service: String,
-    pub version: String,
-    pub uptime_secs: u64,
-}
-```
-
-### struct `UpdateState`
-
-`GET /api/update`, and the answer to both `POST /api/update/check` and `POST /api/update/run` — everything the version pill in the top bar shows.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateState {
-    pub installed: String,
-    pub running: String,
-    pub latest: Option<String>,
-    pub update_available: bool,
-    pub platform: String,
-    pub has_artifact: Option<bool>,
-    pub notes: Option<String>,
-    pub outcome: Option<String>,
-    pub error: Option<String>,
-    pub error_kind: Option<String>,
-    pub checked_secs_ago: Option<u64>,
-    pub installed_secs_ago: Option<u64>,
-    pub stale: bool,
-    pub installing: bool,
-}
-```
-
-### struct `ChangelogEntry`
-
-One release entry in the changelog (`GET /api/update/changelog`).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChangelogEntry {
-    pub version: String,
-    pub date: Option<String>,
-    pub notes: String,
-}
-```
-
-### struct `ChangelogPage`
-
-Paginated changelog response for `GET /api/update/changelog`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChangelogPage {
-    pub entries: Vec<ChangelogEntry>,
-    pub offset: usize,
-    pub limit: usize,
-    pub total: usize,
-    pub has_more: bool,
-}
-```
-
-### struct `SystemStatus`
-
-`GET /api/system` — the System page's whole read: `adi-core`'s own `Report`, mirrored field for field (`crates/adi-core/src/commands.rs`) rather than shared with it, since this crate compiles for wasm without `adi-core` at all; plus what the page needs beside it.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SystemStatus {
-    pub any_running: bool,
-    pub services: Vec<SystemService>,
-    pub setup: SystemSetup,
-    pub live_runs: u32,
-}
-```
-
-### struct `SystemService`
-
-One managed service's live state plus its own actions — mirrors `adi_core::ServiceReport`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SystemService {
-    pub id: String,
-    pub name: String,
-    pub enabled: bool,
-    pub running: bool,
-    pub detail: String,
-    pub actions: Vec<SystemAction>,
-}
-```
-
-### struct `SystemAction`
-
-One button a service offers — mirrors `adi_core::Action`. `args` is the `[service_id, verb]` pair `crate::handlers::run_system_action` expects back verbatim.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SystemAction {
-    pub id: String,
-    pub title: String,
-    pub args: Vec<String>,
-}
-```
-
-### struct `SystemSetup`
-
-What still stands between this install and being usable — mirrors `adi_core::SetupReport`.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SystemSetup {
-    pub location_durable: bool,
-    pub dns_route: bool,
-    pub front_door: bool,
-    pub front_door_answering: bool,
-    pub ready: bool,
-}
-```
-
-### struct `RunSystemAction`
-
-`POST /api/system/action` — one action from a `SystemService`'s own `actions`, run in place. Never how the `app` service (the panel itself) is toggled or restarted — see `crate::handlers::run_system_action`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunSystemAction {
-    pub args: Vec<String>,
-}
-```
-
-### struct `SetSystemPower`
-
-`POST /api/system/power` — the platform-wide switch (`adi-mono enable` / `adi-mono disable`), the same command the toggle in `apps/macos` runs. Spelled as a plain flag rather than an enum with one variant per direction: there are exactly two directions and a bare bool is what the page's own switch already holds.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetSystemPower {
-    pub on: bool,
-}
-```
-
-### struct `Accepted`
-
-The answer to a mutation that only needs to say it was accepted — `/api/system/power` and `/api/system/restart` both hand the actual work to a detached process and have nothing more to report than "it's under way"; the page learns how it went by polling `/api/health`.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Accepted {
-    pub ok: bool,
-}
-```
-
-### struct `DiagnosticReport`
-
-`POST /api/system/diagnose` — one archive of this machine's ADI state, and the collector's own reading of what looks wrong. Mirrors `adi_core::diagnose::Bundle`, less the server-local filesystem path (meaningless to a browser) and plus the URL the page offers it for download at.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiagnosticReport {
-    pub download_url: String,
-    pub file_name: String,
-    pub bytes: u64,
-    pub files: Vec<String>,
-    pub findings: Vec<String>,
-}
-```
-
-### enum `SharedAssetsMode`
-
-How the shared-assets setting decides whether a request gets the CDN or this instance's own copy of the webapp bundle — `SharedAssetsState::mode`.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SharedAssetsMode {
-    #[default]
-    LocalAlways,
-    CdnWhenRemote,
-    CdnAlways,
-}
-```
-
-### struct `SharedAssetsState`
-
-`GET /api/settings/shared-assets`, and the answer to `POST /api/settings/shared-assets`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SharedAssetsState {
-    pub mode: SharedAssetsMode,
-    pub base_url: String,
-}
-```
-
-### struct `SetSharedAssets`
-
-`POST /api/settings/shared-assets` — the whole body is the new value of `SharedAssetsState::mode`.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetSharedAssets {
-    pub mode: SharedAssetsMode,
-}
-```
-
-### struct `UsageEventsState`
-
-`GET /api/usage-events` — usage events (ADI-MONO-157): the on/off switch, and the install id it pins events to once it is on. Read by both the Settings page's toggle and the onboarding welcome screen, which needs `install_id` for its "Getting started" link.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UsageEventsState {
-    pub enabled: bool,
-    pub persisted: bool,
-    pub env_override: Option<String>,
-    pub install_id: Option<String>,
-    #[serde(default = "default_true")]
-    pub agent_reports_enabled: bool,
-    #[serde(default)]
-    pub agent_reports_persisted: Option<bool>,
-    #[serde(default)]
-    pub agent_reports_env_override: Option<String>,
-    #[serde(default)]
-    pub agent_reports_confirm: bool,
-}
-```
-
-### struct `SetUsageEvents`
-
-`POST /api/usage-events/toggle` — the whole body is the new value of `UsageEventsState::persisted`.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetUsageEvents {
-    pub enabled: bool,
-}
-```
-
-### struct `SetAgentReports`
-
-`POST /api/usage-events/agent-reports` — update platform-wide `ReportToAdi` settings.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetAgentReports {
-    #[serde(default)]
-    pub mode: Option<String>,
-    #[serde(default)]
-    pub confirm: Option<bool>,
-}
-```
-
-### struct `Range`
-
-An inclusive `[start, end]` port interval — used for both the allocatable range and each reserved band.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Range {
-    pub start: u16,
-    pub end: u16,
-}
-```
-
-### struct `Lease`
-
-One static port lease: a `(service, key)` pair bound to a port.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Lease {
-    pub service: String,
-    pub key: String,
-    pub port: u16,
-}
-```
-
-### struct `PortsState`
-
-`GET /api/ports` — the allocator's configuration and current static leases.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PortsState {
-    pub range: Range,
-    pub reserved: Vec<Range>,
-    pub leases: Vec<Lease>,
-}
-```
-
-### struct `ProcessUsage`
-
-What the process behind a port is costing the machine, rolled up over its whole process tree — a service is usually a shell that spawned the real server, so charging the listener alone would under-report almost everything.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProcessUsage {
-    pub pid: u32,
-    pub cpu_percent: f32,
-    pub memory_bytes: u64,
-    pub processes: u32,
-    pub uptime_secs: u64,
-}
-```
-
-### struct `UsedPort`
-
-One TCP port observed in the `LISTEN` state on the machine, with the owning process where the OS reports it. Whether it's ADI-managed is decided by the client, which joins these against the registry `Lease`s by port.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct UsedPort {
-    pub port: u16,
-    pub process: Option<String>,
-    pub pid: Option<u32>,
-    #[serde(default)]
-    pub usage: Option<ProcessUsage>,
-}
-```
-
-### struct `UsedPorts`
-
-`GET /api/ports/used` — every listening TCP port on the machine, sorted by port.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct UsedPorts {
-    pub ports: Vec<UsedPort>,
-}
-```
-
-### struct `LeaseRef`
-
-Request body for reserve/release: which `(service, key)` lease to act on.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LeaseRef {
-    pub service: String,
-    pub key: String,
-}
-```
-
-### struct `ReserveResponse`
-
-`POST /api/ports/reserve` response — the port now held by the pair.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReserveResponse {
-    pub service: String,
-    pub key: String,
-    pub port: u16,
-}
-```
-
-### struct `ReleaseResponse`
-
-`POST /api/ports/release` response — the freed port, or `None` if nothing was held.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleaseResponse {
-    pub service: String,
-    pub key: String,
-    pub freed: Option<u16>,
-}
-```
-
-### struct `MeshState`
-
-`GET /api/mesh` — this machine's mesh identity and config. Every mutation endpoint returns a fresh one of these, so the client updates without a second request.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MeshState {
-    pub id: String,
-    pub ticket: Option<String>,
-    pub running: bool,
-    pub enabled: bool,
-    pub allow: Vec<u16>,
-    pub authorized_peers: Vec<String>,
-    pub forwards: Vec<MeshForward>,
-}
-```
-
-### struct `MeshForward`
-
-One forward in `MeshState`: local `127.0.0.1:listen` tunnels to `peer`'s `port`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MeshForward {
-    pub name: String,
-    pub listen: u16,
-    pub peer: String,
-    pub port: u16,
-}
-```
-
-### struct `MeshPortRef`
-
-Request body naming a port — `POST /api/mesh/allow` and `/api/mesh/deny`.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MeshPortRef {
-    pub port: u16,
-}
-```
-
-### struct `MeshPeerRef`
-
-Request body naming a peer — `POST /api/mesh/peers/allow` and `/api/mesh/peers/deny`. For `allow` this may be a ticket or an id; the server stores the canonical id.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MeshPeerRef {
-    pub peer: String,
-}
-```
-
-### struct `MeshForwardRef`
-
-Request body adding a forward — `POST /api/mesh/forwards/add`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MeshForwardRef {
-    pub listen: u16,
-    pub peer: String,
-    pub port: u16,
-    #[serde(default)]
-    pub name: Option<String>,
-}
-```
-
-### struct `MeshListenRef`
-
-Request body removing a forward by its local port — `POST /api/mesh/forwards/remove`.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MeshListenRef {
-    pub listen: u16,
-}
-```
-
-### struct `FleetState`
-
-`GET /api/fleet` — every node paired with this machine, in petname order. Every mutation endpoint answers with a fresh one of these, so the panel updates in one round-trip (the contract `/api/mesh` already keeps).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetState {
-    pub nodes: Vec<FleetNode>,
-    #[serde(default)]
-    pub siblings: Vec<Vec<String>>,
-    #[serde(default)]
-    pub sibling_requests: Vec<SiblingRequestDto>,
-}
-```
-
-### struct `SiblingRequestDto`
-
-Wire view of one pending sibling link request (`from` waiting for `to` to confirm).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SiblingRequestDto {
-    pub from: String,
-    pub to: String,
-    #[serde(default)]
-    pub created_at: u64,
-}
-```
-
-### struct `SiblingCandidateDto`
-
-One candidate account on this server that can be linked as a sibling (`"local"` or a peer).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SiblingCandidateDto {
-    pub id: String,
-    pub label: String,
-    pub is_local: bool,
-    pub active: bool,
-}
-```
-
-### struct `SiblingsMe`
-
-Caller's sibling state (`GET /api/siblings` and the response of `/api/siblings/*` mutations).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SiblingsMe {
-    pub self_id: String,
-    #[serde(default)]
-    pub local_nickname: String,
-    #[serde(default)]
-    pub siblings: Vec<String>,
-    #[serde(default)]
-    pub outgoing: Vec<SiblingRequestDto>,
-    #[serde(default)]
-    pub incoming: Vec<SiblingRequestDto>,
-    #[serde(default)]
-    pub candidates: Vec<SiblingCandidateDto>,
-    #[serde(default)]
-    pub groups: Vec<Vec<String>>,
-}
-```
-
-### struct `SiblingRequestInput`
-
-Request body for `POST /api/siblings/request`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SiblingRequestInput {
-    pub target: String,
-}
-```
-
-### struct `SiblingConfirmInput`
-
-Request body for `POST /api/siblings/confirm`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SiblingConfirmInput {
-    pub from: String,
-}
-```
-
-### struct `SiblingCancelInput`
-
-Request body for `POST /api/siblings/cancel`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SiblingCancelInput {
-    pub other: String,
-}
-```
-
-### struct `SiblingUnlinkInput`
-
-Request body for `POST /api/siblings/unlink`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SiblingUnlinkInput {
-    #[serde(default)]
-    pub member: Option<String>,
-}
-```
-
-### struct `FleetNode`
-
-One paired node: all three of its names and what it may reach here (§5).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetNode {
-    pub petname: String,
-    pub key: String,
-    pub nickname: String,
-    pub paired_at: u64,
-    pub grants: Vec<String>,
-    pub has_password: bool,
-    #[serde(default)]
-    pub pending_nickname: Option<String>,
-    #[serde(default)]
-    pub last_seen: Option<u64>,
-    #[serde(default)]
-    pub active: bool,
-    #[serde(default)]
-    pub last_reached: Option<u64>,
-    #[serde(default)]
-    pub agent_instructions: Option<String>,
-    #[serde(default = "yes")]
-    pub source: bool,
-    #[serde(default = "admin_role")]
-    pub role: String,
-    #[serde(default)]
-    pub labels: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "adi_acl::AclPolicy::is_empty")]
-    pub acl: adi_acl::AclPolicy,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub siblings: Vec<String>,
-}
-```
-
-### struct `FleetRef`
-
-Request body naming one node — `POST /api/fleet/unpair` and the two nickname endpoints.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetRef {
-    pub petname: String,
-}
-```
-
-### struct `FleetRename`
-
-Request body for the local rename — `POST /api/fleet/rename`. Local because the far side is not involved: this is §2 rule 5's escape hatch for two fleets that both use `main`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetRename {
-    pub petname: String,
-    pub to: String,
-}
-```
-
-### struct `FleetGrantRef`
-
-Request body naming one grant on one node — `POST /api/fleet/grants/add` and `/api/fleet/grants/remove`. The grant is its string form; the server parses it, and an unparseable one is a 400 rather than a silently dropped rule.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetGrantRef {
-    pub petname: String,
-    pub grant: String,
-}
-```
-
-### struct `FleetInstructions`
-
-Request body setting or clearing one node's standing agent instructions — `POST /api/fleet/instructions`. An empty `instructions` clears it: fewer states than an `Option`, and every other fleet edit already treats blank the same way (`grant_ref`'s trim, `node_ref`'s empty-petname check).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetInstructions {
-    pub petname: String,
-    pub instructions: String,
-}
-```
-
-### struct `FleetRoleUpdate`
-
-Request body setting a paired peer's base role (`POST /api/fleet/role`).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetRoleUpdate {
-    pub petname: String,
-    pub role: String,
-}
-```
-
-### struct `FleetAclUpdate`
-
-Request body setting a paired peer's ACL policy and optional base role (`POST /api/fleet/acl`).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetAclUpdate {
-    pub petname: String,
-    #[serde(default)]
-    pub role: Option<String>,
-    #[serde(default)]
-    pub acl: adi_acl::AclPolicy,
-}
-```
-
-### struct `AclMe`
-
-Resolved identity and effective ACL permissions for the calling client (`GET /api/acl/me`).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AclMe {
-    pub local: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub petname: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<String>,
-    pub role: String,
-    pub preset: String,
-    pub is_full_admin: bool,
-    pub policy: adi_acl::AclPolicy,
-    pub permissions: BTreeMap<String, bool>,
-    pub permissions_any: BTreeMap<String, bool>,
-    #[serde(default)]
-    pub self_id: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub siblings: Vec<String>,
-    #[serde(default)]
-    pub pending_sibling_requests: usize,
-}
-```
-
-### struct `FleetInvite`
-
-A freshly minted pairing invite — the answer to `POST /api/fleet/invite`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetInvite {
-    pub token: String,
-    pub expires: u64,
-    pub ttl_secs: u32,
-    pub svg: String,
-}
-```
-
-### struct `FleetJoinRef`
-
-Request body for `POST /api/fleet/join` — the invite this machine is about to spend.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetJoinRef {
-    pub token: String,
-    #[serde(default = "yes")]
-    pub grant_back: bool,
-}
-```
-
-### struct `FleetInviteRequest`
-
-Request body for `POST /api/fleet/invite` — optional (ADI-MONO-171 G1). Every field absent or blank is the pre-G1 call: the node's own offered nickname, the default username, and `http:app`.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FleetInviteRequest {
-    pub petname: Option<String>,
-    pub username: Option<String>,
-    pub role: Option<String>,
-    #[serde(default)]
-    pub grants: Vec<String>,
-    #[serde(default)]
-    pub labels: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "adi_acl::AclPolicy::is_empty")]
-    pub acl: adi_acl::AclPolicy,
-}
-```
-
-### struct `FleetInvites`
-
-`GET /api/fleet/invites` — every invite minted here that is still open (unspent and unexpired); a spent or expired one is pruned rather than listed.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetInvites {
-    pub invites: Vec<FleetPendingInvite>,
-}
-```
-
-### struct `FleetPendingInvite`
-
-One entry in `FleetInvites` — enough to show what it was minted for, and to cancel it by.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetPendingInvite {
-    pub nonce: String,
-    pub expires: u64,
-    pub petname: Option<String>,
-    pub username: Option<String>,
-    pub role: Option<String>,
-    #[serde(default)]
-    pub grants: Vec<String>,
-    #[serde(default)]
-    pub labels: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "adi_acl::AclPolicy::is_empty")]
-    pub acl: adi_acl::AclPolicy,
-}
-```
-
-### struct `FleetInviteCancel`
-
-Request body for `POST /api/fleet/invites/cancel`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetInviteCancel {
-    pub nonce: String,
-}
-```
-
-### struct `FleetJoined`
-
-What a spent invite bought — the answer to `POST /api/fleet/join`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetJoined {
-    pub petname: String,
-    pub viewer: String,
-    pub viewer_key: String,
-    pub username: String,
-    pub password: String,
-    pub grants: Vec<String>,
-    pub fleet: FleetState,
-}
-```
-
-### struct `Project`
-
-One registered project, flattened for the wire: the id (its directory name) plus the `config.toml` manifest's fields. `archived_at` is `None` while the project is active.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Project {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub parent: Option<String>,
-    pub created_at: u64,
-    #[serde(default)]
-    pub archived_at: Option<u64>,
-}
-```
-
-### struct `ProjectsState`
-
-`GET /api/projects` — every registered project. Each mutation endpoint returns a fresh one of these, so the client updates without a second request (as the mesh endpoints do).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectsState {
-    pub projects: Vec<Project>,
-}
-```
-
-### struct `NewProject`
-
-Request body registering a project — `POST /api/projects/create`. The server generates the project id (a UUID); callers supply only the display name.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NewProject {
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub parent: Option<String>,
-}
-```
-
-### struct `ProjectRef`
-
-Request body naming a project — `POST /api/projects/archive`, `/unarchive`, and `/remove`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectRef {
-    pub id: String,
-}
-```
-
-### struct `RenameProject`
-
-Request body for `POST /api/projects/rename` — give a project a new id (its slug: the word in its URL, and the name of its directory under `projects/`).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RenameProject {
-    pub id: String,
-    pub new_id: String,
-}
-```
-
-### struct `ProjectRenamed`
-
-Response from `POST /api/projects/rename` — what the rename did, plus the fresh project list so the client refreshes in one round-trip (as every other project mutation does).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectRenamed {
-    pub id: String,
-    pub from: String,
-    pub subprojects: usize,
-    pub tools: usize,
-    pub agents: usize,
-    pub triggers: usize,
-    pub secrets: usize,
-    pub knowledge: usize,
-    pub database: bool,
-    #[serde(default)]
-    pub warnings: Vec<String>,
-    pub projects: ProjectsState,
-}
-```
-
-### struct `StartService`
-
-Request body for `POST /api/hive/start` — launch one hive service's runner. `project` is the owning project id, or `None` for the global front-door hive.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StartService {
-    #[serde(default)]
-    pub project: Option<String>,
-    pub service: String,
-}
-```
-
-### struct `StartResult`
-
-Response from `POST /api/hive/start` — the launched service, its injected port, and the child pid.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StartResult {
-    pub service: String,
-    pub port: Option<u16>,
-    pub pid: u32,
-}
-```
-
-### struct `StopResult`
-
-Response from `POST /api/hive/stop` — the stopped service and the port whose listener was killed.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StopResult {
-    pub service: String,
-    pub port: Option<u16>,
-}
-```
-
-### struct `NewService`
-
-Request body for `POST /api/hive/create` — add a service to a project's `.adi/hive.yaml`. Responds with the fresh `ProjectDetail` so the page updates in one round-trip.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NewService {
-    pub project: String,
-    pub name: String,
-    #[serde(default)]
-    pub run: String,
-    #[serde(default)]
-    pub host: Option<String>,
-    #[serde(default)]
-    pub port: Option<u16>,
-    #[serde(default)]
-    pub working_dir: Option<String>,
-    #[serde(default)]
-    pub restart: Option<String>,
-    #[serde(default)]
-    pub start: Option<String>,
-    #[serde(default)]
-    pub idle_stop: Option<String>,
-    #[serde(default)]
-    pub stop_grace: Option<String>,
-    #[serde(default)]
-    pub docker: Option<NewServiceDocker>,
-}
-```
-
-### struct `NewServiceDocker`
-
-The docker-runner half of a `NewService` — the fields the create form collects for a container service (`runner.docker`). Mirrors adi-hive's `Docker` config; only `image` is required. Host ports stay adi-hive's job (the service's leased `http` port); `container_port` is the port inside the container that host `http` port forwards to.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NewServiceDocker {
-    pub image: String,
-    #[serde(default)]
-    pub container_port: Option<u16>,
-    #[serde(default)]
-    pub volumes: Vec<String>,
-    #[serde(default)]
-    pub environment: BTreeMap<String, String>,
-    #[serde(default)]
-    pub pull: Option<String>,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub command: Vec<String>,
-}
-```
-
-### enum `ServiceState`
-
-What a hive service is doing right now, as `GET /api/hive` reports it.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ServiceState {
-    Running,
-    Starting,
-    IdleStopped,
-    #[default]
-    Stopped,
-}
-```
-
-### struct `ServicePort`
-
-One named port a service declares (`rollout.recreate.ports.<key> = <port>`).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ServicePort {
-    pub key: String,
-    pub port: u16,
-}
-```
-
-### struct `ProjectService`
-
-A service read from a project's `.adi/hive.yaml` — a read-only summary for the detail view.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProjectService {
-    pub name: String,
-    #[serde(default)]
-    pub host: Option<String>,
-    #[serde(default)]
-    pub ports: Vec<ServicePort>,
-    #[serde(default)]
-    pub run: Option<String>,
-    #[serde(default)]
-    pub restart: Option<String>,
-    #[serde(default)]
-    pub start: Option<String>,
-    #[serde(default)]
-    pub idle_stop: Option<String>,
-    #[serde(default)]
-    pub running: bool,
-    #[serde(default)]
-    pub state: ServiceState,
-    #[serde(default)]
-    pub usage: Option<ProcessUsage>,
-}
-```
-
-### struct `ProjectDetail`
-
-`GET /api/projects/<id>` — one project's manifest plus the services parsed from its `.adi/hive.yaml` ("inside" the project). `has_hive` distinguishes "no hive.yaml" from "hive.yaml with no services".
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProjectDetail {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub parent: Option<String>,
-    pub created_at: u64,
-    #[serde(default)]
-    pub archived_at: Option<u64>,
-    pub has_hive: bool,
-    pub services: Vec<ProjectService>,
-    #[serde(default)]
-    pub subprojects: Vec<Project>,
-}
-```
-
-### struct `TaskRow`
-
-One task, flattened for the wire. `status` is the stored lifecycle state (`open`/`done`/`archived`); `effective` is the computed status (`ready`/`blocked`/`done`/`archived`, derived from the stored state plus direct children). `parent` is the id of the parent task, if any — the client rebuilds the tree from these links.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TaskRow {
-    pub id: String,
-    pub title: String,
-    #[serde(default)]
-    pub details: Option<String>,
-    pub status: String,
-    pub effective: String,
-    #[serde(default)]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub parent: Option<String>,
-    #[serde(default)]
-    pub tag: Option<String>,
-    #[serde(default)]
-    pub assignee: Option<String>,
-    pub children_total: usize,
-    pub children_open: usize,
-    pub created_at: u64,
-    pub updated_at: u64,
-    #[serde(default)]
-    pub input: Option<serde_json::Value>,
-    #[serde(default)]
-    pub output_schema: Option<serde_json::Value>,
-    #[serde(default)]
-    pub result: Option<serde_json::Value>,
-    #[serde(default)]
-    pub give_up_reason: Option<String>,
-    #[serde(default)]
-    pub workflow_run: Option<String>,
-}
-```
-
-### struct `TasksState`
-
-`GET /api/tasks` — every task in the tree as a flat list, ordered by task number. The client nests them into a tree by `parent`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TasksState {
-    pub tasks: Vec<TaskRow>,
-}
-```
-
-### struct `NewTask`
-
-Request body creating a task — `POST /api/tasks/create`. Only `title` is required; a given `parent` must be an existing task id (which makes the new task a subtask). The create endpoint returns a fresh `TasksState`, so the client refreshes the tree from one round-trip.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NewTask {
-    pub title: String,
-    #[serde(default)]
-    pub details: Option<String>,
-    #[serde(default)]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub tag: Option<String>,
-    #[serde(default)]
-    pub parent: Option<String>,
-    #[serde(default)]
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub assignee: Option<String>,
-}
-```
-
-### struct `UpdateTask`
-
-Request body editing a task's mutable fields — `POST /api/tasks/update`. Absent (`None`) fields are left unchanged; `Some("")` clears an optional field (or detaches `parent` to root). Returns a fresh `TasksState`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateTask {
-    pub id: String,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub details: Option<String>,
-    #[serde(default)]
-    pub tag: Option<String>,
-    #[serde(default)]
-    pub assignee: Option<String>,
-    #[serde(default)]
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub parent: Option<String>,
-}
-```
-
-### struct `TaskConversationsState`
-
-`GET /api/tasks/conversations` — count of linked agent conversations per task id, plus the names of any agents currently running a conversation linked to that task.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskConversationsState {
-    pub counts: std::collections::BTreeMap<String, usize>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub running_agents: std::collections::BTreeMap<String, Vec<String>>,
-}
-```
-
-### struct `TaskConversationDto`
-
-One conversation linked to a task, for `GET /api/tasks/detail`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskConversationDto {
-    pub agent: String,
-    pub run_id: String,
-    pub title: String,
-    pub preview: String,
-    pub turn_count: usize,
-    pub last_activity: u64,
-    pub running: bool,
-}
-```
-
-### struct `TaskActivityDto`
-
-One event in a task's activity timeline, for `GET /api/tasks/detail`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskActivityDto {
-    pub kind: String,
-    pub what: String,
-    pub at: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub related_task_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<String>,
-}
-```
-
-### struct `TaskCommentDto`
-
-One comment attached to a task, for `GET /api/tasks/detail` and `GET /api/tasks/comments`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskCommentDto {
-    pub id: String,
-    pub task_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub author: Option<String>,
-    pub body: String,
-    pub created_at: u64,
-}
-```
-
-### struct `TaskCommentsState`
-
-`GET /api/tasks/comments?id=<id>` — comments on one task in chronological order.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskCommentsState {
-    pub id: String,
-    pub comments: Vec<TaskCommentDto>,
-}
-```
-
-### struct `AddTaskComment`
-
-Request body for `POST /api/tasks/comments/add`. Returns a fresh `TaskCommentsState`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AddTaskComment {
-    pub id: String,
-    pub body: String,
-    #[serde(default)]
-    pub author: Option<String>,
-}
-```
-
-### struct `DeleteTaskComment`
-
-Request body for `POST /api/tasks/comments/delete`. Returns a fresh `TaskCommentsState`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeleteTaskComment {
-    pub id: String,
-    pub comment_id: String,
-}
-```
-
-### struct `TaskDetailState`
-
-`GET /api/tasks/detail?id=<id>` — linked conversations, comments, and activity timeline for one task.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskDetailState {
-    pub id: String,
-    pub conversations: Vec<TaskConversationDto>,
-    pub activity: Vec<TaskActivityDto>,
-    #[serde(default)]
-    pub comments: Vec<TaskCommentDto>,
-}
-```
-
-### struct `TaskRef`
-
-Request body naming one task — `POST /api/tasks/archive` and `POST /api/tasks/reopen`. Both return a fresh `TasksState`, so the client refreshes the tree from one round-trip. `cascade` applies only to archive: when set, the task's open descendants are archived along with it.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskRef {
-    pub id: String,
-    #[serde(default)]
-    pub cascade: bool,
-}
-```
-
-### struct `CompleteTask`
-
-Request body for `POST /api/tasks/complete` — spec section F: a person's own form, rendered from `TaskRow::output_schema`, submits here exactly like `adi-mono tasks complete --result`. Validated server-side against the same `output_schema`; a mismatch refuses with the JSON pointer path the server-side validator names, same as the CLI. Returns a fresh `TasksState`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CompleteTask {
-    pub id: String,
-    #[serde(default)]
-    pub result: Option<serde_json::Value>,
-}
-```
-
-### struct `GiveUpTask`
-
-Request body for `POST /api/tasks/give-up` — the panel's form of `adi-mono tasks give-up --reason`. Stores a fact (`give_up_reason`); `status` is left exactly as it was. Returns a fresh `TasksState`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GiveUpTask {
-    pub id: String,
-    pub reason: String,
-}
-```
-
-### struct `ToolDto`
-
-One registered tool, flattened for the wire. A tool is a small CLI an agent runs. It is either **owned** (its script lives in the store) or **linked** (`path` points at an existing file). `bin_name` is the `.bin/<name>` shim an agent invokes it by. `archived_at` is `None` while the tool is active.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolDto {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    pub runtime: String,
-    #[serde(default)]
-    pub linked: bool,
-    #[serde(default)]
-    pub path: Option<String>,
-    pub bin_name: String,
-    #[serde(default)]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub system: bool,
-    #[serde(default)]
-    pub has_ui: bool,
-    pub created_at: u64,
-    #[serde(default)]
-    pub archived_at: Option<u64>,
-}
-```
-
-### struct `ToolsState`
-
-`GET /api/tools` — every registered tool, plus the `.bin` directory agents put on their PATH. Each mutation endpoint returns a fresh one, so the client refreshes from one round-trip.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolsState {
-    pub tools: Vec<ToolDto>,
-    pub bin_dir: String,
-}
-```
-
-### struct `NewTool`
-
-Request body creating an **owned** tool — `POST /api/tools/create`. The server generates the id and writes a starter script (unless `content` seeds it). `name` and `runtime` are required.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NewTool {
-    pub name: String,
-    pub runtime: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub content: Option<String>,
-}
-```
-
-### struct `LinkTool`
-
-Request body linking an existing file as a tool — `POST /api/tools/link`. `name` defaults to the file's stem and `runtime` is inferred from the extension when omitted.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LinkTool {
-    pub path: String,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub runtime: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub project: Option<String>,
-}
-```
-
-### struct `ToolRef`
-
-Request body naming a tool — `POST /api/tools/archive`, `/unarchive`, `/remove`, `/script/read`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolRef {
-    pub id: String,
-}
-```
-
-### struct `ToolScript`
-
-`POST /api/tools/script/read` and `/script/write` — a tool's script text. `path` is the resolved on-disk location (the owned file in the store, or the linked target).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolScript {
-    pub id: String,
-    pub path: String,
-    pub content: String,
-    pub runtime: String,
-}
-```
-
-### struct `WriteToolScript`
-
-Request body saving a tool's script — `POST /api/tools/script/write`. Owned scripts are written into the store; a linked tool's target file is written through (the user linked it to edit it here).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WriteToolScript {
-    pub id: String,
-    pub content: String,
-}
-```
-
-### struct `ToolUi`
-
-`POST /api/tools/ui/read` and `/ui/write` — a tool's optional `ui.html` snippet template.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolUi {
-    pub id: String,
-    pub path: String,
-    pub content: String,
-    pub has_ui: bool,
-}
-```
-
-### struct `WriteToolUi`
-
-Request body saving or clearing a tool's `ui.html` snippet template — `POST /api/tools/ui/write`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WriteToolUi {
-    pub id: String,
-    pub content: String,
-}
-```
-
-### struct `RunTool`
-
-Request body running a tool — `POST /api/tools/run`. `args` are forwarded to the script.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunTool {
-    pub id: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-}
-```
-
-### struct `ToolRunResult`
-
-`POST /api/tools/run` — the captured outcome of a one-off run plus the fresh tools state, so the page refreshes in one round-trip.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolRunResult {
-    pub id: String,
-    #[serde(default)]
-    pub exit_code: Option<i32>,
-    pub ok: bool,
-    pub output: String,
-    pub state: ToolsState,
-}
-```
-
-### enum `McpValueDto`
-
-One header/env value: written out in full, or naming a secret to resolve at launch instead — the wire mirror of `adi_mcp::Value`. `#[serde(untagged)]` tells the two apart by shape: a bare string is a literal, an object naming `secret` is a reference, optionally with a `prefix` glued onto the resolved value (`"Bearer "` being the usual reason one is needed at all).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum McpValueDto {
-    Literal(String),
-    Secret {
-        secret: String,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        prefix: String,
-    },
-}
-```
-
-### enum `McpTransportDto`
-
-How an MCP server is reached — the wire mirror of `adi_mcp::Transport`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum McpTransportDto {
-    Http {
-        url: String,
-        #[serde(default)]
-        headers: BTreeMap<String, McpValueDto>,
-    },
-    Stdio {
-        command: String,
-        #[serde(default)]
-        args: Vec<String>,
-        #[serde(default)]
-        env: BTreeMap<String, McpValueDto>,
-    },
-}
-```
-
-### struct `McpOAuthStatusDto`
-
-Non-secret summary of a remote HTTP MCP server's effective OAuth 2.1 connection.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpOAuthStatusDto {
-    pub connected: bool,
-    pub source: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<u64>,
-    #[serde(default)]
-    pub has_refresh: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<String>,
-}
-```
-
-### struct `McpOAuthStarted`
-
-Response from `POST /api/mcp/oauth/start`: the browser authorization URL to open while the local loopback listener waits for the redirect.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpOAuthStarted {
-    pub authorize_url: String,
-    pub redirect_uri: String,
-}
-```
-
-### struct `McpServerDto`
-
-One registered MCP server definition, as `GET /api/mcp` and every mutation below answer it.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpServerDto {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub project: Option<String>,
-    pub transport: McpTransportDto,
-    #[serde(default)]
-    pub required_secrets: Vec<String>,
-    #[serde(default)]
-    pub missing_secrets: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oauth: Option<McpOAuthStatusDto>,
-    pub created_at: u64,
-    pub updated_at: u64,
-}
-```
-
-### struct `McpServersState`
-
-`GET /api/mcp` — every registered server. Each mutation below returns a fresh one, so the client refreshes from one round-trip.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpServersState {
-    pub servers: Vec<McpServerDto>,
-}
-```
-
-### struct `SaveMcpServer`
-
-`POST /api/mcp/save` — create or replace a server definition, the whole object at once (the same shape `SaveEmbeddingBackend` and `llm backends save` already use: a handful of fields, where an omit-to-keep save would be how a header quietly disappears).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SaveMcpServer {
-    pub id: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub project: Option<String>,
-    pub transport: McpTransportDto,
-}
-```
-
-### struct `McpServerRef`
-
-Request body naming a server — `POST /api/mcp/remove`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpServerRef {
-    pub id: String,
-}
-```
-
-### struct `McpOAuthRef`
-
-Request body naming a server and optional agent — `POST /api/mcp/oauth/start` and `POST /api/mcp/oauth/disconnect`. Omit `agent` for the global default; set `agent` for a per-agent override.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpOAuthRef {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-}
-```
-
-### struct `McpAppToolsReq`
-
-Request body for `POST /api/mcp/app/tools` — list tools and MCP App bindings for one server.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpAppToolsReq {
-    pub server_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    #[serde(default)]
-    pub refresh: bool,
-}
-```
-
-### struct `McpAppToolDto`
-
-One MCP tool with parsed MCP Apps (`_meta.ui`) metadata.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpAppToolDto {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub input_schema: serde_json::Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ui_resource_uri: Option<String>,
-    #[serde(default)]
-    pub visibility: Vec<String>,
-    #[serde(default)]
-    pub read_only: bool,
-}
-```
-
-### struct `McpAppToolsResp`
-
-Response from `POST /api/mcp/app/tools`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpAppToolsResp {
-    pub server_id: String,
-    pub tools: Vec<McpAppToolDto>,
-}
-```
-
-### struct `McpAppAgentCatalogReq`
-
-Request body for `POST /api/mcp/app/agent-catalog` — discover UI-enabled tools across an agent's attached MCP servers.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpAppAgentCatalogReq {
-    pub agent: String,
-}
-```
-
-### struct `McpAppServerCatalogDto`
-
-Per-server MCP App discovery result in `McpAppAgentCatalogResp`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpAppServerCatalogDto {
-    pub server_id: String,
-    #[serde(default)]
-    pub tools: Vec<McpAppToolDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-```
-
-### struct `McpAppAgentCatalogResp`
-
-Response from `POST /api/mcp/app/agent-catalog`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpAppAgentCatalogResp {
-    pub agent: String,
-    pub servers: Vec<McpAppServerCatalogDto>,
-}
-```
-
-### struct `McpAppResourceReq`
-
-Request body for `POST /api/mcp/app/resource` and `POST /api/mcp/app/resource/raw`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpAppResourceReq {
-    pub server_id: String,
-    pub uri: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-}
-```
-
-### struct `McpAppCspDto`
-
-Content Security Policy allowlists declared by an MCP App `ui://` resource.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpAppCspDto {
-    #[serde(default)]
-    pub connect_domains: Vec<String>,
-    #[serde(default)]
-    pub resource_domains: Vec<String>,
-    #[serde(default)]
-    pub frame_domains: Vec<String>,
-    #[serde(default)]
-    pub base_uri_domains: Vec<String>,
-}
-```
-
-### struct `McpAppResourceResp`
-
-Response from `POST /api/mcp/app/resource`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpAppResourceResp {
-    pub uri: String,
-    pub mime_type: String,
-    pub html: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prefers_border: Option<bool>,
-    #[serde(default)]
-    pub csp: McpAppCspDto,
-    #[serde(default)]
-    pub permissions: BTreeMap<String, serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub domain: Option<String>,
-}
-```
-
-### struct `McpAppCallReq`
-
-Request body for `POST /api/mcp/app/call` — execute an app-visible tool on the owning server.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpAppCallReq {
-    pub server_id: String,
-    pub tool: String,
-    #[serde(default)]
-    pub arguments: serde_json::Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-}
-```
-
-### struct `McpAppRpcResp`
-
-Response from `POST /api/mcp/app/call` and `POST /api/mcp/app/resource/raw`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpAppRpcResp {
-    pub result: serde_json::Value,
-}
-```
+## `src/types/agents.rs`
 
 ### struct `AgentFormSpec`
 
@@ -4042,6 +2250,6738 @@ pub struct AgentRunOverrides {
     pub unattended: Option<bool>,
 }
 ```
+
+### struct `RunGroup`
+
+One band of the sessions rail — see `AllAgentRuns::groups`. Under `?group=project`, a band lists the agents filed under that project; under `?group=agent`, a band represents a single agent with its own pre-cut session total.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunGroup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    pub label: String,
+    pub agents: Vec<String>,
+    #[serde(default)]
+    pub total: usize,
+}
+```
+
+### struct `AgentRunResult`
+
+`POST /api/agents/run` — a human-readable launch outcome, the new run's id, and fresh agent state.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentRunResult {
+    pub message: String,
+    #[serde(default)]
+    pub run_id: String,
+    pub state: AgentsState,
+}
+```
+
+### struct `ReviewRun`
+
+`POST /api/agents/run/review` request — hand one conversation to a reviewing agent.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRun {
+    pub name: String,
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reviewer: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub focus: String,
+}
+```
+
+### struct `AgentReviewStarted`
+
+`POST /api/agents/run/review` — where the review is being written, and where its evidence went.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentReviewStarted {
+    pub reviewer: String,
+    #[serde(default)]
+    pub run_id: String,
+    pub dossier: String,
+    pub reviewed: RunRef,
+}
+```
+
+### struct `AgentKeys`
+
+Request body for `POST /api/agents/send-keys` — type into a running agent's pty session: `text` is sent literally, then `key` (a key name: `Enter`, `Escape`, `Up`, `C-c`, …) is pressed. At least one of the two must be non-empty. Replies with a fresh `AgentPeek`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentKeys {
+    pub name: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub key: String,
+}
+```
+
+### struct `AgentPeek`
+
+`POST /api/agents/peek` — a read-only snapshot of a running agent's pty screen (the text the live view shows), polled by the Agents page's live view.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPeek {
+    pub name: String,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<RunState>,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub attach: String,
+    #[serde(default)]
+    pub interactive: bool,
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub answerable: bool,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default = "default_caps")]
+    pub caps: AgentCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_question: Option<AgentAsk>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaits: Vec<AgentAwait>,
+    #[serde(default)]
+    pub turns: Vec<AgentTurn>,
+    #[serde(default)]
+    pub total_turns: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<AgentChatStats>,
+}
+```
+
+### struct `AgentStepRef`
+
+One tool call the analytics rail has something to say about, and where in the transcript it is.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStepRef {
+    pub turn: usize,
+    pub step: usize,
+    #[serde(default)]
+    pub run_from: usize,
+    pub tool: String,
+    #[serde(default)]
+    pub arg: String,
+}
+```
+
+### struct `AgentToolUse`
+
+One tool's share of a conversation: how many times it was called, and how many of those failed.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentToolUse {
+    pub tool: String,
+    pub calls: usize,
+    #[serde(default)]
+    pub failed: usize,
+}
+```
+
+### struct `AgentChatStats`
+
+What a conversation adds up to — the analytics rail's whole content, counted server-side.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChatStats {
+    pub you: usize,
+    pub agent: usize,
+    pub queued: usize,
+    pub tools: usize,
+    pub thinking: usize,
+    #[serde(default)]
+    pub failed: Vec<AgentStepRef>,
+    #[serde(default)]
+    pub running: Vec<AgentStepRef>,
+    #[serde(default)]
+    pub errored: Vec<usize>,
+    #[serde(default)]
+    pub errored_silent: usize,
+    #[serde(default)]
+    pub blocked: Vec<AgentToolUse>,
+    #[serde(default)]
+    pub by_tool: Vec<AgentToolUse>,
+    pub tokens: u64,
+    pub cost_micro: u64,
+    pub work_ms: u64,
+    pub first_at: u64,
+    pub last_at: u64,
+}
+```
+
+### enum `AgentTokenSource`
+
+Where a piece of a conversation came from. Mirrors `adi_agents::analytics::Source`.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTokenSource {
+    User,
+    Agent,
+    Thinking,
+    ToolInput,
+    ToolOutput,
+}
+```
+
+### enum `AgentRepeatShape`
+
+What a repeated run looks like — which is what decides whether there is a fix to suggest. Mirrors `adi_agents::analytics::Shape`.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRepeatShape {
+    Path,
+    Url,
+    Literal,
+    Block,
+    Phrase,
+}
+```
+
+### struct `AgentTokenSite`
+
+One place a repeat was sent, addressed the way the transcript view already addresses things: a turn, and a step within it. That is what lets a finding in the rail scroll the feed to the exact tool call that carried it.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTokenSite {
+    pub turn: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<usize>,
+    pub source: AgentTokenSource,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool: String,
+}
+```
+
+### struct `AgentTokenSplit`
+
+How many tokens one source accounted for.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTokenSplit {
+    pub source: AgentTokenSource,
+    pub tokens: usize,
+}
+```
+
+### struct `AgentRepeat`
+
+A run of text the conversation sent more than once.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRepeat {
+    pub preview: String,
+    pub tokens: usize,
+    pub count: usize,
+    pub wasted: usize,
+    pub shape: AgentRepeatShape,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hint: String,
+    pub sites: Vec<AgentTokenSite>,
+}
+```
+
+### struct `AgentNearDup`
+
+A group of segments that are nearly, but not exactly, the same — the case an exact-repeat search cannot see, and usually the largest single thing a long run spends its context on.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentNearDup {
+    pub preview: String,
+    pub count: usize,
+    pub tokens: usize,
+    pub wasted: usize,
+    pub sites: Vec<AgentTokenSite>,
+}
+```
+
+### struct `AgentTokens`
+
+`POST /api/agents/run/tokens` — the itemization of one conversation's context. Takes a `RunRef`.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTokens {
+    pub name: String,
+    pub run_id: String,
+    pub encoding: String,
+    pub total: usize,
+    pub by_source: Vec<AgentTokenSplit>,
+    #[serde(default)]
+    pub truncated: bool,
+    pub repeats: Vec<AgentRepeat>,
+    pub wasted: usize,
+    pub near_duplicates: Vec<AgentNearDup>,
+}
+```
+
+### struct `RunTraceRequest`
+
+`POST /api/agents/run/trace` request — hierarchical execution timing trace (waterfall / Gantt) for a conversation and its spawned agent tree.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunTraceRequest {
+    #[serde(default)]
+    pub name: String,
+    pub run_id: String,
+    #[serde(default = "default_true")]
+    pub include_ancestors: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_nodes: Option<usize>,
+}
+```
+
+### struct `SimulateAgent`
+
+`POST /api/agents/simulate` request — open a run of `name` with a person in the model's seat.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimulateAgent {
+    pub name: String,
+    pub message: String,
+}
+```
+
+### struct `AgentToken`
+
+One token of the prompt, as the server's encoder split it.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentToken {
+    pub id: u32,
+    pub text: String,
+    #[serde(default)]
+    pub special: bool,
+}
+```
+
+### struct `AgentSimSection`
+
+One labelled stretch of the prompt, as a range of `AgentSimState::tokens`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSimSection {
+    pub label: String,
+    pub from: usize,
+    pub to: usize,
+}
+```
+
+### struct `AgentSimField`
+
+One field of a tool call, decoded from the tool's own JSON Schema.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSimField {
+    pub name: String,
+    pub kind: AgentSimFieldKind,
+    pub required: bool,
+    #[serde(default)]
+    pub hint: String,
+}
+```
+
+### enum `AgentSimFieldKind`
+
+The control a parameter gets, chosen from its declared type.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentSimFieldKind {
+    Line,
+    Text,
+    Number,
+    List,
+    Flag,
+}
+```
+
+### struct `AgentSimTool`
+
+One tool the run may call, as it is declared to the model.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSimTool {
+    pub name: String,
+    pub description: String,
+    pub fields: Vec<AgentSimField>,
+}
+```
+
+### struct `AgentSimState`
+
+The whole state of a simulated run — what every simulator endpoint answers with.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSimState {
+    pub name: String,
+    pub run_id: String,
+    pub prompt: String,
+    pub tokens: Vec<AgentToken>,
+    pub sections: Vec<AgentSimSection>,
+    pub encoding: String,
+    pub tools: Vec<AgentSimTool>,
+    pub turns: Vec<AgentTurn>,
+    #[serde(default)]
+    pub stop_reason: String,
+    pub running: bool,
+}
+```
+
+### enum `AgentSimBlock`
+
+One block a person emitted into the open turn.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentSimBlock {
+    Text {
+        text: String,
+    },
+    Call {
+        name: String,
+        input: serde_json::Value,
+    },
+}
+```
+
+### struct `SimulateTurn`
+
+`POST /api/agents/simulate/turn` request — close the open turn.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimulateTurn {
+    pub name: String,
+    pub run_id: String,
+    pub blocks: Vec<AgentSimBlock>,
+}
+```
+
+### struct `AgentSimResult`
+
+What one call returned.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSimResult {
+    pub name: String,
+    pub output: String,
+    pub ok: bool,
+}
+```
+
+### struct `AgentSimTurn`
+
+`POST /api/agents/simulate/turn` response — what the calls returned, and the state after them.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSimTurn {
+    pub results: Vec<AgentSimResult>,
+    pub state: AgentSimState,
+}
+```
+
+### struct `DetectedAccountDto`
+
+Account metadata read from a local provider tool's login state (never secrets or tokens), surfaced on `/setup` so the user sees which account and plan ADI found and where it came from.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedAccountDto {
+    pub category: String,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    pub source: String,
+}
+```
+
+### struct `DetectedMigrationSourceDto`
+
+Prior local usage of another AI coding CLI (Claude Code, Codex) detected on this computer. Only emitted when existing sessions or user-authored config/skills are found — never for a freshly installed CLI with only login credentials.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedMigrationSourceDto {
+    pub tool: String,
+    pub label: String,
+    #[serde(default)]
+    pub session_count: usize,
+    #[serde(default)]
+    pub config_items: usize,
+}
+```
+
+### struct `MetaState`
+
+`GET /api/meta` — the state of the Meta page, which manages one well-known global agent named `adi-agent`: the default ADI agent (a "meta-agent" that helps set up and operate this environment). The page reuses the agents endpoints (`/api/agents/save`, `/run`, `/peek`) to create and run it, so this endpoint only reports whether it exists, its current definition, and the canonical system prompt to seed a fresh one with.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MetaState {
+    pub name: String,
+    pub default_prompt: String,
+    #[serde(default)]
+    pub default_bin_tools: Vec<String>,
+    #[serde(default)]
+    pub agent: Option<AgentDto>,
+    pub form: AgentFormSpec,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detected_accounts: Vec<DetectedAccountDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detected_migration_sources: Vec<DetectedMigrationSourceDto>,
+}
+```
+
+---
+
+## `src/types/automation.rs`
+
+### struct `TriggerKindOption`
+
+One selectable trigger kind — *how* a trigger launches: `webhook` (an inbound HTTP call) or `background` (a supervised long-lived process). Server-owned so the set can change without a webapp rebuild.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerKindOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub hint: String,
+}
+```
+
+### struct `TriggerRuntimeOption`
+
+One selectable runtime — what language a code block is written in (`sh`, `ts`) and therefore which interpreter runs it.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerRuntimeOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub hint: String,
+}
+```
+
+### struct `TriggerPresetField`
+
+One setting a preset's code block reads, offered as a labelled input in the editor and exported to the code block as `ADI_<KEY>`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerPresetField {
+    pub key: String,
+    pub label: String,
+    #[serde(default)]
+    pub hint: String,
+    #[serde(default)]
+    pub default: String,
+}
+```
+
+### struct `TriggerPreset`
+
+A ready-made trigger definition the editor can apply, prefilling the kind, runtime, code block, and settings in one click. Applying one is a client-side prefill — nothing is stored until the user saves.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerPreset {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    pub kind: String,
+    pub runtime: String,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub fields: Vec<TriggerPresetField>,
+    #[serde(default)]
+    pub events: Vec<String>,
+}
+```
+
+### enum `HookSecretStatus`
+
+A webhook trigger's hook secret, as far as the wire ever says — never the value itself (not here, and not anywhere `extra` reaches the client: the server drops the literal `secret`/`secret_ref` out of a `TriggerDto`'s own `extra` before it ever serializes, see `adi-webapp-api::handlers::triggers::trigger_dto`). `None`/`Inline`/`Ref` only say what *kind* of gate is configured; `RefMissing` is the one state that means "refuses every request" — `secret_ref` names a secret that doesn't currently resolve.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookSecretStatus {
+    #[default]
+    None,
+    Inline,
+    Ref,
+    RefMissing,
+}
+```
+
+### struct `TriggerDto`
+
+One trigger definition, flattened for the wire. `kind` is how it launches, `runtime` is the language of `code`. `last_fired_at` comes from the log's mtime; the `running`/`pid`/ `restarts` group describes a *background* trigger's supervised process and is inert for a webhook.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerDto {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub runtime: String,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub extra: BTreeMap<String, String>,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub trigger_on: Vec<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    #[serde(default)]
+    pub last_fired_at: Option<u64>,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub uptime_secs: Option<u64>,
+    #[serde(default)]
+    pub restarts: u32,
+    #[serde(default)]
+    pub hook_secret_status: HookSecretStatus,
+}
+```
+
+### struct `TriggersState`
+
+`GET /api/triggers` — every registered trigger, sorted by name, plus the editor's server-owned vocabulary: the kinds, the runtimes, and the preset catalog. Each mutation endpoint returns a fresh one, so the client refreshes from one round-trip.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriggersState {
+    pub triggers: Vec<TriggerDto>,
+    pub kinds: Vec<TriggerKindOption>,
+    #[serde(default)]
+    pub runtimes: Vec<TriggerRuntimeOption>,
+    #[serde(default)]
+    pub presets: Vec<TriggerPreset>,
+    #[serde(default)]
+    pub event_types: Vec<EventTypeDto>,
+}
+```
+
+### struct `EventTypeDto`
+
+One entry in the platform's event catalog: a concrete event name, when it fires, the JSON Schema of its `ADI_PAYLOAD` body, and a concrete example instance. Mirrors `adi_events::EventType`; the `schema` and `example` are reflected/serialized from the exact Rust type emitted at the source, so they never drift from the real payload. Not `Eq` (the JSON values aren't).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventTypeDto {
+    pub name: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub schema: serde_json::Value,
+    #[serde(default)]
+    pub example: serde_json::Value,
+}
+```
+
+### struct `SaveTrigger`
+
+Request body for `POST /api/triggers/save` — create or update a trigger definition (an upsert keyed by `name`). `name` and `kind` are required. Timestamps are owned by the server.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveTrigger {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub runtime: String,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "trigger_enabled_default")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub extra: BTreeMap<String, String>,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub trigger_on: Vec<String>,
+    #[serde(default)]
+    pub clear_hook_secret: bool,
+    #[serde(default)]
+    pub expected_updated_at: Option<u64>,
+}
+```
+
+### struct `EmitEvent`
+
+Request body for `POST /api/events/emit` — publish one platform event by hand, the way task and agent mutations do automatically. Every enabled event trigger whose patterns match fires.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmitEvent {
+    pub name: String,
+    #[serde(default)]
+    pub payload: String,
+}
+```
+
+### struct `EmitAck`
+
+Reply to a successful `POST /api/events/emit`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmitAck {
+    pub ok: bool,
+    pub event: String,
+}
+```
+
+### struct `TriggerRef`
+
+Request body naming a trigger — `POST /api/triggers/delete`, `/fire`, and `/log`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerRef {
+    pub name: String,
+}
+```
+
+### struct `TriggerFireResult`
+
+`POST /api/triggers/fire` — the manual-fire outcome: a human-readable message (the spawned pid), plus the fresh triggers state so the client refreshes in the same round-trip.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriggerFireResult {
+    pub message: String,
+    pub state: TriggersState,
+}
+```
+
+### struct `TriggerLog`
+
+`POST /api/triggers/log` — the tail of a trigger's most recent fire log. `fired` is false (with an empty `output`) when the trigger never fired.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerLog {
+    pub name: String,
+    pub fired: bool,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub fired_at: Option<u64>,
+}
+```
+
+### struct `RelayKey`
+
+`GET /api/triggers/relay-key` (ADI-MONO-223) — this node's webhook-relay public signing key, OpenSSH-rendered, for a self-host operator's own `authorized_keys` file. Answered by `adi-app` (never this crate: the key lives in `adi_relay`, a dependency only the binary that actually runs a node takes).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayKey {
+    pub public_key: String,
+}
+```
+
+### struct `HookAck`
+
+The response an external webhook caller gets from `/api/hooks/<name>`: an acknowledgement that the named trigger's code block was spawned.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookAck {
+    pub ok: bool,
+    pub trigger: String,
+}
+```
+
+### struct `WorkflowsState`
+
+`GET /api/workflows` — every discovered workflow file.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowsState {
+    pub workflows: Vec<WorkflowDto>,
+}
+```
+
+### struct `WorkflowDto`
+
+One discovered workflow file: its starters (pre-rendered to one line each, the same text the CLI's `show` prints), its declared input/output JSON Schema, and whether it is enabled — a workflow this store has never been told about reads as disabled (spec section E: "a workflow drafted by an agent in chat is saved DISABLED until Igor confirms"); `run` still works on one regardless, which is how a draft is tried before it is trusted with its own triggers.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowDto {
+    pub id: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub path: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub triggers: Vec<String>,
+    #[serde(default)]
+    pub input_schema: Option<serde_json::Value>,
+    #[serde(default)]
+    pub output_schema: Option<serde_json::Value>,
+    #[serde(default)]
+    pub describe_error: Option<String>,
+}
+```
+
+### struct `WorkflowRef`
+
+Request body naming a workflow — `POST /api/workflows/enable`, `/disable`, `/run`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRef {
+    pub id: String,
+}
+```
+
+### struct `RunWorkflow`
+
+`POST /api/workflows/run` — start a workflow by hand.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunWorkflow {
+    pub id: String,
+    #[serde(default)]
+    pub input: Option<serde_json::Value>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+}
+```
+
+### struct `WorkflowStarted`
+
+Reply to `POST /api/workflows/run`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowStarted {
+    pub run_key: String,
+    pub workflow: String,
+}
+```
+
+### struct `RunsQuery`
+
+`POST /api/workflows/runs` — runs, newest first, optionally narrowed to one workflow.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RunsQuery {
+    #[serde(default)]
+    pub workflow: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+```
+
+### struct `RunsState`
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunsState {
+    pub runs: Vec<RunDto>,
+}
+```
+
+### struct `RunDto`
+
+One run, with its status derived fresh server-side every call (never cached) — spec section F: "running / waiting on task|event|sleep|child / done / failed / stuck".
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunDto {
+    pub run_key: String,
+    pub workflow: String,
+    pub status: String,
+    pub created_at: u64,
+    #[serde(default)]
+    pub finished_at: Option<u64>,
+}
+```
+
+### struct `WorkflowRunRef`
+
+Request body naming a run — `POST /api/workflows/run/detail` and `/run/rewind`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRunRef {
+    pub run_key: String,
+}
+```
+
+### struct `RunDetailDto`
+
+`POST /api/workflows/run/detail` — one run's full timeline.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunDetailDto {
+    pub run_key: String,
+    pub workflow: String,
+    pub status: String,
+    pub input: serde_json::Value,
+    pub cause: serde_json::Value,
+    pub created_at: u64,
+    #[serde(default)]
+    pub finished_at: Option<u64>,
+    pub steps: Vec<StepDto>,
+}
+```
+
+### struct `StepDto`
+
+One journaled checkpoint, in resolution order — "step N" in "rewind to step N" is the Nth entry here (0-indexed from the caller's own list, so `--to 2` keeps the first two shown).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepDto {
+    pub step_key: String,
+    pub kind: String,
+    pub outcome: String,
+    #[serde(default)]
+    pub value: Option<serde_json::Value>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub ref_key: Option<String>,
+}
+```
+
+### struct `RewindRun`
+
+`POST /api/workflows/run/rewind` — discard a run's journal after step `to` (0 discards everything), so the next attempt genuinely redoes the discarded work rather than replaying a stale answer.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindRun {
+    pub run_key: String,
+    pub to: usize,
+}
+```
+
+---
+
+## `src/types/channels.rs`
+
+### enum `ChannelTargetDto`
+
+What a connection dispatches to — only `agent` is built today; `trigger`/`app_route` are named so a bundle-installed channel never has to widen this type later. Mirrors `adi_channels::connection::Target`, kept as its own plain type here since this module compiles for wasm and `adi-channels` (tokio, reqwest) does not.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChannelTargetDto {
+    Agent {
+        agent: String,
+    },
+    Trigger {
+        trigger: String,
+    },
+    AppRoute {
+        app: String,
+        route: String,
+    },
+}
+```
+
+### enum `ChannelAllowlistDto`
+
+Who may talk to a connection's target. Mirrors `adi_channels::connection::Allowlist`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChannelAllowlistDto {
+    OwnerOnly,
+    List {
+        sender_ids: Vec<String>,
+    },
+    Open,
+}
+```
+
+### struct `ChannelConnectionDto`
+
+One connection, flattened for the wire.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelConnectionDto {
+    pub id: String,
+    pub provider: String,
+    #[serde(default)]
+    pub routing_key: String,
+    pub target: ChannelTargetDto,
+    pub allowlist: ChannelAllowlistDto,
+    pub paused: bool,
+    pub linked: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+```
+
+### struct `ChannelsState`
+
+`GET /api/channels` — every connection this node holds.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChannelsState {
+    pub connections: Vec<ChannelConnectionDto>,
+}
+```
+
+### struct `ConnectChannel`
+
+`POST /api/channels/connect`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectChannel {
+    pub provider: String,
+    pub target: ChannelTargetDto,
+}
+```
+
+### struct `ChannelConnected`
+
+The answer to a connect: the new, still-unlinked connection, plus the install/link URL to show the operator — `t.me/<bot>?start=<code>` for Telegram. Empty for a provider the router has no way to build one for from a bare code. `install_url_group` (ADI-MONO-125) is Telegram's "add to a group" twin of `install_url`, empty for every other provider.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelConnected {
+    pub connection: ChannelConnectionDto,
+    #[serde(default)]
+    pub install_url: String,
+    #[serde(default)]
+    pub install_url_group: String,
+}
+```
+
+### struct `ChannelRef`
+
+Request body naming one connection — `/pause`, `/disconnect`, and the `GET /api/channels/<id>` poll (the node is just waiting on its own WebSocket for a `linked` frame).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelRef {
+    pub id: String,
+}
+```
+
+### struct `RouteChannel`
+
+`POST /api/channels/route` — change a connection's target.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteChannel {
+    pub id: String,
+    pub target: ChannelTargetDto,
+}
+```
+
+### struct `PauseChannel`
+
+`POST /api/channels/pause` — stop or resume delivery without disconnecting (§7 "Decisions taken" #5: folded into a flag rather than a new verb).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PauseChannel {
+    pub id: String,
+    pub paused: bool,
+}
+```
+
+### struct `AllowChannel`
+
+`POST /api/channels/allow` — change who may talk.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowChannel {
+    pub id: String,
+    pub allowlist: ChannelAllowlistDto,
+}
+```
+
+### struct `ChannelReplyRequest`
+
+`POST /api/channels/reply` — the `channel-reply` tool's own local endpoint (§5 "Decisions taken" #4): a mid-run post, routed by `run_id` alone (globally unique, so `agent` is carried for context but not needed to resolve it).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelReplyRequest {
+    #[serde(default)]
+    pub agent: String,
+    pub run_id: String,
+    pub text: String,
+}
+```
+
+### struct `ChannelProviderStatus`
+
+`GET /api/channels/status` — whether each provider's socket to the router is actually open right now, keyed by provider id. A provider absent from the map has no running client at all (never connected, same as this node holding no connection on it) — the panel's router-connection pill reads `false` either way.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChannelProviderStatus {
+    pub connected: BTreeMap<String, bool>,
+}
+```
+
+---
+
+## `src/types/custom_chats.rs`
+
+### struct `ChatFolder`
+
+A Telegram-style chat folder that organizes agents, custom chats, pinned threads, and people into a non-exclusive tab in the Chats sidebar.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatFolder {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+}
+```
+
+### struct `UserConfig`
+
+`GET /api/user/me/config` & `PUT|POST /api/user/me/config` — the caller's client-specific configuration stored on the server under the caller's user scope (`local` for a direct caller on this machine, or the mesh user id for a paired user).
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserConfig {
+    #[serde(default)]
+    pub featured_agents: Vec<String>,
+    #[serde(default)]
+    pub featured_users: Vec<String>,
+    #[serde(default)]
+    pub seen_find_agent: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chat_folders: Vec<ChatFolder>,
+}
+```
+
+### struct `UserProfile`
+
+Server-side user personalisation profile (`<config>/user-profiles/<id>.json`).
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserProfile {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+```
+
+### struct `UserProfilesState`
+
+`GET /api/user/profiles` response.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserProfilesState {
+    #[serde(default)]
+    pub profiles: Vec<UserProfile>,
+}
+```
+
+### struct `UpdateUserProfile`
+
+`POST|PUT /api/user/profile` partial update request. Empty strings clear fields back to default.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateUserProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+}
+```
+
+### enum `CustomChatParticipantKind`
+
+Whether a participant or message sender in a custom chat room is an agent or a human user.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CustomChatParticipantKind {
+    Agent,
+    User,
+}
+```
+
+### struct `CustomChatParticipant`
+
+One participant (agent or paired fleet user) in a custom chat room.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatParticipant {
+    pub kind: CustomChatParticipantKind,
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+```
+
+### struct `CustomChatAgentLink`
+
+Tracks one participating agent's underlying ADI conversation run for a custom chat room.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatAgentLink {
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub run_id: String,
+    #[serde(default)]
+    pub synced_turn_seq: usize,
+    #[serde(default)]
+    pub last_prompted_msg_idx: usize,
+}
+```
+
+### struct `CustomChatReplyRef`
+
+Quoted parent message snapshot attached to a custom chat reply.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatReplyRef {
+    pub id: String,
+    pub sender_kind: CustomChatParticipantKind,
+    pub sender_id: String,
+    pub sender_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_source: Option<String>,
+    pub text: String,
+}
+```
+
+### struct `CustomChatReaction`
+
+One emoji reaction entry on a custom chat message.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatReaction {
+    pub emoji: String,
+    #[serde(default)]
+    pub users: Vec<String>,
+}
+```
+
+### struct `CustomChatMessage`
+
+One persisted message inside a custom chat room.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatMessage {
+    pub id: String,
+    pub sender_kind: CustomChatParticipantKind,
+    pub sender_id: String,
+    pub sender_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_source: Option<String>,
+    pub text: String,
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<CustomChatReplyRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AgentAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<CustomChatReaction>,
+}
+```
+
+### struct `CustomChatRoom`
+
+Full persisted state of a custom chat room (`custom-chats/<id>.json`).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatRoom {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub participants: Vec<CustomChatParticipant>,
+    #[serde(default)]
+    pub messages: Vec<CustomChatMessage>,
+    #[serde(default)]
+    pub agent_links: Vec<CustomChatAgentLink>,
+    #[serde(default)]
+    pub hidden: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+```
+
+### struct `CustomChatSummary`
+
+Summary row returned by `GET /api/custom-chats`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatSummary {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub participants: Vec<CustomChatParticipant>,
+    #[serde(default)]
+    pub message_count: usize,
+    #[serde(default)]
+    pub unread_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<CustomChatMessage>,
+    #[serde(default)]
+    pub running_agents: Vec<String>,
+    #[serde(default)]
+    pub hidden: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+```
+
+### struct `CustomChatsState`
+
+`GET /api/custom-chats` response.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatsState {
+    #[serde(default)]
+    pub rooms: Vec<CustomChatSummary>,
+}
+```
+
+### struct `CustomChatRoomView`
+
+`GET /api/custom-chats/get`, `POST /api/custom-chats/create`, `message`, `update` response.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatRoomView {
+    pub room: CustomChatRoom,
+    #[serde(default)]
+    pub running_agents: Vec<String>,
+}
+```
+
+### struct `CreateCustomChat`
+
+`POST /api/custom-chats/create` request.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateCustomChat {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub participants: Vec<CustomChatParticipant>,
+}
+```
+
+### struct `SendCustomChatMessage`
+
+`POST /api/custom-chats/message` request.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendCustomChatMessage {
+    pub id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
+}
+```
+
+### struct `EditCustomChatMessage`
+
+`POST /api/custom-chats/message/edit` request.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditCustomChatMessage {
+    pub id: String,
+    pub message_id: String,
+    pub text: String,
+}
+```
+
+### struct `ReactCustomChatMessage`
+
+`POST /api/custom-chats/message/react` request — toggles an emoji reaction for the caller.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactCustomChatMessage {
+    pub id: String,
+    pub message_id: String,
+    pub emoji: String,
+}
+```
+
+### struct `UpdateCustomChat`
+
+`POST /api/custom-chats/update` request.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCustomChat {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participants: Option<Vec<CustomChatParticipant>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+}
+```
+
+### struct `CustomChatRef`
+
+`POST /api/custom-chats/delete` request.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatRef {
+    pub id: String,
+}
+```
+
+---
+
+## `src/types/files.rs`
+
+### struct `FileEntry`
+
+One entry in a project directory `DirListing`: a file or subdirectory with lightweight stats. `is_dir` follows a symlink (it describes the target); `is_symlink` flags a link.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub name: String,
+    pub is_dir: bool,
+    #[serde(default)]
+    pub is_symlink: bool,
+    pub size: u64,
+    #[serde(default)]
+    pub modified: Option<u64>,
+}
+```
+
+### struct `FilesRef`
+
+Request body for browsing/reading within a project's directory — `POST /api/projects/files` and `/api/projects/file/read`. `path` is relative to the project root (`""` is the root); it may never climb out of it (`..`, absolute paths, and symlink escapes are refused).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesRef {
+    pub id: String,
+    #[serde(default)]
+    pub path: String,
+}
+```
+
+### struct `DirListing`
+
+`POST /api/projects/files` — a directory listing within a project's own directory, browsed through the isolated `adi_fs` jail so nothing outside the project is reachable.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirListing {
+    pub id: String,
+    pub path: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    pub entries: Vec<FileEntry>,
+}
+```
+
+### struct `FileContent`
+
+`POST /api/projects/file/read` — one text file's contents, read through the project jail.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileContent {
+    pub id: String,
+    pub path: String,
+    pub content: String,
+    pub size: u64,
+    #[serde(default)]
+    pub modified: Option<u64>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+```
+
+### struct `WriteFile`
+
+Request body for saving a file — `POST /api/projects/file/write`. Writes are atomic and create any missing parent directories within the project. Same jail rules as `FilesRef`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteFile {
+    pub id: String,
+    pub path: String,
+    pub content: String,
+    #[serde(default)]
+    pub base_version: Option<String>,
+}
+```
+
+### struct `FsRef`
+
+Request body for the store browser — `POST /api/fs/list` and `/api/fs/read`. `path` is relative to the store root (`~/.adi/mono`); `""` is the root itself. The same `adi_fs` jail rules as the project browser apply, so nothing outside the store is reachable.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsRef {
+    #[serde(default)]
+    pub path: String,
+}
+```
+
+### struct `FsListing`
+
+`POST /api/fs/list` — a directory listing within the ADI store, browsed through the isolated `adi_fs` jail rooted at `~/.adi/mono`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsListing {
+    pub path: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    pub entries: Vec<FileEntry>,
+}
+```
+
+### struct `FsContent`
+
+`POST /api/fs/read` — one text file's contents, read through the store jail.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsContent {
+    pub path: String,
+    pub content: String,
+    pub size: u64,
+    #[serde(default)]
+    pub modified: Option<u64>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+```
+
+### struct `FsGitBaseRef`
+
+Request body for `POST /api/fs/git-base` — fetch a text file's contents at a git ref (default `HEAD`) inside a git repository contained within the ADI store.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsGitBaseRef {
+    pub path: String,
+    #[serde(default)]
+    pub git_ref: Option<String>,
+}
+```
+
+### struct `FsGitBaseContent`
+
+`POST /api/fs/git-base` — git baseline contents for diffing a single store file against git.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsGitBaseContent {
+    pub path: String,
+    pub in_git: bool,
+    pub tracked: bool,
+    pub git_ref: String,
+    #[serde(default)]
+    pub resolved_ref: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+}
+```
+
+### struct `FsGitLogRef`
+
+Request body for `POST /api/fs/git-log` — list recent git commits for a file in the store.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsGitLogRef {
+    pub path: String,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+```
+
+### struct `FsGitCommit`
+
+One commit summary returned by `POST /api/fs/git-log`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsGitCommit {
+    pub sha: String,
+    pub short_sha: String,
+    pub subject: String,
+    pub date: String,
+}
+```
+
+### struct `FsGitLog`
+
+`POST /api/fs/git-log` — recent commits for a file (or its repo) so the UI can pick From/To refs.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsGitLog {
+    pub path: String,
+    pub in_git: bool,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub commits: Vec<FsGitCommit>,
+}
+```
+
+### struct `FsWrite`
+
+Request body for saving a file in the store — `POST /api/fs/write`. Writes are atomic and create any missing parent directories within the store.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsWrite {
+    pub path: String,
+    pub content: String,
+    #[serde(default)]
+    pub base_version: Option<String>,
+}
+```
+
+### struct `FsCreate`
+
+`POST /api/fs/create` — create one empty file or directory within the ADI store. Creates never clobber; an existing path is a 409 rather than an overwrite.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsCreate {
+    pub path: String,
+    pub kind: String,
+}
+```
+
+### struct `FsBinaryContent`
+
+`POST /api/fs/read-binary` — one binary file's raw bytes as base64, read through the store jail.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsBinaryContent {
+    pub path: String,
+    pub base64: String,
+    pub size: u64,
+    #[serde(default)]
+    pub modified: Option<u64>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+```
+
+### struct `FsWriteBinary`
+
+Request body for `POST /api/fs/write-binary` — atomically save base64-encoded binary bytes.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsWriteBinary {
+    pub path: String,
+    pub base64: String,
+    #[serde(default)]
+    pub base_version: Option<String>,
+}
+```
+
+### struct `FsSqliteRef`
+
+Request body for `POST /api/fs/sqlite/tables` and `POST /api/fs/sqlite/schema`.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsSqliteRef {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub table: Option<String>,
+}
+```
+
+### struct `FsSqliteTables`
+
+`POST /api/fs/sqlite/tables` — tables/views of an arbitrary jailed SQLite file.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsSqliteTables {
+    pub path: String,
+    pub size: u64,
+    #[serde(default)]
+    pub modified: Option<u64>,
+    pub tables: Vec<DbTableDto>,
+}
+```
+
+### struct `FsSqliteSchema`
+
+`POST /api/fs/sqlite/schema` — DDL statements of an arbitrary jailed SQLite file.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsSqliteSchema {
+    pub path: String,
+    pub schema: String,
+}
+```
+
+### struct `FsSqliteQuery`
+
+Request body for `POST /api/fs/sqlite/query` and `POST /api/fs/sqlite/exec`.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FsSqliteQuery {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub sql: String,
+    #[serde(default)]
+    pub params: Vec<serde_json::Value>,
+}
+```
+
+### struct `ProjectHookDto`
+
+One project hook file (`.adi/hooks/<name>`) decorated with its last-run status, which is derived from the exit marker its runner appends to `.adi/hooks/logs/<name>.log`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectHookDto {
+    pub name: String,
+    pub size: u64,
+    #[serde(default)]
+    pub modified: Option<u64>,
+    pub status: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub last_run_at: Option<u64>,
+}
+```
+
+### struct `WorkspaceDto`
+
+One registered workspace (a working copy the project owns) with its live status.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDto {
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+    pub status: String,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub hook: Option<String>,
+    pub created_at: u64,
+    #[serde(default)]
+    pub primary: bool,
+}
+```
+
+### struct `WorkspacesState`
+
+`POST /api/projects/workspaces` — a project's workspaces and hooks in one snapshot. Every mutation endpoint in this family returns a fresh one, so the client refreshes from one round-trip. `next_hook` names the lifecycle hook the next hook-backed create would run (`init` while none exists, `workspace` afterwards).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacesState {
+    pub id: String,
+    pub workspaces: Vec<WorkspaceDto>,
+    pub hooks: Vec<ProjectHookDto>,
+    pub next_hook: String,
+    #[serde(default)]
+    pub has_init_hook: bool,
+    #[serde(default)]
+    pub has_workspace_hook: bool,
+}
+```
+
+### struct `WorkspacesRef`
+
+Request body naming a project — `POST /api/projects/workspaces`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacesRef {
+    pub id: String,
+}
+```
+
+### struct `NewWorkspace`
+
+Request body for `POST /api/projects/workspaces/create`. Without `path` the workspace is created at `<project>/workspaces/<name>`; with `local` the (absolute) path is linked as-is and no hook runs.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewWorkspace {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub local: bool,
+}
+```
+
+### struct `WorkspaceRef`
+
+Request body naming a workspace — `POST /api/projects/workspaces/remove`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRef {
+    pub id: String,
+    pub name: String,
+}
+```
+
+### struct `ProjectHookRef`
+
+Request body naming a project hook — `POST /api/projects/hook/run` and `/hook/log`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectHookRef {
+    pub id: String,
+    pub name: String,
+}
+```
+
+### struct `NewProjectHook`
+
+Request body for `POST /api/projects/hook/create` — materialize a hook file from a template (`init` | `workspace` | `blank`, the default). Refused when the file exists; edits go through the project file browser.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewProjectHook {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub template: Option<String>,
+}
+```
+
+### struct `WorkspaceCreateResult`
+
+`POST /api/projects/workspaces/create` — a human-readable message (which hook ran, its pid) plus the fresh state.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceCreateResult {
+    pub message: String,
+    pub state: WorkspacesState,
+}
+```
+
+### struct `ProjectHookRunResult`
+
+`POST /api/projects/hook/run` — the manual-run outcome: the spawned pid plus fresh state.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectHookRunResult {
+    pub message: String,
+    pub state: WorkspacesState,
+}
+```
+
+### struct `WorkspaceTermRef`
+
+Request body naming a workspace terminal — `POST /api/projects/workspaces/terminal/open`, `/peek`, and `/kill`. `name` is the workspace name.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceTermRef {
+    pub id: String,
+    pub name: String,
+}
+```
+
+### struct `WorkspaceTermKeys`
+
+Request body for `POST /api/projects/workspaces/terminal/send` — type `text` literally into the terminal, then press `key` (a key name). Either part may be empty.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceTermKeys {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub key: String,
+}
+```
+
+### struct `WorkspaceTerm`
+
+A workspace terminal snapshot: whether its pty session is live and the visible pane text — the workspace twin of `AgentPeek`, polled by the live view.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceTerm {
+    pub id: String,
+    pub name: String,
+    pub running: bool,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub attach: String,
+}
+```
+
+### struct `ProjectHookLog`
+
+`POST /api/projects/hook/log` — the tail of a hook's most recent run log. `ran` is false (with an empty `output`) when the hook never ran.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectHookLog {
+    pub id: String,
+    pub name: String,
+    pub ran: bool,
+    #[serde(default)]
+    pub output: String,
+    pub status: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub ran_at: Option<u64>,
+}
+```
+
+---
+
+## `src/types/fleet.rs`
+
+### struct `MeshState`
+
+`GET /api/mesh` — this machine's mesh identity and config. Every mutation endpoint returns a fresh one of these, so the client updates without a second request.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshState {
+    pub id: String,
+    pub ticket: Option<String>,
+    pub running: bool,
+    pub enabled: bool,
+    pub allow: Vec<u16>,
+    pub authorized_peers: Vec<String>,
+    pub forwards: Vec<MeshForward>,
+}
+```
+
+### struct `MeshForward`
+
+One forward in `MeshState`: local `127.0.0.1:listen` tunnels to `peer`'s `port`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshForward {
+    pub name: String,
+    pub listen: u16,
+    pub peer: String,
+    pub port: u16,
+}
+```
+
+### struct `MeshPortRef`
+
+Request body naming a port — `POST /api/mesh/allow` and `/api/mesh/deny`.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshPortRef {
+    pub port: u16,
+}
+```
+
+### struct `MeshPeerRef`
+
+Request body naming a peer — `POST /api/mesh/peers/allow` and `/api/mesh/peers/deny`. For `allow` this may be a ticket or an id; the server stores the canonical id.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshPeerRef {
+    pub peer: String,
+}
+```
+
+### struct `MeshForwardRef`
+
+Request body adding a forward — `POST /api/mesh/forwards/add`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshForwardRef {
+    pub listen: u16,
+    pub peer: String,
+    pub port: u16,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+```
+
+### struct `MeshListenRef`
+
+Request body removing a forward by its local port — `POST /api/mesh/forwards/remove`.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshListenRef {
+    pub listen: u16,
+}
+```
+
+### struct `FleetState`
+
+`GET /api/fleet` — every node paired with this machine, in petname order. Every mutation endpoint answers with a fresh one of these, so the panel updates in one round-trip (the contract `/api/mesh` already keeps).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetState {
+    pub nodes: Vec<FleetNode>,
+    #[serde(default)]
+    pub siblings: Vec<Vec<String>>,
+    #[serde(default)]
+    pub sibling_requests: Vec<SiblingRequestDto>,
+}
+```
+
+### struct `SiblingRequestDto`
+
+Wire view of one pending sibling link request (`from` waiting for `to` to confirm).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingRequestDto {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub created_at: u64,
+}
+```
+
+### struct `SiblingCandidateDto`
+
+One candidate account on this server that can be linked as a sibling (`"local"` or a peer).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingCandidateDto {
+    pub id: String,
+    pub label: String,
+    pub is_local: bool,
+    pub active: bool,
+}
+```
+
+### struct `SiblingsMe`
+
+Caller's sibling state (`GET /api/siblings` and the response of `/api/siblings/*` mutations).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingsMe {
+    pub self_id: String,
+    #[serde(default)]
+    pub local_nickname: String,
+    #[serde(default)]
+    pub siblings: Vec<String>,
+    #[serde(default)]
+    pub outgoing: Vec<SiblingRequestDto>,
+    #[serde(default)]
+    pub incoming: Vec<SiblingRequestDto>,
+    #[serde(default)]
+    pub candidates: Vec<SiblingCandidateDto>,
+    #[serde(default)]
+    pub groups: Vec<Vec<String>>,
+}
+```
+
+### struct `SiblingRequestInput`
+
+Request body for `POST /api/siblings/request`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingRequestInput {
+    pub target: String,
+}
+```
+
+### struct `SiblingConfirmInput`
+
+Request body for `POST /api/siblings/confirm`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingConfirmInput {
+    pub from: String,
+}
+```
+
+### struct `SiblingCancelInput`
+
+Request body for `POST /api/siblings/cancel`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingCancelInput {
+    pub other: String,
+}
+```
+
+### struct `SiblingUnlinkInput`
+
+Request body for `POST /api/siblings/unlink`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingUnlinkInput {
+    #[serde(default)]
+    pub member: Option<String>,
+}
+```
+
+### struct `FleetNode`
+
+One paired node: all three of its names and what it may reach here (§5).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetNode {
+    pub petname: String,
+    pub key: String,
+    pub nickname: String,
+    pub paired_at: u64,
+    pub grants: Vec<String>,
+    pub has_password: bool,
+    #[serde(default)]
+    pub pending_nickname: Option<String>,
+    #[serde(default)]
+    pub last_seen: Option<u64>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub last_reached: Option<u64>,
+    #[serde(default)]
+    pub agent_instructions: Option<String>,
+    #[serde(default = "yes")]
+    pub source: bool,
+    #[serde(default = "admin_role")]
+    pub role: String,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "adi_acl::AclPolicy::is_empty")]
+    pub acl: adi_acl::AclPolicy,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub siblings: Vec<String>,
+}
+```
+
+### struct `FleetRef`
+
+Request body naming one node — `POST /api/fleet/unpair` and the two nickname endpoints.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetRef {
+    pub petname: String,
+}
+```
+
+### struct `FleetRename`
+
+Request body for the local rename — `POST /api/fleet/rename`. Local because the far side is not involved: this is §2 rule 5's escape hatch for two fleets that both use `main`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetRename {
+    pub petname: String,
+    pub to: String,
+}
+```
+
+### struct `FleetGrantRef`
+
+Request body naming one grant on one node — `POST /api/fleet/grants/add` and `/api/fleet/grants/remove`. The grant is its string form; the server parses it, and an unparseable one is a 400 rather than a silently dropped rule.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetGrantRef {
+    pub petname: String,
+    pub grant: String,
+}
+```
+
+### struct `FleetInstructions`
+
+Request body setting or clearing one node's standing agent instructions — `POST /api/fleet/instructions`. An empty `instructions` clears it: fewer states than an `Option`, and every other fleet edit already treats blank the same way (`grant_ref`'s trim, `node_ref`'s empty-petname check).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetInstructions {
+    pub petname: String,
+    pub instructions: String,
+}
+```
+
+### struct `FleetRoleUpdate`
+
+Request body setting a paired peer's base role (`POST /api/fleet/role`).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetRoleUpdate {
+    pub petname: String,
+    pub role: String,
+}
+```
+
+### struct `FleetAclUpdate`
+
+Request body setting a paired peer's ACL policy and optional base role (`POST /api/fleet/acl`).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetAclUpdate {
+    pub petname: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub acl: adi_acl::AclPolicy,
+}
+```
+
+### struct `AclMe`
+
+Resolved identity and effective ACL permissions for the calling client (`GET /api/acl/me`).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AclMe {
+    pub local: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub petname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    pub role: String,
+    pub preset: String,
+    pub is_full_admin: bool,
+    pub policy: adi_acl::AclPolicy,
+    pub permissions: BTreeMap<String, bool>,
+    pub permissions_any: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub self_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub siblings: Vec<String>,
+    #[serde(default)]
+    pub pending_sibling_requests: usize,
+}
+```
+
+### struct `FleetInvite`
+
+A freshly minted pairing invite — the answer to `POST /api/fleet/invite`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetInvite {
+    pub token: String,
+    pub expires: u64,
+    pub ttl_secs: u32,
+    pub svg: String,
+}
+```
+
+### struct `FleetJoinRef`
+
+Request body for `POST /api/fleet/join` — the invite this machine is about to spend.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetJoinRef {
+    pub token: String,
+    #[serde(default = "yes")]
+    pub grant_back: bool,
+}
+```
+
+### struct `FleetInviteRequest`
+
+Request body for `POST /api/fleet/invite` — optional (ADI-MONO-171 G1). Every field absent or blank is the pre-G1 call: the node's own offered nickname, the default username, and `http:app`.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FleetInviteRequest {
+    pub petname: Option<String>,
+    pub username: Option<String>,
+    pub role: Option<String>,
+    #[serde(default)]
+    pub grants: Vec<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "adi_acl::AclPolicy::is_empty")]
+    pub acl: adi_acl::AclPolicy,
+}
+```
+
+### struct `FleetInvites`
+
+`GET /api/fleet/invites` — every invite minted here that is still open (unspent and unexpired); a spent or expired one is pruned rather than listed.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetInvites {
+    pub invites: Vec<FleetPendingInvite>,
+}
+```
+
+### struct `FleetPendingInvite`
+
+One entry in `FleetInvites` — enough to show what it was minted for, and to cancel it by.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetPendingInvite {
+    pub nonce: String,
+    pub expires: u64,
+    pub petname: Option<String>,
+    pub username: Option<String>,
+    pub role: Option<String>,
+    #[serde(default)]
+    pub grants: Vec<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "adi_acl::AclPolicy::is_empty")]
+    pub acl: adi_acl::AclPolicy,
+}
+```
+
+### struct `FleetInviteCancel`
+
+Request body for `POST /api/fleet/invites/cancel`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetInviteCancel {
+    pub nonce: String,
+}
+```
+
+### struct `FleetJoined`
+
+What a spent invite bought — the answer to `POST /api/fleet/join`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetJoined {
+    pub petname: String,
+    pub viewer: String,
+    pub viewer_key: String,
+    pub username: String,
+    pub password: String,
+    pub grants: Vec<String>,
+    pub fleet: FleetState,
+}
+```
+
+---
+
+## `src/types/hive.rs`
+
+### struct `HiveService`
+
+One service in the aggregated Hive view: where it's declared, its config, and whether it's currently up. Collected from each project's `.adi/hive.yaml` and the global front-door hive.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HiveService {
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub dashboard: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub host: Option<String>,
+    pub ports: Vec<ServicePort>,
+    #[serde(default)]
+    pub run: Option<String>,
+    #[serde(default)]
+    pub restart: Option<String>,
+    #[serde(default)]
+    pub start: Option<String>,
+    #[serde(default)]
+    pub idle_stop: Option<String>,
+    #[serde(default)]
+    pub primary_port: Option<u16>,
+    pub running: bool,
+    #[serde(default)]
+    pub state: ServiceState,
+    #[serde(default)]
+    pub usage: Option<ProcessUsage>,
+}
+```
+
+### struct `HiveState`
+
+`GET /api/hive` — every Hive service across all projects plus the global front-door hive, each with a live running/stopped flag and, when it is up, what it costs.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HiveState {
+    pub services: Vec<HiveService>,
+    #[serde(default)]
+    pub front_door: FrontDoorStatus,
+}
+```
+
+### struct `FrontDoorStatus`
+
+The front door's live install/answering state, as the Hive settings page's empty state and status line read it — see `HiveState::front_door`.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FrontDoorStatus {
+    pub routed: bool,
+    pub answering: bool,
+}
+```
+
+### struct `Dashboard`
+
+One dashboard under `~/.adi/mono/dashboards/<id>/` — a bun-served frontend + backend pair whose UI is authored as loose `.ts` files by agents.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dashboard {
+    pub id: String,
+    #[serde(default)]
+    pub dir: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub frontend_port: Option<u16>,
+    #[serde(default)]
+    pub backend_port: Option<u16>,
+    pub frontend_running: bool,
+    pub backend_running: bool,
+    pub modules: Vec<String>,
+    pub routes: Vec<String>,
+    #[serde(default)]
+    pub archived_at: Option<u64>,
+    #[serde(default)]
+    pub moved_to: Option<String>,
+    #[serde(default)]
+    pub never_started: bool,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    #[serde(default)]
+    pub created_from: Option<String>,
+}
+```
+
+### struct `NewDashboard`
+
+`POST /api/dashboards/create` — scaffold a new dashboard. The id is generated, so a name is all a new dashboard needs.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewDashboard {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub template: Option<String>,
+}
+```
+
+### struct `DashboardsState`
+
+`GET /api/dashboards` — every dashboard, each with live port and running state.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardsState {
+    pub dashboards: Vec<Dashboard>,
+}
+```
+
+### struct `DashboardCreated`
+
+`POST /api/dashboards/create`'s response: the dashboard just created, plus the command that created it and what it printed — so a create that visibly worked can still be audited, and a template author can tell a quiet success from one that printed something worth reading.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardCreated {
+    pub dashboard: Dashboard,
+    pub command: String,
+    pub stdout: String,
+    pub stderr: String,
+}
+```
+
+### struct `DashboardTemplate`
+
+`GET /api/dashboards/templates` — every template under `~/.adi/mono/templates/`, with whether this machine has what its `command` needs. The create form offers these, greying out a template whose `missing_requires` is not empty.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardTemplate {
+    pub id: String,
+    pub label: String,
+    pub missing_requires: Vec<String>,
+}
+```
+
+### struct `DashboardTemplatesState`
+
+`GET /api/dashboards/templates`'s response.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardTemplatesState {
+    pub templates: Vec<DashboardTemplate>,
+}
+```
+
+### struct `DashboardRef`
+
+Request body naming a dashboard — `POST /api/dashboards/archive` and `/unarchive`. Both return a fresh `DashboardsState`, so the client refreshes the listing in one round-trip.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardRef {
+    pub id: String,
+}
+```
+
+### struct `SetDashboardProject`
+
+Request body filing a dashboard under a project — `POST /api/dashboards/project`. An empty / absent `project` unfiles it. Returns a fresh `DashboardsState`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetDashboardProject {
+    pub id: String,
+    #[serde(default)]
+    pub project: Option<String>,
+}
+```
+
+### enum `TransferMode`
+
+What a transfer does with the copy it leaves behind — `POST /api/dashboards/transfer`.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferMode {
+    Copy,
+    Move,
+}
+```
+
+### struct `TransferDashboard`
+
+`POST /api/dashboards/transfer` — send a dashboard to a paired node and, in `TransferMode::Move`, stand the local copy down.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferDashboard {
+    pub id: String,
+    pub node: String,
+    pub mode: TransferMode,
+    #[serde(default)]
+    pub delete_local: bool,
+    #[serde(default)]
+    pub username: Option<String>,
+    pub password: String,
+}
+```
+
+### struct `DashboardTransferred`
+
+What a completed transfer reports back.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardTransferred {
+    pub node: String,
+    pub dashboard: Dashboard,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub granted: bool,
+    pub dashboards: DashboardsState,
+}
+```
+
+### struct `FleetDashboards`
+
+`GET /api/fleet/dashboards` — what every paired node is running, asked node by node.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetDashboards {
+    pub nodes: Vec<NodeDashboards>,
+}
+```
+
+### struct `NodeDashboards`
+
+One node's dashboards as this machine may see them — or why it cannot see them.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeDashboards {
+    pub node: String,
+    pub locked: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub me: Option<String>,
+    pub dashboards: Vec<NodeDashboard>,
+}
+```
+
+### struct `NodeDashboard`
+
+One dashboard running on a node.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeDashboard {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub service: Option<String>,
+    pub running: bool,
+    pub allowed: bool,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+}
+```
+
+### struct `UnlockNode`
+
+`POST /api/fleet/dashboards/unlock` — hand this machine a node's password so it can ask that node what it runs.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlockNode {
+    pub node: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    pub password: String,
+}
+```
+
+### struct `FleetNodes`
+
+`GET /api/fleet/nodes` — which paired nodes this machine can *ask* things of.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetNodes {
+    pub nodes: Vec<FleetNodeAccess>,
+}
+```
+
+### struct `FleetNodeAccess`
+
+One paired node, and whether this machine holds the password to drive it.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetNodeAccess {
+    pub node: String,
+    pub locked: bool,
+}
+```
+
+### struct `FleetReach`
+
+`GET /api/fleet/reach` — whether this machine can reach each paired node right now.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetReach {
+    pub nodes: Vec<NodeReach>,
+}
+```
+
+### struct `NodeReach`
+
+One paired node, and what dialling it just now found.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeReach {
+    pub node: String,
+    pub reach: Reach,
+}
+```
+
+### enum `Reach`
+
+What a dial to a node found.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reach {
+    Reachable,
+    Refused,
+    Unreachable,
+    MeshOff,
+}
+```
+
+### struct `NodeServiceRef`
+
+`POST /api/fleet/dashboards/allow` — ask a node to let this machine reach one of its services.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeServiceRef {
+    pub node: String,
+    pub service: String,
+}
+```
+
+### struct `SecretDto`
+
+One secret's **metadata** — `GET /api/secrets` returns a list of these across every scope. It never carries the value: the plaintext is only ever returned by an explicit reveal (`POST /api/secrets/reveal` → `RevealedSecret`), so listing can't leak it.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretDto {
+    #[serde(default)]
+    pub project: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<OAuthInfoDto>,
+}
+```
+
+### struct `OAuthInfoDto`
+
+The non-secret OAuth provenance of a secret, for display: provider, token lifetime, and whether a refresh token is held. Never carries a token.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthInfoDto {
+    pub provider: String,
+    pub obtained_at: u64,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    pub has_refresh: bool,
+}
+```
+
+### struct `SetOAuthSecret`
+
+Request body storing a secret obtained from an OAuth flow — `POST /api/secrets/set-oauth`. The browser posts the tokens it received in the redirect fragment; the server encrypts the access token as the value, encrypts the refresh token separately, and records the metadata. `expires_in` is the provider's seconds-to-expiry; the server stamps the absolute `expires_at`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetOAuthSecret {
+    #[serde(default)]
+    pub project: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub provider: String,
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires_in: Option<u64>,
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+```
+
+### struct `SecretsState`
+
+`GET /api/secrets` — every secret across all scopes (metadata only). Each mutation endpoint returns a fresh one of these, so the client refreshes from one round-trip.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretsState {
+    pub secrets: Vec<SecretDto>,
+}
+```
+
+### struct `SetSecret`
+
+Request body setting a secret — `POST /api/secrets/set`. `project` omitted/blank = global. The plaintext `value` travels here (client → server on localhost) to be encrypted at rest.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetSecret {
+    #[serde(default)]
+    pub project: Option<String>,
+    pub name: String,
+    pub value: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+```
+
+### struct `SecretRef`
+
+Request body naming a secret in a scope — `POST /api/secrets/remove` and `/reveal`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretRef {
+    #[serde(default)]
+    pub project: Option<String>,
+    pub name: String,
+}
+```
+
+### struct `RevealedSecret`
+
+`POST /api/secrets/reveal` response — the one place a decrypted value crosses the wire.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevealedSecret {
+    #[serde(default)]
+    pub project: Option<String>,
+    pub name: String,
+    pub value: String,
+}
+```
+
+### struct `OAuthCallbackUrlRequest`
+
+`POST /api/oauth/callback-url` — register (idempotently) this node's stable callback URL for `(provider, project, name)` without starting a sign-in, so a human can paste it into the provider's own developer portal before they even have a client id to put in `adi-secrets`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthCallbackUrlRequest {
+    pub name: String,
+    pub provider: String,
+    #[serde(default)]
+    pub project: Option<String>,
+}
+```
+
+### struct `OAuthCallbackUrlResponse`
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthCallbackUrlResponse {
+    pub callback_url: String,
+}
+```
+
+### struct `StartOAuthFlow`
+
+`POST /api/oauth/start` — begin a sign-in. The client id/secret for `provider` must already be in `adi-secrets` (`<PROVIDER>_CLIENT_ID`/`_CLIENT_SECRET`, same scope as `project`/global fallback); `scope` overrides the provider's own default scopes, required when it has none (Slack).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartOAuthFlow {
+    pub name: String,
+    pub provider: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub scope: Option<Vec<String>>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+```
+
+### struct `StartedOAuthFlow`
+
+What `POST /api/oauth/start` answers with — `authorize_url` is where to send the browser (a new tab, a popup — the dashboard's own choice); `flow_id` is what `GET /api/oauth/status` polls.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartedOAuthFlow {
+    pub flow_id: String,
+    pub authorize_url: String,
+    pub callback_url: String,
+}
+```
+
+### enum `OAuthFlowStatusDto`
+
+`GET /api/oauth/status?flow=<id>` — a dashboard polls this until `status` is `done` or `error`. `pending`/`exchanging` both mean "keep polling"; there is deliberately no distinction a caller needs to act on between them.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum OAuthFlowStatusDto {
+    Pending,
+    Exchanging,
+    Done {
+        name: String,
+    },
+    Error {
+        message: String,
+    },
+    Unknown,
+}
+```
+
+### struct `MySecretDto`
+
+One of a user's own secret names — `GET /api/secrets/mine`'s list entries. No `project` field: `<u>` is never a project id, and nothing here needs one.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MySecretDto {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nonce: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ciphertext: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wraps: Vec<WrapDto>,
+}
+```
+
+### struct `MySecretsState`
+
+`GET /api/secrets/mine` response: this caller's own names, and the `missing` that would apply to their next turn (the stricter of the server's and their own, §4.2) — the server's own for a caller with no user scope, who has no "mine" to speak of but still reads the one answer that would govern any lease they never get.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MySecretsState {
+    pub names: Vec<MySecretDto>,
+    pub missing: String,
+}
+```
+
+### struct `SetMySecret`
+
+`POST /api/secrets/mine/set` — a value already sealed on the caller's own device : `ciphertext`/`nonce` are the value sealed under a fresh DEK, and `wraps` is that DEK sealed to the device(s) that may unwrap it (exactly one in v1). The server stores exactly this; it never decrypts any of it.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetMySecret {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub ciphertext: String,
+    #[serde(default)]
+    pub nonce: String,
+    #[serde(default)]
+    pub wraps: Vec<WrapDto>,
+}
+```
+
+### struct `WrapDto`
+
+One device's wrapped copy of a user secret's DEK, on the wire — the JSON mirror of `adi_secrets::Wrap` (§8). A separate type, not a re-export, for the same reason every other DTO in this module is its own type: the wire shape is this crate's to keep stable even if the store's internal one changes.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrapDto {
+    pub kind: String,
+    pub nonce: String,
+    pub wrapped: String,
+}
+```
+
+### struct `RemoveMySecret`
+
+`POST /api/secrets/mine/remove` — names one of the caller's own secrets. No `project`: see `MySecretDto`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveMySecret {
+    pub name: String,
+}
+```
+
+### struct `SetMySettings`
+
+`POST /api/secrets/mine/settings` — a user's own `missing` preference . `None` clears it back to "no preference: the server's own setting governs outright".
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetMySettings {
+    #[serde(default)]
+    pub missing: Option<String>,
+}
+```
+
+### struct `SetSecretsPolicy`
+
+`POST /api/secrets/policy` — the server's own `[user_secrets]`. Admin-only — on the member gate's blocked list alongside the global-scope secrets actions.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetSecretsPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub overridable: Vec<String>,
+    #[serde(default)]
+    pub missing: String,
+    #[serde(default)]
+    pub max_lease: Option<String>,
+}
+```
+
+### struct `SecretsPolicyState`
+
+The state `GET`/`POST /api/secrets/policy` both answer with: the server's policy exactly as stored. A corrupt file reads as these defaults (§4.1) — it is logged server-side on every read, but surfacing that parse error to the panel is phase 4's own work (P4.1), not this one.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretsPolicyState {
+    pub enabled: bool,
+    pub overridable: Vec<String>,
+    pub missing: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lease: Option<String>,
+}
+```
+
+### struct `DbInfoDto`
+
+One database in the store — the global one, or a project's.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbInfoDto {
+    #[serde(default)]
+    pub project: Option<String>,
+    pub path: String,
+    pub bytes: u64,
+    pub tables: usize,
+}
+```
+
+### struct `DbState`
+
+`GET /api/db` — every database that exists in the store. A scope nothing has written to yet has no file, so it is simply absent.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbState {
+    pub databases: Vec<DbInfoDto>,
+}
+```
+
+### struct `DbScope`
+
+Request body naming a scope — `POST /api/db/tables` and `/schema`. Omitted/blank = global.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DbScope {
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub table: Option<String>,
+}
+```
+
+### struct `DbColumnDto`
+
+One column of a table or view.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbColumnDto {
+    pub name: String,
+    pub decl_type: String,
+    pub notnull: bool,
+    pub pk: bool,
+}
+```
+
+### struct `DbTableDto`
+
+One table or view, with its shape and current row count.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbTableDto {
+    pub name: String,
+    pub kind: String,
+    pub rows: i64,
+    pub columns: Vec<DbColumnDto>,
+}
+```
+
+### struct `DbTablesState`
+
+`POST /api/db/tables` response — a scope's tables and views.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbTablesState {
+    #[serde(default)]
+    pub project: Option<String>,
+    pub tables: Vec<DbTableDto>,
+}
+```
+
+### struct `DbSchema`
+
+`POST /api/db/schema` response — the `create` statements for a scope (or one table).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbSchema {
+    #[serde(default)]
+    pub project: Option<String>,
+    pub schema: String,
+}
+```
+
+### struct `DbQuery`
+
+Request body running SQL — `POST /api/db/query` (read-only) and `/exec` (read-write).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct DbQuery {
+    #[serde(default)]
+    pub project: Option<String>,
+    pub sql: String,
+    #[serde(default)]
+    pub params: Vec<serde_json::Value>,
+}
+```
+
+### struct `DbQueryResult`
+
+`POST /api/db/query` response — a result set. Columns sit beside the rows so a table can be laid out without re-deriving the header, and a zero-row result still reports its shape.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DbQueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+```
+
+### struct `DbExecResult`
+
+`POST /api/db/exec` response — what a statement run for its effect did.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbExecResult {
+    pub changes: u64,
+    pub last_insert_rowid: i64,
+}
+```
+
+---
+
+## `src/types/knowledge.rs`
+
+### struct `KnowledgeBaseDto`
+
+One knowledge base, with what it holds. Counts come from the store's own status pass, so a base that cannot be opened (a provider this build has never heard of) still lists — with its error where the counts would be, rather than vanishing from the page.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeBaseDto {
+    pub id: String,
+    pub level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    pub name: String,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub memory: bool,
+    pub notes: usize,
+    pub embedded: usize,
+    pub stale: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+```
+
+### struct `KnowledgeProviderDto`
+
+One storage provider a base can be held in.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeProviderDto {
+    pub name: String,
+    pub description: String,
+}
+```
+
+### struct `KnowledgeState`
+
+`GET /api/knowledge` — every base, and what this build can hold one in.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct KnowledgeState {
+    pub bases: Vec<KnowledgeBaseDto>,
+    pub providers: Vec<KnowledgeProviderDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+```
+
+### struct `KnowledgeNoteDto`
+
+One note. `body` is the whole note on a single-note read, and a preview in a list — the page never has to ask which, because a list is never long enough to matter and a read is always deliberate.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeNoteDto {
+    pub id: String,
+    pub base: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub embedded: bool,
+    #[serde(default)]
+    pub chunks: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+```
+
+### struct `KnowledgeNotes`
+
+`POST /api/knowledge/notes` — the notes in one base.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeNotes {
+    pub base: String,
+    pub notes: Vec<KnowledgeNoteDto>,
+}
+```
+
+### struct `KnowledgeHitDto`
+
+One search result: the note, how well it matched, and which chunk of it did.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeHitDto {
+    #[serde(flatten)]
+    pub note: KnowledgeNoteDto,
+    pub score: f32,
+    #[serde(default)]
+    pub chunk: u32,
+}
+```
+
+### struct `KnowledgeResults`
+
+`POST /api/knowledge/search` — what was asked, and what came back.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeResults {
+    pub query: String,
+    pub semantic: bool,
+    #[serde(default)]
+    pub bases: Vec<String>,
+    pub hits: Vec<KnowledgeHitDto>,
+}
+```
+
+### struct `KnowledgeSearch`
+
+`POST /api/knowledge/search` request. An empty `bases` searches everything readable.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct KnowledgeSearch {
+    pub query: String,
+    #[serde(default)]
+    pub bases: Vec<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub text: bool,
+}
+```
+
+### struct `KnowledgeBaseRef`
+
+A base by id — for status, delete, re-embed, and listing its notes.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct KnowledgeBaseRef {
+    pub base: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+```
+
+### struct `NewKnowledgeBase`
+
+`POST /api/knowledge/base/create`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NewKnowledgeBase {
+    pub base: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+```
+
+### struct `NewKnowledgeNote`
+
+`POST /api/knowledge/note/add`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NewKnowledgeNote {
+    pub base: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+```
+
+### struct `KnowledgeNoteRef`
+
+One note by id, within its base.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct KnowledgeNoteRef {
+    pub base: String,
+    pub id: String,
+}
+```
+
+### struct `KnowledgeSaved`
+
+What a write to a note answers with: the note, and whether it came back searchable by meaning. An unembedded note is still stored — the reason travels with the result rather than failing the write, so the page can say so instead of the user finding out at search time.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeSaved {
+    pub note: KnowledgeNoteDto,
+    pub embedded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_error: Option<String>,
+}
+```
+
+### struct `KnowledgeReembed`
+
+What a re-embed pass did.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct KnowledgeReembed {
+    pub base: String,
+    pub scanned: usize,
+    pub embedded: usize,
+    pub unchanged: usize,
+    pub chunks: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
+}
+```
+
+### struct `KnowledgeSimilarRequest`
+
+`POST /api/knowledge/similar` request. An empty `bases` searches every visible base.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct KnowledgeSimilarRequest {
+    pub base: String,
+    pub id: String,
+    #[serde(default)]
+    pub bases: Vec<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub min_score: Option<f32>,
+}
+```
+
+### struct `KnowledgeSimilarResponse`
+
+`POST /api/knowledge/similar` response.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSimilarResponse {
+    pub base: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub bases: Vec<String>,
+    pub hits: Vec<KnowledgeHitDto>,
+}
+```
+
+### struct `KnowledgeSimilarPairsRequest`
+
+`POST /api/knowledge/similar/pairs` request. An empty `bases` scans every visible base.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct KnowledgeSimilarPairsRequest {
+    #[serde(default)]
+    pub bases: Vec<String>,
+    #[serde(default)]
+    pub min_score: Option<f32>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+```
+
+### struct `KnowledgeSimilarPairDto`
+
+One pair of semantically similar notes.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSimilarPairDto {
+    pub a: KnowledgeNoteDto,
+    pub b: KnowledgeNoteDto,
+    pub score: f32,
+    #[serde(default)]
+    pub chunk_a: u32,
+    #[serde(default)]
+    pub chunk_b: u32,
+}
+```
+
+### struct `KnowledgeSimilarPairsResponse`
+
+`POST /api/knowledge/similar/pairs` response.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSimilarPairsResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub bases: Vec<String>,
+    pub min_score: f32,
+    pub scanned: usize,
+    pub total_embedded: usize,
+    pub pairs: Vec<KnowledgeSimilarPairDto>,
+}
+```
+
+### struct `KnowledgeSimilarityMapRequest`
+
+`POST /api/knowledge/similar/map` request. An empty `bases` maps every visible base.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct KnowledgeSimilarityMapRequest {
+    #[serde(default)]
+    pub bases: Vec<String>,
+    #[serde(default)]
+    pub min_score: Option<f32>,
+    #[serde(default)]
+    pub max_points: Option<usize>,
+}
+```
+
+### struct `KnowledgeSimilarityPointDto`
+
+One note positioned on the 2D embedding similarity map.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSimilarityPointDto {
+    pub note: KnowledgeNoteDto,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<usize>,
+}
+```
+
+### struct `KnowledgeSimilarityEdgeDto`
+
+One edge connecting two notes above the similarity threshold on the 2D map.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSimilarityEdgeDto {
+    pub a_base: String,
+    pub a_id: String,
+    pub b_base: String,
+    pub b_id: String,
+    pub score: f32,
+}
+```
+
+### struct `KnowledgeSimilarityMapResponse`
+
+`POST /api/knowledge/similar/map` response.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSimilarityMapResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub bases: Vec<String>,
+    pub min_score: f32,
+    pub total_embedded: usize,
+    pub clusters: usize,
+    pub points: Vec<KnowledgeSimilarityPointDto>,
+    pub edges: Vec<KnowledgeSimilarityEdgeDto>,
+}
+```
+
+### struct `VoiceEngineDto`
+
+One way of turning speech into text, as offered to the panel.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceEngineDto {
+    pub id: String,
+    pub label: String,
+    pub ready: bool,
+    pub in_browser: bool,
+    pub detail: String,
+}
+```
+
+### struct `VoiceState`
+
+`GET /api/voice` — what the panel can dictate and talk live through.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VoiceState {
+    pub engines: Vec<VoiceEngineDto>,
+    pub default_engine: String,
+    #[serde(default)]
+    pub agent: VoiceAgentDto,
+    #[serde(default)]
+    pub agents: Vec<VoiceAgentDto>,
+    #[serde(default)]
+    pub default_agent: String,
+}
+```
+
+### struct `VoiceAgentDto`
+
+One real-time voice agent provider, in `VoiceState`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VoiceAgentDto {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    pub ready: bool,
+    pub model: String,
+    pub detail: String,
+}
+```
+
+### struct `Transcript`
+
+`POST /api/voice/transcribe` — what the audio turned out to say.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Transcript {
+    pub text: String,
+    pub engine: String,
+}
+```
+
+### struct `RealtimeSessionRequest`
+
+`POST /api/voice/realtime/session` — ask for a short-lived key to open a voice-agent call.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RealtimeSessionRequest {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub context: Option<String>,
+}
+```
+
+### struct `RealtimeSessionDto`
+
+`POST /api/voice/realtime/session` — everything the browser needs to open the live call, and nothing it must never hold: the credential here is always short-lived / session-scoped, never the account key.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RealtimeSessionDto {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub transport: String,
+    pub client_secret: String,
+    pub model: String,
+    pub webrtc_url: String,
+    #[serde(default)]
+    pub ws_url: String,
+    #[serde(default)]
+    pub ws_protocols: Vec<String>,
+    #[serde(default)]
+    pub initial_events: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub input_sample_rate: Option<u32>,
+    #[serde(default)]
+    pub output_sample_rate: Option<u32>,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}
+```
+
+---
+
+## `src/types/llm.rs`
+
+### struct `LimitRuleDto`
+
+One rule saying what a provider's error means — the wire twin of `adi_agents::llm::LimitRule`.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitRuleDto {
+    #[serde(rename = "match")]
+    pub pattern: String,
+    #[serde(default)]
+    pub class: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub resume: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed: Option<String>,
+}
+```
+
+### struct `ProbeDto`
+
+The tiny request the background prober sends to ask whether a held backend is back — the wire twin of `adi_agents::llm::Probe`. Absent means this backend is never probed automatically, and its hold simply expires.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub prompt: String,
+}
+```
+
+### struct `LlmBackendDto`
+
+One backend definition on the wire — a complete way to answer a turn, under a name somebody chose. Mirrors `adi_agents::llm::LlmBackendManifest`, with the live state the page shows.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LlmBackendDto {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub member_of: Vec<String>,
+    #[serde(default)]
+    pub runtime: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub context_tokens: u64,
+    #[serde(default)]
+    pub settings: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key_env: String,
+    #[serde(default)]
+    pub software: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub limit_rules: Vec<LimitRuleDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<ProbeDto>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    #[serde(default)]
+    pub credential: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<HoldDto>,
+    #[serde(default)]
+    pub used_by: Vec<String>,
+    #[serde(default)]
+    pub replayable: bool,
+}
+```
+
+### struct `HoldDto`
+
+A live "this credential is spent until T" mark — the wire twin of `adi_agents::llm::Hold`.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoldDto {
+    pub credential: String,
+    #[serde(default)]
+    pub model: String,
+    pub class: String,
+    pub until: u64,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub set_by: String,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default)]
+    pub describe: String,
+}
+```
+
+### struct `LlmBackendsDto`
+
+`GET /api/llm/backends` — the registry, plus everything the page needs to judge it.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LlmBackendsDto {
+    pub backends: Vec<LlmBackendDto>,
+    pub settings: LlmSettingsDto,
+    #[serde(default)]
+    pub context_warnings: Vec<ContextWarningDto>,
+    #[serde(default)]
+    pub dangling: Vec<DanglingRowDto>,
+}
+```
+
+### struct `ContextWarningDto`
+
+One "this row can hold less than the one before it" warning.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextWarningDto {
+    pub agent: String,
+    pub backend: String,
+    pub message: String,
+}
+```
+
+### struct `DanglingRowDto`
+
+One agent row naming a backend that is not in the registry.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DanglingRowDto {
+    pub agent: String,
+    pub backend: String,
+}
+```
+
+### struct `LlmSettingsDto`
+
+The handful of global switches — `llm/settings.toml`, mirroring `adi_agents::llm::LlmSettings`.
+
+```rust
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmSettingsDto {
+    #[serde(default)]
+    pub ask_on_switch: bool,
+    #[serde(default)]
+    pub probe_every: u64,
+}
+```
+
+### struct `SaveLlmBackend`
+
+`POST /api/llm/backends/save` — create or update one backend, keyed by `id`.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SaveLlmBackend {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub runtime: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub context_tokens: u64,
+    #[serde(default)]
+    pub settings: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key_env: String,
+    #[serde(default)]
+    pub software: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub limit_rules: Vec<LimitRuleDto>,
+    #[serde(default)]
+    pub probe: Option<ProbeDto>,
+    #[serde(default)]
+    pub rename_from: Option<String>,
+}
+```
+
+### struct `LlmBackendRef`
+
+One backend named by id — `POST /api/llm/backends/delete`, `/api/llm/holds/release`.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmBackendRef {
+    pub id: String,
+}
+```
+
+### struct `SaveLlmSettings`
+
+`POST /api/llm/settings` — the global switches, both stated.
+
+```rust
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveLlmSettings {
+    #[serde(default)]
+    pub ask_on_switch: bool,
+    #[serde(default)]
+    pub probe_every: u64,
+}
+```
+
+### struct `TestLlmBackend`
+
+`POST /api/llm/backends/test` — a real, billed request through this backend, right now. Either a saved backend's `id`, tested as it stands in the store, or `draft`: the form as currently edited, tested whether or not it has ever been saved — the point of a "Test" button beside a form is to test the form, not whatever was last written to disk. `draft` wins when both arrive.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TestLlmBackend {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub draft: Option<SaveLlmBackend>,
+}
+```
+
+### struct `TestResultDto`
+
+The verdict of an on-demand backend test — the shape `/api/llm/backends/test` and `/api/embeddings/backends/test` both answer with. A test that fails is still a `200`: the verdict says so, an HTTP error status would not, and the message carries the provider's own words rather than a generic failure.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TestResultDto {
+    pub verdict: String,
+    pub message: String,
+    pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<u32>,
+}
+```
+
+### struct `ListBackendModelsRequest`
+
+`POST /api/llm/backends/models` — query the installed SDK/CLI for its available models.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListBackendModelsRequest {
+    pub runtime: String,
+    #[serde(default)]
+    pub software: String,
+    #[serde(default)]
+    pub settings: String,
+    #[serde(default)]
+    pub api_key_env: String,
+    #[serde(default)]
+    pub refresh: bool,
+}
+```
+
+### struct `BackendModelOptionDto`
+
+One selectable model returned by `/api/llm/backends/models`.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendModelOptionDto {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
+```
+
+### struct `BackendModelsDto`
+
+Response from `POST /api/llm/backends/models`.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendModelsDto {
+    pub models: Vec<BackendModelOptionDto>,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+```
+
+### struct `EmbeddingBackendDto`
+
+One embedding backend definition on the wire — a complete way to turn text into a vector, under a name somebody chose. Mirrors `adi_embeddings::EmbeddingBackendManifest`, with the one piece of live state the page needs: whether this binary can actually build it.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EmbeddingBackendDto {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    pub runtime: String,
+    pub model: String,
+    pub dimensions: u32,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key_env: String,
+    #[serde(default)]
+    pub doc_prefix: String,
+    #[serde(default)]
+    pub query_prefix: String,
+    #[serde(default)]
+    pub fallbacks: Vec<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub used_by: Vec<String>,
+}
+```
+
+### struct `EmbeddingBackendsDto`
+
+`GET /api/embeddings/backends` — the registry, plus the assignment each consumer resolves through.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EmbeddingBackendsDto {
+    pub backends: Vec<EmbeddingBackendDto>,
+    pub assignments: Vec<ConsumerAssignmentDto>,
+}
+```
+
+### struct `ConsumerIndexStatusDto`
+
+One consumer's assignment, as the page shows it — what `adi_embeddings::resolve` would answer right now, without actually building the embedder to find out (a `candle` build is a model load; this page must not pay that cost just to be looked at). On-disk index status for one consumer, computed cheaply without loading an embedding model.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsumerIndexStatusDto {
+    #[serde(default)]
+    pub indexed_models: Vec<String>,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub up_to_date: usize,
+    #[serde(default)]
+    pub stale: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_indexed: Option<String>,
+    #[serde(default)]
+    pub reembedding: bool,
+}
+```
+
+### struct `ConsumerAssignmentDto`
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsumerAssignmentDto {
+    pub consumer: String,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub resolvable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_status: Option<ConsumerIndexStatusDto>,
+}
+```
+
+### struct `SaveEmbeddingBackend`
+
+`POST /api/embeddings/backends/save` — create or update one backend, keyed by `id`. Every field is stated, the same whole-object convention `SaveLlmBackend` uses: a backend is a handful of fields on one page, not a manifest edited from several places.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SaveEmbeddingBackend {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    pub runtime: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub dimensions: u32,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key_env: String,
+    #[serde(default)]
+    pub doc_prefix: String,
+    #[serde(default)]
+    pub query_prefix: String,
+    #[serde(default)]
+    pub fallbacks: Vec<String>,
+}
+```
+
+### struct `EmbeddingBackendRef`
+
+One backend named by id — `POST /api/embeddings/backends/delete`.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingBackendRef {
+    pub id: String,
+}
+```
+
+### struct `SaveEmbeddingSettings`
+
+`POST /api/embeddings/settings` — the consumer → backend assignments, all stated at once: a short, fixed set of consumers rather than a growing collection worth patching one row at a time.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveEmbeddingSettings {
+    pub assignments: BTreeMap<String, String>,
+}
+```
+
+### struct `TestEmbeddingBackend`
+
+`POST /api/embeddings/backends/test` — embed one short string through this backend, right now. Either a saved backend's `id` or `draft`, the same either/or `TestLlmBackend` offers and for the same reason. `draft` wins when both arrive.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TestEmbeddingBackend {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub draft: Option<SaveEmbeddingBackend>,
+}
+```
+
+### struct `ReembedConsumerRequest`
+
+`POST /api/embeddings/reembed` — re-embed every base/project owned by one consumer (`indexer`, `knowledge`, `facts`) with its currently assigned backend.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReembedConsumerRequest {
+    pub consumer: String,
+    #[serde(default)]
+    pub force: bool,
+}
+```
+
+### struct `ReembedConsumerDto`
+
+Result of `POST /api/embeddings/reembed`.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReembedConsumerDto {
+    pub consumer: String,
+    pub model: String,
+    pub targets: usize,
+    pub embedded: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub message: String,
+}
+```
+
+### struct `LlmQuery`
+
+Which slice of the gateway journal to read — `POST /api/llm/summary` and `/api/llm/calls`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LlmQuery {
+    #[serde(default)]
+    pub window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub errors: bool,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+```
+
+### struct `LlmCallRef`
+
+One call named by id — `POST /api/llm/call`.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LlmCallRef {
+    pub id: i64,
+}
+```
+
+### struct `LlmTokens`
+
+What a call spent, in tokens. Read back out of the stored response body — the gateway keeps the wire bytes, so no counter of its own can drift from what the provider actually said.
+
+```rust
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmTokens {
+    pub input: i64,
+    pub cached: i64,
+    pub cache_write: i64,
+    pub output: i64,
+}
+```
+
+### struct `LlmCallDto`
+
+One row of the call list: everything but the bodies, which `/api/llm/call` has.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmCallDto {
+    pub id: i64,
+    pub started_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+    pub provider: String,
+    pub method: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub streamed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    pub request_bytes: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_bytes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub tokens: LlmTokens,
+}
+```
+
+### struct `LlmGroupDto`
+
+Traffic rolled up by one dimension — a provider, a model, or a client. Same shape for all three so one table renders any of them.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmGroupDto {
+    pub name: String,
+    pub calls: i64,
+    pub failed: i64,
+    pub streamed: i64,
+    pub request_bytes: i64,
+    pub response_bytes: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p95_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slowest_ms: Option<i64>,
+    pub last_seen: i64,
+    pub tokens: LlmTokens,
+}
+```
+
+### struct `LlmSummary`
+
+`POST /api/llm/summary` — what the traffic looks like over a window, from three angles.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmSummary {
+    pub window: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+    pub totals: LlmGroupDto,
+    pub providers: Vec<LlmGroupDto>,
+    pub models: Vec<LlmGroupDto>,
+    pub clients: Vec<LlmGroupDto>,
+    pub buckets: Vec<LlmBucketDto>,
+    pub known_providers: Vec<String>,
+    pub known_models: Vec<String>,
+    pub total_rows: i64,
+    pub read: i64,
+    pub matched: i64,
+}
+```
+
+### struct `LlmBucketDto`
+
+One bar of the activity histogram.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmBucketDto {
+    pub at: i64,
+    pub span_ms: i64,
+    pub calls: i64,
+    pub failed: i64,
+    pub tokens: i64,
+}
+```
+
+### struct `LlmCalls`
+
+`POST /api/llm/calls` — the filtered call list.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmCalls {
+    pub calls: Vec<LlmCallDto>,
+    pub matched: i64,
+}
+```
+
+### struct `LlmHeaderDto`
+
+One header, as a pair the page can lay out. Values arrive as the gateway stored them, which means credentials are already `<redacted>` — this API never sees the key.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmHeaderDto {
+    pub name: String,
+    pub value: String,
+}
+```
+
+### struct `LlmBlockDto`
+
+One block of a conversation — a message, part of a message, or something the model produced.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmBlockDto {
+    pub role: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub text: String,
+    pub chars: usize,
+}
+```
+
+### struct `LlmCallDetail`
+
+`POST /api/llm/call` — one call, read rather than dumped: the prompt as its blocks, the answer reassembled from the stream, the parameters that were set, and both header sets.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmCallDetail {
+    pub call: LlmCallDto,
+    pub upstream: String,
+    pub request_headers: Vec<LlmHeaderDto>,
+    pub response_headers: Vec<LlmHeaderDto>,
+    pub params: Vec<LlmHeaderDto>,
+    pub system: Vec<LlmBlockDto>,
+    pub messages: Vec<LlmBlockDto>,
+    pub tools: Vec<String>,
+    pub answer: String,
+    pub thinking: String,
+    pub tool_calls: Vec<LlmBlockDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    pub events: Vec<LlmEventCountDto>,
+    pub request_body: String,
+    pub request_chars: usize,
+    pub response_body: String,
+    pub response_chars: usize,
+}
+```
+
+### struct `LlmEventCountDto`
+
+How many of one SSE event type a streamed response carried.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmEventCountDto {
+    pub name: String,
+    pub count: i64,
+}
+```
+
+### struct `ApiError`
+
+A JSON error body: `{ "ok": false, "error": "…" }`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiError {
+    pub ok: bool,
+    pub error: String,
+}
+```
+
+---
+
+## `src/types/marketplace.rs`
+
+### struct `MarketplaceState`
+
+`GET /api/marketplace` — the configured sources and the cached entries, read from the store with no network: a listing answers offline, and says per source when it was last synced and whether what it shows is a stale copy standing in for a failed fetch.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketplaceState {
+    pub sources: Vec<MarketplaceSource>,
+    pub apps: Vec<MarketplaceApp>,
+}
+```
+
+### struct `MarketplaceSource`
+
+One configured marketplace as the panel sees it.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketplaceSource {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub synced_at: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+```
+
+### struct `MarketplaceApp`
+
+One cached entry: the listing text the manifest published, the repository and commit it installs from, and every copy of it on this machine. No counts ride on this DTO or anywhere on the page — under the standing decision an install does not count toward anything, and a number is not the story the page should tell.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketplaceApp {
+    pub marketplace: String,
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub readme: Option<String>,
+    #[serde(default)]
+    pub gallery: Vec<MarketplaceMedia>,
+    #[serde(default)]
+    pub version: Option<String>,
+    pub repo: String,
+    pub commit: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub require_project: bool,
+    #[serde(default)]
+    pub installs: Vec<MarketplaceInstall>,
+    #[serde(default)]
+    pub elements: Vec<MarketplaceElementPreview>,
+    #[serde(default)]
+    pub bundle: Option<MarketplaceBundleStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tagline: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faq: Vec<MarketplaceQuestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<MarketplacePublisher>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changelog: Vec<MarketplaceRelease>,
+}
+```
+
+### struct `MarketplaceQuestion`
+
+One publisher FAQ entry on a marketplace listing.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketplaceQuestion {
+    pub q: String,
+    pub a: String,
+}
+```
+
+### struct `MarketplaceRelease`
+
+One release entry in a marketplace listing's changelog.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketplaceRelease {
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+```
+
+### struct `MarketplacePublisher`
+
+Publisher identity on a marketplace listing.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketplacePublisher {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+```
+
+### struct `MarketplaceElementPreview`
+
+One element the manifest's preview names, before anything is cloned.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketplaceElementPreview {
+    pub kind: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+```
+
+### struct `MarketplaceBundleStatus`
+
+A general bundle's status for the listing ("What 'installed' means for a partially-installed bundle").
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketplaceBundleStatus {
+    pub declared: usize,
+    pub elements: Vec<MarketplaceBundleElement>,
+    #[serde(default)]
+    pub installs: Vec<MarketplaceBundleInstall>,
+}
+```
+
+### struct `MarketplaceBundleInstall`
+
+One install of one bundle: where it is filed, where it stands, and what it landed.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketplaceBundleInstall {
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub project_name: Option<String>,
+    pub commit: String,
+    pub outdated: bool,
+    #[serde(default)]
+    pub missing_secrets: Vec<String>,
+    pub elements: Vec<MarketplaceBundleElement>,
+}
+```
+
+### struct `MarketplaceBundleElement`
+
+One element of a general bundle, whether or not it is installed here.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketplaceBundleElement {
+    pub kind: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub started: Option<bool>,
+}
+```
+
+### struct `MarketplaceMedia`
+
+One picture or clip in an app's gallery. The kind is resolved by the store — off the entry's own `kind`, else off the URL — so the page draws what it is told rather than guessing again.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketplaceMedia {
+    pub url: String,
+    pub kind: MarketplaceMediaKind,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub poster: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
+}
+```
+
+### enum `MarketplaceMediaKind`
+
+Whether a gallery entry is drawn as a picture or given a player.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MarketplaceMediaKind {
+    Image,
+    Video,
+}
+```
+
+### struct `MarketplaceInstall`
+
+One installed copy of a marketplace app — a dashboard like any other, with the pin it stands at and whether the manifest has moved past it.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketplaceInstall {
+    pub id: String,
+    pub name: String,
+    pub commit: String,
+    pub started: bool,
+    #[serde(default)]
+    pub host: Option<String>,
+    pub outdated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+}
+```
+
+### struct `InstallMarketplaceApp`
+
+`POST /api/marketplace/install` — which entry, what to call the copy, and whether to start it.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallMarketplaceApp {
+    pub marketplace: String,
+    pub slug: String,
+    #[serde(default)]
+    pub element: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub new_project: Option<String>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_start_true")]
+    pub start: bool,
+}
+```
+
+### struct `UninstallMarketplaceElement`
+
+`POST /api/marketplace/uninstall` — remove one installed element of a bundle by its own kind's ordinary path ("Uninstall"). There is no whole-bundle uninstall verb, the same as v1 has none for an app — a legacy dashboard install still goes through the Dashboards page.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UninstallMarketplaceElement {
+    pub marketplace: String,
+    pub slug: String,
+    pub element: String,
+    #[serde(default)]
+    pub project: Option<String>,
+}
+```
+
+### struct `StartMarketplaceApp`
+
+`POST /api/marketplace/start` — the installed copy to start, by dashboard id.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartMarketplaceApp {
+    pub id: String,
+}
+```
+
+### struct `StartMarketplaceService`
+
+`POST /api/marketplace/start-service` — copy a parked hive service element's block into the live hive.yaml it belongs in, so the supervisor's own periodic re-read picks it up.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartMarketplaceService {
+    pub marketplace: String,
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub project: Option<String>,
+}
+```
+
+### struct `UpdateMarketplaceApp`
+
+`POST /api/marketplace/update` — move an installed copy onto the commit its marketplace now pins. `force` resets onto the pin, throwing away uncommitted work and local commits; without it an update that cannot fast-forward is refused.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateMarketplaceApp {
+    pub id: String,
+    #[serde(default)]
+    pub force: bool,
+}
+```
+
+### struct `UpdateMarketplaceBundle`
+
+`POST /api/marketplace/bundle/update` — fast-forward a general bundle's own internal clone onto its manifest's current pin, and re-apply every ledgered element, per element rather than all-or-nothing ("Update"). `force` lists the `<kind>/<name>` pairs to overwrite past their own local edit; every other ledgered element fast-forwards, or is left alone and reported.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateMarketplaceBundle {
+    pub marketplace: String,
+    pub slug: String,
+    #[serde(default)]
+    pub force: Vec<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+}
+```
+
+### struct `AddMarketplaceSource`
+
+`POST /api/marketplace/sources/add` — register a new marketplace manifest source and optionally sync it right away so its catalog is immediately browsable.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddMarketplaceSource {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub sync: bool,
+}
+```
+
+### struct `MarketplaceDone`
+
+What a marketplace mutation answers with: the fresh state, and the one line that says what happened — the line the CLI prints, so both doors say the same thing.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketplaceDone {
+    pub state: MarketplaceState,
+    pub message: String,
+}
+```
+
+---
+
+## `src/types/notifications.rs`
+
+### struct `NotificationRule`
+
+Delivery channels for one notification rule.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationRule {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub desktop: bool,
+    #[serde(default = "default_true")]
+    pub sound: bool,
+}
+```
+
+### struct `TaggedInChatsSettings`
+
+Notification settings for the "Tagged me in chats" category.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaggedInChatsSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "NotificationRule::loud")]
+    pub direct_mention: NotificationRule,
+    #[serde(default = "NotificationRule::quiet_desktop")]
+    pub everyone_mention: NotificationRule,
+    #[serde(default = "NotificationRule::loud")]
+    pub direct_message: NotificationRule,
+}
+```
+
+### struct `StartedByMeSettings`
+
+Notification settings for the "Started by me chats" category (and explicitly watched chats).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartedByMeSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "NotificationRule::loud")]
+    pub need_answer: NotificationRule,
+    #[serde(default = "NotificationRule::loud")]
+    pub finished: NotificationRule,
+    #[serde(default = "NotificationRule::loud")]
+    pub failed: NotificationRule,
+    #[serde(default = "NotificationRule::loud")]
+    pub waiting_on_unlock: NotificationRule,
+    #[serde(default = "NotificationRule::inbox_only")]
+    pub goal_closed: NotificationRule,
+    #[serde(default = "NotificationRule::inbox_only")]
+    pub reported: NotificationRule,
+}
+```
+
+### struct `NotificationSettings`
+
+Complete per-user notification preferences stored server-side.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationSettings {
+    #[serde(default = "default_true")]
+    pub desktop_enabled: bool,
+    #[serde(default = "default_true")]
+    pub sound_enabled: bool,
+    #[serde(default = "default_true")]
+    pub suppress_active_thread: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted_until: Option<u64>,
+    #[serde(default)]
+    pub tagged_in_chats: TaggedInChatsSettings,
+    #[serde(default)]
+    pub started_by_me: StartedByMeSettings,
+}
+```
+
+### struct `NotificationItem`
+
+One notification item in the user's inbox (`GET /api/notifications`).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationItem {
+    pub id: String,
+    pub category: String,
+    pub kind: String,
+    pub tier: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    pub href: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_title: Option<String>,
+    pub created_at: u64,
+    pub read: bool,
+    pub resolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<u64>,
+    #[serde(default)]
+    pub desktop: bool,
+    #[serde(default)]
+    pub sound: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<AgentAsk>,
+}
+```
+
+### struct `NotificationsState`
+
+`GET /api/notifications` response.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationsState {
+    #[serde(default)]
+    pub items: Vec<NotificationItem>,
+    #[serde(default)]
+    pub unread_count: usize,
+    #[serde(default)]
+    pub attention_count: usize,
+    #[serde(default)]
+    pub settings: NotificationSettings,
+    #[serde(default)]
+    pub watched_threads: Vec<String>,
+    #[serde(default)]
+    pub muted_threads: Vec<String>,
+    #[serde(default)]
+    pub server_now: u64,
+}
+```
+
+### struct `NotificationAckRequest`
+
+`POST /api/notifications/ack` request.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationAckRequest {
+    pub action: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub ids: Vec<String>,
+    #[serde(default)]
+    pub snooze_ms: Option<u64>,
+    #[serde(default)]
+    pub thread_key: Option<String>,
+}
+```
+
+### struct `ChatUnreadState`
+
+`GET /api/chats/unread` response — per-viewer unread message counts across custom chats and agent conversations on this server.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatUnreadState {
+    #[serde(default)]
+    pub initialized: bool,
+    #[serde(default)]
+    pub rooms: std::collections::BTreeMap<String, usize>,
+    #[serde(default)]
+    pub conversations: std::collections::BTreeMap<String, usize>,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub server_now: u64,
+}
+```
+
+### struct `MarkChatReadRequest`
+
+`POST /api/chats/read` request — marks a single custom chat room or agent conversation read.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkChatReadRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<u64>,
+}
+```
+
+### struct `MarkAllChatsReadRequest`
+
+`POST /api/chats/read-all` request — marks all chats read or initializes the baseline.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkAllChatsReadRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+```
+
+---
+
+## `src/types/projects.rs`
+
+### struct `Project`
+
+One registered project, flattened for the wire: the id (its directory name) plus the `config.toml` manifest's fields. `archived_at` is `None` while the project is active.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    pub created_at: u64,
+    #[serde(default)]
+    pub archived_at: Option<u64>,
+}
+```
+
+### struct `ProjectsState`
+
+`GET /api/projects` — every registered project. Each mutation endpoint returns a fresh one of these, so the client updates without a second request (as the mesh endpoints do).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectsState {
+    pub projects: Vec<Project>,
+}
+```
+
+### struct `NewProject`
+
+Request body registering a project — `POST /api/projects/create`. The server generates the project id (a UUID); callers supply only the display name.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewProject {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+}
+```
+
+### struct `ProjectRef`
+
+Request body naming a project — `POST /api/projects/archive`, `/unarchive`, and `/remove`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRef {
+    pub id: String,
+}
+```
+
+### struct `RenameProject`
+
+Request body for `POST /api/projects/rename` — give a project a new id (its slug: the word in its URL, and the name of its directory under `projects/`).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameProject {
+    pub id: String,
+    pub new_id: String,
+}
+```
+
+### struct `ProjectRenamed`
+
+Response from `POST /api/projects/rename` — what the rename did, plus the fresh project list so the client refreshes in one round-trip (as every other project mutation does).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRenamed {
+    pub id: String,
+    pub from: String,
+    pub subprojects: usize,
+    pub tools: usize,
+    pub agents: usize,
+    pub triggers: usize,
+    pub secrets: usize,
+    pub knowledge: usize,
+    pub database: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub projects: ProjectsState,
+}
+```
+
+### struct `StartService`
+
+Request body for `POST /api/hive/start` — launch one hive service's runner. `project` is the owning project id, or `None` for the global front-door hive.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartService {
+    #[serde(default)]
+    pub project: Option<String>,
+    pub service: String,
+}
+```
+
+### struct `StartResult`
+
+Response from `POST /api/hive/start` — the launched service, its injected port, and the child pid.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartResult {
+    pub service: String,
+    pub port: Option<u16>,
+    pub pid: u32,
+}
+```
+
+### struct `StopResult`
+
+Response from `POST /api/hive/stop` — the stopped service and the port whose listener was killed.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopResult {
+    pub service: String,
+    pub port: Option<u16>,
+}
+```
+
+### struct `NewService`
+
+Request body for `POST /api/hive/create` — add a service to a project's `.adi/hive.yaml`. Responds with the fresh `ProjectDetail` so the page updates in one round-trip.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewService {
+    pub project: String,
+    pub name: String,
+    #[serde(default)]
+    pub run: String,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub restart: Option<String>,
+    #[serde(default)]
+    pub start: Option<String>,
+    #[serde(default)]
+    pub idle_stop: Option<String>,
+    #[serde(default)]
+    pub stop_grace: Option<String>,
+    #[serde(default)]
+    pub docker: Option<NewServiceDocker>,
+}
+```
+
+### struct `NewServiceDocker`
+
+The docker-runner half of a `NewService` — the fields the create form collects for a container service (`runner.docker`). Mirrors adi-hive's `Docker` config; only `image` is required. Host ports stay adi-hive's job (the service's leased `http` port); `container_port` is the port inside the container that host `http` port forwards to.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewServiceDocker {
+    pub image: String,
+    #[serde(default)]
+    pub container_port: Option<u16>,
+    #[serde(default)]
+    pub volumes: Vec<String>,
+    #[serde(default)]
+    pub environment: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pull: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub command: Vec<String>,
+}
+```
+
+### enum `ServiceState`
+
+What a hive service is doing right now, as `GET /api/hive` reports it.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServiceState {
+    Running,
+    Starting,
+    IdleStopped,
+    #[default]
+    Stopped,
+}
+```
+
+### struct `ServicePort`
+
+One named port a service declares (`rollout.recreate.ports.<key> = <port>`).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServicePort {
+    pub key: String,
+    pub port: u16,
+}
+```
+
+### struct `ProjectService`
+
+A service read from a project's `.adi/hive.yaml` — a read-only summary for the detail view.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectService {
+    pub name: String,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub ports: Vec<ServicePort>,
+    #[serde(default)]
+    pub run: Option<String>,
+    #[serde(default)]
+    pub restart: Option<String>,
+    #[serde(default)]
+    pub start: Option<String>,
+    #[serde(default)]
+    pub idle_stop: Option<String>,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub state: ServiceState,
+    #[serde(default)]
+    pub usage: Option<ProcessUsage>,
+}
+```
+
+### struct `ProjectDetail`
+
+`GET /api/projects/<id>` — one project's manifest plus the services parsed from its `.adi/hive.yaml` ("inside" the project). `has_hive` distinguishes "no hive.yaml" from "hive.yaml with no services".
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectDetail {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    pub created_at: u64,
+    #[serde(default)]
+    pub archived_at: Option<u64>,
+    pub has_hive: bool,
+    pub services: Vec<ProjectService>,
+    #[serde(default)]
+    pub subprojects: Vec<Project>,
+}
+```
+
+---
+
+## `src/types/software.rs`
+
+### struct `SoftwareCategoryDto`
+
+One slugged software category (`claude-code`, `codex`, `antigravity`, `bun`, or a custom slug).
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftwareCategoryDto {
+    pub slug: String,
+    pub name: String,
+    pub group: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub binaries: Vec<String>,
+    pub builtin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_id: Option<String>,
+}
+```
+
+### struct `SoftwareInstallDto`
+
+One detected or manually added installation of a software category.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftwareInstallDto {
+    pub id: String,
+    pub category: String,
+    pub label: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    pub source: String,
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub available: bool,
+    pub is_default: bool,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub version_args: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+}
+```
+
+### struct `SoftwareStateDto`
+
+`GET /api/software` and `POST /api/software/rescan` — full snapshot of installed software.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftwareStateDto {
+    pub categories: Vec<SoftwareCategoryDto>,
+    pub installs: Vec<SoftwareInstallDto>,
+    pub scanned_at: u64,
+}
+```
+
+### struct `SaveSoftwareRequest`
+
+`POST /api/software/save` — create or update a manual software installation.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveSoftwareRequest {
+    #[serde(default)]
+    pub id: String,
+    pub category: String,
+    #[serde(default)]
+    pub category_name: String,
+    #[serde(default)]
+    pub category_description: String,
+    #[serde(default)]
+    pub label: String,
+    pub path: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub version_args: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub set_default: bool,
+}
+```
+
+### struct `SoftwareRef`
+
+`POST /api/software/delete` — remove a manual software installation by id.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftwareRef {
+    pub id: String,
+}
+```
+
+### struct `SetSoftwareDefaultRequest`
+
+`POST /api/software/default` — choose (or clear) the default installation for a category.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetSoftwareDefaultRequest {
+    pub category: String,
+    #[serde(default)]
+    pub id: Option<String>,
+}
+```
+
+### struct `ProbeSoftwareRequest`
+
+`POST /api/software/probe` — check whether a candidate executable path exists and get its version.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeSoftwareRequest {
+    pub path: String,
+    #[serde(default)]
+    pub version_args: Vec<String>,
+}
+```
+
+### struct `InstallSoftwareRequest`
+
+`POST /api/software/install` — install one of the allowlisted built-in AI CLI tools (`claude-code`, `codex`, `antigravity`), rescan software, and return the updated snapshot.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallSoftwareRequest {
+    pub category: String,
+}
+```
+
+### struct `InstallSoftwareResponseDto`
+
+Result of `POST /api/software/install`.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallSoftwareResponseDto {
+    pub ok: bool,
+    pub category: String,
+    pub installed: bool,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub state: SoftwareStateDto,
+}
+```
+
+### struct `StartSoftwareAuthRequest`
+
+`POST /api/software/auth/start` / `POST /api/software/auth/cancel` — start or stop a background PTY sign-in flow for an allowlisted AI CLI (`claude-code`, `codex`, `antigravity`).
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartSoftwareAuthRequest {
+    pub category: String,
+}
+```
+
+### struct `SubmitSoftwareAuthRequest`
+
+`POST /api/software/auth/submit` — submit an OAuth authorization code to a running background CLI sign-in session.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitSoftwareAuthRequest {
+    pub category: String,
+    pub code: String,
+}
+```
+
+### struct `SoftwareAuthStatusDto`
+
+Live status of a background CLI sign-in session (`claude setup-token`, `codex login`, `agy login`). Never includes raw secret/token values — captured tokens are persisted directly into the encrypted secrets store and reported only via `token_saved` + `secret_name`.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftwareAuthStatusDto {
+    pub category: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_code: Option<String>,
+    #[serde(default)]
+    pub needs_code: bool,
+    #[serde(default)]
+    pub token_saved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+```
+
+### struct `SoftwareProbeDto`
+
+Result of `POST /api/software/probe`.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftwareProbeDto {
+    pub path: String,
+    pub expanded_path: String,
+    pub exists: bool,
+    pub executable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+```
+
+---
+
+## `src/types/system.rs`
+
+### struct `Health`
+
+`GET /api/health` — liveness plus identity and uptime.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Health {
+    pub ok: bool,
+    pub service: String,
+    pub version: String,
+    pub uptime_secs: u64,
+}
+```
+
+### struct `UpdateState`
+
+`GET /api/update`, and the answer to both `POST /api/update/check` and `POST /api/update/run` — everything the version pill in the top bar shows.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateState {
+    pub installed: String,
+    pub running: String,
+    pub latest: Option<String>,
+    pub update_available: bool,
+    pub platform: String,
+    pub has_artifact: Option<bool>,
+    pub notes: Option<String>,
+    pub outcome: Option<String>,
+    pub error: Option<String>,
+    pub error_kind: Option<String>,
+    pub checked_secs_ago: Option<u64>,
+    pub installed_secs_ago: Option<u64>,
+    pub stale: bool,
+    pub installing: bool,
+}
+```
+
+### struct `ChangelogEntry`
+
+One release entry in the changelog (`GET /api/update/changelog`).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangelogEntry {
+    pub version: String,
+    pub date: Option<String>,
+    pub notes: String,
+}
+```
+
+### struct `ChangelogPage`
+
+Paginated changelog response for `GET /api/update/changelog`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangelogPage {
+    pub entries: Vec<ChangelogEntry>,
+    pub offset: usize,
+    pub limit: usize,
+    pub total: usize,
+    pub has_more: bool,
+}
+```
+
+### struct `SystemStatus`
+
+`GET /api/system` — the System page's whole read: `adi-core`'s own `Report`, mirrored field for field (`crates/adi-core/src/commands.rs`) rather than shared with it, since this crate compiles for wasm without `adi-core` at all; plus what the page needs beside it.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemStatus {
+    pub any_running: bool,
+    pub services: Vec<SystemService>,
+    pub setup: SystemSetup,
+    pub live_runs: u32,
+}
+```
+
+### struct `SystemService`
+
+One managed service's live state plus its own actions — mirrors `adi_core::ServiceReport`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemService {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub running: bool,
+    pub detail: String,
+    pub actions: Vec<SystemAction>,
+}
+```
+
+### struct `SystemAction`
+
+One button a service offers — mirrors `adi_core::Action`. `args` is the `[service_id, verb]` pair `crate::handlers::run_system_action` expects back verbatim.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemAction {
+    pub id: String,
+    pub title: String,
+    pub args: Vec<String>,
+}
+```
+
+### struct `SystemSetup`
+
+What still stands between this install and being usable — mirrors `adi_core::SetupReport`.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemSetup {
+    pub location_durable: bool,
+    pub dns_route: bool,
+    pub front_door: bool,
+    pub front_door_answering: bool,
+    pub ready: bool,
+}
+```
+
+### struct `RunSystemAction`
+
+`POST /api/system/action` — one action from a `SystemService`'s own `actions`, run in place. Never how the `app` service (the panel itself) is toggled or restarted — see `crate::handlers::run_system_action`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSystemAction {
+    pub args: Vec<String>,
+}
+```
+
+### struct `SetSystemPower`
+
+`POST /api/system/power` — the platform-wide switch (`adi-mono enable` / `adi-mono disable`), the same command the toggle in `apps/macos` runs. Spelled as a plain flag rather than an enum with one variant per direction: there are exactly two directions and a bare bool is what the page's own switch already holds.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetSystemPower {
+    pub on: bool,
+}
+```
+
+### struct `Accepted`
+
+The answer to a mutation that only needs to say it was accepted — `/api/system/power` and `/api/system/restart` both hand the actual work to a detached process and have nothing more to report than "it's under way"; the page learns how it went by polling `/api/health`.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Accepted {
+    pub ok: bool,
+}
+```
+
+### struct `DiagnosticReport`
+
+`POST /api/system/diagnose` — one archive of this machine's ADI state, and the collector's own reading of what looks wrong. Mirrors `adi_core::diagnose::Bundle`, less the server-local filesystem path (meaningless to a browser) and plus the URL the page offers it for download at.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticReport {
+    pub download_url: String,
+    pub file_name: String,
+    pub bytes: u64,
+    pub files: Vec<String>,
+    pub findings: Vec<String>,
+}
+```
+
+### enum `SharedAssetsMode`
+
+How the shared-assets setting decides whether a request gets the CDN or this instance's own copy of the webapp bundle — `SharedAssetsState::mode`.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SharedAssetsMode {
+    #[default]
+    LocalAlways,
+    CdnWhenRemote,
+    CdnAlways,
+}
+```
+
+### struct `SharedAssetsState`
+
+`GET /api/settings/shared-assets`, and the answer to `POST /api/settings/shared-assets`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedAssetsState {
+    pub mode: SharedAssetsMode,
+    pub base_url: String,
+}
+```
+
+### struct `SetSharedAssets`
+
+`POST /api/settings/shared-assets` — the whole body is the new value of `SharedAssetsState::mode`.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetSharedAssets {
+    pub mode: SharedAssetsMode,
+}
+```
+
+### struct `UsageEventsState`
+
+`GET /api/usage-events` — usage events (ADI-MONO-157): the on/off switch, and the install id it pins events to once it is on. Read by both the Settings page's toggle and the onboarding welcome screen, which needs `install_id` for its "Getting started" link.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageEventsState {
+    pub enabled: bool,
+    pub persisted: bool,
+    pub env_override: Option<String>,
+    pub install_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub agent_reports_enabled: bool,
+    #[serde(default)]
+    pub agent_reports_persisted: Option<bool>,
+    #[serde(default)]
+    pub agent_reports_env_override: Option<String>,
+    #[serde(default)]
+    pub agent_reports_confirm: bool,
+}
+```
+
+### struct `SetUsageEvents`
+
+`POST /api/usage-events/toggle` — the whole body is the new value of `UsageEventsState::persisted`.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetUsageEvents {
+    pub enabled: bool,
+}
+```
+
+### struct `SetAgentReports`
+
+`POST /api/usage-events/agent-reports` — update platform-wide `ReportToAdi` settings.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAgentReports {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub confirm: Option<bool>,
+}
+```
+
+### struct `Range`
+
+An inclusive `[start, end]` port interval — used for both the allocatable range and each reserved band.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Range {
+    pub start: u16,
+    pub end: u16,
+}
+```
+
+### struct `Lease`
+
+One static port lease: a `(service, key)` pair bound to a port.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lease {
+    pub service: String,
+    pub key: String,
+    pub port: u16,
+}
+```
+
+### struct `PortsState`
+
+`GET /api/ports` — the allocator's configuration and current static leases.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortsState {
+    pub range: Range,
+    pub reserved: Vec<Range>,
+    pub leases: Vec<Lease>,
+}
+```
+
+### struct `ProcessUsage`
+
+What the process behind a port is costing the machine, rolled up over its whole process tree — a service is usually a shell that spawned the real server, so charging the listener alone would under-report almost everything.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcessUsage {
+    pub pid: u32,
+    pub cpu_percent: f32,
+    pub memory_bytes: u64,
+    pub processes: u32,
+    pub uptime_secs: u64,
+}
+```
+
+### struct `UsedPort`
+
+One TCP port observed in the `LISTEN` state on the machine, with the owning process where the OS reports it. Whether it's ADI-managed is decided by the client, which joins these against the registry `Lease`s by port.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsedPort {
+    pub port: u16,
+    pub process: Option<String>,
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub usage: Option<ProcessUsage>,
+}
+```
+
+### struct `UsedPorts`
+
+`GET /api/ports/used` — every listening TCP port on the machine, sorted by port.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsedPorts {
+    pub ports: Vec<UsedPort>,
+}
+```
+
+### struct `LeaseRef`
+
+Request body for reserve/release: which `(service, key)` lease to act on.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseRef {
+    pub service: String,
+    pub key: String,
+}
+```
+
+### struct `ReserveResponse`
+
+`POST /api/ports/reserve` response — the port now held by the pair.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReserveResponse {
+    pub service: String,
+    pub key: String,
+    pub port: u16,
+}
+```
+
+### struct `ReleaseResponse`
+
+`POST /api/ports/release` response — the freed port, or `None` if nothing was held.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseResponse {
+    pub service: String,
+    pub key: String,
+    pub freed: Option<u16>,
+}
+```
+
+---
+
+## `src/types/tasks.rs`
+
+### struct `TaskRow`
+
+One task, flattened for the wire. `status` is the stored lifecycle state (`open`/`done`/`archived`); `effective` is the computed status (`ready`/`blocked`/`done`/`archived`, derived from the stored state plus direct children). `parent` is the id of the parent task, if any — the client rebuilds the tree from these links.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskRow {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub details: Option<String>,
+    pub status: String,
+    pub effective: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub assignee: Option<String>,
+    pub children_total: usize,
+    pub children_open: usize,
+    pub created_at: u64,
+    pub updated_at: u64,
+    #[serde(default)]
+    pub input: Option<serde_json::Value>,
+    #[serde(default)]
+    pub output_schema: Option<serde_json::Value>,
+    #[serde(default)]
+    pub result: Option<serde_json::Value>,
+    #[serde(default)]
+    pub give_up_reason: Option<String>,
+    #[serde(default)]
+    pub workflow_run: Option<String>,
+}
+```
+
+### struct `TasksState`
+
+`GET /api/tasks` — every task in the tree as a flat list, ordered by task number. The client nests them into a tree by `parent`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TasksState {
+    pub tasks: Vec<TaskRow>,
+}
+```
+
+### struct `NewTask`
+
+Request body creating a task — `POST /api/tasks/create`. Only `title` is required; a given `parent` must be an existing task id (which makes the new task a subtask). The create endpoint returns a fresh `TasksState`, so the client refreshes the tree from one round-trip.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewTask {
+    pub title: String,
+    #[serde(default)]
+    pub details: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub assignee: Option<String>,
+}
+```
+
+### struct `UpdateTask`
+
+Request body editing a task's mutable fields — `POST /api/tasks/update`. Absent (`None`) fields are left unchanged; `Some("")` clears an optional field (or detaches `parent` to root). Returns a fresh `TasksState`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateTask {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub details: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+}
+```
+
+### struct `TaskConversationsState`
+
+`GET /api/tasks/conversations` — count of linked agent conversations per task id, plus the names of any agents currently running a conversation linked to that task.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskConversationsState {
+    pub counts: std::collections::BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub running_agents: std::collections::BTreeMap<String, Vec<String>>,
+}
+```
+
+### struct `TaskConversationDto`
+
+One conversation linked to a task, for `GET /api/tasks/detail`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskConversationDto {
+    pub agent: String,
+    pub run_id: String,
+    pub title: String,
+    pub preview: String,
+    pub turn_count: usize,
+    pub last_activity: u64,
+    pub running: bool,
+}
+```
+
+### struct `TaskActivityDto`
+
+One event in a task's activity timeline, for `GET /api/tasks/detail`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskActivityDto {
+    pub kind: String,
+    pub what: String,
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+```
+
+### struct `TaskCommentDto`
+
+One comment attached to a task, for `GET /api/tasks/detail` and `GET /api/tasks/comments`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCommentDto {
+    pub id: String,
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    pub body: String,
+    pub created_at: u64,
+}
+```
+
+### struct `TaskCommentsState`
+
+`GET /api/tasks/comments?id=<id>` — comments on one task in chronological order.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCommentsState {
+    pub id: String,
+    pub comments: Vec<TaskCommentDto>,
+}
+```
+
+### struct `AddTaskComment`
+
+Request body for `POST /api/tasks/comments/add`. Returns a fresh `TaskCommentsState`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddTaskComment {
+    pub id: String,
+    pub body: String,
+    #[serde(default)]
+    pub author: Option<String>,
+}
+```
+
+### struct `DeleteTaskComment`
+
+Request body for `POST /api/tasks/comments/delete`. Returns a fresh `TaskCommentsState`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteTaskComment {
+    pub id: String,
+    pub comment_id: String,
+}
+```
+
+### struct `TaskDetailState`
+
+`GET /api/tasks/detail?id=<id>` — linked conversations, comments, and activity timeline for one task.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDetailState {
+    pub id: String,
+    pub conversations: Vec<TaskConversationDto>,
+    pub activity: Vec<TaskActivityDto>,
+    #[serde(default)]
+    pub comments: Vec<TaskCommentDto>,
+}
+```
+
+### struct `TaskRef`
+
+Request body naming one task — `POST /api/tasks/archive` and `POST /api/tasks/reopen`. Both return a fresh `TasksState`, so the client refreshes the tree from one round-trip. `cascade` applies only to archive: when set, the task's open descendants are archived along with it.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRef {
+    pub id: String,
+    #[serde(default)]
+    pub cascade: bool,
+}
+```
+
+### struct `CompleteTask`
+
+Request body for `POST /api/tasks/complete` — spec section F: a person's own form, rendered from `TaskRow::output_schema`, submits here exactly like `adi-mono tasks complete --result`. Validated server-side against the same `output_schema`; a mismatch refuses with the JSON pointer path the server-side validator names, same as the CLI. Returns a fresh `TasksState`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompleteTask {
+    pub id: String,
+    #[serde(default)]
+    pub result: Option<serde_json::Value>,
+}
+```
+
+### struct `GiveUpTask`
+
+Request body for `POST /api/tasks/give-up` — the panel's form of `adi-mono tasks give-up --reason`. Stores a fact (`give_up_reason`); `status` is left exactly as it was. Returns a fresh `TasksState`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GiveUpTask {
+    pub id: String,
+    pub reason: String,
+}
+```
+
+---
+
+## `src/types/tools.rs`
+
+### struct `ToolDto`
+
+One registered tool, flattened for the wire. A tool is a small CLI an agent runs. It is either **owned** (its script lives in the store) or **linked** (`path` points at an existing file). `bin_name` is the `.bin/<name>` shim an agent invokes it by. `archived_at` is `None` while the tool is active.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDto {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub runtime: String,
+    #[serde(default)]
+    pub linked: bool,
+    #[serde(default)]
+    pub path: Option<String>,
+    pub bin_name: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub system: bool,
+    #[serde(default)]
+    pub has_ui: bool,
+    pub created_at: u64,
+    #[serde(default)]
+    pub archived_at: Option<u64>,
+}
+```
+
+### struct `ToolsState`
+
+`GET /api/tools` — every registered tool, plus the `.bin` directory agents put on their PATH. Each mutation endpoint returns a fresh one, so the client refreshes from one round-trip.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolsState {
+    pub tools: Vec<ToolDto>,
+    pub bin_dir: String,
+}
+```
+
+### struct `NewTool`
+
+Request body creating an **owned** tool — `POST /api/tools/create`. The server generates the id and writes a starter script (unless `content` seeds it). `name` and `runtime` are required.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewTool {
+    pub name: String,
+    pub runtime: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+}
+```
+
+### struct `LinkTool`
+
+Request body linking an existing file as a tool — `POST /api/tools/link`. `name` defaults to the file's stem and `runtime` is inferred from the extension when omitted.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkTool {
+    pub path: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+}
+```
+
+### struct `ToolRef`
+
+Request body naming a tool — `POST /api/tools/archive`, `/unarchive`, `/remove`, `/script/read`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolRef {
+    pub id: String,
+}
+```
+
+### struct `ToolScript`
+
+`POST /api/tools/script/read` and `/script/write` — a tool's script text. `path` is the resolved on-disk location (the owned file in the store, or the linked target).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolScript {
+    pub id: String,
+    pub path: String,
+    pub content: String,
+    pub runtime: String,
+}
+```
+
+### struct `WriteToolScript`
+
+Request body saving a tool's script — `POST /api/tools/script/write`. Owned scripts are written into the store; a linked tool's target file is written through (the user linked it to edit it here).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteToolScript {
+    pub id: String,
+    pub content: String,
+}
+```
+
+### struct `ToolUi`
+
+`POST /api/tools/ui/read` and `/ui/write` — a tool's optional `ui.html` snippet template.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolUi {
+    pub id: String,
+    pub path: String,
+    pub content: String,
+    pub has_ui: bool,
+}
+```
+
+### struct `WriteToolUi`
+
+Request body saving or clearing a tool's `ui.html` snippet template — `POST /api/tools/ui/write`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteToolUi {
+    pub id: String,
+    pub content: String,
+}
+```
+
+### struct `RunTool`
+
+Request body running a tool — `POST /api/tools/run`. `args` are forwarded to the script.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunTool {
+    pub id: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+```
+
+### struct `ToolRunResult`
+
+`POST /api/tools/run` — the captured outcome of a one-off run plus the fresh tools state, so the page refreshes in one round-trip.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolRunResult {
+    pub id: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    pub ok: bool,
+    pub output: String,
+    pub state: ToolsState,
+}
+```
+
+### enum `McpValueDto`
+
+One header/env value: written out in full, or naming a secret to resolve at launch instead — the wire mirror of `adi_mcp::Value`. `#[serde(untagged)]` tells the two apart by shape: a bare string is a literal, an object naming `secret` is a reference, optionally with a `prefix` glued onto the resolved value (`"Bearer "` being the usual reason one is needed at all).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum McpValueDto {
+    Literal(String),
+    Secret {
+        secret: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        prefix: String,
+    },
+}
+```
+
+### enum `McpTransportDto`
+
+How an MCP server is reached — the wire mirror of `adi_mcp::Transport`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum McpTransportDto {
+    Http {
+        url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, McpValueDto>,
+    },
+    Stdio {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, McpValueDto>,
+    },
+}
+```
+
+### struct `McpOAuthStatusDto`
+
+Non-secret summary of a remote HTTP MCP server's effective OAuth 2.1 connection.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthStatusDto {
+    pub connected: bool,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub has_refresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+```
+
+### struct `McpOAuthStarted`
+
+Response from `POST /api/mcp/oauth/start`: the browser authorization URL to open while the local loopback listener waits for the redirect.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthStarted {
+    pub authorize_url: String,
+    pub redirect_uri: String,
+}
+```
+
+### struct `McpServerDto`
+
+One registered MCP server definition, as `GET /api/mcp` and every mutation below answer it.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerDto {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    pub transport: McpTransportDto,
+    #[serde(default)]
+    pub required_secrets: Vec<String>,
+    #[serde(default)]
+    pub missing_secrets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<McpOAuthStatusDto>,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+```
+
+### struct `McpServersState`
+
+`GET /api/mcp` — every registered server. Each mutation below returns a fresh one, so the client refreshes from one round-trip.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServersState {
+    pub servers: Vec<McpServerDto>,
+}
+```
+
+### struct `SaveMcpServer`
+
+`POST /api/mcp/save` — create or replace a server definition, the whole object at once (the same shape `SaveEmbeddingBackend` and `llm backends save` already use: a handful of fields, where an omit-to-keep save would be how a header quietly disappears).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveMcpServer {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    pub transport: McpTransportDto,
+}
+```
+
+### struct `McpServerRef`
+
+Request body naming a server — `POST /api/mcp/remove`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerRef {
+    pub id: String,
+}
+```
+
+### struct `McpOAuthRef`
+
+Request body naming a server and optional agent — `POST /api/mcp/oauth/start` and `POST /api/mcp/oauth/disconnect`. Omit `agent` for the global default; set `agent` for a per-agent override.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthRef {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+```
+
+### struct `McpAppToolsReq`
+
+Request body for `POST /api/mcp/app/tools` — list tools and MCP App bindings for one server.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppToolsReq {
+    pub server_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub refresh: bool,
+}
+```
+
+### struct `McpAppToolDto`
+
+One MCP tool with parsed MCP Apps (`_meta.ui`) metadata.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppToolDto {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub input_schema: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_resource_uri: Option<String>,
+    #[serde(default)]
+    pub visibility: Vec<String>,
+    #[serde(default)]
+    pub read_only: bool,
+}
+```
+
+### struct `McpAppToolsResp`
+
+Response from `POST /api/mcp/app/tools`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppToolsResp {
+    pub server_id: String,
+    pub tools: Vec<McpAppToolDto>,
+}
+```
+
+### struct `McpAppAgentCatalogReq`
+
+Request body for `POST /api/mcp/app/agent-catalog` — discover UI-enabled tools across an agent's attached MCP servers.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppAgentCatalogReq {
+    pub agent: String,
+}
+```
+
+### struct `McpAppServerCatalogDto`
+
+Per-server MCP App discovery result in `McpAppAgentCatalogResp`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppServerCatalogDto {
+    pub server_id: String,
+    #[serde(default)]
+    pub tools: Vec<McpAppToolDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+```
+
+### struct `McpAppAgentCatalogResp`
+
+Response from `POST /api/mcp/app/agent-catalog`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppAgentCatalogResp {
+    pub agent: String,
+    pub servers: Vec<McpAppServerCatalogDto>,
+}
+```
+
+### struct `McpAppResourceReq`
+
+Request body for `POST /api/mcp/app/resource` and `POST /api/mcp/app/resource/raw`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppResourceReq {
+    pub server_id: String,
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+```
+
+### struct `McpAppCspDto`
+
+Content Security Policy allowlists declared by an MCP App `ui://` resource.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppCspDto {
+    #[serde(default)]
+    pub connect_domains: Vec<String>,
+    #[serde(default)]
+    pub resource_domains: Vec<String>,
+    #[serde(default)]
+    pub frame_domains: Vec<String>,
+    #[serde(default)]
+    pub base_uri_domains: Vec<String>,
+}
+```
+
+### struct `McpAppResourceResp`
+
+Response from `POST /api/mcp/app/resource`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppResourceResp {
+    pub uri: String,
+    pub mime_type: String,
+    pub html: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefers_border: Option<bool>,
+    #[serde(default)]
+    pub csp: McpAppCspDto,
+    #[serde(default)]
+    pub permissions: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+}
+```
+
+### struct `McpAppCallReq`
+
+Request body for `POST /api/mcp/app/call` — execute an app-visible tool on the owning server.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppCallReq {
+    pub server_id: String,
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+```
+
+### struct `McpAppRpcResp`
+
+Response from `POST /api/mcp/app/call` and `POST /api/mcp/app/resource/raw`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppRpcResp {
+    pub result: serde_json::Value,
+}
+```
+
+---
+
+## `src/types/transcript.rs`
 
 ### struct `TranscriptView`
 
@@ -4868,4866 +9808,6 @@ pub struct AllAgentRuns {
     pub asking_user: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<RunGroup>,
-}
-```
-
-### struct `ChatFolder`
-
-A Telegram-style chat folder that organizes agents, custom chats, pinned threads, and people into a non-exclusive tab in the Chats sidebar.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChatFolder {
-    pub id: String,
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub include_types: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub include_sources: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub include_projects: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub include_items: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub exclude_items: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub order: Vec<String>,
-}
-```
-
-### struct `UserConfig`
-
-`GET /api/user/me/config` & `PUT|POST /api/user/me/config` — the caller's client-specific configuration stored on the server under the caller's user scope (`local` for a direct caller on this machine, or the mesh user id for a paired user).
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UserConfig {
-    #[serde(default)]
-    pub featured_agents: Vec<String>,
-    #[serde(default)]
-    pub featured_users: Vec<String>,
-    #[serde(default)]
-    pub seen_find_agent: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub chat_folders: Vec<ChatFolder>,
-}
-```
-
-### struct `UserProfile`
-
-Server-side user personalisation profile (`<config>/user-profiles/<id>.json`).
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UserProfile {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub username: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub avatar: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub avatar_url: Option<String>,
-    #[serde(default)]
-    pub updated_at: u64,
-}
-```
-
-### struct `UserProfilesState`
-
-`GET /api/user/profiles` response.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UserProfilesState {
-    #[serde(default)]
-    pub profiles: Vec<UserProfile>,
-}
-```
-
-### struct `UpdateUserProfile`
-
-`POST|PUT /api/user/profile` partial update request. Empty strings clear fields back to default.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateUserProfile {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub username: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub avatar: Option<String>,
-}
-```
-
-### enum `CustomChatParticipantKind`
-
-Whether a participant or message sender in a custom chat room is an agent or a human user.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CustomChatParticipantKind {
-    Agent,
-    User,
-}
-```
-
-### struct `CustomChatParticipant`
-
-One participant (agent or paired fleet user) in a custom chat room.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CustomChatParticipant {
-    pub kind: CustomChatParticipantKind,
-    pub id: String,
-    #[serde(default)]
-    pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-}
-```
-
-### struct `CustomChatAgentLink`
-
-Tracks one participating agent's underlying ADI conversation run for a custom chat room.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CustomChatAgentLink {
-    pub agent: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-    pub run_id: String,
-    #[serde(default)]
-    pub synced_turn_seq: usize,
-    #[serde(default)]
-    pub last_prompted_msg_idx: usize,
-}
-```
-
-### struct `CustomChatReplyRef`
-
-Quoted parent message snapshot attached to a custom chat reply.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CustomChatReplyRef {
-    pub id: String,
-    pub sender_kind: CustomChatParticipantKind,
-    pub sender_id: String,
-    pub sender_label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sender_source: Option<String>,
-    pub text: String,
-}
-```
-
-### struct `CustomChatReaction`
-
-One emoji reaction entry on a custom chat message.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CustomChatReaction {
-    pub emoji: String,
-    #[serde(default)]
-    pub users: Vec<String>,
-}
-```
-
-### struct `CustomChatMessage`
-
-One persisted message inside a custom chat room.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CustomChatMessage {
-    pub id: String,
-    pub sender_kind: CustomChatParticipantKind,
-    pub sender_id: String,
-    pub sender_label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sender_source: Option<String>,
-    pub text: String,
-    pub at: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply_to: Option<CustomChatReplyRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edited_at: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<AgentAttachment>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reactions: Vec<CustomChatReaction>,
-}
-```
-
-### struct `CustomChatRoom`
-
-Full persisted state of a custom chat room (`custom-chats/<id>.json`).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CustomChatRoom {
-    pub id: String,
-    pub title: String,
-    #[serde(default)]
-    pub participants: Vec<CustomChatParticipant>,
-    #[serde(default)]
-    pub messages: Vec<CustomChatMessage>,
-    #[serde(default)]
-    pub agent_links: Vec<CustomChatAgentLink>,
-    #[serde(default)]
-    pub hidden: bool,
-    pub created_at: u64,
-    pub updated_at: u64,
-}
-```
-
-### struct `CustomChatSummary`
-
-Summary row returned by `GET /api/custom-chats`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CustomChatSummary {
-    pub id: String,
-    pub title: String,
-    #[serde(default)]
-    pub participants: Vec<CustomChatParticipant>,
-    #[serde(default)]
-    pub message_count: usize,
-    #[serde(default)]
-    pub unread_count: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_message: Option<CustomChatMessage>,
-    #[serde(default)]
-    pub running_agents: Vec<String>,
-    #[serde(default)]
-    pub hidden: bool,
-    pub created_at: u64,
-    pub updated_at: u64,
-}
-```
-
-### struct `CustomChatsState`
-
-`GET /api/custom-chats` response.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CustomChatsState {
-    #[serde(default)]
-    pub rooms: Vec<CustomChatSummary>,
-}
-```
-
-### struct `CustomChatRoomView`
-
-`GET /api/custom-chats/get`, `POST /api/custom-chats/create`, `message`, `update` response.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CustomChatRoomView {
-    pub room: CustomChatRoom,
-    #[serde(default)]
-    pub running_agents: Vec<String>,
-}
-```
-
-### struct `CreateCustomChat`
-
-`POST /api/custom-chats/create` request.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreateCustomChat {
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub participants: Vec<CustomChatParticipant>,
-}
-```
-
-### struct `SendCustomChatMessage`
-
-`POST /api/custom-chats/message` request.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SendCustomChatMessage {
-    pub id: String,
-    #[serde(default)]
-    pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sender_label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply_to_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<String>,
-}
-```
-
-### struct `EditCustomChatMessage`
-
-`POST /api/custom-chats/message/edit` request.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EditCustomChatMessage {
-    pub id: String,
-    pub message_id: String,
-    pub text: String,
-}
-```
-
-### struct `ReactCustomChatMessage`
-
-`POST /api/custom-chats/message/react` request — toggles an emoji reaction for the caller.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReactCustomChatMessage {
-    pub id: String,
-    pub message_id: String,
-    pub emoji: String,
-}
-```
-
-### struct `UpdateCustomChat`
-
-`POST /api/custom-chats/update` request.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateCustomChat {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub participants: Option<Vec<CustomChatParticipant>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hidden: Option<bool>,
-}
-```
-
-### struct `CustomChatRef`
-
-`POST /api/custom-chats/delete` request.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CustomChatRef {
-    pub id: String,
-}
-```
-
-### struct `RunGroup`
-
-One band of the sessions rail — see `AllAgentRuns::groups`. Under `?group=project`, a band lists the agents filed under that project; under `?group=agent`, a band represents a single agent with its own pre-cut session total.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunGroup {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    pub label: String,
-    pub agents: Vec<String>,
-    #[serde(default)]
-    pub total: usize,
-}
-```
-
-### struct `AgentRunResult`
-
-`POST /api/agents/run` — a human-readable launch outcome, the new run's id, and fresh agent state.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AgentRunResult {
-    pub message: String,
-    #[serde(default)]
-    pub run_id: String,
-    pub state: AgentsState,
-}
-```
-
-### struct `ReviewRun`
-
-`POST /api/agents/run/review` request — hand one conversation to a reviewing agent.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewRun {
-    pub name: String,
-    pub run_id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub reviewer: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub focus: String,
-}
-```
-
-### struct `AgentReviewStarted`
-
-`POST /api/agents/run/review` — where the review is being written, and where its evidence went.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentReviewStarted {
-    pub reviewer: String,
-    #[serde(default)]
-    pub run_id: String,
-    pub dossier: String,
-    pub reviewed: RunRef,
-}
-```
-
-### struct `AgentKeys`
-
-Request body for `POST /api/agents/send-keys` — type into a running agent's pty session: `text` is sent literally, then `key` (a key name: `Enter`, `Escape`, `Up`, `C-c`, …) is pressed. At least one of the two must be non-empty. Replies with a fresh `AgentPeek`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentKeys {
-    pub name: String,
-    #[serde(default)]
-    pub text: String,
-    #[serde(default)]
-    pub key: String,
-}
-```
-
-### struct `AgentPeek`
-
-`POST /api/agents/peek` — a read-only snapshot of a running agent's pty screen (the text the live view shows), polled by the Agents page's live view.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentPeek {
-    pub name: String,
-    pub running: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state: Option<RunState>,
-    #[serde(default)]
-    pub output: String,
-    #[serde(default)]
-    pub attach: String,
-    #[serde(default)]
-    pub interactive: bool,
-    #[serde(default)]
-    pub run_id: String,
-    #[serde(default)]
-    pub answerable: bool,
-    #[serde(default)]
-    pub cwd: String,
-    #[serde(default = "default_caps")]
-    pub caps: AgentCapabilities,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_question: Option<AgentAsk>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub awaits: Vec<AgentAwait>,
-    #[serde(default)]
-    pub turns: Vec<AgentTurn>,
-    #[serde(default)]
-    pub total_turns: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stats: Option<AgentChatStats>,
-}
-```
-
-### struct `AgentStepRef`
-
-One tool call the analytics rail has something to say about, and where in the transcript it is.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentStepRef {
-    pub turn: usize,
-    pub step: usize,
-    #[serde(default)]
-    pub run_from: usize,
-    pub tool: String,
-    #[serde(default)]
-    pub arg: String,
-}
-```
-
-### struct `AgentToolUse`
-
-One tool's share of a conversation: how many times it was called, and how many of those failed.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentToolUse {
-    pub tool: String,
-    pub calls: usize,
-    #[serde(default)]
-    pub failed: usize,
-}
-```
-
-### struct `AgentChatStats`
-
-What a conversation adds up to — the analytics rail's whole content, counted server-side.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentChatStats {
-    pub you: usize,
-    pub agent: usize,
-    pub queued: usize,
-    pub tools: usize,
-    pub thinking: usize,
-    #[serde(default)]
-    pub failed: Vec<AgentStepRef>,
-    #[serde(default)]
-    pub running: Vec<AgentStepRef>,
-    #[serde(default)]
-    pub errored: Vec<usize>,
-    #[serde(default)]
-    pub errored_silent: usize,
-    #[serde(default)]
-    pub blocked: Vec<AgentToolUse>,
-    #[serde(default)]
-    pub by_tool: Vec<AgentToolUse>,
-    pub tokens: u64,
-    pub cost_micro: u64,
-    pub work_ms: u64,
-    pub first_at: u64,
-    pub last_at: u64,
-}
-```
-
-### enum `AgentTokenSource`
-
-Where a piece of a conversation came from. Mirrors `adi_agents::analytics::Source`.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentTokenSource {
-    User,
-    Agent,
-    Thinking,
-    ToolInput,
-    ToolOutput,
-}
-```
-
-### enum `AgentRepeatShape`
-
-What a repeated run looks like — which is what decides whether there is a fix to suggest. Mirrors `adi_agents::analytics::Shape`.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentRepeatShape {
-    Path,
-    Url,
-    Literal,
-    Block,
-    Phrase,
-}
-```
-
-### struct `AgentTokenSite`
-
-One place a repeat was sent, addressed the way the transcript view already addresses things: a turn, and a step within it. That is what lets a finding in the rail scroll the feed to the exact tool call that carried it.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentTokenSite {
-    pub turn: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step: Option<usize>,
-    pub source: AgentTokenSource,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub tool: String,
-}
-```
-
-### struct `AgentTokenSplit`
-
-How many tokens one source accounted for.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentTokenSplit {
-    pub source: AgentTokenSource,
-    pub tokens: usize,
-}
-```
-
-### struct `AgentRepeat`
-
-A run of text the conversation sent more than once.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentRepeat {
-    pub preview: String,
-    pub tokens: usize,
-    pub count: usize,
-    pub wasted: usize,
-    pub shape: AgentRepeatShape,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub hint: String,
-    pub sites: Vec<AgentTokenSite>,
-}
-```
-
-### struct `AgentNearDup`
-
-A group of segments that are nearly, but not exactly, the same — the case an exact-repeat search cannot see, and usually the largest single thing a long run spends its context on.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentNearDup {
-    pub preview: String,
-    pub count: usize,
-    pub tokens: usize,
-    pub wasted: usize,
-    pub sites: Vec<AgentTokenSite>,
-}
-```
-
-### struct `AgentTokens`
-
-`POST /api/agents/run/tokens` — the itemization of one conversation's context. Takes a `RunRef`.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentTokens {
-    pub name: String,
-    pub run_id: String,
-    pub encoding: String,
-    pub total: usize,
-    pub by_source: Vec<AgentTokenSplit>,
-    #[serde(default)]
-    pub truncated: bool,
-    pub repeats: Vec<AgentRepeat>,
-    pub wasted: usize,
-    pub near_duplicates: Vec<AgentNearDup>,
-}
-```
-
-### struct `RunTraceRequest`
-
-`POST /api/agents/run/trace` request — hierarchical execution timing trace (waterfall / Gantt) for a conversation and its spawned agent tree.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunTraceRequest {
-    #[serde(default)]
-    pub name: String,
-    pub run_id: String,
-    #[serde(default = "default_true")]
-    pub include_ancestors: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_nodes: Option<usize>,
-}
-```
-
-### struct `SimulateAgent`
-
-`POST /api/agents/simulate` request — open a run of `name` with a person in the model's seat.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimulateAgent {
-    pub name: String,
-    pub message: String,
-}
-```
-
-### struct `AgentToken`
-
-One token of the prompt, as the server's encoder split it.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentToken {
-    pub id: u32,
-    pub text: String,
-    #[serde(default)]
-    pub special: bool,
-}
-```
-
-### struct `AgentSimSection`
-
-One labelled stretch of the prompt, as a range of `AgentSimState::tokens`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentSimSection {
-    pub label: String,
-    pub from: usize,
-    pub to: usize,
-}
-```
-
-### struct `AgentSimField`
-
-One field of a tool call, decoded from the tool's own JSON Schema.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentSimField {
-    pub name: String,
-    pub kind: AgentSimFieldKind,
-    pub required: bool,
-    #[serde(default)]
-    pub hint: String,
-}
-```
-
-### enum `AgentSimFieldKind`
-
-The control a parameter gets, chosen from its declared type.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentSimFieldKind {
-    Line,
-    Text,
-    Number,
-    List,
-    Flag,
-}
-```
-
-### struct `AgentSimTool`
-
-One tool the run may call, as it is declared to the model.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentSimTool {
-    pub name: String,
-    pub description: String,
-    pub fields: Vec<AgentSimField>,
-}
-```
-
-### struct `AgentSimState`
-
-The whole state of a simulated run — what every simulator endpoint answers with.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentSimState {
-    pub name: String,
-    pub run_id: String,
-    pub prompt: String,
-    pub tokens: Vec<AgentToken>,
-    pub sections: Vec<AgentSimSection>,
-    pub encoding: String,
-    pub tools: Vec<AgentSimTool>,
-    pub turns: Vec<AgentTurn>,
-    #[serde(default)]
-    pub stop_reason: String,
-    pub running: bool,
-}
-```
-
-### enum `AgentSimBlock`
-
-One block a person emitted into the open turn.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum AgentSimBlock {
-    Text {
-        text: String,
-    },
-    Call {
-        name: String,
-        input: serde_json::Value,
-    },
-}
-```
-
-### struct `SimulateTurn`
-
-`POST /api/agents/simulate/turn` request — close the open turn.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimulateTurn {
-    pub name: String,
-    pub run_id: String,
-    pub blocks: Vec<AgentSimBlock>,
-}
-```
-
-### struct `AgentSimResult`
-
-What one call returned.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentSimResult {
-    pub name: String,
-    pub output: String,
-    pub ok: bool,
-}
-```
-
-### struct `AgentSimTurn`
-
-`POST /api/agents/simulate/turn` response — what the calls returned, and the state after them.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentSimTurn {
-    pub results: Vec<AgentSimResult>,
-    pub state: AgentSimState,
-}
-```
-
-### struct `DetectedAccountDto`
-
-Account metadata read from a local provider tool's login state (never secrets or tokens), surfaced on `/setup` so the user sees which account and plan ADI found and where it came from.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DetectedAccountDto {
-    pub category: String,
-    pub provider: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub email: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<String>,
-    pub source: String,
-}
-```
-
-### struct `DetectedMigrationSourceDto`
-
-Prior local usage of another AI coding CLI (Claude Code, Codex) detected on this computer. Only emitted when existing sessions or user-authored config/skills are found — never for a freshly installed CLI with only login credentials.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DetectedMigrationSourceDto {
-    pub tool: String,
-    pub label: String,
-    #[serde(default)]
-    pub session_count: usize,
-    #[serde(default)]
-    pub config_items: usize,
-}
-```
-
-### struct `MetaState`
-
-`GET /api/meta` — the state of the Meta page, which manages one well-known global agent named `adi-agent`: the default ADI agent (a "meta-agent" that helps set up and operate this environment). The page reuses the agents endpoints (`/api/agents/save`, `/run`, `/peek`) to create and run it, so this endpoint only reports whether it exists, its current definition, and the canonical system prompt to seed a fresh one with.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MetaState {
-    pub name: String,
-    pub default_prompt: String,
-    #[serde(default)]
-    pub default_bin_tools: Vec<String>,
-    #[serde(default)]
-    pub agent: Option<AgentDto>,
-    pub form: AgentFormSpec,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub detected_accounts: Vec<DetectedAccountDto>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub detected_migration_sources: Vec<DetectedMigrationSourceDto>,
-}
-```
-
-### struct `TriggerKindOption`
-
-One selectable trigger kind — *how* a trigger launches: `webhook` (an inbound HTTP call) or `background` (a supervised long-lived process). Server-owned so the set can change without a webapp rebuild.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TriggerKindOption {
-    pub id: String,
-    pub label: String,
-    #[serde(default)]
-    pub hint: String,
-}
-```
-
-### struct `TriggerRuntimeOption`
-
-One selectable runtime — what language a code block is written in (`sh`, `ts`) and therefore which interpreter runs it.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TriggerRuntimeOption {
-    pub id: String,
-    pub label: String,
-    #[serde(default)]
-    pub hint: String,
-}
-```
-
-### struct `TriggerPresetField`
-
-One setting a preset's code block reads, offered as a labelled input in the editor and exported to the code block as `ADI_<KEY>`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TriggerPresetField {
-    pub key: String,
-    pub label: String,
-    #[serde(default)]
-    pub hint: String,
-    #[serde(default)]
-    pub default: String,
-}
-```
-
-### struct `TriggerPreset`
-
-A ready-made trigger definition the editor can apply, prefilling the kind, runtime, code block, and settings in one click. Applying one is a client-side prefill — nothing is stored until the user saves.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TriggerPreset {
-    pub id: String,
-    pub label: String,
-    #[serde(default)]
-    pub description: String,
-    pub kind: String,
-    pub runtime: String,
-    #[serde(default)]
-    pub code: String,
-    #[serde(default)]
-    pub fields: Vec<TriggerPresetField>,
-    #[serde(default)]
-    pub events: Vec<String>,
-}
-```
-
-### enum `HookSecretStatus`
-
-A webhook trigger's hook secret, as far as the wire ever says — never the value itself (not here, and not anywhere `extra` reaches the client: the server drops the literal `secret`/`secret_ref` out of a `TriggerDto`'s own `extra` before it ever serializes, see `adi-webapp-api::handlers::triggers::trigger_dto`). `None`/`Inline`/`Ref` only say what *kind* of gate is configured; `RefMissing` is the one state that means "refuses every request" — `secret_ref` names a secret that doesn't currently resolve.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HookSecretStatus {
-    #[default]
-    None,
-    Inline,
-    Ref,
-    RefMissing,
-}
-```
-
-### struct `TriggerDto`
-
-One trigger definition, flattened for the wire. `kind` is how it launches, `runtime` is the language of `code`. `last_fired_at` comes from the log's mtime; the `running`/`pid`/ `restarts` group describes a *background* trigger's supervised process and is inert for a webhook.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TriggerDto {
-    pub name: String,
-    pub kind: String,
-    #[serde(default)]
-    pub runtime: String,
-    #[serde(default)]
-    pub code: String,
-    #[serde(default)]
-    pub preset: Option<String>,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub extra: BTreeMap<String, String>,
-    #[serde(default)]
-    pub events: Vec<String>,
-    #[serde(default)]
-    pub trigger_on: Vec<String>,
-    pub created_at: u64,
-    pub updated_at: u64,
-    #[serde(default)]
-    pub last_fired_at: Option<u64>,
-    #[serde(default)]
-    pub running: bool,
-    #[serde(default)]
-    pub pid: Option<u32>,
-    #[serde(default)]
-    pub uptime_secs: Option<u64>,
-    #[serde(default)]
-    pub restarts: u32,
-    #[serde(default)]
-    pub hook_secret_status: HookSecretStatus,
-}
-```
-
-### struct `TriggersState`
-
-`GET /api/triggers` — every registered trigger, sorted by name, plus the editor's server-owned vocabulary: the kinds, the runtimes, and the preset catalog. Each mutation endpoint returns a fresh one, so the client refreshes from one round-trip.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TriggersState {
-    pub triggers: Vec<TriggerDto>,
-    pub kinds: Vec<TriggerKindOption>,
-    #[serde(default)]
-    pub runtimes: Vec<TriggerRuntimeOption>,
-    #[serde(default)]
-    pub presets: Vec<TriggerPreset>,
-    #[serde(default)]
-    pub event_types: Vec<EventTypeDto>,
-}
-```
-
-### struct `EventTypeDto`
-
-One entry in the platform's event catalog: a concrete event name, when it fires, the JSON Schema of its `ADI_PAYLOAD` body, and a concrete example instance. Mirrors `adi_events::EventType`; the `schema` and `example` are reflected/serialized from the exact Rust type emitted at the source, so they never drift from the real payload. Not `Eq` (the JSON values aren't).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EventTypeDto {
-    pub name: String,
-    #[serde(default)]
-    pub summary: String,
-    #[serde(default)]
-    pub schema: serde_json::Value,
-    #[serde(default)]
-    pub example: serde_json::Value,
-}
-```
-
-### struct `SaveTrigger`
-
-Request body for `POST /api/triggers/save` — create or update a trigger definition (an upsert keyed by `name`). `name` and `kind` are required. Timestamps are owned by the server.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SaveTrigger {
-    pub name: String,
-    pub kind: String,
-    #[serde(default)]
-    pub runtime: String,
-    #[serde(default)]
-    pub code: String,
-    #[serde(default)]
-    pub preset: Option<String>,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default = "trigger_enabled_default")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub extra: BTreeMap<String, String>,
-    #[serde(default)]
-    pub events: Vec<String>,
-    #[serde(default)]
-    pub trigger_on: Vec<String>,
-    #[serde(default)]
-    pub clear_hook_secret: bool,
-    #[serde(default)]
-    pub expected_updated_at: Option<u64>,
-}
-```
-
-### struct `EmitEvent`
-
-Request body for `POST /api/events/emit` — publish one platform event by hand, the way task and agent mutations do automatically. Every enabled event trigger whose patterns match fires.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EmitEvent {
-    pub name: String,
-    #[serde(default)]
-    pub payload: String,
-}
-```
-
-### struct `EmitAck`
-
-Reply to a successful `POST /api/events/emit`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EmitAck {
-    pub ok: bool,
-    pub event: String,
-}
-```
-
-### struct `TriggerRef`
-
-Request body naming a trigger — `POST /api/triggers/delete`, `/fire`, and `/log`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TriggerRef {
-    pub name: String,
-}
-```
-
-### struct `TriggerFireResult`
-
-`POST /api/triggers/fire` — the manual-fire outcome: a human-readable message (the spawned pid), plus the fresh triggers state so the client refreshes in the same round-trip.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TriggerFireResult {
-    pub message: String,
-    pub state: TriggersState,
-}
-```
-
-### struct `TriggerLog`
-
-`POST /api/triggers/log` — the tail of a trigger's most recent fire log. `fired` is false (with an empty `output`) when the trigger never fired.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TriggerLog {
-    pub name: String,
-    pub fired: bool,
-    #[serde(default)]
-    pub output: String,
-    #[serde(default)]
-    pub fired_at: Option<u64>,
-}
-```
-
-### struct `RelayKey`
-
-`GET /api/triggers/relay-key` (ADI-MONO-223) — this node's webhook-relay public signing key, OpenSSH-rendered, for a self-host operator's own `authorized_keys` file. Answered by `adi-app` (never this crate: the key lives in `adi_relay`, a dependency only the binary that actually runs a node takes).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayKey {
-    pub public_key: String,
-}
-```
-
-### struct `HookAck`
-
-The response an external webhook caller gets from `/api/hooks/<name>`: an acknowledgement that the named trigger's code block was spawned.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HookAck {
-    pub ok: bool,
-    pub trigger: String,
-}
-```
-
-### struct `WorkflowsState`
-
-`GET /api/workflows` — every discovered workflow file.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WorkflowsState {
-    pub workflows: Vec<WorkflowDto>,
-}
-```
-
-### struct `WorkflowDto`
-
-One discovered workflow file: its starters (pre-rendered to one line each, the same text the CLI's `show` prints), its declared input/output JSON Schema, and whether it is enabled — a workflow this store has never been told about reads as disabled (spec section E: "a workflow drafted by an agent in chat is saved DISABLED until Igor confirms"); `run` still works on one regardless, which is how a draft is tried before it is trusted with its own triggers.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WorkflowDto {
-    pub id: String,
-    #[serde(default)]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub path: String,
-    pub enabled: bool,
-    #[serde(default)]
-    pub triggers: Vec<String>,
-    #[serde(default)]
-    pub input_schema: Option<serde_json::Value>,
-    #[serde(default)]
-    pub output_schema: Option<serde_json::Value>,
-    #[serde(default)]
-    pub describe_error: Option<String>,
-}
-```
-
-### struct `WorkflowRef`
-
-Request body naming a workflow — `POST /api/workflows/enable`, `/disable`, `/run`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkflowRef {
-    pub id: String,
-}
-```
-
-### struct `RunWorkflow`
-
-`POST /api/workflows/run` — start a workflow by hand.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RunWorkflow {
-    pub id: String,
-    #[serde(default)]
-    pub input: Option<serde_json::Value>,
-    #[serde(default)]
-    pub request_id: Option<String>,
-}
-```
-
-### struct `WorkflowStarted`
-
-Reply to `POST /api/workflows/run`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkflowStarted {
-    pub run_key: String,
-    pub workflow: String,
-}
-```
-
-### struct `RunsQuery`
-
-`POST /api/workflows/runs` — runs, newest first, optionally narrowed to one workflow.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct RunsQuery {
-    #[serde(default)]
-    pub workflow: Option<String>,
-    #[serde(default)]
-    pub limit: Option<usize>,
-}
-```
-
-### struct `RunsState`
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RunsState {
-    pub runs: Vec<RunDto>,
-}
-```
-
-### struct `RunDto`
-
-One run, with its status derived fresh server-side every call (never cached) — spec section F: "running / waiting on task|event|sleep|child / done / failed / stuck".
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunDto {
-    pub run_key: String,
-    pub workflow: String,
-    pub status: String,
-    pub created_at: u64,
-    #[serde(default)]
-    pub finished_at: Option<u64>,
-}
-```
-
-### struct `WorkflowRunRef`
-
-Request body naming a run — `POST /api/workflows/run/detail` and `/run/rewind`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkflowRunRef {
-    pub run_key: String,
-}
-```
-
-### struct `RunDetailDto`
-
-`POST /api/workflows/run/detail` — one run's full timeline.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RunDetailDto {
-    pub run_key: String,
-    pub workflow: String,
-    pub status: String,
-    pub input: serde_json::Value,
-    pub cause: serde_json::Value,
-    pub created_at: u64,
-    #[serde(default)]
-    pub finished_at: Option<u64>,
-    pub steps: Vec<StepDto>,
-}
-```
-
-### struct `StepDto`
-
-One journaled checkpoint, in resolution order — "step N" in "rewind to step N" is the Nth entry here (0-indexed from the caller's own list, so `--to 2` keeps the first two shown).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StepDto {
-    pub step_key: String,
-    pub kind: String,
-    pub outcome: String,
-    #[serde(default)]
-    pub value: Option<serde_json::Value>,
-    #[serde(default)]
-    pub task_id: Option<String>,
-    #[serde(default)]
-    pub ref_key: Option<String>,
-}
-```
-
-### struct `RewindRun`
-
-`POST /api/workflows/run/rewind` — discard a run's journal after step `to` (0 discards everything), so the next attempt genuinely redoes the discarded work rather than replaying a stale answer.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RewindRun {
-    pub run_key: String,
-    pub to: usize,
-}
-```
-
-### struct `FileEntry`
-
-One entry in a project directory `DirListing`: a file or subdirectory with lightweight stats. `is_dir` follows a symlink (it describes the target); `is_symlink` flags a link.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileEntry {
-    pub name: String,
-    pub is_dir: bool,
-    #[serde(default)]
-    pub is_symlink: bool,
-    pub size: u64,
-    #[serde(default)]
-    pub modified: Option<u64>,
-}
-```
-
-### struct `FilesRef`
-
-Request body for browsing/reading within a project's directory — `POST /api/projects/files` and `/api/projects/file/read`. `path` is relative to the project root (`""` is the root); it may never climb out of it (`..`, absolute paths, and symlink escapes are refused).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FilesRef {
-    pub id: String,
-    #[serde(default)]
-    pub path: String,
-}
-```
-
-### struct `DirListing`
-
-`POST /api/projects/files` — a directory listing within a project's own directory, browsed through the isolated `adi_fs` jail so nothing outside the project is reachable.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DirListing {
-    pub id: String,
-    pub path: String,
-    #[serde(default)]
-    pub parent: Option<String>,
-    pub entries: Vec<FileEntry>,
-}
-```
-
-### struct `FileContent`
-
-`POST /api/projects/file/read` — one text file's contents, read through the project jail.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileContent {
-    pub id: String,
-    pub path: String,
-    pub content: String,
-    pub size: u64,
-    #[serde(default)]
-    pub modified: Option<u64>,
-    #[serde(default)]
-    pub version: Option<String>,
-}
-```
-
-### struct `WriteFile`
-
-Request body for saving a file — `POST /api/projects/file/write`. Writes are atomic and create any missing parent directories within the project. Same jail rules as `FilesRef`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WriteFile {
-    pub id: String,
-    pub path: String,
-    pub content: String,
-    #[serde(default)]
-    pub base_version: Option<String>,
-}
-```
-
-### struct `FsRef`
-
-Request body for the store browser — `POST /api/fs/list` and `/api/fs/read`. `path` is relative to the store root (`~/.adi/mono`); `""` is the root itself. The same `adi_fs` jail rules as the project browser apply, so nothing outside the store is reachable.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FsRef {
-    #[serde(default)]
-    pub path: String,
-}
-```
-
-### struct `FsListing`
-
-`POST /api/fs/list` — a directory listing within the ADI store, browsed through the isolated `adi_fs` jail rooted at `~/.adi/mono`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FsListing {
-    pub path: String,
-    #[serde(default)]
-    pub parent: Option<String>,
-    pub entries: Vec<FileEntry>,
-}
-```
-
-### struct `FsContent`
-
-`POST /api/fs/read` — one text file's contents, read through the store jail.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FsContent {
-    pub path: String,
-    pub content: String,
-    pub size: u64,
-    #[serde(default)]
-    pub modified: Option<u64>,
-    #[serde(default)]
-    pub version: Option<String>,
-}
-```
-
-### struct `FsGitBaseRef`
-
-Request body for `POST /api/fs/git-base` — fetch a text file's contents at a git ref (default `HEAD`) inside a git repository contained within the ADI store.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FsGitBaseRef {
-    pub path: String,
-    #[serde(default)]
-    pub git_ref: Option<String>,
-}
-```
-
-### struct `FsGitBaseContent`
-
-`POST /api/fs/git-base` — git baseline contents for diffing a single store file against git.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FsGitBaseContent {
-    pub path: String,
-    pub in_git: bool,
-    pub tracked: bool,
-    pub git_ref: String,
-    #[serde(default)]
-    pub resolved_ref: Option<String>,
-    #[serde(default)]
-    pub content: Option<String>,
-}
-```
-
-### struct `FsGitLogRef`
-
-Request body for `POST /api/fs/git-log` — list recent git commits for a file in the store.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FsGitLogRef {
-    pub path: String,
-    #[serde(default)]
-    pub limit: Option<u32>,
-}
-```
-
-### struct `FsGitCommit`
-
-One commit summary returned by `POST /api/fs/git-log`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FsGitCommit {
-    pub sha: String,
-    pub short_sha: String,
-    pub subject: String,
-    pub date: String,
-}
-```
-
-### struct `FsGitLog`
-
-`POST /api/fs/git-log` — recent commits for a file (or its repo) so the UI can pick From/To refs.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FsGitLog {
-    pub path: String,
-    pub in_git: bool,
-    #[serde(default)]
-    pub branch: Option<String>,
-    #[serde(default)]
-    pub commits: Vec<FsGitCommit>,
-}
-```
-
-### struct `FsWrite`
-
-Request body for saving a file in the store — `POST /api/fs/write`. Writes are atomic and create any missing parent directories within the store.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FsWrite {
-    pub path: String,
-    pub content: String,
-    #[serde(default)]
-    pub base_version: Option<String>,
-}
-```
-
-### struct `FsCreate`
-
-`POST /api/fs/create` — create one empty file or directory within the ADI store. Creates never clobber; an existing path is a 409 rather than an overwrite.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FsCreate {
-    pub path: String,
-    pub kind: String,
-}
-```
-
-### struct `FsBinaryContent`
-
-`POST /api/fs/read-binary` — one binary file's raw bytes as base64, read through the store jail.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FsBinaryContent {
-    pub path: String,
-    pub base64: String,
-    pub size: u64,
-    #[serde(default)]
-    pub modified: Option<u64>,
-    #[serde(default)]
-    pub version: Option<String>,
-}
-```
-
-### struct `FsWriteBinary`
-
-Request body for `POST /api/fs/write-binary` — atomically save base64-encoded binary bytes.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FsWriteBinary {
-    pub path: String,
-    pub base64: String,
-    #[serde(default)]
-    pub base_version: Option<String>,
-}
-```
-
-### struct `FsSqliteRef`
-
-Request body for `POST /api/fs/sqlite/tables` and `POST /api/fs/sqlite/schema`.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FsSqliteRef {
-    #[serde(default)]
-    pub path: String,
-    #[serde(default)]
-    pub table: Option<String>,
-}
-```
-
-### struct `FsSqliteTables`
-
-`POST /api/fs/sqlite/tables` — tables/views of an arbitrary jailed SQLite file.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FsSqliteTables {
-    pub path: String,
-    pub size: u64,
-    #[serde(default)]
-    pub modified: Option<u64>,
-    pub tables: Vec<DbTableDto>,
-}
-```
-
-### struct `FsSqliteSchema`
-
-`POST /api/fs/sqlite/schema` — DDL statements of an arbitrary jailed SQLite file.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FsSqliteSchema {
-    pub path: String,
-    pub schema: String,
-}
-```
-
-### struct `FsSqliteQuery`
-
-Request body for `POST /api/fs/sqlite/query` and `POST /api/fs/sqlite/exec`.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct FsSqliteQuery {
-    #[serde(default)]
-    pub path: String,
-    #[serde(default)]
-    pub sql: String,
-    #[serde(default)]
-    pub params: Vec<serde_json::Value>,
-}
-```
-
-### struct `ProjectHookDto`
-
-One project hook file (`.adi/hooks/<name>`) decorated with its last-run status, which is derived from the exit marker its runner appends to `.adi/hooks/logs/<name>.log`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectHookDto {
-    pub name: String,
-    pub size: u64,
-    #[serde(default)]
-    pub modified: Option<u64>,
-    pub status: String,
-    #[serde(default)]
-    pub exit_code: Option<i32>,
-    #[serde(default)]
-    pub last_run_at: Option<u64>,
-}
-```
-
-### struct `WorkspaceDto`
-
-One registered workspace (a working copy the project owns) with its live status.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceDto {
-    pub name: String,
-    pub path: String,
-    pub kind: String,
-    pub status: String,
-    #[serde(default)]
-    pub pid: Option<u32>,
-    #[serde(default)]
-    pub hook: Option<String>,
-    pub created_at: u64,
-    #[serde(default)]
-    pub primary: bool,
-}
-```
-
-### struct `WorkspacesState`
-
-`POST /api/projects/workspaces` — a project's workspaces and hooks in one snapshot. Every mutation endpoint in this family returns a fresh one, so the client refreshes from one round-trip. `next_hook` names the lifecycle hook the next hook-backed create would run (`init` while none exists, `workspace` afterwards).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspacesState {
-    pub id: String,
-    pub workspaces: Vec<WorkspaceDto>,
-    pub hooks: Vec<ProjectHookDto>,
-    pub next_hook: String,
-    #[serde(default)]
-    pub has_init_hook: bool,
-    #[serde(default)]
-    pub has_workspace_hook: bool,
-}
-```
-
-### struct `WorkspacesRef`
-
-Request body naming a project — `POST /api/projects/workspaces`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspacesRef {
-    pub id: String,
-}
-```
-
-### struct `NewWorkspace`
-
-Request body for `POST /api/projects/workspaces/create`. Without `path` the workspace is created at `<project>/workspaces/<name>`; with `local` the (absolute) path is linked as-is and no hook runs.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NewWorkspace {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default)]
-    pub local: bool,
-}
-```
-
-### struct `WorkspaceRef`
-
-Request body naming a workspace — `POST /api/projects/workspaces/remove`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceRef {
-    pub id: String,
-    pub name: String,
-}
-```
-
-### struct `ProjectHookRef`
-
-Request body naming a project hook — `POST /api/projects/hook/run` and `/hook/log`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectHookRef {
-    pub id: String,
-    pub name: String,
-}
-```
-
-### struct `NewProjectHook`
-
-Request body for `POST /api/projects/hook/create` — materialize a hook file from a template (`init` | `workspace` | `blank`, the default). Refused when the file exists; edits go through the project file browser.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NewProjectHook {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub template: Option<String>,
-}
-```
-
-### struct `WorkspaceCreateResult`
-
-`POST /api/projects/workspaces/create` — a human-readable message (which hook ran, its pid) plus the fresh state.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceCreateResult {
-    pub message: String,
-    pub state: WorkspacesState,
-}
-```
-
-### struct `ProjectHookRunResult`
-
-`POST /api/projects/hook/run` — the manual-run outcome: the spawned pid plus fresh state.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectHookRunResult {
-    pub message: String,
-    pub state: WorkspacesState,
-}
-```
-
-### struct `WorkspaceTermRef`
-
-Request body naming a workspace terminal — `POST /api/projects/workspaces/terminal/open`, `/peek`, and `/kill`. `name` is the workspace name.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceTermRef {
-    pub id: String,
-    pub name: String,
-}
-```
-
-### struct `WorkspaceTermKeys`
-
-Request body for `POST /api/projects/workspaces/terminal/send` — type `text` literally into the terminal, then press `key` (a key name). Either part may be empty.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceTermKeys {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub text: String,
-    #[serde(default)]
-    pub key: String,
-}
-```
-
-### struct `WorkspaceTerm`
-
-A workspace terminal snapshot: whether its pty session is live and the visible pane text — the workspace twin of `AgentPeek`, polled by the live view.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceTerm {
-    pub id: String,
-    pub name: String,
-    pub running: bool,
-    #[serde(default)]
-    pub output: String,
-    #[serde(default)]
-    pub attach: String,
-}
-```
-
-### struct `ProjectHookLog`
-
-`POST /api/projects/hook/log` — the tail of a hook's most recent run log. `ran` is false (with an empty `output`) when the hook never ran.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectHookLog {
-    pub id: String,
-    pub name: String,
-    pub ran: bool,
-    #[serde(default)]
-    pub output: String,
-    pub status: String,
-    #[serde(default)]
-    pub exit_code: Option<i32>,
-    #[serde(default)]
-    pub ran_at: Option<u64>,
-}
-```
-
-### struct `HiveService`
-
-One service in the aggregated Hive view: where it's declared, its config, and whether it's currently up. Collected from each project's `.adi/hive.yaml` and the global front-door hive.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HiveService {
-    #[serde(default)]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub dashboard: Option<String>,
-    pub name: String,
-    #[serde(default)]
-    pub host: Option<String>,
-    pub ports: Vec<ServicePort>,
-    #[serde(default)]
-    pub run: Option<String>,
-    #[serde(default)]
-    pub restart: Option<String>,
-    #[serde(default)]
-    pub start: Option<String>,
-    #[serde(default)]
-    pub idle_stop: Option<String>,
-    #[serde(default)]
-    pub primary_port: Option<u16>,
-    pub running: bool,
-    #[serde(default)]
-    pub state: ServiceState,
-    #[serde(default)]
-    pub usage: Option<ProcessUsage>,
-}
-```
-
-### struct `HiveState`
-
-`GET /api/hive` — every Hive service across all projects plus the global front-door hive, each with a live running/stopped flag and, when it is up, what it costs.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HiveState {
-    pub services: Vec<HiveService>,
-    #[serde(default)]
-    pub front_door: FrontDoorStatus,
-}
-```
-
-### struct `FrontDoorStatus`
-
-The front door's live install/answering state, as the Hive settings page's empty state and status line read it — see `HiveState::front_door`.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct FrontDoorStatus {
-    pub routed: bool,
-    pub answering: bool,
-}
-```
-
-### struct `Dashboard`
-
-One dashboard under `~/.adi/mono/dashboards/<id>/` — a bun-served frontend + backend pair whose UI is authored as loose `.ts` files by agents.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Dashboard {
-    pub id: String,
-    #[serde(default)]
-    pub dir: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub host: Option<String>,
-    #[serde(default)]
-    pub frontend_port: Option<u16>,
-    #[serde(default)]
-    pub backend_port: Option<u16>,
-    pub frontend_running: bool,
-    pub backend_running: bool,
-    pub modules: Vec<String>,
-    pub routes: Vec<String>,
-    #[serde(default)]
-    pub archived_at: Option<u64>,
-    #[serde(default)]
-    pub moved_to: Option<String>,
-    #[serde(default)]
-    pub never_started: bool,
-    #[serde(default)]
-    pub icon: Option<String>,
-    #[serde(default)]
-    pub icon_url: Option<String>,
-    #[serde(default)]
-    pub created_from: Option<String>,
-}
-```
-
-### struct `NewDashboard`
-
-`POST /api/dashboards/create` — scaffold a new dashboard. The id is generated, so a name is all a new dashboard needs.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NewDashboard {
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub template: Option<String>,
-}
-```
-
-### struct `DashboardsState`
-
-`GET /api/dashboards` — every dashboard, each with live port and running state.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DashboardsState {
-    pub dashboards: Vec<Dashboard>,
-}
-```
-
-### struct `DashboardCreated`
-
-`POST /api/dashboards/create`'s response: the dashboard just created, plus the command that created it and what it printed — so a create that visibly worked can still be audited, and a template author can tell a quiet success from one that printed something worth reading.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DashboardCreated {
-    pub dashboard: Dashboard,
-    pub command: String,
-    pub stdout: String,
-    pub stderr: String,
-}
-```
-
-### struct `DashboardTemplate`
-
-`GET /api/dashboards/templates` — every template under `~/.adi/mono/templates/`, with whether this machine has what its `command` needs. The create form offers these, greying out a template whose `missing_requires` is not empty.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DashboardTemplate {
-    pub id: String,
-    pub label: String,
-    pub missing_requires: Vec<String>,
-}
-```
-
-### struct `DashboardTemplatesState`
-
-`GET /api/dashboards/templates`'s response.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DashboardTemplatesState {
-    pub templates: Vec<DashboardTemplate>,
-}
-```
-
-### struct `DashboardRef`
-
-Request body naming a dashboard — `POST /api/dashboards/archive` and `/unarchive`. Both return a fresh `DashboardsState`, so the client refreshes the listing in one round-trip.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DashboardRef {
-    pub id: String,
-}
-```
-
-### struct `SetDashboardProject`
-
-Request body filing a dashboard under a project — `POST /api/dashboards/project`. An empty / absent `project` unfiles it. Returns a fresh `DashboardsState`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetDashboardProject {
-    pub id: String,
-    #[serde(default)]
-    pub project: Option<String>,
-}
-```
-
-### enum `TransferMode`
-
-What a transfer does with the copy it leaves behind — `POST /api/dashboards/transfer`.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TransferMode {
-    Copy,
-    Move,
-}
-```
-
-### struct `TransferDashboard`
-
-`POST /api/dashboards/transfer` — send a dashboard to a paired node and, in `TransferMode::Move`, stand the local copy down.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TransferDashboard {
-    pub id: String,
-    pub node: String,
-    pub mode: TransferMode,
-    #[serde(default)]
-    pub delete_local: bool,
-    #[serde(default)]
-    pub username: Option<String>,
-    pub password: String,
-}
-```
-
-### struct `DashboardTransferred`
-
-What a completed transfer reports back.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DashboardTransferred {
-    pub node: String,
-    pub dashboard: Dashboard,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub granted: bool,
-    pub dashboards: DashboardsState,
-}
-```
-
-### struct `MarketplaceState`
-
-`GET /api/marketplace` — the configured sources and the cached entries, read from the store with no network: a listing answers offline, and says per source when it was last synced and whether what it shows is a stale copy standing in for a failed fetch.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarketplaceState {
-    pub sources: Vec<MarketplaceSource>,
-    pub apps: Vec<MarketplaceApp>,
-}
-```
-
-### struct `MarketplaceSource`
-
-One configured marketplace as the panel sees it.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarketplaceSource {
-    pub name: String,
-    pub url: String,
-    #[serde(default)]
-    pub synced_at: Option<u64>,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-```
-
-### struct `MarketplaceApp`
-
-One cached entry: the listing text the manifest published, the repository and commit it installs from, and every copy of it on this machine. No counts ride on this DTO or anywhere on the page — under the standing decision an install does not count toward anything, and a number is not the story the page should tell.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarketplaceApp {
-    pub marketplace: String,
-    pub slug: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub summary: Option<String>,
-    #[serde(default)]
-    pub icon: Option<String>,
-    #[serde(default)]
-    pub keywords: Vec<String>,
-    #[serde(default)]
-    pub readme: Option<String>,
-    #[serde(default)]
-    pub gallery: Vec<MarketplaceMedia>,
-    #[serde(default)]
-    pub version: Option<String>,
-    pub repo: String,
-    pub commit: String,
-    #[serde(default)]
-    pub branch: Option<String>,
-    #[serde(default)]
-    pub require_project: bool,
-    #[serde(default)]
-    pub installs: Vec<MarketplaceInstall>,
-    #[serde(default)]
-    pub elements: Vec<MarketplaceElementPreview>,
-    #[serde(default)]
-    pub bundle: Option<MarketplaceBundleStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub category: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub categories: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tagline: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub features: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub requirements: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub faq: Vec<MarketplaceQuestion>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub license: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub publisher: Option<MarketplacePublisher>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub released: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub changelog: Vec<MarketplaceRelease>,
-}
-```
-
-### struct `MarketplaceQuestion`
-
-One publisher FAQ entry on a marketplace listing.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarketplaceQuestion {
-    pub q: String,
-    pub a: String,
-}
-```
-
-### struct `MarketplaceRelease`
-
-One release entry in a marketplace listing's changelog.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarketplaceRelease {
-    pub version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub date: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub notes: Vec<String>,
-}
-```
-
-### struct `MarketplacePublisher`
-
-Publisher identity on a marketplace listing.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarketplacePublisher {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-}
-```
-
-### struct `MarketplaceElementPreview`
-
-One element the manifest's preview names, before anything is cloned.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarketplaceElementPreview {
-    pub kind: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-}
-```
-
-### struct `MarketplaceBundleStatus`
-
-A general bundle's status for the listing ("What 'installed' means for a partially-installed bundle").
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarketplaceBundleStatus {
-    pub declared: usize,
-    pub elements: Vec<MarketplaceBundleElement>,
-    #[serde(default)]
-    pub installs: Vec<MarketplaceBundleInstall>,
-}
-```
-
-### struct `MarketplaceBundleInstall`
-
-One install of one bundle: where it is filed, where it stands, and what it landed.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarketplaceBundleInstall {
-    #[serde(default)]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub project_name: Option<String>,
-    pub commit: String,
-    pub outdated: bool,
-    #[serde(default)]
-    pub missing_secrets: Vec<String>,
-    pub elements: Vec<MarketplaceBundleElement>,
-}
-```
-
-### struct `MarketplaceBundleElement`
-
-One element of a general bundle, whether or not it is installed here.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarketplaceBundleElement {
-    pub kind: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub id: Option<String>,
-    #[serde(default)]
-    pub started: Option<bool>,
-}
-```
-
-### struct `MarketplaceMedia`
-
-One picture or clip in an app's gallery. The kind is resolved by the store — off the entry's own `kind`, else off the URL — so the page draws what it is told rather than guessing again.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarketplaceMedia {
-    pub url: String,
-    pub kind: MarketplaceMediaKind,
-    #[serde(default)]
-    pub caption: Option<String>,
-    #[serde(default)]
-    pub poster: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub alt: Option<String>,
-}
-```
-
-### enum `MarketplaceMediaKind`
-
-Whether a gallery entry is drawn as a picture or given a player.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum MarketplaceMediaKind {
-    Image,
-    Video,
-}
-```
-
-### struct `MarketplaceInstall`
-
-One installed copy of a marketplace app — a dashboard like any other, with the pin it stands at and whether the manifest has moved past it.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarketplaceInstall {
-    pub id: String,
-    pub name: String,
-    pub commit: String,
-    pub started: bool,
-    #[serde(default)]
-    pub host: Option<String>,
-    pub outdated: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_name: Option<String>,
-}
-```
-
-### struct `InstallMarketplaceApp`
-
-`POST /api/marketplace/install` — which entry, what to call the copy, and whether to start it.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstallMarketplaceApp {
-    pub marketplace: String,
-    pub slug: String,
-    #[serde(default)]
-    pub element: Option<String>,
-    #[serde(default)]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub new_project: Option<String>,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default = "default_start_true")]
-    pub start: bool,
-}
-```
-
-### struct `UninstallMarketplaceElement`
-
-`POST /api/marketplace/uninstall` — remove one installed element of a bundle by its own kind's ordinary path ("Uninstall"). There is no whole-bundle uninstall verb, the same as v1 has none for an app — a legacy dashboard install still goes through the Dashboards page.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UninstallMarketplaceElement {
-    pub marketplace: String,
-    pub slug: String,
-    pub element: String,
-    #[serde(default)]
-    pub project: Option<String>,
-}
-```
-
-### struct `StartMarketplaceApp`
-
-`POST /api/marketplace/start` — the installed copy to start, by dashboard id.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StartMarketplaceApp {
-    pub id: String,
-}
-```
-
-### struct `StartMarketplaceService`
-
-`POST /api/marketplace/start-service` — copy a parked hive service element's block into the live hive.yaml it belongs in, so the supervisor's own periodic re-read picks it up.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StartMarketplaceService {
-    pub marketplace: String,
-    pub slug: String,
-    pub name: String,
-    #[serde(default)]
-    pub project: Option<String>,
-}
-```
-
-### struct `UpdateMarketplaceApp`
-
-`POST /api/marketplace/update` — move an installed copy onto the commit its marketplace now pins. `force` resets onto the pin, throwing away uncommitted work and local commits; without it an update that cannot fast-forward is refused.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateMarketplaceApp {
-    pub id: String,
-    #[serde(default)]
-    pub force: bool,
-}
-```
-
-### struct `UpdateMarketplaceBundle`
-
-`POST /api/marketplace/bundle/update` — fast-forward a general bundle's own internal clone onto its manifest's current pin, and re-apply every ledgered element, per element rather than all-or-nothing ("Update"). `force` lists the `<kind>/<name>` pairs to overwrite past their own local edit; every other ledgered element fast-forwards, or is left alone and reported.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateMarketplaceBundle {
-    pub marketplace: String,
-    pub slug: String,
-    #[serde(default)]
-    pub force: Vec<String>,
-    #[serde(default)]
-    pub project: Option<String>,
-}
-```
-
-### struct `AddMarketplaceSource`
-
-`POST /api/marketplace/sources/add` — register a new marketplace manifest source and optionally sync it right away so its catalog is immediately browsable.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AddMarketplaceSource {
-    pub name: String,
-    pub url: String,
-    #[serde(default)]
-    pub sync: bool,
-}
-```
-
-### struct `MarketplaceDone`
-
-What a marketplace mutation answers with: the fresh state, and the one line that says what happened — the line the CLI prints, so both doors say the same thing.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarketplaceDone {
-    pub state: MarketplaceState,
-    pub message: String,
-}
-```
-
-### struct `FleetDashboards`
-
-`GET /api/fleet/dashboards` — what every paired node is running, asked node by node.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetDashboards {
-    pub nodes: Vec<NodeDashboards>,
-}
-```
-
-### struct `NodeDashboards`
-
-One node's dashboards as this machine may see them — or why it cannot see them.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodeDashboards {
-    pub node: String,
-    pub locked: bool,
-    #[serde(default)]
-    pub error: Option<String>,
-    #[serde(default)]
-    pub me: Option<String>,
-    pub dashboards: Vec<NodeDashboard>,
-}
-```
-
-### struct `NodeDashboard`
-
-One dashboard running on a node.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodeDashboard {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub service: Option<String>,
-    pub running: bool,
-    pub allowed: bool,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub icon: Option<String>,
-    #[serde(default)]
-    pub icon_url: Option<String>,
-    #[serde(default)]
-    pub host: Option<String>,
-    #[serde(default)]
-    pub project: Option<String>,
-}
-```
-
-### struct `UnlockNode`
-
-`POST /api/fleet/dashboards/unlock` — hand this machine a node's password so it can ask that node what it runs.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnlockNode {
-    pub node: String,
-    #[serde(default)]
-    pub username: Option<String>,
-    pub password: String,
-}
-```
-
-### struct `FleetNodes`
-
-`GET /api/fleet/nodes` — which paired nodes this machine can *ask* things of.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetNodes {
-    pub nodes: Vec<FleetNodeAccess>,
-}
-```
-
-### struct `FleetNodeAccess`
-
-One paired node, and whether this machine holds the password to drive it.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetNodeAccess {
-    pub node: String,
-    pub locked: bool,
-}
-```
-
-### struct `FleetReach`
-
-`GET /api/fleet/reach` — whether this machine can reach each paired node right now.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetReach {
-    pub nodes: Vec<NodeReach>,
-}
-```
-
-### struct `NodeReach`
-
-One paired node, and what dialling it just now found.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodeReach {
-    pub node: String,
-    pub reach: Reach,
-}
-```
-
-### enum `Reach`
-
-What a dial to a node found.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Reach {
-    Reachable,
-    Refused,
-    Unreachable,
-    MeshOff,
-}
-```
-
-### struct `NodeServiceRef`
-
-`POST /api/fleet/dashboards/allow` — ask a node to let this machine reach one of its services.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodeServiceRef {
-    pub node: String,
-    pub service: String,
-}
-```
-
-### struct `SecretDto`
-
-One secret's **metadata** — `GET /api/secrets` returns a list of these across every scope. It never carries the value: the plaintext is only ever returned by an explicit reveal (`POST /api/secrets/reveal` → `RevealedSecret`), so listing can't leak it.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretDto {
-    #[serde(default)]
-    pub project: Option<String>,
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    pub created_at: u64,
-    pub updated_at: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oauth: Option<OAuthInfoDto>,
-}
-```
-
-### struct `OAuthInfoDto`
-
-The non-secret OAuth provenance of a secret, for display: provider, token lifetime, and whether a refresh token is held. Never carries a token.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OAuthInfoDto {
-    pub provider: String,
-    pub obtained_at: u64,
-    #[serde(default)]
-    pub expires_at: Option<u64>,
-    #[serde(default)]
-    pub scope: Option<String>,
-    pub has_refresh: bool,
-}
-```
-
-### struct `SetOAuthSecret`
-
-Request body storing a secret obtained from an OAuth flow — `POST /api/secrets/set-oauth`. The browser posts the tokens it received in the redirect fragment; the server encrypts the access token as the value, encrypts the refresh token separately, and records the metadata. `expires_in` is the provider's seconds-to-expiry; the server stamps the absolute `expires_at`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetOAuthSecret {
-    #[serde(default)]
-    pub project: Option<String>,
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    pub provider: String,
-    pub access_token: String,
-    #[serde(default)]
-    pub refresh_token: Option<String>,
-    #[serde(default)]
-    pub expires_in: Option<u64>,
-    #[serde(default)]
-    pub scope: Option<String>,
-}
-```
-
-### struct `SecretsState`
-
-`GET /api/secrets` — every secret across all scopes (metadata only). Each mutation endpoint returns a fresh one of these, so the client refreshes from one round-trip.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretsState {
-    pub secrets: Vec<SecretDto>,
-}
-```
-
-### struct `SetSecret`
-
-Request body setting a secret — `POST /api/secrets/set`. `project` omitted/blank = global. The plaintext `value` travels here (client → server on localhost) to be encrypted at rest.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetSecret {
-    #[serde(default)]
-    pub project: Option<String>,
-    pub name: String,
-    pub value: String,
-    #[serde(default)]
-    pub description: Option<String>,
-}
-```
-
-### struct `SecretRef`
-
-Request body naming a secret in a scope — `POST /api/secrets/remove` and `/reveal`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretRef {
-    #[serde(default)]
-    pub project: Option<String>,
-    pub name: String,
-}
-```
-
-### struct `RevealedSecret`
-
-`POST /api/secrets/reveal` response — the one place a decrypted value crosses the wire.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RevealedSecret {
-    #[serde(default)]
-    pub project: Option<String>,
-    pub name: String,
-    pub value: String,
-}
-```
-
-### struct `OAuthCallbackUrlRequest`
-
-`POST /api/oauth/callback-url` — register (idempotently) this node's stable callback URL for `(provider, project, name)` without starting a sign-in, so a human can paste it into the provider's own developer portal before they even have a client id to put in `adi-secrets`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OAuthCallbackUrlRequest {
-    pub name: String,
-    pub provider: String,
-    #[serde(default)]
-    pub project: Option<String>,
-}
-```
-
-### struct `OAuthCallbackUrlResponse`
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OAuthCallbackUrlResponse {
-    pub callback_url: String,
-}
-```
-
-### struct `StartOAuthFlow`
-
-`POST /api/oauth/start` — begin a sign-in. The client id/secret for `provider` must already be in `adi-secrets` (`<PROVIDER>_CLIENT_ID`/`_CLIENT_SECRET`, same scope as `project`/global fallback); `scope` overrides the provider's own default scopes, required when it has none (Slack).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StartOAuthFlow {
-    pub name: String,
-    pub provider: String,
-    #[serde(default)]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub scope: Option<Vec<String>>,
-    #[serde(default)]
-    pub description: Option<String>,
-}
-```
-
-### struct `StartedOAuthFlow`
-
-What `POST /api/oauth/start` answers with — `authorize_url` is where to send the browser (a new tab, a popup — the dashboard's own choice); `flow_id` is what `GET /api/oauth/status` polls.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StartedOAuthFlow {
-    pub flow_id: String,
-    pub authorize_url: String,
-    pub callback_url: String,
-}
-```
-
-### enum `OAuthFlowStatusDto`
-
-`GET /api/oauth/status?flow=<id>` — a dashboard polls this until `status` is `done` or `error`. `pending`/`exchanging` both mean "keep polling"; there is deliberately no distinction a caller needs to act on between them.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum OAuthFlowStatusDto {
-    Pending,
-    Exchanging,
-    Done {
-        name: String,
-    },
-    Error {
-        message: String,
-    },
-    Unknown,
-}
-```
-
-### struct `MySecretDto`
-
-One of a user's own secret names — `GET /api/secrets/mine`'s list entries. No `project` field: `<u>` is never a project id, and nothing here needs one.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MySecretDto {
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    pub updated_at: u64,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub nonce: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub ciphertext: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub wraps: Vec<WrapDto>,
-}
-```
-
-### struct `MySecretsState`
-
-`GET /api/secrets/mine` response: this caller's own names, and the `missing` that would apply to their next turn (the stricter of the server's and their own, §4.2) — the server's own for a caller with no user scope, who has no "mine" to speak of but still reads the one answer that would govern any lease they never get.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MySecretsState {
-    pub names: Vec<MySecretDto>,
-    pub missing: String,
-}
-```
-
-### struct `SetMySecret`
-
-`POST /api/secrets/mine/set` — a value already sealed on the caller's own device : `ciphertext`/`nonce` are the value sealed under a fresh DEK, and `wraps` is that DEK sealed to the device(s) that may unwrap it (exactly one in v1). The server stores exactly this; it never decrypts any of it.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SetMySecret {
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub ciphertext: String,
-    #[serde(default)]
-    pub nonce: String,
-    #[serde(default)]
-    pub wraps: Vec<WrapDto>,
-}
-```
-
-### struct `WrapDto`
-
-One device's wrapped copy of a user secret's DEK, on the wire — the JSON mirror of `adi_secrets::Wrap` (§8). A separate type, not a re-export, for the same reason every other DTO in this module is its own type: the wire shape is this crate's to keep stable even if the store's internal one changes.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WrapDto {
-    pub kind: String,
-    pub nonce: String,
-    pub wrapped: String,
-}
-```
-
-### struct `RemoveMySecret`
-
-`POST /api/secrets/mine/remove` — names one of the caller's own secrets. No `project`: see `MySecretDto`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoveMySecret {
-    pub name: String,
-}
-```
-
-### struct `SetMySettings`
-
-`POST /api/secrets/mine/settings` — a user's own `missing` preference . `None` clears it back to "no preference: the server's own setting governs outright".
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetMySettings {
-    #[serde(default)]
-    pub missing: Option<String>,
-}
-```
-
-### struct `SetSecretsPolicy`
-
-`POST /api/secrets/policy` — the server's own `[user_secrets]`. Admin-only — on the member gate's blocked list alongside the global-scope secrets actions.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetSecretsPolicy {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub overridable: Vec<String>,
-    #[serde(default)]
-    pub missing: String,
-    #[serde(default)]
-    pub max_lease: Option<String>,
-}
-```
-
-### struct `SecretsPolicyState`
-
-The state `GET`/`POST /api/secrets/policy` both answer with: the server's policy exactly as stored. A corrupt file reads as these defaults (§4.1) — it is logged server-side on every read, but surfacing that parse error to the panel is phase 4's own work (P4.1), not this one.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretsPolicyState {
-    pub enabled: bool,
-    pub overridable: Vec<String>,
-    pub missing: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_lease: Option<String>,
-}
-```
-
-### struct `DbInfoDto`
-
-One database in the store — the global one, or a project's.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DbInfoDto {
-    #[serde(default)]
-    pub project: Option<String>,
-    pub path: String,
-    pub bytes: u64,
-    pub tables: usize,
-}
-```
-
-### struct `DbState`
-
-`GET /api/db` — every database that exists in the store. A scope nothing has written to yet has no file, so it is simply absent.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DbState {
-    pub databases: Vec<DbInfoDto>,
-}
-```
-
-### struct `DbScope`
-
-Request body naming a scope — `POST /api/db/tables` and `/schema`. Omitted/blank = global.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct DbScope {
-    #[serde(default)]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub table: Option<String>,
-}
-```
-
-### struct `DbColumnDto`
-
-One column of a table or view.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DbColumnDto {
-    pub name: String,
-    pub decl_type: String,
-    pub notnull: bool,
-    pub pk: bool,
-}
-```
-
-### struct `DbTableDto`
-
-One table or view, with its shape and current row count.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DbTableDto {
-    pub name: String,
-    pub kind: String,
-    pub rows: i64,
-    pub columns: Vec<DbColumnDto>,
-}
-```
-
-### struct `DbTablesState`
-
-`POST /api/db/tables` response — a scope's tables and views.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DbTablesState {
-    #[serde(default)]
-    pub project: Option<String>,
-    pub tables: Vec<DbTableDto>,
-}
-```
-
-### struct `DbSchema`
-
-`POST /api/db/schema` response — the `create` statements for a scope (or one table).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DbSchema {
-    #[serde(default)]
-    pub project: Option<String>,
-    pub schema: String,
-}
-```
-
-### struct `DbQuery`
-
-Request body running SQL — `POST /api/db/query` (read-only) and `/exec` (read-write).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct DbQuery {
-    #[serde(default)]
-    pub project: Option<String>,
-    pub sql: String,
-    #[serde(default)]
-    pub params: Vec<serde_json::Value>,
-}
-```
-
-### struct `DbQueryResult`
-
-`POST /api/db/query` response — a result set. Columns sit beside the rows so a table can be laid out without re-deriving the header, and a zero-row result still reports its shape.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DbQueryResult {
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<serde_json::Value>>,
-    #[serde(default)]
-    pub truncated: bool,
-}
-```
-
-### struct `DbExecResult`
-
-`POST /api/db/exec` response — what a statement run for its effect did.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DbExecResult {
-    pub changes: u64,
-    pub last_insert_rowid: i64,
-}
-```
-
-### struct `LimitRuleDto`
-
-One rule saying what a provider's error means — the wire twin of `adi_agents::llm::LimitRule`.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LimitRuleDto {
-    #[serde(rename = "match")]
-    pub pattern: String,
-    #[serde(default)]
-    pub class: String,
-    #[serde(default)]
-    pub scope: String,
-    #[serde(default)]
-    pub resume: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fixed: Option<String>,
-}
-```
-
-### struct `ProbeDto`
-
-The tiny request the background prober sends to ask whether a held backend is back — the wire twin of `adi_agents::llm::Probe`. Absent means this backend is never probed automatically, and its hold simply expires.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProbeDto {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    pub prompt: String,
-}
-```
-
-### struct `LlmBackendDto`
-
-One backend definition on the wire — a complete way to answer a turn, under a name somebody chose. Mirrors `adi_agents::llm::LlmBackendManifest`, with the live state the page shows.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct LlmBackendDto {
-    pub id: String,
-    #[serde(default)]
-    pub label: String,
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default)]
-    pub members: Vec<String>,
-    #[serde(default)]
-    pub member_of: Vec<String>,
-    #[serde(default)]
-    pub runtime: String,
-    #[serde(default)]
-    pub model: String,
-    #[serde(default)]
-    pub context_tokens: u64,
-    #[serde(default)]
-    pub settings: String,
-    #[serde(default)]
-    pub provider: String,
-    #[serde(default)]
-    pub base_url: String,
-    #[serde(default)]
-    pub api_key_env: String,
-    #[serde(default)]
-    pub software: String,
-    #[serde(default)]
-    pub params: BTreeMap<String, serde_json::Value>,
-    #[serde(default)]
-    pub limit_rules: Vec<LimitRuleDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub probe: Option<ProbeDto>,
-    pub created_at: u64,
-    pub updated_at: u64,
-    #[serde(default)]
-    pub credential: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hold: Option<HoldDto>,
-    #[serde(default)]
-    pub used_by: Vec<String>,
-    #[serde(default)]
-    pub replayable: bool,
-}
-```
-
-### struct `HoldDto`
-
-A live "this credential is spent until T" mark — the wire twin of `adi_agents::llm::Hold`.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HoldDto {
-    pub credential: String,
-    #[serde(default)]
-    pub model: String,
-    pub class: String,
-    pub until: u64,
-    #[serde(default)]
-    pub reason: String,
-    #[serde(default)]
-    pub set_by: String,
-    #[serde(default)]
-    pub attempts: u32,
-    #[serde(default)]
-    pub describe: String,
-}
-```
-
-### struct `LlmBackendsDto`
-
-`GET /api/llm/backends` — the registry, plus everything the page needs to judge it.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct LlmBackendsDto {
-    pub backends: Vec<LlmBackendDto>,
-    pub settings: LlmSettingsDto,
-    #[serde(default)]
-    pub context_warnings: Vec<ContextWarningDto>,
-    #[serde(default)]
-    pub dangling: Vec<DanglingRowDto>,
-}
-```
-
-### struct `ContextWarningDto`
-
-One "this row can hold less than the one before it" warning.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ContextWarningDto {
-    pub agent: String,
-    pub backend: String,
-    pub message: String,
-}
-```
-
-### struct `DanglingRowDto`
-
-One agent row naming a backend that is not in the registry.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DanglingRowDto {
-    pub agent: String,
-    pub backend: String,
-}
-```
-
-### struct `LlmSettingsDto`
-
-The handful of global switches — `llm/settings.toml`, mirroring `adi_agents::llm::LlmSettings`.
-
-```rust
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmSettingsDto {
-    #[serde(default)]
-    pub ask_on_switch: bool,
-    #[serde(default)]
-    pub probe_every: u64,
-}
-```
-
-### struct `SaveLlmBackend`
-
-`POST /api/llm/backends/save` — create or update one backend, keyed by `id`.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct SaveLlmBackend {
-    pub id: String,
-    #[serde(default)]
-    pub label: String,
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default)]
-    pub members: Vec<String>,
-    #[serde(default)]
-    pub runtime: String,
-    #[serde(default)]
-    pub model: String,
-    #[serde(default)]
-    pub context_tokens: u64,
-    #[serde(default)]
-    pub settings: String,
-    #[serde(default)]
-    pub provider: String,
-    #[serde(default)]
-    pub base_url: String,
-    #[serde(default)]
-    pub api_key_env: String,
-    #[serde(default)]
-    pub software: String,
-    #[serde(default)]
-    pub params: BTreeMap<String, serde_json::Value>,
-    #[serde(default)]
-    pub limit_rules: Vec<LimitRuleDto>,
-    #[serde(default)]
-    pub probe: Option<ProbeDto>,
-    #[serde(default)]
-    pub rename_from: Option<String>,
-}
-```
-
-### struct `LlmBackendRef`
-
-One backend named by id — `POST /api/llm/backends/delete`, `/api/llm/holds/release`.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmBackendRef {
-    pub id: String,
-}
-```
-
-### struct `SaveLlmSettings`
-
-`POST /api/llm/settings` — the global switches, both stated.
-
-```rust
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SaveLlmSettings {
-    #[serde(default)]
-    pub ask_on_switch: bool,
-    #[serde(default)]
-    pub probe_every: u64,
-}
-```
-
-### struct `TestLlmBackend`
-
-`POST /api/llm/backends/test` — a real, billed request through this backend, right now. Either a saved backend's `id`, tested as it stands in the store, or `draft`: the form as currently edited, tested whether or not it has ever been saved — the point of a "Test" button beside a form is to test the form, not whatever was last written to disk. `draft` wins when both arrive.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct TestLlmBackend {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub draft: Option<SaveLlmBackend>,
-}
-```
-
-### struct `TestResultDto`
-
-The verdict of an on-demand backend test — the shape `/api/llm/backends/test` and `/api/embeddings/backends/test` both answer with. A test that fails is still a `200`: the verdict says so, an HTTP error status would not, and the message carries the provider's own words rather than a generic failure.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TestResultDto {
-    pub verdict: String,
-    pub message: String,
-    pub elapsed_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dimensions: Option<u32>,
-}
-```
-
-### struct `ListBackendModelsRequest`
-
-`POST /api/llm/backends/models` — query the installed SDK/CLI for its available models.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListBackendModelsRequest {
-    pub runtime: String,
-    #[serde(default)]
-    pub software: String,
-    #[serde(default)]
-    pub settings: String,
-    #[serde(default)]
-    pub api_key_env: String,
-    #[serde(default)]
-    pub refresh: bool,
-}
-```
-
-### struct `BackendModelOptionDto`
-
-One selectable model returned by `/api/llm/backends/models`.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BackendModelOptionDto {
-    pub id: String,
-    pub label: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub description: String,
-    #[serde(default)]
-    pub is_default: bool,
-}
-```
-
-### struct `BackendModelsDto`
-
-Response from `POST /api/llm/backends/models`.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BackendModelsDto {
-    pub models: Vec<BackendModelOptionDto>,
-    pub source: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-```
-
-### struct `EmbeddingBackendDto`
-
-One embedding backend definition on the wire — a complete way to turn text into a vector, under a name somebody chose. Mirrors `adi_embeddings::EmbeddingBackendManifest`, with the one piece of live state the page needs: whether this binary can actually build it.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct EmbeddingBackendDto {
-    pub id: String,
-    #[serde(default)]
-    pub label: String,
-    pub runtime: String,
-    pub model: String,
-    pub dimensions: u32,
-    #[serde(default)]
-    pub base_url: String,
-    #[serde(default)]
-    pub api_key_env: String,
-    #[serde(default)]
-    pub doc_prefix: String,
-    #[serde(default)]
-    pub query_prefix: String,
-    #[serde(default)]
-    pub fallbacks: Vec<String>,
-    pub created_at: u64,
-    pub updated_at: u64,
-    #[serde(default)]
-    pub available: bool,
-    #[serde(default)]
-    pub used_by: Vec<String>,
-}
-```
-
-### struct `EmbeddingBackendsDto`
-
-`GET /api/embeddings/backends` — the registry, plus the assignment each consumer resolves through.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct EmbeddingBackendsDto {
-    pub backends: Vec<EmbeddingBackendDto>,
-    pub assignments: Vec<ConsumerAssignmentDto>,
-}
-```
-
-### struct `ConsumerIndexStatusDto`
-
-One consumer's assignment, as the page shows it — what `adi_embeddings::resolve` would answer right now, without actually building the embedder to find out (a `candle` build is a model load; this page must not pay that cost just to be looked at). On-disk index status for one consumer, computed cheaply without loading an embedding model.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConsumerIndexStatusDto {
-    #[serde(default)]
-    pub indexed_models: Vec<String>,
-    #[serde(default)]
-    pub total: usize,
-    #[serde(default)]
-    pub up_to_date: usize,
-    #[serde(default)]
-    pub stale: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_indexed: Option<String>,
-    #[serde(default)]
-    pub reembedding: bool,
-}
-```
-
-### struct `ConsumerAssignmentDto`
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConsumerAssignmentDto {
-    pub consumer: String,
-    #[serde(default)]
-    pub backend: String,
-    #[serde(default)]
-    pub resolvable: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index_status: Option<ConsumerIndexStatusDto>,
-}
-```
-
-### struct `SaveEmbeddingBackend`
-
-`POST /api/embeddings/backends/save` — create or update one backend, keyed by `id`. Every field is stated, the same whole-object convention `SaveLlmBackend` uses: a backend is a handful of fields on one page, not a manifest edited from several places.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct SaveEmbeddingBackend {
-    pub id: String,
-    #[serde(default)]
-    pub label: String,
-    pub runtime: String,
-    #[serde(default)]
-    pub model: String,
-    #[serde(default)]
-    pub dimensions: u32,
-    #[serde(default)]
-    pub base_url: String,
-    #[serde(default)]
-    pub api_key_env: String,
-    #[serde(default)]
-    pub doc_prefix: String,
-    #[serde(default)]
-    pub query_prefix: String,
-    #[serde(default)]
-    pub fallbacks: Vec<String>,
-}
-```
-
-### struct `EmbeddingBackendRef`
-
-One backend named by id — `POST /api/embeddings/backends/delete`.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EmbeddingBackendRef {
-    pub id: String,
-}
-```
-
-### struct `SaveEmbeddingSettings`
-
-`POST /api/embeddings/settings` — the consumer → backend assignments, all stated at once: a short, fixed set of consumers rather than a growing collection worth patching one row at a time.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SaveEmbeddingSettings {
-    pub assignments: BTreeMap<String, String>,
-}
-```
-
-### struct `TestEmbeddingBackend`
-
-`POST /api/embeddings/backends/test` — embed one short string through this backend, right now. Either a saved backend's `id` or `draft`, the same either/or `TestLlmBackend` offers and for the same reason. `draft` wins when both arrive.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct TestEmbeddingBackend {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub draft: Option<SaveEmbeddingBackend>,
-}
-```
-
-### struct `ReembedConsumerRequest`
-
-`POST /api/embeddings/reembed` — re-embed every base/project owned by one consumer (`indexer`, `knowledge`, `facts`) with its currently assigned backend.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReembedConsumerRequest {
-    pub consumer: String,
-    #[serde(default)]
-    pub force: bool,
-}
-```
-
-### struct `ReembedConsumerDto`
-
-Result of `POST /api/embeddings/reembed`.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReembedConsumerDto {
-    pub consumer: String,
-    pub model: String,
-    pub targets: usize,
-    pub embedded: usize,
-    pub skipped: usize,
-    pub failed: usize,
-    pub message: String,
-}
-```
-
-### struct `LlmQuery`
-
-Which slice of the gateway journal to read — `POST /api/llm/summary` and `/api/llm/calls`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct LlmQuery {
-    #[serde(default)]
-    pub window: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub since: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub until: Option<i64>,
-    #[serde(default)]
-    pub provider: Option<String>,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub errors: bool,
-    #[serde(default)]
-    pub q: Option<String>,
-    #[serde(default)]
-    pub limit: Option<usize>,
-}
-```
-
-### struct `LlmCallRef`
-
-One call named by id — `POST /api/llm/call`.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct LlmCallRef {
-    pub id: i64,
-}
-```
-
-### struct `LlmTokens`
-
-What a call spent, in tokens. Read back out of the stored response body — the gateway keeps the wire bytes, so no counter of its own can drift from what the provider actually said.
-
-```rust
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmTokens {
-    pub input: i64,
-    pub cached: i64,
-    pub cache_write: i64,
-    pub output: i64,
-}
-```
-
-### struct `LlmCallDto`
-
-One row of the call list: everything but the bodies, which `/api/llm/call` has.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmCallDto {
-    pub id: i64,
-    pub started_at: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<i64>,
-    pub provider: String,
-    pub method: String,
-    pub target: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    pub streamed: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    pub request_bytes: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub response_bytes: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    pub tokens: LlmTokens,
-}
-```
-
-### struct `LlmGroupDto`
-
-Traffic rolled up by one dimension — a provider, a model, or a client. Same shape for all three so one table renders any of them.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmGroupDto {
-    pub name: String,
-    pub calls: i64,
-    pub failed: i64,
-    pub streamed: i64,
-    pub request_bytes: i64,
-    pub response_bytes: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub median_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub p95_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slowest_ms: Option<i64>,
-    pub last_seen: i64,
-    pub tokens: LlmTokens,
-}
-```
-
-### struct `LlmSummary`
-
-`POST /api/llm/summary` — what the traffic looks like over a window, from three angles.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmSummary {
-    pub window: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub since: Option<i64>,
-    pub totals: LlmGroupDto,
-    pub providers: Vec<LlmGroupDto>,
-    pub models: Vec<LlmGroupDto>,
-    pub clients: Vec<LlmGroupDto>,
-    pub buckets: Vec<LlmBucketDto>,
-    pub known_providers: Vec<String>,
-    pub known_models: Vec<String>,
-    pub total_rows: i64,
-    pub read: i64,
-    pub matched: i64,
-}
-```
-
-### struct `LlmBucketDto`
-
-One bar of the activity histogram.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmBucketDto {
-    pub at: i64,
-    pub span_ms: i64,
-    pub calls: i64,
-    pub failed: i64,
-    pub tokens: i64,
-}
-```
-
-### struct `LlmCalls`
-
-`POST /api/llm/calls` — the filtered call list.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmCalls {
-    pub calls: Vec<LlmCallDto>,
-    pub matched: i64,
-}
-```
-
-### struct `LlmHeaderDto`
-
-One header, as a pair the page can lay out. Values arrive as the gateway stored them, which means credentials are already `<redacted>` — this API never sees the key.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmHeaderDto {
-    pub name: String,
-    pub value: String,
-}
-```
-
-### struct `LlmBlockDto`
-
-One block of a conversation — a message, part of a message, or something the model produced.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmBlockDto {
-    pub role: String,
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    pub text: String,
-    pub chars: usize,
-}
-```
-
-### struct `LlmCallDetail`
-
-`POST /api/llm/call` — one call, read rather than dumped: the prompt as its blocks, the answer reassembled from the stream, the parameters that were set, and both header sets.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmCallDetail {
-    pub call: LlmCallDto,
-    pub upstream: String,
-    pub request_headers: Vec<LlmHeaderDto>,
-    pub response_headers: Vec<LlmHeaderDto>,
-    pub params: Vec<LlmHeaderDto>,
-    pub system: Vec<LlmBlockDto>,
-    pub messages: Vec<LlmBlockDto>,
-    pub tools: Vec<String>,
-    pub answer: String,
-    pub thinking: String,
-    pub tool_calls: Vec<LlmBlockDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stop_reason: Option<String>,
-    pub events: Vec<LlmEventCountDto>,
-    pub request_body: String,
-    pub request_chars: usize,
-    pub response_body: String,
-    pub response_chars: usize,
-}
-```
-
-### struct `LlmEventCountDto`
-
-How many of one SSE event type a streamed response carried.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmEventCountDto {
-    pub name: String,
-    pub count: i64,
-}
-```
-
-### struct `ApiError`
-
-A JSON error body: `{ "ok": false, "error": "…" }`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApiError {
-    pub ok: bool,
-    pub error: String,
-}
-```
-
-### struct `KnowledgeBaseDto`
-
-One knowledge base, with what it holds. Counts come from the store's own status pass, so a base that cannot be opened (a provider this build has never heard of) still lists — with its error where the counts would be, rather than vanishing from the page.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KnowledgeBaseDto {
-    pub id: String,
-    pub level: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<String>,
-    pub name: String,
-    pub provider: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub memory: bool,
-    pub notes: usize,
-    pub embedded: usize,
-    pub stale: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    pub created_at: u64,
-    pub updated_at: u64,
-}
-```
-
-### struct `KnowledgeProviderDto`
-
-One storage provider a base can be held in.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KnowledgeProviderDto {
-    pub name: String,
-    pub description: String,
-}
-```
-
-### struct `KnowledgeState`
-
-`GET /api/knowledge` — every base, and what this build can hold one in.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct KnowledgeState {
-    pub bases: Vec<KnowledgeBaseDto>,
-    pub providers: Vec<KnowledgeProviderDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-}
-```
-
-### struct `KnowledgeNoteDto`
-
-One note. `body` is the whole note on a single-note read, and a preview in a list — the page never has to ask which, because a list is never long enough to matter and a read is always deliberate.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KnowledgeNoteDto {
-    pub id: String,
-    pub base: String,
-    pub title: String,
-    pub body: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-    #[serde(default)]
-    pub embedded: bool,
-    #[serde(default)]
-    pub chunks: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    pub created_at: u64,
-    pub updated_at: u64,
-}
-```
-
-### struct `KnowledgeNotes`
-
-`POST /api/knowledge/notes` — the notes in one base.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KnowledgeNotes {
-    pub base: String,
-    pub notes: Vec<KnowledgeNoteDto>,
-}
-```
-
-### struct `KnowledgeHitDto`
-
-One search result: the note, how well it matched, and which chunk of it did.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct KnowledgeHitDto {
-    #[serde(flatten)]
-    pub note: KnowledgeNoteDto,
-    pub score: f32,
-    #[serde(default)]
-    pub chunk: u32,
-}
-```
-
-### struct `KnowledgeResults`
-
-`POST /api/knowledge/search` — what was asked, and what came back.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct KnowledgeResults {
-    pub query: String,
-    pub semantic: bool,
-    #[serde(default)]
-    pub bases: Vec<String>,
-    pub hits: Vec<KnowledgeHitDto>,
-}
-```
-
-### struct `KnowledgeSearch`
-
-`POST /api/knowledge/search` request. An empty `bases` searches everything readable.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct KnowledgeSearch {
-    pub query: String,
-    #[serde(default)]
-    pub bases: Vec<String>,
-    #[serde(default)]
-    pub limit: Option<usize>,
-    #[serde(default)]
-    pub text: bool,
-}
-```
-
-### struct `KnowledgeBaseRef`
-
-A base by id — for status, delete, re-embed, and listing its notes.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct KnowledgeBaseRef {
-    pub base: String,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
-    pub limit: Option<usize>,
-}
-```
-
-### struct `NewKnowledgeBase`
-
-`POST /api/knowledge/base/create`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct NewKnowledgeBase {
-    pub base: String,
-    #[serde(default)]
-    pub provider: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-}
-```
-
-### struct `NewKnowledgeNote`
-
-`POST /api/knowledge/note/add`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct NewKnowledgeNote {
-    pub base: String,
-    pub title: String,
-    #[serde(default)]
-    pub body: String,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
-    pub source: Option<String>,
-}
-```
-
-### struct `KnowledgeNoteRef`
-
-One note by id, within its base.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct KnowledgeNoteRef {
-    pub base: String,
-    pub id: String,
-}
-```
-
-### struct `KnowledgeSaved`
-
-What a write to a note answers with: the note, and whether it came back searchable by meaning. An unembedded note is still stored — the reason travels with the result rather than failing the write, so the page can say so instead of the user finding out at search time.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KnowledgeSaved {
-    pub note: KnowledgeNoteDto,
-    pub embedded: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub embed_error: Option<String>,
-}
-```
-
-### struct `KnowledgeReembed`
-
-What a re-embed pass did.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct KnowledgeReembed {
-    pub base: String,
-    pub scanned: usize,
-    pub embedded: usize,
-    pub unchanged: usize,
-    pub chunks: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub failed: Vec<String>,
-}
-```
-
-### struct `KnowledgeSimilarRequest`
-
-`POST /api/knowledge/similar` request. An empty `bases` searches every visible base.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct KnowledgeSimilarRequest {
-    pub base: String,
-    pub id: String,
-    #[serde(default)]
-    pub bases: Vec<String>,
-    #[serde(default)]
-    pub limit: Option<usize>,
-    #[serde(default)]
-    pub min_score: Option<f32>,
-}
-```
-
-### struct `KnowledgeSimilarResponse`
-
-`POST /api/knowledge/similar` response.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct KnowledgeSimilarResponse {
-    pub base: String,
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub bases: Vec<String>,
-    pub hits: Vec<KnowledgeHitDto>,
-}
-```
-
-### struct `KnowledgeSimilarPairsRequest`
-
-`POST /api/knowledge/similar/pairs` request. An empty `bases` scans every visible base.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct KnowledgeSimilarPairsRequest {
-    #[serde(default)]
-    pub bases: Vec<String>,
-    #[serde(default)]
-    pub min_score: Option<f32>,
-    #[serde(default)]
-    pub limit: Option<usize>,
-}
-```
-
-### struct `KnowledgeSimilarPairDto`
-
-One pair of semantically similar notes.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct KnowledgeSimilarPairDto {
-    pub a: KnowledgeNoteDto,
-    pub b: KnowledgeNoteDto,
-    pub score: f32,
-    #[serde(default)]
-    pub chunk_a: u32,
-    #[serde(default)]
-    pub chunk_b: u32,
-}
-```
-
-### struct `KnowledgeSimilarPairsResponse`
-
-`POST /api/knowledge/similar/pairs` response.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct KnowledgeSimilarPairsResponse {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub bases: Vec<String>,
-    pub min_score: f32,
-    pub scanned: usize,
-    pub total_embedded: usize,
-    pub pairs: Vec<KnowledgeSimilarPairDto>,
-}
-```
-
-### struct `KnowledgeSimilarityMapRequest`
-
-`POST /api/knowledge/similar/map` request. An empty `bases` maps every visible base.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct KnowledgeSimilarityMapRequest {
-    #[serde(default)]
-    pub bases: Vec<String>,
-    #[serde(default)]
-    pub min_score: Option<f32>,
-    #[serde(default)]
-    pub max_points: Option<usize>,
-}
-```
-
-### struct `KnowledgeSimilarityPointDto`
-
-One note positioned on the 2D embedding similarity map.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct KnowledgeSimilarityPointDto {
-    pub note: KnowledgeNoteDto,
-    pub x: f32,
-    pub y: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cluster: Option<usize>,
-}
-```
-
-### struct `KnowledgeSimilarityEdgeDto`
-
-One edge connecting two notes above the similarity threshold on the 2D map.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct KnowledgeSimilarityEdgeDto {
-    pub a_base: String,
-    pub a_id: String,
-    pub b_base: String,
-    pub b_id: String,
-    pub score: f32,
-}
-```
-
-### struct `KnowledgeSimilarityMapResponse`
-
-`POST /api/knowledge/similar/map` response.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct KnowledgeSimilarityMapResponse {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub bases: Vec<String>,
-    pub min_score: f32,
-    pub total_embedded: usize,
-    pub clusters: usize,
-    pub points: Vec<KnowledgeSimilarityPointDto>,
-    pub edges: Vec<KnowledgeSimilarityEdgeDto>,
-}
-```
-
-### struct `VoiceEngineDto`
-
-One way of turning speech into text, as offered to the panel.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VoiceEngineDto {
-    pub id: String,
-    pub label: String,
-    pub ready: bool,
-    pub in_browser: bool,
-    pub detail: String,
-}
-```
-
-### struct `VoiceState`
-
-`GET /api/voice` — what the panel can dictate and talk live through.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct VoiceState {
-    pub engines: Vec<VoiceEngineDto>,
-    pub default_engine: String,
-    #[serde(default)]
-    pub agent: VoiceAgentDto,
-    #[serde(default)]
-    pub agents: Vec<VoiceAgentDto>,
-    #[serde(default)]
-    pub default_agent: String,
-}
-```
-
-### struct `VoiceAgentDto`
-
-One real-time voice agent provider, in `VoiceState`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct VoiceAgentDto {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub label: String,
-    pub ready: bool,
-    pub model: String,
-    pub detail: String,
-}
-```
-
-### struct `Transcript`
-
-`POST /api/voice/transcribe` — what the audio turned out to say.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct Transcript {
-    pub text: String,
-    pub engine: String,
-}
-```
-
-### struct `RealtimeSessionRequest`
-
-`POST /api/voice/realtime/session` — ask for a short-lived key to open a voice-agent call.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct RealtimeSessionRequest {
-    #[serde(default)]
-    pub provider: Option<String>,
-    #[serde(default)]
-    pub agent: Option<String>,
-    #[serde(default)]
-    pub context: Option<String>,
-}
-```
-
-### struct `RealtimeSessionDto`
-
-`POST /api/voice/realtime/session` — everything the browser needs to open the live call, and nothing it must never hold: the credential here is always short-lived / session-scoped, never the account key.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct RealtimeSessionDto {
-    #[serde(default)]
-    pub provider: String,
-    #[serde(default)]
-    pub transport: String,
-    pub client_secret: String,
-    pub model: String,
-    pub webrtc_url: String,
-    #[serde(default)]
-    pub ws_url: String,
-    #[serde(default)]
-    pub ws_protocols: Vec<String>,
-    #[serde(default)]
-    pub initial_events: Vec<serde_json::Value>,
-    #[serde(default)]
-    pub input_sample_rate: Option<u32>,
-    #[serde(default)]
-    pub output_sample_rate: Option<u32>,
-    #[serde(default)]
-    pub expires_at: Option<i64>,
-}
-```
-
-### enum `ChannelTargetDto`
-
-What a connection dispatches to — only `agent` is built today; `trigger`/`app_route` are named so a bundle-installed channel never has to widen this type later. Mirrors `adi_channels::connection::Target`, kept as its own plain type here since this module compiles for wasm and `adi-channels` (tokio, reqwest) does not.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ChannelTargetDto {
-    Agent {
-        agent: String,
-    },
-    Trigger {
-        trigger: String,
-    },
-    AppRoute {
-        app: String,
-        route: String,
-    },
-}
-```
-
-### enum `ChannelAllowlistDto`
-
-Who may talk to a connection's target. Mirrors `adi_channels::connection::Allowlist`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ChannelAllowlistDto {
-    OwnerOnly,
-    List {
-        sender_ids: Vec<String>,
-    },
-    Open,
-}
-```
-
-### struct `ChannelConnectionDto`
-
-One connection, flattened for the wire.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChannelConnectionDto {
-    pub id: String,
-    pub provider: String,
-    #[serde(default)]
-    pub routing_key: String,
-    pub target: ChannelTargetDto,
-    pub allowlist: ChannelAllowlistDto,
-    pub paused: bool,
-    pub linked: bool,
-    pub created_at: u64,
-    pub updated_at: u64,
-}
-```
-
-### struct `ChannelsState`
-
-`GET /api/channels` — every connection this node holds.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ChannelsState {
-    pub connections: Vec<ChannelConnectionDto>,
-}
-```
-
-### struct `ConnectChannel`
-
-`POST /api/channels/connect`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConnectChannel {
-    pub provider: String,
-    pub target: ChannelTargetDto,
-}
-```
-
-### struct `ChannelConnected`
-
-The answer to a connect: the new, still-unlinked connection, plus the install/link URL to show the operator — `t.me/<bot>?start=<code>` for Telegram. Empty for a provider the router has no way to build one for from a bare code. `install_url_group` (ADI-MONO-125) is Telegram's "add to a group" twin of `install_url`, empty for every other provider.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChannelConnected {
-    pub connection: ChannelConnectionDto,
-    #[serde(default)]
-    pub install_url: String,
-    #[serde(default)]
-    pub install_url_group: String,
-}
-```
-
-### struct `ChannelRef`
-
-Request body naming one connection — `/pause`, `/disconnect`, and the `GET /api/channels/<id>` poll (the node is just waiting on its own WebSocket for a `linked` frame).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChannelRef {
-    pub id: String,
-}
-```
-
-### struct `RouteChannel`
-
-`POST /api/channels/route` — change a connection's target.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RouteChannel {
-    pub id: String,
-    pub target: ChannelTargetDto,
-}
-```
-
-### struct `PauseChannel`
-
-`POST /api/channels/pause` — stop or resume delivery without disconnecting (§7 "Decisions taken" #5: folded into a flag rather than a new verb).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PauseChannel {
-    pub id: String,
-    pub paused: bool,
-}
-```
-
-### struct `AllowChannel`
-
-`POST /api/channels/allow` — change who may talk.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AllowChannel {
-    pub id: String,
-    pub allowlist: ChannelAllowlistDto,
-}
-```
-
-### struct `ChannelReplyRequest`
-
-`POST /api/channels/reply` — the `channel-reply` tool's own local endpoint (§5 "Decisions taken" #4): a mid-run post, routed by `run_id` alone (globally unique, so `agent` is carried for context but not needed to resolve it).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChannelReplyRequest {
-    #[serde(default)]
-    pub agent: String,
-    pub run_id: String,
-    pub text: String,
-}
-```
-
-### struct `ChannelProviderStatus`
-
-`GET /api/channels/status` — whether each provider's socket to the router is actually open right now, keyed by provider id. A provider absent from the map has no running client at all (never connected, same as this node holding no connection on it) — the panel's router-connection pill reads `false` either way.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ChannelProviderStatus {
-    pub connected: BTreeMap<String, bool>,
-}
-```
-
-### struct `SoftwareCategoryDto`
-
-One slugged software category (`claude-code`, `codex`, `antigravity`, `bun`, or a custom slug).
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SoftwareCategoryDto {
-    pub slug: String,
-    pub name: String,
-    pub group: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub binaries: Vec<String>,
-    pub builtin: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_id: Option<String>,
-}
-```
-
-### struct `SoftwareInstallDto`
-
-One detected or manually added installation of a software category.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SoftwareInstallDto {
-    pub id: String,
-    pub category: String,
-    pub label: String,
-    pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolved_path: Option<String>,
-    pub source: String,
-    pub origin: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-    pub available: bool,
-    pub is_default: bool,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    #[serde(default)]
-    pub version_args: Vec<String>,
-    #[serde(default)]
-    pub notes: String,
-}
-```
-
-### struct `SoftwareStateDto`
-
-`GET /api/software` and `POST /api/software/rescan` — full snapshot of installed software.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SoftwareStateDto {
-    pub categories: Vec<SoftwareCategoryDto>,
-    pub installs: Vec<SoftwareInstallDto>,
-    pub scanned_at: u64,
-}
-```
-
-### struct `SaveSoftwareRequest`
-
-`POST /api/software/save` — create or update a manual software installation.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SaveSoftwareRequest {
-    #[serde(default)]
-    pub id: String,
-    pub category: String,
-    #[serde(default)]
-    pub category_name: String,
-    #[serde(default)]
-    pub category_description: String,
-    #[serde(default)]
-    pub label: String,
-    pub path: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    #[serde(default)]
-    pub version_args: Vec<String>,
-    #[serde(default)]
-    pub notes: String,
-    #[serde(default)]
-    pub set_default: bool,
-}
-```
-
-### struct `SoftwareRef`
-
-`POST /api/software/delete` — remove a manual software installation by id.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SoftwareRef {
-    pub id: String,
-}
-```
-
-### struct `SetSoftwareDefaultRequest`
-
-`POST /api/software/default` — choose (or clear) the default installation for a category.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetSoftwareDefaultRequest {
-    pub category: String,
-    #[serde(default)]
-    pub id: Option<String>,
-}
-```
-
-### struct `ProbeSoftwareRequest`
-
-`POST /api/software/probe` — check whether a candidate executable path exists and get its version.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProbeSoftwareRequest {
-    pub path: String,
-    #[serde(default)]
-    pub version_args: Vec<String>,
-}
-```
-
-### struct `InstallSoftwareRequest`
-
-`POST /api/software/install` — install one of the allowlisted built-in AI CLI tools (`claude-code`, `codex`, `antigravity`), rescan software, and return the updated snapshot.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstallSoftwareRequest {
-    pub category: String,
-}
-```
-
-### struct `InstallSoftwareResponseDto`
-
-Result of `POST /api/software/install`.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstallSoftwareResponseDto {
-    pub ok: bool,
-    pub category: String,
-    pub installed: bool,
-    #[serde(default)]
-    pub output: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    pub state: SoftwareStateDto,
-}
-```
-
-### struct `StartSoftwareAuthRequest`
-
-`POST /api/software/auth/start` / `POST /api/software/auth/cancel` — start or stop a background PTY sign-in flow for an allowlisted AI CLI (`claude-code`, `codex`, `antigravity`).
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StartSoftwareAuthRequest {
-    pub category: String,
-}
-```
-
-### struct `SubmitSoftwareAuthRequest`
-
-`POST /api/software/auth/submit` — submit an OAuth authorization code to a running background CLI sign-in session.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubmitSoftwareAuthRequest {
-    pub category: String,
-    pub code: String,
-}
-```
-
-### struct `SoftwareAuthStatusDto`
-
-Live status of a background CLI sign-in session (`claude setup-token`, `codex login`, `agy login`). Never includes raw secret/token values — captured tokens are persisted directly into the encrypted secrets store and reported only via `token_saved` + `secret_name`.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SoftwareAuthStatusDto {
-    pub category: String,
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_code: Option<String>,
-    #[serde(default)]
-    pub needs_code: bool,
-    #[serde(default)]
-    pub token_saved: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-```
-
-### struct `SoftwareProbeDto`
-
-Result of `POST /api/software/probe`.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SoftwareProbeDto {
-    pub path: String,
-    pub expanded_path: String,
-    pub exists: bool,
-    pub executable: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolved_path: Option<String>,
-    pub source: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-```
-
-### struct `NotificationRule`
-
-Delivery channels for one notification rule.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NotificationRule {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "default_true")]
-    pub desktop: bool,
-    #[serde(default = "default_true")]
-    pub sound: bool,
-}
-```
-
-### struct `TaggedInChatsSettings`
-
-Notification settings for the "Tagged me in chats" category.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaggedInChatsSettings {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "NotificationRule::loud")]
-    pub direct_mention: NotificationRule,
-    #[serde(default = "NotificationRule::quiet_desktop")]
-    pub everyone_mention: NotificationRule,
-    #[serde(default = "NotificationRule::loud")]
-    pub direct_message: NotificationRule,
-}
-```
-
-### struct `StartedByMeSettings`
-
-Notification settings for the "Started by me chats" category (and explicitly watched chats).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StartedByMeSettings {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "NotificationRule::loud")]
-    pub need_answer: NotificationRule,
-    #[serde(default = "NotificationRule::loud")]
-    pub finished: NotificationRule,
-    #[serde(default = "NotificationRule::loud")]
-    pub failed: NotificationRule,
-    #[serde(default = "NotificationRule::loud")]
-    pub waiting_on_unlock: NotificationRule,
-    #[serde(default = "NotificationRule::inbox_only")]
-    pub goal_closed: NotificationRule,
-    #[serde(default = "NotificationRule::inbox_only")]
-    pub reported: NotificationRule,
-}
-```
-
-### struct `NotificationSettings`
-
-Complete per-user notification preferences stored server-side.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NotificationSettings {
-    #[serde(default = "default_true")]
-    pub desktop_enabled: bool,
-    #[serde(default = "default_true")]
-    pub sound_enabled: bool,
-    #[serde(default = "default_true")]
-    pub suppress_active_thread: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub muted_until: Option<u64>,
-    #[serde(default)]
-    pub tagged_in_chats: TaggedInChatsSettings,
-    #[serde(default)]
-    pub started_by_me: StartedByMeSettings,
-}
-```
-
-### struct `NotificationItem`
-
-One notification item in the user's inbox (`GET /api/notifications`).
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NotificationItem {
-    pub id: String,
-    pub category: String,
-    pub kind: String,
-    pub tier: String,
-    pub title: String,
-    #[serde(default)]
-    pub body: String,
-    pub href: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub room_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub room_title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sender_label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conversation_title: Option<String>,
-    pub created_at: u64,
-    pub read: bool,
-    pub resolved: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snoozed_until: Option<u64>,
-    #[serde(default)]
-    pub desktop: bool,
-    #[serde(default)]
-    pub sound: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ask: Option<AgentAsk>,
-}
-```
-
-### struct `NotificationsState`
-
-`GET /api/notifications` response.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NotificationsState {
-    #[serde(default)]
-    pub items: Vec<NotificationItem>,
-    #[serde(default)]
-    pub unread_count: usize,
-    #[serde(default)]
-    pub attention_count: usize,
-    #[serde(default)]
-    pub settings: NotificationSettings,
-    #[serde(default)]
-    pub watched_threads: Vec<String>,
-    #[serde(default)]
-    pub muted_threads: Vec<String>,
-    #[serde(default)]
-    pub server_now: u64,
-}
-```
-
-### struct `NotificationAckRequest`
-
-`POST /api/notifications/ack` request.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NotificationAckRequest {
-    pub action: String,
-    #[serde(default)]
-    pub id: Option<String>,
-    #[serde(default)]
-    pub ids: Vec<String>,
-    #[serde(default)]
-    pub snooze_ms: Option<u64>,
-    #[serde(default)]
-    pub thread_key: Option<String>,
-}
-```
-
-### struct `ChatUnreadState`
-
-`GET /api/chats/unread` response — per-viewer unread message counts across custom chats and agent conversations on this server.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChatUnreadState {
-    #[serde(default)]
-    pub initialized: bool,
-    #[serde(default)]
-    pub rooms: std::collections::BTreeMap<String, usize>,
-    #[serde(default)]
-    pub conversations: std::collections::BTreeMap<String, usize>,
-    #[serde(default)]
-    pub total: usize,
-    #[serde(default)]
-    pub server_now: u64,
-}
-```
-
-### struct `MarkChatReadRequest`
-
-`POST /api/chats/read` request — marks a single custom chat room or agent conversation read.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarkChatReadRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub room_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seq: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub read_at: Option<u64>,
-}
-```
-
-### struct `MarkAllChatsReadRequest`
-
-`POST /api/chats/read-all` request — marks all chats read or initializes the baseline.
-
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarkAllChatsReadRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<String>,
 }
 ```
 

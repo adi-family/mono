@@ -4,11 +4,11 @@
 
 > The adi platform CLI — a thin argv adapter over adi-core's command surface.
 
-12 structs · 38 enums across 27 files.
+16 structs · 40 enums across 27 files.
 
 ## Index
 
-- [`src/agents.rs`](#srcagentsrs) — `AgentsCommand`, `AwaitsCommand`, `RunRow`
+- [`src/agents.rs`](#srcagentsrs) — `AgentsCommand`, `AwaitsCommand`, `RunRow`, `LeasedFollow`, `LeasedRunArgs`
 - [`src/analytics.rs`](#srcanalyticsrs) — `AnalyticsCommand`, `AgentReportsCommand`
 - [`src/channels.rs`](#srcchannelsrs) — `ChannelsCommand`
 - [`src/db.rs`](#srcdbrs) — `DbCommand`
@@ -25,10 +25,10 @@
 - [`src/main.rs`](#srcmainrs) — `Cli`, `Command`
 - [`src/marketplace.rs`](#srcmarketplacers) — `MarketplaceCommand`
 - [`src/mcp.rs`](#srcmcprs) — `McpCommand`, `ExposeCommand`
-- [`src/mesh.rs`](#srcmeshrs) — `MeshCommand`, `SiblingsCommand`, `AclCommand`
+- [`src/mesh.rs`](#srcmeshrs) — `MeshCommand`, `SiblingsCommand`, `AclCommand`, `InviteSpecArgs`, `InviteArgs`
 - [`src/projects.rs`](#srcprojectsrs) — `ProjectsCommand`, `WorkspaceCommand`, `HookCommand`, `WorkspaceRow`, `HookRow`
 - [`src/qr.rs`](#srcqrrs) — `Rendered`
-- [`src/secrets.rs`](#srcsecretsrs) — `SecretsCommand`, `OauthCommand`, `OauthStart`, `LocalApp`
+- [`src/secrets.rs`](#srcsecretsrs) — `SecretsCommand`, `OauthCommand`, `OauthStart`, `LocalApp`, `PolicyScope`, `PolicyArgs`
 - [`src/sessions.rs`](#srcsessionsrs) — `SessionsCommand`, `SelfSessionCommand`, `SessionTitleReport`, `SessionStatusReport`
 - [`src/tasks.rs`](#srctasksrs) — `TasksCommand`
 - [`src/tools.rs`](#srctoolsrs) — `ToolsCommand`
@@ -316,6 +316,38 @@ struct RunRow {
     message: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     result_head: String,
+}
+```
+
+### enum `LeasedFollow`
+
+Forward `agents run` to `$ADI_LEASE_URL/api/agents/run` with `X-Adi-Lease: $ADI_LEASE` (ADI-MONO-182 P3.3) — the body `run_agent_leased` expects, in `RunAgent`'s own field names. `adi-app` ignores whatever `launched_by` this sends (it derives the real caller from the capability itself, P3.2), so nothing here bothers naming one.
+
+```rust
+#[derive(Clone, Copy)]
+enum LeasedFollow {
+    Wait,
+    Await,
+    Detach,
+}
+```
+
+### struct `LeasedRunArgs`
+
+Parameters for launching an agent through a leased capability against `adi-app`.
+
+```rust
+struct LeasedRunArgs<'a> {
+    lease_url: &'a str,
+    capability: &'a str,
+    name: &'a str,
+    message: &'a str,
+    dir: Option<&'a str>,
+    force: bool,
+    pre_run: &'a [String],
+    overrides: Option<&'a RunOverrides>,
+    no_task_given: bool,
+    follow: LeasedFollow,
 }
 ```
 
@@ -1822,6 +1854,34 @@ pub(crate) enum AclCommand {
 }
 ```
 
+### struct `InviteSpecArgs`
+
+```rust
+#[derive(Default)]
+struct InviteSpecArgs {
+    petname: Option<String>,
+    user: Option<String>,
+    grants: Vec<String>,
+    labels: Vec<String>,
+    role: Option<String>,
+    preset: Option<String>,
+    allow: Vec<String>,
+    deny: Vec<String>,
+}
+```
+
+### struct `InviteArgs`
+
+```rust
+struct InviteArgs {
+    ttl_minutes: u64,
+    qr: bool,
+    no_qr: bool,
+    json: bool,
+    spec: InviteSpecArgs,
+}
+```
+
 ---
 
 ## `src/projects.rs`
@@ -2115,6 +2175,37 @@ This machine's own `adi-app`, addressed on loopback the way `local_leases` expla
 struct LocalApp {
     client: adi_mesh::node_api::GatewayClient,
     port: u16,
+}
+```
+
+### enum `PolicyScope`
+
+Whether `secrets policy` targets the local store or a remote user's settings.
+
+```rust
+#[derive(Default)]
+enum PolicyScope {
+    #[default]
+    Local,
+    User,
+}
+```
+
+### struct `PolicyArgs`
+
+Options for `secrets policy`, local and `--user --node` both.
+
+```rust
+#[derive(Default)]
+struct PolicyArgs {
+    scope: PolicyScope,
+    node: Option<String>,
+    enable: bool,
+    disable: bool,
+    overridable: Option<Vec<String>>,
+    missing: Option<String>,
+    max_lease: Option<String>,
+    json: bool,
 }
 ```
 
