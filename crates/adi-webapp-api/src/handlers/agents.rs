@@ -1653,12 +1653,11 @@ fn matches_run_filter_one(
     let Some(filter) = filter else {
         return true;
     };
-    r.pending_question.is_some()
-        || match filter {
-            RunFilter::Mine => adi_agents::launcher::is_human(&r.launched_by),
-            RunFilter::Me => adi_agents::launcher::matches_human_caller(&r.launched_by, caller),
-            RunFilter::Starred => starred.contains(agent_name),
-        }
+    match filter {
+        RunFilter::Mine => adi_agents::launcher::is_human(&r.launched_by),
+        RunFilter::Me => adi_agents::launcher::matches_human_caller(&r.launched_by, caller),
+        RunFilter::Starred => starred.contains(agent_name),
+    }
 }
 
 fn run_info_to_wire(
@@ -1886,8 +1885,9 @@ pub(crate) fn active_thread_runs_among(
         adi_agents::store::SessionRecord,
     > = std::collections::HashMap::new();
 
-    // 1. Sessions with pending questions or pending awaits (tiny set, bypasses hidden/filter so
-    //    pending-question exemptions match `filter_by_hidden` and `filter_by_run`).
+    // 1. Sessions with pending questions or pending awaits (tiny set, loaded regardless of age so
+    //    matching sessions still surface even when older than `cutoff_ms`; `hydrate_records`
+    //    applies `matches_hidden_run` and `matches_run_filter_one`).
     let mut hot_explicit_keys: Vec<(String, String)> = Vec::new();
     let mut explicit_seen: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
@@ -2399,10 +2399,9 @@ fn filter_by_hidden(mut agents: Vec<AgentRuns>, only_hidden: bool) -> Vec<AgentR
 /// rest stranded behind "Load more".
 ///
 /// [`RunFilter::Mine`] keeps a run any person started; [`RunFilter::Me`] narrows that to the one
-/// whose name matches `asking_user`; [`RunFilter::Starred`] keeps a run whose agent is in
-/// `starred`. A run carrying a [`AgentRunInfo::pending_question`] survives all three, whatever the
-/// choice — a question addressed to a person is stranded the instant nothing shows it, the exemption
-/// `filter_by_hidden`, `newest` and the client's own `source_rows` all already make.
+/// whose identity matches `caller`; [`RunFilter::Starred`] keeps a run whose agent is in
+/// `starred`. Pending questions do not bypass the filter: runs outside the narrowed population stay
+/// filtered out even when waiting for an answer.
 ///
 /// The client re-applies its own copy of this filter over the answer, because the rail draws rows
 /// this index does not carry — a pty agent's live terminal, the open conversation's own history from
@@ -2416,15 +2415,10 @@ fn filter_by_run(
 ) -> Vec<AgentRuns> {
     for a in &mut agents {
         let agent_starred = starred.contains(a.name.as_str());
-        a.runs.retain(|r| {
-            r.pending_question.is_some()
-                || match filter {
-                    RunFilter::Mine => adi_agents::launcher::is_human(&r.launched_by),
-                    RunFilter::Me => {
-                        adi_agents::launcher::matches_human_caller(&r.launched_by, caller)
-                    }
-                    RunFilter::Starred => agent_starred,
-                }
+        a.runs.retain(|r| match filter {
+            RunFilter::Mine => adi_agents::launcher::is_human(&r.launched_by),
+            RunFilter::Me => adi_agents::launcher::matches_human_caller(&r.launched_by, caller),
+            RunFilter::Starred => agent_starred,
         });
     }
     agents
@@ -6835,16 +6829,16 @@ mod tests {
     }
 
     /// The rail's "All / Only starred / Only started any user / Only started by me" box, moved
-    /// server-side. `Mine` keeps the runs any person started; `Starred` keeps the runs of a
-    /// starred agent — and, like `hidden`, a run asking a person a question rides through either
-    /// narrowing, because nothing else would show it.
+    /// server-side. `Mine` keeps the runs any person started; `Me` keeps the caller's own runs;
+    /// `Starred` keeps the runs of a starred agent — and a pending question does not bypass any of
+    /// those narrowings.
     #[test]
-    fn filter_narrows_by_launcher_or_star_but_never_drops_a_pending_question() {
+    fn filter_narrows_by_launcher_or_star_even_with_pending_question() {
         let mut agents = vec![
             listing("solver", &[500, 400, 300]),
             listing("looper", &[200, 100]),
         ];
-        // solver-500 a person started; solver-400 a subagent did but it is asking; the rest are
+        // solver-500 a person started; solver-400 a subagent did and it is asking; the rest are
         // ordinary agent- or automation-launched runs, and one is unattributed.
         agents[0].runs[0].launched_by = "human".to_string();
         agents[0].runs[1].launched_by = "agent:planner".to_string();
@@ -6870,16 +6864,32 @@ mod tests {
         let mine = filter_by_run(agents.clone(), RunFilter::Mine, &starred, local);
         assert_eq!(
             kept(&mine),
-            ["solver-500", "solver-400"],
-            "only what a person launched, plus the asking one whoever launched it",
+            ["solver-500"],
+            "only what a person launched; a subagent run with a pending question stays out",
         );
 
-        let starred_only = filter_by_run(agents, RunFilter::Starred, &starred, local);
+        let me = filter_by_run(agents.clone(), RunFilter::Me, &starred, local);
+        assert_eq!(
+            kept(&me),
+            ["solver-500"],
+            "only what the caller launched; a subagent run with a pending question stays out",
+        );
+
+        let starred_only = filter_by_run(agents.clone(), RunFilter::Starred, &starred, local);
         assert_eq!(
             kept(&starred_only),
-            ["solver-400", "looper-200", "looper-100"],
-            "every run of the starred agent, plus the asking one under an unstarred agent",
+            ["looper-200", "looper-100"],
+            "only runs of starred agents; a pending question on an unstarred agent stays out",
         );
+
+        // `matches_run_filter_one` (used by `activeThreads`) enforces the same rule.
+        let asking_subagent = &agents[0].runs[1];
+        for filter in [RunFilter::Mine, RunFilter::Me, RunFilter::Starred] {
+            assert!(
+                !matches_run_filter_one(asking_subagent, "solver", Some(filter), &starred, local),
+                "matches_run_filter_one must not let a pending question bypass {filter:?}",
+            );
+        }
     }
 
     /// `Me` is `Mine` narrowed to the one name that matches whoever is asking — a named run of

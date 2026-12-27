@@ -90,16 +90,31 @@ test("started-by-me compares the launcher with that source's asking identity, in
   assert.equal(matchesConversationFilter({ ...unnamed, askingUser: "igor" }, "me", null), false);
 });
 
-test("agent stars determine Only starred; pending questions and the exact active source survive every narrowing", () => {
+test("agent stars determine Only starred; pending questions do not bypass filters, only the active source does", () => {
   const starredChat = conversation("chat", { starred: true });
   assert.equal(matchesConversationFilter(starredChat, "starred", null), false);
   assert.equal(
     matchesConversationFilter({ ...starredChat, agentStarred: true }, "starred", null),
     true,
   );
-  const pending = conversation("question", { pendingQuestion: true, launchedBy: "automation" });
+  const automationPending = conversation("question", {
+    pendingQuestion: true,
+    launchedBy: "automation",
+  });
+  const subagentPending = conversation("subagent-question", {
+    pendingQuestion: true,
+    launchedBy: "agent:adi-agent",
+    agentStarred: false,
+  });
+  const myPending = conversation("my-question", {
+    pendingQuestion: true,
+    launchedBy: "human",
+    agentStarred: true,
+  });
   for (const filter of ["starred", "mine", "me"] as const) {
-    assert.equal(matchesConversationFilter(pending, filter, null), true);
+    assert.equal(matchesConversationFilter(automationPending, filter, null), false);
+    assert.equal(matchesConversationFilter(subagentPending, filter, null), false);
+    assert.equal(matchesConversationFilter(myPending, filter, null), true);
     assert.equal(matchesConversationFilter(starredChat, filter, starredChat), true);
     assert.equal(
       matchesConversationFilter({ ...starredChat, source: "studio" }, filter, starredChat),

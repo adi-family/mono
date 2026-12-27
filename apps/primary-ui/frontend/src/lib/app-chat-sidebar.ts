@@ -146,7 +146,6 @@ export function matchesConversationFilter(
   if (isLaunchedByOtherHuman(conversation, viewerMachine)) {
     return filter === "mine";
   }
-  if (conversation.pendingQuestion) return true;
   if (filter === "starred") return conversation.agentStarred === true;
   const parsed = parseHumanLauncher(conversation.launchedBy);
   if (!parsed.isHuman) return false;

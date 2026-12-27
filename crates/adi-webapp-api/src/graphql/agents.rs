@@ -319,8 +319,7 @@ fn filter_runs<'a>(
             None => true,
             Some(RunFilter::Starred) => r.starred || agent_starred,
             Some(RunFilter::Me) => {
-                r.pending_question.is_some()
-                    || adi_agents::launcher::matches_human_caller(&r.launched_by, human_caller)
+                adi_agents::launcher::matches_human_caller(&r.launched_by, human_caller)
             }
             Some(RunFilter::Mine) => adi_agents::launcher::is_human(&r.launched_by),
         })
