@@ -501,3 +501,74 @@ test("nextOlderThreadsCursor, mergeThreadPages, and sourceHasMoreOlderThreads su
   assert.equal(sourceHasMoreOlderThreads(head, true, 4), false);
   assert.equal(sourceHasMoreOlderThreads(undefined, false, 4), false);
 });
+
+test("remote shared agents exclude other peers' runs from starred/me filters and running status", () => {
+  const slavaRun = conversation("slava-run", {
+    source: "hetzner-nosh",
+    agent: "slava-base",
+    agentStarred: true,
+    running: true,
+    launchedBy: "human:adi@teremec",
+    askingUser: "adi",
+  });
+  const ihorRun = conversation("ihor-run", {
+    source: "hetzner-nosh",
+    agent: "ihor-base",
+    agentStarred: true,
+    running: true,
+    launchedBy: "human:adi@igors-macbook-pro",
+    askingUser: "adi",
+  });
+  const legacyRun = conversation("legacy-run", {
+    source: "hetzner-nosh",
+    agent: "ihor-base",
+    agentStarred: true,
+    launchedBy: "human:adi",
+    askingUser: "adi",
+  });
+
+  assert.equal(matchesConversationFilter(slavaRun, "starred", null, "igors-macbook-pro"), false);
+  assert.equal(matchesConversationFilter(slavaRun, "me", null, "igors-macbook-pro"), false);
+  assert.equal(
+    matchesConversationFilter(
+      { ...slavaRun, pendingQuestion: true },
+      "starred",
+      null,
+      "igors-macbook-pro",
+    ),
+    false,
+  );
+  assert.equal(matchesConversationFilter(slavaRun, "mine", null, "igors-macbook-pro"), true);
+  assert.equal(matchesConversationFilter(slavaRun, "starred", slavaRun, "igors-macbook-pro"), true);
+  assert.equal(matchesConversationFilter(ihorRun, "starred", null, "igors-macbook-pro"), true);
+  assert.equal(matchesConversationFilter(ihorRun, "me", null, "igors-macbook-pro"), true);
+  assert.equal(matchesConversationFilter(legacyRun, "me", null, "igors-macbook-pro"), true);
+
+  // Remote history-backed agent whose `record.running` is true only because another peer is running
+  // shows as Idle once its runs have been loaded and filtered out for the current viewer.
+  const slavaAgent = agent("slava-base", {
+    source: "hetzner-nosh",
+    displayName: "Slava NOSH",
+    starred: true,
+    running: true,
+    caps: { history: true, answerable: true },
+  });
+  const sections = conversationSections(
+    [],
+    [
+      state("hetzner-nosh", [], {
+        loaded: 2,
+        groups: [
+          { agent: "slava-base", label: "slava-base", conversations: [], total: 2, loaded: 2 },
+        ],
+      }),
+    ],
+    "agent",
+    "",
+    { agents: [slavaAgent], filter: "starred" },
+  );
+  assert.equal(sections.length, 1);
+  assert.equal(sections[0].agent?.status, "active");
+  assert.equal(sections[0].agent?.statusLabel, "Idle");
+  assert.equal(sections[0].agent?.activeCount, 0);
+});

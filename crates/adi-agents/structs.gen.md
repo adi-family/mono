@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-212 structs · 65 enums · 9 type aliases across 74 files.
+214 structs · 65 enums · 9 type aliases across 75 files.
 
 ## Index
 
@@ -39,8 +39,9 @@
 - [`src/feedback.rs`](#srcfeedbackrs) — `AdiReportsPolicy`, `EffectiveAdiReports`, `AdiReport`, `SendOutcome`
 - [`src/goals.rs`](#srcgoalsrs) — `Nudged`
 - [`src/knowledge.rs`](#srcknowledgers) — `RunKnowledge`
+- [`src/launcher.rs`](#srclauncherrs) — `HumanCaller`
 - [`src/lease.rs`](#srcleasers) — `LeaseRef`, `LeaseCapability`, `Readiness`
-- [`src/lib.rs`](#srclibrs) — `TurnGuard`, `Started`, `Advanced`, `Agents`, `AgentsStatusSnapshot`, `Pending`, `TaskSessionSummary`, `SimBlock`, `SimResult`, `SimTurn`
+- [`src/lib.rs`](#srclibrs) — `TurnGuard`, `Started`, `Advanced`, `Agents`, `AgentsStatusSnapshot`, `Pending`, `TaskSessionSummary`, `TaskConversationSummary`, `SimBlock`, `SimResult`, `SimTurn`
 - [`src/limits.rs`](#srclimitsrs) — `RunLimits`, `SpawnPolicy`, `RunLoad`
 - [`src/llm/backend.rs`](#srcllmbackendrs) — `LimitClass`, `HoldScope`, `Resume`, `LimitRule`, `Probe`, `BackendKind`, `LlmBackendManifest`, `LlmBackend`, `Renamed`, `LlmBackends`, `Find`, `Users`
 - [`src/llm/chain.rs`](#srcllmchainrs) — `AgentBackendEntry`, `StartAt`, `ResolvedBackend`, `ResolvedChain`, `PinnedChain`
@@ -2167,6 +2168,23 @@ pub(crate) struct RunKnowledge {
 
 ---
 
+## `src/launcher.rs`
+
+### struct `HumanCaller`
+
+Identifies the person and machine behind a request when checking whether a human-launched session belongs to that caller (`RunFilter::Me`, unread counts, "Started by me" notifications).
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HumanCaller<'a> {
+    pub is_remote: bool,
+    pub user: Option<&'a str>,
+    pub machine: Option<&'a str>,
+}
+```
+
+---
+
 ## `src/lease.rs`
 
 ### struct `LeaseRef`
@@ -2303,6 +2321,18 @@ pub struct TaskSessionSummary {
     pub started_at: u64,
     pub last_activity: u64,
     pub running: bool,
+}
+```
+
+### struct `TaskConversationSummary`
+
+Linked conversation summary for one task, returned by `Agents::task_conversation_summaries`.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskConversationSummary {
+    pub count: usize,
+    pub running_agents: Vec<String>,
 }
 ```
 
@@ -4201,13 +4231,13 @@ pub(crate) enum Opening<'a> {
 
 ### enum `LauncherSqlFilter`
 
-SQL-pushed launcher filter matching `crate::launcher::is_human` and `crate::launcher::human_user`.
+SQL-pushed launcher filter matching `crate::launcher::is_human` and `crate::launcher::matches_human_caller`.
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LauncherSqlFilter<'a> {
     Human,
-    HumanUser(Option<&'a str>),
+    HumanCaller(crate::launcher::HumanCaller<'a>),
 }
 ```
 

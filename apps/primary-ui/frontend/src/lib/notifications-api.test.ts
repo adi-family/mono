@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   defaultNotificationSettings,
   isConversationStartedByMe,
+  isLaunchedByOtherHuman,
   isRunTrulyFinished,
   isViewingNotificationTarget,
   normalizeNotificationsState,
@@ -120,6 +121,64 @@ test("identifies conversations started by the current user including machine tag
     user: "igor",
     machine: "laptop-b",
   });
+
+  // Peers sharing credential username `"adi"` on a remote node are separated by @machine.
+  assert.equal(
+    isConversationStartedByMe(
+      { source: "hetzner-nosh", launchedBy: "human:adi@igors-macbook-pro", askingUser: "adi" },
+      "igors-macbook-pro",
+    ),
+    true,
+  );
+  assert.equal(
+    isConversationStartedByMe(
+      { source: "hetzner-nosh", launchedBy: "human:adi@teremec", askingUser: "adi" },
+      "igors-macbook-pro",
+    ),
+    false,
+  );
+  assert.equal(
+    isConversationStartedByMe(
+      { source: "hetzner-nosh", launchedBy: "human:adi", askingUser: "adi" },
+      "igors-macbook-pro",
+    ),
+    true,
+  );
+
+  // `isLaunchedByOtherHuman` flags another peer's launches while preserving own & automated runs.
+  assert.equal(
+    isLaunchedByOtherHuman(
+      { source: "hetzner-nosh", launchedBy: "human:adi@teremec", askingUser: "adi" },
+      "igors-macbook-pro",
+    ),
+    true,
+  );
+  assert.equal(
+    isLaunchedByOtherHuman(
+      { source: "hetzner-nosh", launchedBy: "human:adi@igors-macbook-pro", askingUser: "adi" },
+      "igors-macbook-pro",
+    ),
+    false,
+  );
+  assert.equal(
+    isLaunchedByOtherHuman(
+      { source: "hetzner-nosh", launchedBy: "human:adi", askingUser: "adi" },
+      "igors-macbook-pro",
+    ),
+    false,
+  );
+  assert.equal(
+    isLaunchedByOtherHuman({ source: undefined, launchedBy: "automation", askingUser: null }),
+    false,
+  );
+  assert.equal(
+    isLaunchedByOtherHuman({
+      source: undefined,
+      launchedBy: "human:slava@teremec",
+      askingUser: null,
+    }),
+    true,
+  );
 });
 
 test("treats a run as finished only when no awaits, queue, questions, or waiting state remain", () => {

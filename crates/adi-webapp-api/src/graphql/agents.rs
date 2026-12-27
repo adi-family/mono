@@ -246,12 +246,14 @@ impl AgentGql {
         let offset = offset.unwrap_or(0);
         let runs = self.resolve_runs(ctx).await?;
         let caller = caller_opt(ctx);
+        let config = app_ctx(ctx)?.agents.config();
         let mut filtered = filter_runs(
             &runs.runs,
             hidden,
             filter.as_deref(),
             self.starred,
             caller.as_ref(),
+            config,
         );
         filtered.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
         let total = filtered.len();
@@ -301,8 +303,12 @@ fn filter_runs<'a>(
     filter: Option<&str>,
     agent_starred: bool,
     caller: Option<&super::GraphqlCaller>,
+    config: &adi_config::Config,
 ) -> Vec<&'a AgentRunInfo> {
     let run_filter = filter.and_then(RunFilter::from_query);
+    let sender = caller.map(super::GraphqlCaller::as_fleet_sender);
+    let machine = crate::handlers::caller_machine(config, sender);
+    let human_caller = crate::handlers::human_caller(sender, machine.as_deref());
     runs.iter()
         .filter(|r| match hidden {
             Some(false) => !r.hidden || r.pending_question.is_some(),
@@ -313,9 +319,8 @@ fn filter_runs<'a>(
             None => true,
             Some(RunFilter::Starred) => r.starred || agent_starred,
             Some(RunFilter::Me) => {
-                let asking = caller.map(|c| c.user.as_str()).filter(|u| !u.is_empty());
-                adi_agents::launcher::is_human(&r.launched_by)
-                    && adi_agents::launcher::human_user(&r.launched_by) == asking
+                r.pending_question.is_some()
+                    || adi_agents::launcher::matches_human_caller(&r.launched_by, human_caller)
             }
             Some(RunFilter::Mine) => adi_agents::launcher::is_human(&r.launched_by),
         })

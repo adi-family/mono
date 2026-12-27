@@ -1,5 +1,10 @@
 import type { Agent, Conversation, ConversationRef } from "./app-chat";
 import { conversationKey, sameConversation, sourceKey } from "./app-chat-sources";
+import {
+  isConversationStartedByMe,
+  isLaunchedByOtherHuman,
+  parseHumanLauncher,
+} from "./notifications-api";
 
 export const conversationFilters = [
   { value: "all", label: "All sessions" },
@@ -135,16 +140,18 @@ export function matchesConversationFilter(
   conversation: Conversation,
   filter: ConversationFilter,
   active: ConversationRef | null,
+  viewerMachine?: string | null,
 ): boolean {
-  if (sameConversation(conversation, active) || conversation.pendingQuestion || filter === "all")
-    return true;
+  if (sameConversation(conversation, active) || filter === "all") return true;
+  if (isLaunchedByOtherHuman(conversation, viewerMachine)) {
+    return filter === "mine";
+  }
+  if (conversation.pendingQuestion) return true;
   if (filter === "starred") return conversation.agentStarred === true;
-  const launcher = conversation.launchedBy ?? "";
-  const human = launcher === "human" || launcher.startsWith("human:");
-  if (!human) return false;
+  const parsed = parseHumanLauncher(conversation.launchedBy);
+  if (!parsed.isHuman) return false;
   if (filter === "mine") return true;
-  const user = launcher === "human" ? null : launcher.slice("human:".length) || null;
-  return user === (conversation.askingUser ?? null);
+  return isConversationStartedByMe(conversation, viewerMachine);
 }
 
 function activity(conversation: Conversation): number {
@@ -375,9 +382,13 @@ function agentStatus(
   conversations: Conversation[],
   attentionCount: number,
   launchable: boolean,
+  trustRecordRunning = true,
 ): { status: AgentSectionStatus; statusLabel: string } {
   if (attentionCount > 0) return { status: "needs-answer", statusLabel: "Needs answer" };
-  if (record?.running || conversations.some((conversation) => conversation.running))
+  if (
+    (trustRecordRunning && record?.running) ||
+    conversations.some((conversation) => conversation.running)
+  )
     return { status: "running", statusLabel: "Running" };
   if (conversations.some((conversation) => conversation.awaiting))
     return { status: "awaiting", statusLabel: "Awaiting" };
@@ -421,7 +432,11 @@ export function conversationSections(
   const visible = sorted(conversations.filter(matches));
 
   const agentGroupPages = new Map<string, SidebarPage>();
+  const loadedSourceKeys = new Set<string>();
   for (const source of sources) {
+    if (!source.isLoading && ((source.loaded ?? 0) > 0 || source.conversations.length > 0)) {
+      loadedSourceKeys.add(sourceKey(source.source));
+    }
     for (const serverGroup of source.groups ?? []) {
       const agentName = serverGroup.agent;
       if (!agentName) continue;
@@ -499,8 +514,21 @@ export function conversationSections(
         !conversation.pendingQuestion && (conversation.running || conversation.awaiting),
     ).length;
     const launchable = agentIsLaunchable(entry.record);
-    const { status, statusLabel } = agentStatus(entry.record, ordered, attentionCount, launchable);
     const agentPage = agentGroupPages.get(entry.key);
+    // On shared remote nodes, `record.running` reflects *any* peer's active run. Once this
+    // history-backed agent's runs have been loaded and filtered for the current viewer, derive
+    // running status from the visible conversations so another peer's run doesn't mark it running.
+    const trustRecordRunning =
+      entry.source === undefined ||
+      entry.record?.caps?.history === false ||
+      (!agentPage && !loadedSourceKeys.has(sourceKey(entry.source)));
+    const { status, statusLabel } = agentStatus(
+      entry.record,
+      ordered,
+      attentionCount,
+      launchable,
+      trustRecordRunning,
+    );
     const unreadCount = options.unreadByAgent?.get(entry.key) ?? 0;
     sections.push({
       key: entry.key,

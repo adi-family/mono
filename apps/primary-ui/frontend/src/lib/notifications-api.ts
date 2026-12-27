@@ -315,14 +315,76 @@ export function parseHumanLauncher(launchedBy: string | null | undefined): {
   return { isHuman: false, user: null, machine: null };
 }
 
-/** Canonical "Started by me" check matching the backend's `?filter=me` and notifications feed. */
+/** Normalize a viewer profile id (`"local"` means this machine, not a remote fleet petname). */
+function normalizeViewerMachine(viewerMachine: string | null | undefined): string | null {
+  const trimmed = viewerMachine?.trim();
+  if (!trimmed || trimmed === "local") return null;
+  return trimmed;
+}
+
+/**
+ * Canonical "Started by me" check matching the backend's `?filter=me` and notifications feed.
+ * When `viewerMachine` (the caller's fleet petname on a remote node, e.g. from `/api/user/profile`)
+ * is provided and `launchedBy` carries `@<machine>`, both username and machine must match so peers
+ * sharing a credential username (e.g. `adi@igors-macbook-pro` vs `adi@teremec`) stay separate.
+ */
 export function isConversationStartedByMe(
-  conversation: Pick<Conversation, "launchedBy" | "askingUser"> | null | undefined,
+  conversation: Pick<Conversation, "launchedBy" | "askingUser" | "source"> | null | undefined,
+  viewerMachine?: string | null,
 ): boolean {
   if (!conversation) return false;
   const parsed = parseHumanLauncher(conversation.launchedBy);
   if (!parsed.isHuman) return false;
-  return parsed.user === (conversation.askingUser ?? null);
+  const expectedUser = conversation.askingUser ?? null;
+  if (parsed.user !== expectedUser) return false;
+  const machine = normalizeViewerMachine(viewerMachine);
+  if (conversation.source) {
+    if (expectedUser === null) {
+      return machine !== null && parsed.machine === machine;
+    }
+    if (parsed.machine !== null && machine !== null) {
+      return parsed.machine === machine;
+    }
+  }
+  return true;
+}
+
+/**
+ * Whether `conversation` was explicitly launched by a different human/peer than the current viewer
+ * (for example `human:adi@teremec` when viewing a remote node as `igors-macbook-pro`, or
+ * `human:slava@teremec` on the local machine).
+ *
+ * Returns `false` for the viewer's own launches, legacy unattributed runs (`""`), `automation`,
+ * and `agent:*` runs.
+ */
+export function isLaunchedByOtherHuman(
+  conversation: Pick<Conversation, "launchedBy" | "askingUser" | "source"> | null | undefined,
+  viewerMachine?: string | null,
+): boolean {
+  if (!conversation) return false;
+  const parsed = parseHumanLauncher(conversation.launchedBy);
+  if (!parsed.isHuman) return false;
+
+  if (!conversation.source) {
+    if (parsed.user !== null) return true;
+    const localMachine = normalizeViewerMachine(viewerMachine);
+    if (parsed.machine !== null && localMachine !== null && parsed.machine !== localMachine) {
+      return true;
+    }
+    return false;
+  }
+
+  if (conversation.askingUser !== undefined && conversation.askingUser !== null) {
+    if (parsed.user !== conversation.askingUser) return true;
+  }
+  const machine = normalizeViewerMachine(viewerMachine);
+  if (parsed.machine !== null && machine !== null && parsed.machine !== machine) {
+    return true;
+  }
+  if (parsed.user === null && parsed.machine === null && machine !== null) {
+    return true;
+  }
+  return false;
 }
 
 /**

@@ -18,7 +18,7 @@ use adi_config::Config;
 use adi_events::Events;
 use serde::{Deserialize, Serialize};
 
-use super::agents::{FleetSender, agent_ask, asking_user, title_of};
+use super::agents::{FleetSender, agent_ask, caller_machine, human_caller, title_of};
 use super::custom_chats::{
     CUSTOM_CHAT_SYSTEM_SENDER_ID, custom_chat_message_preview, custom_chat_sender_allowed,
     custom_chat_viewer_id, extract_mentions, list_custom_chat_rooms,
@@ -174,9 +174,11 @@ fn session_title(record: &SessionRecord) -> String {
     ))
 }
 
-fn session_owned_by_caller(record: &SessionRecord, caller_user: Option<&str>) -> bool {
-    adi_agents::launcher::is_human(&record.launched_by)
-        && adi_agents::launcher::human_user(&record.launched_by) == caller_user
+fn session_owned_by_caller(
+    record: &SessionRecord,
+    caller: adi_agents::launcher::HumanCaller<'_>,
+) -> bool {
+    adi_agents::launcher::matches_human_caller(&record.launched_by, caller)
 }
 
 fn collect_caller_handles(config: &Config, sender: Option<FleetSender<'_>>) -> HashSet<String> {
@@ -336,7 +338,7 @@ struct SessionLookup<'a> {
     active_awaits: HashSet<(String, String)>,
     pending_questions: HashSet<(String, String)>,
     open_goals: HashSet<(String, String)>,
-    caller_user: Option<&'a str>,
+    caller: adi_agents::launcher::HumanCaller<'a>,
     watched: &'a HashSet<String>,
     muted: &'a HashSet<String>,
     started_by_me_enabled: bool,
@@ -345,7 +347,7 @@ struct SessionLookup<'a> {
 impl<'a> SessionLookup<'a> {
     fn new(
         config: &Config,
-        caller_user: Option<&'a str>,
+        caller: adi_agents::launcher::HumanCaller<'a>,
         watched: &'a HashSet<String>,
         muted: &'a HashSet<String>,
         started_by_me_enabled: bool,
@@ -373,7 +375,7 @@ impl<'a> SessionLookup<'a> {
             active_awaits,
             pending_questions,
             open_goals,
-            caller_user,
+            caller,
             watched,
             muted,
             started_by_me_enabled,
@@ -414,9 +416,9 @@ impl<'a> SessionLookup<'a> {
         if !self.started_by_me_enabled {
             return false;
         }
-        let caller_user = self.caller_user;
+        let caller = self.caller;
         self.get(agent, run_id)
-            .is_some_and(|rec| session_owned_by_caller(rec, caller_user))
+            .is_some_and(|rec| session_owned_by_caller(rec, caller))
     }
 
     fn title(&mut self, agent: &str, run_id: &str) -> Option<String> {
@@ -439,10 +441,11 @@ fn collect_started_by_me(
     if !settings.started_by_me.enabled && watched.is_empty() {
         return;
     }
-    let caller_user = asking_user(sender);
+    let machine = caller_machine(agents.config(), sender);
+    let caller = human_caller(sender, machine.as_deref());
     let mut lookup = SessionLookup::new(
         agents.config(),
-        caller_user,
+        caller,
         watched,
         muted,
         settings.started_by_me.enabled,

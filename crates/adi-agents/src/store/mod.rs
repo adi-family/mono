@@ -124,13 +124,13 @@ const RECENT_RUNS_SELECT: &str = "\
            NULL, 0, NULL, i.launching, i.agent_title";
 
 /// SQL-pushed launcher filter matching [`crate::launcher::is_human`] and
-/// [`crate::launcher::human_user`].
+/// [`crate::launcher::matches_human_caller`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LauncherSqlFilter<'a> {
     /// Any human launch (`human`, `human:<user>`, `human@<machine>`, `human:<user>@<machine>`).
     Human,
-    /// Launches by a specific named person (`Some(user)`), or unnamed human launches (`None`).
-    HumanUser(Option<&'a str>),
+    /// Launches owned by one human caller (username + optional originating machine/petname).
+    HumanCaller(crate::launcher::HumanCaller<'a>),
 }
 
 /// Filter predicates pushed directly into SQL for cross-agent recent/active thread queries.
@@ -183,26 +183,58 @@ fn append_recent_runs_filter(
                      OR substr(i.launched_by, 1, 6) = 'human@')",
                 );
             }
-            LauncherSqlFilter::HumanUser(Some(user)) => {
-                let exact = format!("human:{user}");
-                let prefix = format!("human:{user}@");
-                let prefix_len = i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX);
-                params.push(rusqlite::types::Value::Text(exact));
-                let exact_idx = params.len();
-                params.push(rusqlite::types::Value::Integer(prefix_len));
-                let len_idx = params.len();
-                params.push(rusqlite::types::Value::Text(prefix));
-                let prefix_idx = params.len();
-                sql.push_str(&format!(
-                    " AND (i.launched_by = ?{exact_idx} OR substr(i.launched_by, 1, ?{len_idx}) = ?{prefix_idx})"
-                ));
-            }
-            LauncherSqlFilter::HumanUser(None) => {
-                sql.push_str(
-                    " AND (i.launched_by IN ('human', 'human:') \
-                     OR substr(i.launched_by, 1, 6) = 'human@' \
-                     OR substr(i.launched_by, 1, 7) = 'human:@')",
-                );
+            LauncherSqlFilter::HumanCaller(caller) => {
+                use std::fmt::Write as _;
+                let user = caller.user.map(str::trim).filter(|s| !s.is_empty());
+                let machine = caller.machine.map(str::trim).filter(|s| !s.is_empty());
+                if !caller.is_remote {
+                    if let Some(m) = machine {
+                        params.push(rusqlite::types::Value::Text(format!("human@{m}")));
+                        let m_idx = params.len();
+                        params.push(rusqlite::types::Value::Text(format!("human:@{m}")));
+                        let cm_idx = params.len();
+                        let _ = write!(
+                            sql,
+                            " AND i.launched_by IN ('human', 'human:', ?{m_idx}, ?{cm_idx})"
+                        );
+                    } else {
+                        sql.push_str(
+                            " AND (i.launched_by IN ('human', 'human:') \
+                             OR substr(i.launched_by, 1, 6) = 'human@' \
+                             OR substr(i.launched_by, 1, 7) = 'human:@')",
+                        );
+                    }
+                } else if let Some(u) = user {
+                    if let Some(m) = machine {
+                        params.push(rusqlite::types::Value::Text(format!("human:{u}")));
+                        let legacy_idx = params.len();
+                        params.push(rusqlite::types::Value::Text(format!("human:{u}@{m}")));
+                        let exact_idx = params.len();
+                        let _ = write!(sql, " AND i.launched_by IN (?{legacy_idx}, ?{exact_idx})");
+                    } else {
+                        let exact = format!("human:{u}");
+                        let prefix = format!("human:{u}@");
+                        let prefix_len = i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX);
+                        params.push(rusqlite::types::Value::Text(exact));
+                        let exact_idx = params.len();
+                        params.push(rusqlite::types::Value::Integer(prefix_len));
+                        let len_idx = params.len();
+                        params.push(rusqlite::types::Value::Text(prefix));
+                        let prefix_idx = params.len();
+                        let _ = write!(
+                            sql,
+                            " AND (i.launched_by = ?{exact_idx} OR substr(i.launched_by, 1, ?{len_idx}) = ?{prefix_idx})"
+                        );
+                    }
+                } else if let Some(m) = machine {
+                    params.push(rusqlite::types::Value::Text(format!("human@{m}")));
+                    let m_idx = params.len();
+                    params.push(rusqlite::types::Value::Text(format!("human:@{m}")));
+                    let cm_idx = params.len();
+                    let _ = write!(sql, " AND i.launched_by IN (?{m_idx}, ?{cm_idx})");
+                } else {
+                    return false;
+                }
             }
         }
     }
@@ -2242,10 +2274,13 @@ impl SessionStore {
         self.read(|conn| transcript::count(conn, agent, id))
     }
 
-    /// Recorded assistant turns for non-hidden sessions strictly after `after_ms` (or all when
-    /// `after_ms == 0`), as `(agent, session, seq, at)`.
+    /// Recorded assistant turns for non-hidden, non-machine-launched sessions strictly after
+    /// `after_ms` (or all when `after_ms == 0`), as `(agent, session, seq, at, launched_by)`.
     #[must_use]
-    pub fn assistant_turns_after(&self, after_ms: u64) -> Vec<(String, String, usize, u64)> {
+    pub fn assistant_turns_after(
+        &self,
+        after_ms: u64,
+    ) -> Vec<(String, String, usize, u64, String)> {
         self.read(|conn| transcript::assistant_turns_after(conn, after_ms))
     }
 
@@ -4539,7 +4574,13 @@ mod tests {
             9999,
             None,
             &RecentRunsFilter {
-                launcher: Some(LauncherSqlFilter::HumanUser(Some("alice"))),
+                launcher: Some(LauncherSqlFilter::HumanCaller(
+                    crate::launcher::HumanCaller {
+                        is_remote: true,
+                        user: Some("alice"),
+                        machine: None,
+                    },
+                )),
                 ..Default::default()
             },
             10,
@@ -4549,11 +4590,61 @@ mod tests {
             vec!["r-5", "r-4b", "r-2"]
         );
 
+        let alice_mac = store.list_older_for_runs(
+            9999,
+            None,
+            &RecentRunsFilter {
+                launcher: Some(LauncherSqlFilter::HumanCaller(
+                    crate::launcher::HumanCaller {
+                        is_remote: true,
+                        user: Some("alice"),
+                        machine: Some("mac"),
+                    },
+                )),
+                ..Default::default()
+            },
+            10,
+        );
+        assert_eq!(
+            alice_mac.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r-5", "r-4b", "r-2"]
+        );
+
+        let alice_other_machine = store.list_older_for_runs(
+            9999,
+            None,
+            &RecentRunsFilter {
+                launcher: Some(LauncherSqlFilter::HumanCaller(
+                    crate::launcher::HumanCaller {
+                        is_remote: true,
+                        user: Some("alice"),
+                        machine: Some("other-box"),
+                    },
+                )),
+                ..Default::default()
+            },
+            10,
+        );
+        assert_eq!(
+            alice_other_machine
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r-4b", "r-2"],
+            "another machine sharing user `alice` sees legacy `human:alice` runs but not `human:alice@mac`"
+        );
+
         let unnamed = store.list_older_for_runs(
             9999,
             None,
             &RecentRunsFilter {
-                launcher: Some(LauncherSqlFilter::HumanUser(None)),
+                launcher: Some(LauncherSqlFilter::HumanCaller(
+                    crate::launcher::HumanCaller {
+                        is_remote: false,
+                        user: None,
+                        machine: None,
+                    },
+                )),
                 ..Default::default()
             },
             10,

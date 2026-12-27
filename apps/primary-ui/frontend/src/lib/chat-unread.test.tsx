@@ -382,3 +382,151 @@ test("totalUnread ignores unstarred agent conversations under default starred fi
     Object.assign(globalThis, prev);
   }
 });
+
+test("ChatUnreadProvider drops unread counts for remote conversations launched by another peer", async () => {
+  const prev = {
+    window: (globalThis as { window?: unknown }).window,
+    document: (globalThis as { document?: unknown }).document,
+    localStorage: (globalThis as { localStorage?: unknown }).localStorage,
+    fetch: globalThis.fetch,
+    WebSocket: (globalThis as { WebSocket?: unknown }).WebSocket,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as { IS_REACT_ACT_ENVIRONMENT?: unknown })
+      .IS_REACT_ACT_ENVIRONMENT,
+  };
+
+  const { container, doc } = makeDomContainer();
+  const storage = new Map<string, string>([
+    [sourcesPreferenceKey, JSON.stringify({ local: false, nodes: ["hetzner-nosh"] })],
+  ]);
+
+  const mockWindow = {
+    document: doc,
+    HTMLIFrameElement: class {},
+    location: { protocol: "https:", host: "app.adi", pathname: "/chats", search: "", hash: "" },
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => storage.set(k, v),
+      removeItem: (k: string) => storage.delete(k),
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  };
+
+  Object.assign(globalThis, {
+    window: mockWindow,
+    document: doc,
+    localStorage: mockWindow.localStorage,
+    WebSocket: undefined,
+    IS_REACT_ACT_ENVIRONMENT: true,
+    fetch: async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/fleet/nodes")) {
+        return Response.json({ nodes: [{ node: "hetzner-nosh", locked: false }] });
+      }
+      if (url.endsWith("/user/me/config")) {
+        return Response.json({
+          featured_agents: ["hetzner-nosh:ihor-base", "hetzner-nosh:slava-base"],
+          featured_users: [],
+          chat_folders: [],
+        });
+      }
+      if (url.includes("/node/hetzner-nosh/") && url.endsWith("/user/profile")) {
+        return Response.json({ id: "igors-macbook-pro", username: "ihor", updated_at: 1000 });
+      }
+      if (url.includes("/node/hetzner-nosh/") && url.endsWith("/chats/unread")) {
+        return Response.json({
+          initialized: true,
+          rooms: {},
+          conversations: {
+            "ihor-base:run-ihor": 2,
+            "slava-base:run-slava": 1,
+          },
+          total: 3,
+          server_now: 2000,
+        });
+      }
+      if (url.endsWith("/chats/unread")) {
+        return Response.json({
+          initialized: true,
+          rooms: {},
+          conversations: {},
+          total: 0,
+          server_now: 2000,
+        });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  queryClient.setQueryData(chatQueryKeys.activeThreads("hetzner-nosh", "all", false, 10), [
+    {
+      agent: "ihor-base",
+      runId: "run-ihor",
+      source: "hetzner-nosh",
+      title: "My task",
+      message: "hi",
+      running: false,
+      lastActivity: 2000,
+      answerable: true,
+      interactive: false,
+      launchedBy: "human:adi@igors-macbook-pro",
+      askingUser: "adi",
+    },
+    {
+      agent: "slava-base",
+      runId: "run-slava",
+      source: "hetzner-nosh",
+      title: "Slava task",
+      message: "hi",
+      running: false,
+      lastActivity: 2100,
+      answerable: true,
+      interactive: false,
+      launchedBy: "human:adi@teremec",
+      askingUser: "adi",
+    },
+  ]);
+
+  const holder: { ctx?: ChatUnreadContextValue } = {};
+  function Probe({ children }: { children?: ReactNode }) {
+    holder.ctx = useChatUnread();
+    return children ?? null;
+  }
+
+  const root = createRoot(container as unknown as HTMLElement);
+  try {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/chats"]}>
+            <AppChatProvider>
+              <ChatUnreadProvider>
+                <Probe />
+              </ChatUnreadProvider>
+            </AppChatProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      await flush();
+    });
+
+    assert.ok(holder.ctx, "context should be mounted");
+    assert.equal(holder.ctx!.agentUnread("slava-base", "hetzner-nosh"), 0);
+    assert.equal(holder.ctx!.conversationUnread("slava-base", "run-slava", "hetzner-nosh"), 0);
+    assert.equal(holder.ctx!.agentUnread("ihor-base", "hetzner-nosh"), 2);
+    assert.equal(holder.ctx!.totalUnread, 2);
+  } finally {
+    await act(async () => {
+      root.unmount();
+      await flush();
+    });
+    queryClient.clear();
+    Object.assign(globalThis, prev);
+  }
+});

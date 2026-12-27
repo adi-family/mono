@@ -452,30 +452,32 @@ pub(super) fn count(conn: &Connection, agent: &str, id: &str) -> usize {
 
 /// All recorded assistant turns for non-hidden, non-machine-launched sessions strictly after
 /// `after_ms` (or all matching assistant turns when `after_ms == 0`), returned as
-/// `(agent, session, seq, at)` without reading turn JSON blobs.
+/// `(agent, session, seq, at, launched_by)` without reading turn JSON blobs.
 pub(super) fn assistant_turns_after(
     conn: &Connection,
     after_ms: u64,
-) -> Vec<(String, String, usize, u64)> {
+) -> Vec<(String, String, usize, u64, String)> {
     let collect = |mut stmt: rusqlite::CachedStatement<'_>,
                    params: &[&dyn rusqlite::ToSql]|
-     -> Vec<(String, String, usize, u64)> {
+     -> Vec<(String, String, usize, u64, String)> {
         stmt.query_map(params, |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })
         .map(|rows| {
             rows.flatten()
-                .map(|(agent, session, seq, at)| {
+                .map(|(agent, session, seq, at, launched_by)| {
                     (
                         agent,
                         session,
                         usize::try_from(seq).unwrap_or(0),
                         u64::try_from(at).unwrap_or(0),
+                        launched_by,
                     )
                 })
                 .collect()
@@ -486,7 +488,7 @@ pub(super) fn assistant_turns_after(
     if after_ms > 0 {
         let cutoff = i64::try_from(after_ms).unwrap_or(i64::MAX);
         let Ok(stmt) = conn.prepare_cached(
-            "SELECT t.agent, t.session, t.seq, t.at \
+            "SELECT t.agent, t.session, t.seq, t.at, s.launched_by \
              FROM turns t \
              JOIN sessions s ON s.agent = t.agent AND s.id = t.session \
              WHERE t.role = 'assistant' AND t.at > ?1 AND s.hidden = 0 \
@@ -498,7 +500,7 @@ pub(super) fn assistant_turns_after(
         collect(stmt, &[&cutoff])
     } else {
         let Ok(stmt) = conn.prepare_cached(
-            "SELECT t.agent, t.session, t.seq, t.at \
+            "SELECT t.agent, t.session, t.seq, t.at, s.launched_by \
              FROM turns t \
              JOIN sessions s ON s.agent = t.agent AND s.id = t.session \
              WHERE t.role = 'assistant' AND s.hidden = 0 \

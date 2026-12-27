@@ -14,7 +14,7 @@ use adi_agents::store::SessionStore;
 use adi_config::Config;
 use serde::{Deserialize, Serialize};
 
-use super::agents::FleetSender;
+use super::agents::{FleetSender, caller_machine, human_caller};
 use super::custom_chats::{
     custom_chat_sender_allowed, list_custom_chat_rooms, load_custom_chat_room, valid_custom_chat_id,
 };
@@ -235,15 +235,27 @@ fn compute_unread_state(
     }
 
     let acl = super::acl::resolve_caller_acl(config, sender);
+    let machine = caller_machine(config, sender);
+    let caller = human_caller(sender, machine.as_deref());
     let sessions = SessionStore::new(config.module("sessions").dir());
     let assistant_turns = sessions.assistant_turns_after(state.conversations_read_before);
 
     let mut by_conversation: HashMap<(String, String), Vec<(usize, u64)>> = HashMap::new();
-    for (agent, session, seq, at) in assistant_turns {
+    for (agent, session, seq, at, launched_by) in assistant_turns {
         if linked_room_sessions.contains(&(agent.to_ascii_lowercase(), session.clone())) {
             continue;
         }
         if !acl.can(adi_acl::perm::AGENTS_READ, Some(&agent)) {
+            continue;
+        }
+        // Only count unread replies for sessions owned by the requesting viewer. Legacy
+        // unattributed sessions (`""`) remain visible to the local machine owner only.
+        let owned = if launched_by.is_empty() {
+            sender.is_none()
+        } else {
+            adi_agents::launcher::matches_human_caller(&launched_by, caller)
+        };
+        if !owned {
             continue;
         }
         by_conversation
@@ -905,5 +917,130 @@ mod tests {
         assert!(after_room_read.rooms.is_empty());
         assert_eq!(after_room_read.conversations.len(), 1);
         assert_eq!(after_room_read.total, 1);
+    }
+
+    #[test]
+    fn excludes_other_peers_human_sessions_even_with_shared_username() {
+        let store = temp_agents("shared-user-peers");
+        let sessions = SessionStore::new(store.config().module("sessions").dir());
+
+        let ihor_run = sessions
+            .create_as(
+                "ihor-base",
+                Backend::from("claude"),
+                None,
+                "/tmp",
+                "my task",
+                "human:adi@igors-macbook-pro",
+            )
+            .expect("ihor session");
+        sessions
+            .append_turn(
+                "ihor-base",
+                &ihor_run.id,
+                turn("assistant", "ihor reply", 2000),
+            )
+            .expect("ihor reply");
+
+        let slava_run = sessions
+            .create_as(
+                "slava-base",
+                Backend::from("claude"),
+                None,
+                "/tmp",
+                "slava task",
+                "human:adi@teremec",
+            )
+            .expect("slava session");
+        sessions
+            .append_turn(
+                "slava-base",
+                &slava_run.id,
+                turn("assistant", "slava reply", 2100),
+            )
+            .expect("slava reply");
+
+        let local_run = sessions
+            .create_as(
+                "local-agent",
+                Backend::from("claude"),
+                None,
+                "/tmp",
+                "local task",
+                "human",
+            )
+            .expect("local session");
+        sessions
+            .append_turn(
+                "local-agent",
+                &local_run.id,
+                turn("assistant", "local reply", 2200),
+            )
+            .expect("local reply");
+
+        let ihor = FleetSender {
+            petname: "igors-macbook-pro",
+            nickname: "igors-macbook-pro",
+            user: "adi",
+        };
+        let slava = FleetSender {
+            petname: "teremec",
+            nickname: "teremec",
+            user: "adi",
+        };
+
+        let ihor_unread: ChatUnreadState =
+            serde_json::from_str(&chats_unread(&store, Some(ihor)).body).expect("ihor json");
+        assert_eq!(
+            ihor_unread
+                .conversations
+                .get(&chat_conversation_key("ihor-base", &ihor_run.id)),
+            Some(&1)
+        );
+        assert_eq!(
+            ihor_unread
+                .conversations
+                .get(&chat_conversation_key("slava-base", &slava_run.id)),
+            None
+        );
+        assert_eq!(
+            ihor_unread
+                .conversations
+                .get(&chat_conversation_key("local-agent", &local_run.id)),
+            None
+        );
+        assert_eq!(ihor_unread.total, 1);
+
+        let slava_unread: ChatUnreadState =
+            serde_json::from_str(&chats_unread(&store, Some(slava)).body).expect("slava json");
+        assert_eq!(
+            slava_unread
+                .conversations
+                .get(&chat_conversation_key("slava-base", &slava_run.id)),
+            Some(&1)
+        );
+        assert_eq!(
+            slava_unread
+                .conversations
+                .get(&chat_conversation_key("ihor-base", &ihor_run.id)),
+            None
+        );
+        assert_eq!(slava_unread.total, 1);
+
+        let local_unread: ChatUnreadState =
+            serde_json::from_str(&chats_unread(&store, None).body).expect("local json");
+        assert_eq!(
+            local_unread
+                .conversations
+                .get(&chat_conversation_key("local-agent", &local_run.id)),
+            Some(&1)
+        );
+        assert_eq!(
+            local_unread
+                .conversations
+                .get(&chat_conversation_key("slava-base", &slava_run.id)),
+            None
+        );
+        assert_eq!(local_unread.total, 1);
     }
 }

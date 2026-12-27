@@ -310,6 +310,8 @@ export interface SourceRowsInput {
   active: ConversationRef | null;
   snapshot?: AgentPeek;
   remembered: ReadonlyMap<string, Conversation>;
+  /** Viewer's fleet petname on `source` (from `/api/user/profile`), used to exclude other peers' runs. */
+  viewerMachine?: string | null;
 }
 
 /** Turns one source's index into the rows the sidebar shows. */
@@ -324,6 +326,7 @@ export function buildSourceRows({
   active,
   snapshot,
   remembered,
+  viewerMachine,
 }: SourceRowsInput) {
   const enrich = (row: Conversation): Conversation => {
     const owner = agents.find((agent) => agent.name === row.agent);
@@ -342,7 +345,7 @@ export function buildSourceRows({
   const putAway = (ref: ConversationRef) =>
     !includeHidden && overlays[conversationKey(ref)]?.hidden === true;
   const isShown = (row: Conversation) =>
-    !putAway(row) && matchesConversationFilter(row, filter, active);
+    !putAway(row) && matchesConversationFilter(row, filter, active, viewerMachine);
   const visibleRows = (rows: Conversation[]) => rows.map(enrich).filter(isShown);
 
   const conversations = visibleRows(index?.conversations ?? []);

@@ -22,6 +22,8 @@ import { useChatUnread } from "../lib/chat-unread";
 import { useExpertMode } from "../lib/expert-mode";
 import { focusComposerInput, scheduleFocusFrame, shouldAutoFocusComposer } from "../lib/focus";
 import { isConversationStartedByMe } from "../lib/notifications-api";
+import { chatQueryKeys } from "../lib/app-chat-queries";
+import { getUserProfile, savedUserProfile } from "../lib/user-profiles";
 import { useChatPreferences } from "../lib/chat-preferences";
 import {
   loadMcpAppAgentCatalog,
@@ -273,6 +275,16 @@ export function Interface() {
     focusComposerInput(composerArea.current, { toEnd: true, force: true });
   }
 
+  const activeViewerProfileQuery = useQuery({
+    queryKey: chatQueryKeys.userProfile(conversation?.source),
+    queryFn: ({ signal }) => getUserProfile(signal, conversation?.source),
+    enabled: Boolean(conversation?.source),
+    staleTime: 60_000,
+    retry: false,
+    initialData: () => savedUserProfile(conversation?.source)?.data,
+    initialDataUpdatedAt: () => savedUserProfile(conversation?.source)?.savedAt,
+  });
+
   const showNoStarredAgents =
     group === "agent" &&
     filter === "starred" &&
@@ -306,7 +318,7 @@ export function Interface() {
         selected={selected}
         activeAgent={activeAgent}
         starred={conversation?.starred === true}
-        startedByMe={isConversationStartedByMe(conversation)}
+        startedByMe={isConversationStartedByMe(conversation, activeViewerProfileQuery.data?.id)}
         running={running}
         isStopping={isStopping}
         onRename={renameChat}

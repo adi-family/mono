@@ -795,7 +795,7 @@ pub struct TaskGql {
 
 ### struct `TaskConversationCountGql`
 
-Linked conversation count for one task.
+Linked conversation summary for one task.
 
 ```rust
 #[derive(Debug, Clone, SimpleObject)]
@@ -803,6 +803,7 @@ Linked conversation count for one task.
 pub struct TaskConversationCountGql {
     pub task_id: String,
     pub count: usize,
+    pub running_agents: Vec<String>,
 }
 ```
 
@@ -1341,7 +1342,7 @@ struct SessionLookup<'a> {
     active_awaits: HashSet<(String, String)>,
     pending_questions: HashSet<(String, String)>,
     open_goals: HashSet<(String, String)>,
-    caller_user: Option<&'a str>,
+    caller: adi_agents::launcher::HumanCaller<'a>,
     watched: &'a HashSet<String>,
     muted: &'a HashSet<String>,
     started_by_me_enabled: bool,
@@ -2783,12 +2784,14 @@ pub struct UpdateTask {
 
 ### struct `TaskConversationsState`
 
-`GET /api/tasks/conversations` — count of linked agent conversations per task id.
+`GET /api/tasks/conversations` — count of linked agent conversations per task id, plus the names of any agents currently running a conversation linked to that task.
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskConversationsState {
     pub counts: std::collections::BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub running_agents: std::collections::BTreeMap<String, Vec<String>>,
 }
 ```
 

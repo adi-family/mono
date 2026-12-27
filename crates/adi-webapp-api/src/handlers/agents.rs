@@ -1648,7 +1648,7 @@ fn matches_run_filter_one(
     agent_name: &str,
     filter: Option<RunFilter>,
     starred: &std::collections::HashSet<&str>,
-    asking_user: Option<&str>,
+    caller: adi_agents::launcher::HumanCaller<'_>,
 ) -> bool {
     let Some(filter) = filter else {
         return true;
@@ -1656,10 +1656,7 @@ fn matches_run_filter_one(
     r.pending_question.is_some()
         || match filter {
             RunFilter::Mine => adi_agents::launcher::is_human(&r.launched_by),
-            RunFilter::Me => {
-                adi_agents::launcher::is_human(&r.launched_by)
-                    && adi_agents::launcher::human_user(&r.launched_by) == asking_user
-            }
+            RunFilter::Me => adi_agents::launcher::matches_human_caller(&r.launched_by, caller),
             RunFilter::Starred => starred.contains(agent_name),
         }
 }
@@ -1708,6 +1705,8 @@ pub(crate) fn active_thread_runs_among(
 ) -> ActiveThreadRunsResult {
     let who = asking_user(sender);
     let asking_user_owned = who.map(ToString::to_string);
+    let machine = caller_machine(store.config(), sender);
+    let caller = human_caller(sender, machine.as_deref());
     // Read pending questions and awaits once right after `store.list()` (matching
     // `all_agent_runs_among` ordering).
     let waiting = Waiting::of(store);
@@ -1738,7 +1737,7 @@ pub(crate) fn active_thread_runs_among(
         .collect();
     let launcher_sql = match filter {
         Some(RunFilter::Mine) => Some(adi_agents::store::LauncherSqlFilter::Human),
-        Some(RunFilter::Me) => Some(adi_agents::store::LauncherSqlFilter::HumanUser(who)),
+        Some(RunFilter::Me) => Some(adi_agents::store::LauncherSqlFilter::HumanCaller(caller)),
         Some(RunFilter::Starred) | None => None,
     };
 
@@ -1791,7 +1790,13 @@ pub(crate) fn active_thread_runs_among(
                 ) {
                     let wire = run_info_to_wire(&agent_name, run, &waiting, &awaiting);
                     if matches_hidden_run(&wire, hidden)
-                        && matches_run_filter_one(&wire, &agent_name, filter, &starred_agents, who)
+                        && matches_run_filter_one(
+                            &wire,
+                            &agent_name,
+                            filter,
+                            &starred_agents,
+                            caller,
+                        )
                     {
                         out.push((agent_name.clone(), wire));
                     }
@@ -2050,8 +2055,10 @@ pub(crate) fn all_agent_runs_among(
     // answer for the client to mirror `?filter=me` over `watch.runs`, which never asks the
     // server.
     let who = asking_user(sender);
+    let machine = caller_machine(store.config(), sender);
+    let caller = human_caller(sender, machine.as_deref());
     if let Some(filter) = filter {
-        runs = filter_by_run(runs, filter, &starred, who);
+        runs = filter_by_run(runs, filter, &starred, caller);
     }
     // Counted after the `hidden` and `filter` narrowings and before the `limit` cut, so the
     // rail's "N older", the Hidden band's count and a narrowed view's count each describe the
@@ -2299,6 +2306,37 @@ pub(super) fn asking_user<'a>(sender: Option<FleetSender<'a>>) -> Option<&'a str
         .map(|s| s.user)
 }
 
+/// Originating machine id for the caller — the peer's pinned `petname` (falling back to
+/// `nickname`) for fleet requests, or this machine's own mesh nickname for local requests.
+/// Matches [`attribute_human`] so `RunFilter::Me`, unread counts, and notifications separate
+/// distinct peers that authenticate with the same credential username.
+pub(crate) fn caller_machine(
+    config: &adi_config::Config,
+    sender: Option<FleetSender<'_>>,
+) -> Option<String> {
+    match sender {
+        Some(s) => (!s.petname.trim().is_empty())
+            .then(|| s.petname.trim().to_string())
+            .or_else(|| (!s.nickname.trim().is_empty()).then(|| s.nickname.trim().to_string())),
+        None => {
+            let local_name = adi_mesh::node::nickname_in(config);
+            (!local_name.trim().is_empty()).then(|| local_name.trim().to_string())
+        }
+    }
+}
+
+/// Build the canonical [`adi_agents::launcher::HumanCaller`] for `sender` and `machine`.
+pub(crate) fn human_caller<'a>(
+    sender: Option<FleetSender<'a>>,
+    machine: Option<&'a str>,
+) -> adi_agents::launcher::HumanCaller<'a> {
+    adi_agents::launcher::HumanCaller {
+        is_remote: sender.is_some(),
+        user: asking_user(sender),
+        machine,
+    }
+}
+
 /// Attribute a human launch with who asked ([`asking_user`]) and which machine originated it:
 /// - Local launch (`sender: None`) → `human@<local-node>` (preserving an explicit `@machine` or
 ///   `:user` if already set).
@@ -2374,7 +2412,7 @@ fn filter_by_run(
     mut agents: Vec<AgentRuns>,
     filter: RunFilter,
     starred: &std::collections::HashSet<&str>,
-    asking_user: Option<&str>,
+    caller: adi_agents::launcher::HumanCaller<'_>,
 ) -> Vec<AgentRuns> {
     for a in &mut agents {
         let agent_starred = starred.contains(a.name.as_str());
@@ -2383,8 +2421,7 @@ fn filter_by_run(
                 || match filter {
                     RunFilter::Mine => adi_agents::launcher::is_human(&r.launched_by),
                     RunFilter::Me => {
-                        adi_agents::launcher::is_human(&r.launched_by)
-                            && adi_agents::launcher::human_user(&r.launched_by) == asking_user
+                        adi_agents::launcher::matches_human_caller(&r.launched_by, caller)
                     }
                     RunFilter::Starred => agent_starred,
                 }
@@ -6825,14 +6862,19 @@ mod tests {
 
         let starred: std::collections::HashSet<&str> = ["looper"].into_iter().collect();
 
-        let mine = filter_by_run(agents.clone(), RunFilter::Mine, &starred, None);
+        let local = adi_agents::launcher::HumanCaller {
+            is_remote: false,
+            user: None,
+            machine: None,
+        };
+        let mine = filter_by_run(agents.clone(), RunFilter::Mine, &starred, local);
         assert_eq!(
             kept(&mine),
             ["solver-500", "solver-400"],
             "only what a person launched, plus the asking one whoever launched it",
         );
 
-        let starred_only = filter_by_run(agents, RunFilter::Starred, &starred, None);
+        let starred_only = filter_by_run(agents, RunFilter::Starred, &starred, local);
         assert_eq!(
             kept(&starred_only),
             ["solver-400", "looper-200", "looper-100"],
@@ -6845,21 +6887,40 @@ mod tests {
     /// asking under a name of their own.
     #[test]
     fn me_narrows_mine_to_the_asking_identity() {
-        let mut agents = vec![listing("solver", &[500, 400, 300])];
-        agents[0].runs[0].launched_by = "human:igor".to_string();
-        agents[0].runs[1].launched_by = "human:pat".to_string();
-        agents[0].runs[2].launched_by = "human".to_string(); // a local, unnamed launch
+        let mut agents = vec![listing("solver", &[500, 450, 400, 300])];
+        agents[0].runs[0].launched_by = "human:igor@igors-mac".to_string();
+        agents[0].runs[1].launched_by = "human:igor@slavas-box".to_string();
+        agents[0].runs[2].launched_by = "human:pat".to_string();
+        agents[0].runs[3].launched_by = "human".to_string(); // a local, unnamed launch
 
         let no_star = std::collections::HashSet::new();
 
-        let as_igor = filter_by_run(agents.clone(), RunFilter::Me, &no_star, Some("igor"));
+        let as_igor = filter_by_run(
+            agents.clone(),
+            RunFilter::Me,
+            &no_star,
+            adi_agents::launcher::HumanCaller {
+                is_remote: true,
+                user: Some("igor"),
+                machine: Some("igors-mac"),
+            },
+        );
         assert_eq!(
             kept(&as_igor),
             ["solver-500"],
-            "only the run named for the asker"
+            "only the run matching both username and originating peer machine"
         );
 
-        let as_nobody = filter_by_run(agents, RunFilter::Me, &no_star, None);
+        let as_nobody = filter_by_run(
+            agents,
+            RunFilter::Me,
+            &no_star,
+            adi_agents::launcher::HumanCaller {
+                is_remote: false,
+                user: None,
+                machine: None,
+            },
+        );
         assert_eq!(
             kept(&as_nobody),
             ["solver-300"],

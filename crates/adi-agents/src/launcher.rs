@@ -97,6 +97,55 @@ pub fn human_machine(launched_by: &str) -> Option<&str> {
     (!machine.is_empty()).then_some(machine)
 }
 
+/// Identifies the person and machine behind a request when checking whether a human-launched
+/// session belongs to that caller (`RunFilter::Me`, unread counts, "Started by me" notifications).
+///
+/// Two paired peers may authenticate with the same credential username (e.g. both
+/// `igors-macbook-pro` and `teremec` using `"adi"`), so the originating machine (`@<machine>` /
+/// fleet petname) must also match whenever the session recorded one. Legacy sessions without
+/// `@<machine>` still match by username alone for remote peers, or bare `"human"` for local
+/// callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HumanCaller<'a> {
+    pub is_remote: bool,
+    pub user: Option<&'a str>,
+    pub machine: Option<&'a str>,
+}
+
+/// Whether `launched_by` is a human launch owned by `caller`.
+#[must_use]
+pub fn matches_human_caller(launched_by: &str, caller: HumanCaller<'_>) -> bool {
+    if !is_human(launched_by) {
+        return false;
+    }
+    let run_user = human_user(launched_by);
+    let run_machine = human_machine(launched_by);
+    let caller_user = caller.user.map(str::trim).filter(|s| !s.is_empty());
+    let caller_machine = caller.machine.map(str::trim).filter(|s| !s.is_empty());
+
+    if !caller.is_remote {
+        if run_user.is_some() {
+            return false;
+        }
+        return match (run_machine, caller_machine) {
+            (Some(rm), Some(cm)) => rm == cm,
+            (None, _) | (Some(_), None) => true,
+        };
+    }
+
+    if let Some(cu) = caller_user {
+        if run_user != Some(cu) {
+            return false;
+        }
+        match (run_machine, caller_machine) {
+            (Some(rm), Some(cm)) => rm == cm,
+            (None, _) | (Some(_), None) => true,
+        }
+    } else {
+        run_user.is_none() && caller_machine.is_some() && run_machine == caller_machine
+    }
+}
+
 /// Whether this vocabulary's owner counts as "mine" for the **Agents page's** Mine filter — a
 /// different question from [`is_human`], which the sessions rail's own "started by me" filter asks
 /// of the same three words.
@@ -184,5 +233,52 @@ mod tests {
         assert!(is_mine(""), "no definition has ever had this filled in");
         assert!(!is_mine(AUTOMATION));
         assert!(!is_mine("agent:adi-agent"));
+    }
+
+    #[test]
+    fn matches_human_caller_separates_peers_sharing_a_username() {
+        let ihor = HumanCaller {
+            is_remote: true,
+            user: Some("adi"),
+            machine: Some("igors-macbook-pro"),
+        };
+        let slava = HumanCaller {
+            is_remote: true,
+            user: Some("adi"),
+            machine: Some("teremec"),
+        };
+        let local = HumanCaller {
+            is_remote: false,
+            user: None,
+            machine: Some("hetzner-nosh"),
+        };
+        let unnamed_peer = HumanCaller {
+            is_remote: true,
+            user: None,
+            machine: Some("guest-laptop"),
+        };
+
+        assert!(matches_human_caller("human:adi@igors-macbook-pro", ihor));
+        assert!(!matches_human_caller("human:adi@teremec", ihor));
+        assert!(
+            matches_human_caller("human:adi", ihor),
+            "legacy launch without @machine still matches its user"
+        );
+        assert!(!matches_human_caller("human", ihor));
+        assert!(!matches_human_caller("human@hetzner-nosh", ihor));
+        assert!(!matches_human_caller("automation", ihor));
+        assert!(!matches_human_caller("agent:ihor-base", ihor));
+
+        assert!(matches_human_caller("human:adi@teremec", slava));
+        assert!(!matches_human_caller("human:adi@igors-macbook-pro", slava));
+
+        assert!(matches_human_caller("human", local));
+        assert!(matches_human_caller("human@hetzner-nosh", local));
+        assert!(!matches_human_caller("human@teremec", local));
+        assert!(!matches_human_caller("human:adi@teremec", local));
+
+        assert!(matches_human_caller("human@guest-laptop", unnamed_peer));
+        assert!(!matches_human_caller("human", unnamed_peer));
+        assert!(!matches_human_caller("human@hetzner-nosh", unnamed_peer));
     }
 }

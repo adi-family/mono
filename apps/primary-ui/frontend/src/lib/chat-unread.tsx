@@ -8,23 +8,28 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "react-router-dom";
 
 import { appApiBase, IS_PRIMARY_APP } from "./app-api";
+import type { Conversation, ConversationIndex } from "./app-chat";
 import { agentFeatureId } from "./app-chat/fleet";
 import { AppChatError } from "./app-chat/types";
+import { indexRows } from "./app-chat-model";
 import { chatQueryKeys, customChatRouteId } from "./app-chat-queries";
 import { useChatSelection } from "./app-chat-selection";
 import { routeNode, sourceKey } from "./app-chat-sources";
 import { folderAgentItemKey, folderPinnedItemKey, folderThreadItemKey } from "./chat-folders";
 import type { CustomChatSummary } from "./custom-chats";
 import { liveHub } from "./live-ws";
+import { isLaunchedByOtherHuman } from "./notifications-api";
+import { getUserProfile, savedUserProfile } from "./user-profiles";
 import {
   agentUnreadFromStates,
   applyOptimisticAllRead,
   applyOptimisticConversationRead,
   applyOptimisticRoomRead,
+  chatConversationUnreadKey,
   conversationUnreadFromStates,
   fetchChatUnread,
   markAllChatsReadRequest,
@@ -412,21 +417,119 @@ export function ChatUnreadProvider({ children }: { children: ReactNode }) {
     ],
   );
 
+  const viewerProfileResults = useQueries({
+    queries: activeSources.map((source) => ({
+      queryKey: chatQueryKeys.userProfile(source),
+      queryFn: ({ signal }: { signal: AbortSignal }) => getUserProfile(signal, source),
+      enabled: source !== undefined,
+      staleTime: 60_000,
+      retry: false,
+      initialData: () => savedUserProfile(source)?.data,
+      initialDataUpdatedAt: () => savedUserProfile(source)?.savedAt,
+    })),
+    combine: (results) => results.map(({ data }) => data?.id),
+  });
+  const viewerMachineBySource = useMemo(() => {
+    const map = new Map<string, string>();
+    activeSources.forEach((source, index) => {
+      const id = viewerProfileResults[index];
+      if (id) map.set(sourceKey(source), id);
+    });
+    return map;
+  }, [activeSources, viewerProfileResults]);
+
+  const [conversationCacheRev, setConversationCacheRev] = useState(0);
+  useEffect(() => {
+    const cache = queryClient.getQueryCache();
+    return cache.subscribe((event) => {
+      if (event.type !== "updated" || event.action.type !== "success") return;
+      const key = event.query.queryKey;
+      if (
+        Array.isArray(key) &&
+        key[0] === "app-chat" &&
+        (key[1] === "conversations" || key[1] === "active-threads" || key[1] === "agent-threads")
+      ) {
+        setConversationCacheRev((rev) => rev + 1);
+      }
+    });
+  }, [queryClient]);
+
+  // Client-side guard against un-upgraded remote nodes that still return other peers' human
+  // conversations in `/api/chats/unread`: drop any unread entry whose cached run metadata shows
+  // it was launched by a different human/peer than the current viewer.
+  const excludedUnreadKeys = useMemo(() => {
+    void conversationCacheRev;
+    const excluded = new Set<string>();
+    const inspect = (rows: readonly Conversation[]) => {
+      for (const row of rows) {
+        const srcKey = sourceKey(row.source);
+        const viewerMachine = viewerMachineBySource.get(srcKey);
+        if (isLaunchedByOtherHuman(row, viewerMachine)) {
+          excluded.add(`${srcKey}\0${chatConversationUnreadKey(row.agent, row.runId)}`);
+        }
+      }
+    };
+    for (const [, data] of queryClient.getQueriesData<ConversationIndex>({
+      queryKey: chatQueryKeys.allIndexes,
+    })) {
+      if (data) inspect(indexRows(data));
+    }
+    for (const [, data] of queryClient.getQueriesData<Conversation[]>({
+      queryKey: chatQueryKeys.allActiveThreads,
+    })) {
+      if (Array.isArray(data)) inspect(data);
+    }
+    for (const [, data] of queryClient.getQueriesData<{ items?: Conversation[] }>({
+      queryKey: chatQueryKeys.allAgentThreads,
+    })) {
+      if (Array.isArray(data?.items)) inspect(data.items);
+    }
+    return excluded;
+  }, [conversationCacheRev, queryClient, viewerMachineBySource]);
+
+  const filteredStatesBySource = useMemo(() => {
+    if (excludedUnreadKeys.size === 0) return statesBySource;
+    let changed = false;
+    const next: Record<string, ChatUnreadState> = {};
+    for (const [srcKey, state] of Object.entries(statesBySource)) {
+      let stateChanged = false;
+      const conversations: Record<string, number> = {};
+      for (const [convKey, count] of Object.entries(state.conversations)) {
+        if (excludedUnreadKeys.has(`${srcKey}\0${convKey}`)) {
+          stateChanged = true;
+          continue;
+        }
+        conversations[convKey] = count;
+      }
+      if (stateChanged) {
+        changed = true;
+        const total =
+          Object.values(state.rooms).reduce((sum, n) => sum + n, 0) +
+          Object.values(conversations).reduce((sum, n) => sum + n, 0);
+        next[srcKey] = { ...state, conversations, total };
+      } else {
+        next[srcKey] = state;
+      }
+    }
+    return changed ? next : statesBySource;
+  }, [excludedUnreadKeys, statesBySource]);
+
   const roomUnread = useCallback(
     (roomId: string, source?: string, summaryUnread?: number) =>
-      roomUnreadFromStates(statesBySource, roomId, source, summaryUnread),
-    [statesBySource],
+      roomUnreadFromStates(filteredStatesBySource, roomId, source, summaryUnread),
+    [filteredStatesBySource],
   );
 
   const conversationUnread = useCallback(
     (agent: string, runId: string, source?: string) =>
-      conversationUnreadFromStates(statesBySource, agent, runId, source),
-    [statesBySource],
+      conversationUnreadFromStates(filteredStatesBySource, agent, runId, source),
+    [filteredStatesBySource],
   );
 
   const agentUnread = useCallback(
-    (agent: string, source?: string) => agentUnreadFromStates(statesBySource, agent, source),
-    [statesBySource],
+    (agent: string, source?: string) =>
+      agentUnreadFromStates(filteredStatesBySource, agent, source),
+    [filteredStatesBySource],
   );
 
   const totalUnreadFilter = useMemo<TotalUnreadFilter>(() => {
@@ -458,13 +561,13 @@ export function ChatUnreadProvider({ children }: { children: ReactNode }) {
   }, [active, chatFolders, featuredAgents, filter, hasUserConfig, sources.local]);
 
   const totalUnread = useMemo(
-    () => totalUnreadFromStates(statesBySource, totalUnreadFilter),
-    [statesBySource, totalUnreadFilter],
+    () => totalUnreadFromStates(filteredStatesBySource, totalUnreadFilter),
+    [filteredStatesBySource, totalUnreadFilter],
   );
 
   const value = useMemo<ChatUnreadContextValue>(
     () => ({
-      statesBySource,
+      statesBySource: filteredStatesBySource,
       totalUnread,
       roomUnread,
       conversationUnread,
@@ -474,7 +577,7 @@ export function ChatUnreadProvider({ children }: { children: ReactNode }) {
       markAllRead,
     }),
     [
-      statesBySource,
+      filteredStatesBySource,
       totalUnread,
       roomUnread,
       conversationUnread,

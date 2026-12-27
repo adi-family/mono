@@ -85,6 +85,7 @@ import {
   sameConversation,
   sourceKey,
 } from "../lib/app-chat-sources";
+import { isLaunchedByOtherHuman } from "../lib/notifications-api";
 import { conversationHref } from "../lib/app-chat-transcript";
 
 import { AgentContextMenu, type AgentContextTarget } from "./AgentContextMenu";
@@ -728,6 +729,7 @@ export function AppChatSidebar() {
         const olderRows = olderFolderThreadsBySource[sourceKey(spec.source)] ?? [];
         const rows = mergeThreadPages(headRows, olderRows);
         const agents = agentsBySource[spec.position] ?? [];
+        const viewerMachine = viewerIdBySource.get(sourceKey(spec.source));
         return rows
           .map((row): Conversation => {
             const owner = agents.find((agent) => agent.name === row.agent);
@@ -744,10 +746,11 @@ export function AppChatSidebar() {
           })
           .filter(
             (row) =>
-              matchesConversationFilter(row, filter, active) ||
-              activeFolderIncludedAgentKeys?.has(
+              matchesConversationFilter(row, filter, active, viewerMachine) ||
+              (activeFolderIncludedAgentKeys?.has(
                 JSON.stringify([sourceKey(row.source), row.agent]),
-              ),
+              ) &&
+                !isLaunchedByOtherHuman(row, viewerMachine)),
           );
       })
       .sort((a, b) => b.lastActivity - a.lastActivity);
@@ -761,6 +764,7 @@ export function AppChatSidebar() {
     olderFolderThreadsBySource,
     sourceStates,
     agentsBySource,
+    viewerIdBySource,
     filter,
     active,
     activeFolderIncludedAgentKeys,

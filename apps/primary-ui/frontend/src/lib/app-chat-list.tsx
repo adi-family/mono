@@ -69,6 +69,7 @@ import { useChatSelection } from "./app-chat-selection";
 import { conversationKey, sameConversation, sourceKey } from "./app-chat-sources";
 import { useChatThread } from "./app-chat-thread";
 import { reportEvent } from "./event-log";
+import { getUserProfile, savedUserProfile } from "./user-profiles";
 
 export interface HiddenChatUndo {
   id: number;
@@ -372,11 +373,25 @@ function useListState() {
     rememberRunAgent,
   ]);
 
+  const viewerProfileResults = useQueries({
+    queries: sourceList.map((source) => ({
+      queryKey: chatQueryKeys.userProfile(source),
+      queryFn: ({ signal }: { signal: AbortSignal }) => getUserProfile(signal, source),
+      enabled: enabled && source !== undefined,
+      staleTime: 60_000,
+      retry: false,
+      initialData: () => savedUserProfile(source)?.data,
+      initialDataUpdatedAt: () => savedUserProfile(source)?.savedAt,
+    })),
+    combine: (results) => results.map(({ data }) => data?.id),
+  });
+
   const sourceStates = sourceList.map((source, position) => {
     const result = indexResults[position];
     const index = shownIndexes[position];
     const error = result.error ?? agentResults[position]?.error;
     const agents = agentsBySource[position] ?? [];
+    const viewerMachine = viewerProfileResults[position];
     return {
       ...buildSourceRows({
         source,
@@ -389,6 +404,7 @@ function useListState() {
         active,
         snapshot,
         remembered,
+        viewerMachine,
       }),
       isLoading: result.isPending,
       /** Still the rows saved on an earlier visit; this machine has not answered on this one. */
@@ -421,6 +437,7 @@ function useListState() {
           const olderRows = olderActiveThreadsBySource[sourceKey(spec.source)] ?? [];
           const rows = mergeThreadPages(headRows, olderRows);
           const agents = agentsBySource[position] ?? [];
+          const viewerMachine = viewerProfileResults[position];
           return rows
             .map((row): Conversation => {
               const owner = agents.find((agent) => agent.name === row.agent);
@@ -449,7 +466,7 @@ function useListState() {
                 !includeHidden &&
                 !row.pendingQuestion &&
                 overlays[conversationKey(row)]?.hidden === true;
-              return !putAway && matchesConversationFilter(row, filter, active);
+              return !putAway && matchesConversationFilter(row, filter, active, viewerMachine);
             });
         })
         .sort((a, b) => b.lastActivity - a.lastActivity),
@@ -460,6 +477,7 @@ function useListState() {
       olderActiveThreadsBySource,
       sourceStates,
       agentsBySource,
+      viewerProfileResults,
       hasSnapshot,
       snapshotRunning,
       snapshotPendingQuestion,
