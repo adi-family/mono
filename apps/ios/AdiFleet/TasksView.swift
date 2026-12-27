@@ -140,25 +140,28 @@ struct TasksView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            VStack(spacing: 0) {
-                if !model.nodes.isEmpty {
-                    filterBar
-                    Hairline()
+            Group {
+                if model.nodes.isEmpty {
+                    emptyUnpaired
+                } else if store.items.isEmpty {
+                    emptyQuiet
+                } else {
+                    list
                 }
-                Group {
-                    if model.nodes.isEmpty {
-                        emptyUnpaired
-                    } else if store.items.isEmpty {
-                        emptyQuiet
-                    } else {
-                        list
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if !model.nodes.isEmpty {
+                    VStack(spacing: 0) {
+                        filterBar
+                        Hairline()
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .background(ADI.bg)
             .navigationTitle("Tasks")
             .adiInlineTitle()
+            .searchable(text: $query, prompt: "Search tasks")
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
@@ -387,7 +390,7 @@ struct TasksView: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .searchable(text: $query, prompt: "Search tasks")
+        .contentMargins(.top, 0, for: .scrollContent)
         .refreshable { await store.refresh(model.nodes) }
     }
 

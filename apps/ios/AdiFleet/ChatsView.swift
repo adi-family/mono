@@ -34,30 +34,33 @@ struct ChatsView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            VStack(spacing: 0) {
-                if !model.nodes.isEmpty {
-                    folderBar
-                    Hairline()
+            Group {
+                if model.nodes.isEmpty {
+                    unpaired
+                } else if store.chats.isEmpty
+                    && store.sidebarAgents.isEmpty
+                    && store.agents.isEmpty
+                    && store.rooms.isEmpty
+                    && store.featuredUsers.isEmpty
+                {
+                    quiet
+                } else {
+                    list
                 }
-                Group {
-                    if model.nodes.isEmpty {
-                        unpaired
-                    } else if store.chats.isEmpty
-                        && store.sidebarAgents.isEmpty
-                        && store.agents.isEmpty
-                        && store.rooms.isEmpty
-                        && store.featuredUsers.isEmpty
-                    {
-                        quiet
-                    } else {
-                        list
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if !model.nodes.isEmpty {
+                    VStack(spacing: 0) {
+                        folderBar
+                        Hairline()
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .background(ADI.bg)
             .navigationTitle("Chats")
             .adiInlineTitle()
+            .searchable(text: $query, prompt: "Search chats & agents")
             .adiDestinations(model: model, chats: store, tasks: tasks, knowledge: knowledge) {
                 path.append($0)
             }
@@ -432,7 +435,7 @@ struct ChatsView: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .searchable(text: $query, prompt: "Search chats & agents")
+        .contentMargins(.top, 0, for: .scrollContent)
         .refreshable {
             await store.refresh(model.nodes)
             await store.refreshFolderCatalog(model.nodes)

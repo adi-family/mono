@@ -131,27 +131,30 @@ struct KnowledgeView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            VStack(spacing: 0) {
-                if !model.nodes.isEmpty {
-                    filterBar
-                    Hairline()
+            Group {
+                if model.nodes.isEmpty {
+                    emptyUnpaired
+                } else if !query.trimmingCharacters(in: .whitespaces).isEmpty {
+                    searchResultsList
+                } else if store.bases.isEmpty {
+                    emptyQuiet
+                } else {
+                    basesList
                 }
-                Group {
-                    if model.nodes.isEmpty {
-                        emptyUnpaired
-                    } else if !query.trimmingCharacters(in: .whitespaces).isEmpty {
-                        searchResultsList
-                    } else if store.bases.isEmpty {
-                        emptyQuiet
-                    } else {
-                        basesList
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if !model.nodes.isEmpty {
+                    VStack(spacing: 0) {
+                        filterBar
+                        Hairline()
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .background(ADI.bg)
             .navigationTitle("Knowledge")
             .adiInlineTitle()
+            .searchable(text: $query, prompt: "Search knowledge")
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
@@ -338,7 +341,7 @@ struct KnowledgeView: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .searchable(text: $query, prompt: "Search knowledge")
+        .contentMargins(.top, 0, for: .scrollContent)
         .refreshable { await store.refresh(model.nodes) }
     }
 
@@ -400,7 +403,7 @@ struct KnowledgeView: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .searchable(text: $query, prompt: "Search knowledge")
+        .contentMargins(.top, 0, for: .scrollContent)
     }
 
     private var emptyUnpaired: some View {

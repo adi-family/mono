@@ -157,6 +157,8 @@ enum ADI {
         UIToolbar.appearance().standardAppearance = toolbar
         UIToolbar.appearance().scrollEdgeAppearance = toolbar
 
+        UIRefreshControl.appearance().tintColor = UIColor(ink2)
+
         // A segmented control (§6): the raised surface, the chosen segment a tone change.
         let segmented = UISegmentedControl.appearance()
         segmented.backgroundColor = UIColor(bgRaise)
