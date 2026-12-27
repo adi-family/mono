@@ -1,11 +1,7 @@
+import PhotosUI
 import SwiftUI
 
-/// One conversation with an agent.
-///
-/// The transcript is the product (§2.1): it sits on the page surface in the largest body type the
-/// app has, at a reading measure, and everything else on the screen is dimmer than it. What the
-/// agent *did* — its tool calls, its thinking — is folded into one-line receipts between the
-/// things it said. The send button is the screen's one orange.
+/// One conversation with an agent, styled as a native Telegram-like messenger thread.
 struct ChatView: View {
     let route: ChatRoute
     let model: FleetModel
@@ -15,7 +11,24 @@ struct ChatView: View {
 
     @State private var thread: ChatThread
     @State private var draft = ""
+    @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var pendingUploads: [PendingAttachment] = []
+    @State private var uploadError: String?
+    @State private var previewImage: PreviewedImage?
     @FocusState private var typing: Bool
+
+    struct PendingAttachment: Identifiable {
+        let id = UUID()
+        let preview: ChatPlatformImage
+        var uploaded: ChatAttachment?
+        var uploading: Bool
+    }
+
+    struct PreviewedImage: Identifiable {
+        let id = UUID()
+        let image: ChatPlatformImage
+        let title: String
+    }
 
     init(route: ChatRoute, model: FleetModel, store: ChatStore, navigate: @escaping (AdiDestination) -> Void) {
         self.route = route
@@ -45,7 +58,7 @@ struct ChatView: View {
                         // the content and asks for another: scrolling up through a long answer spun the main
                         // thread without ever settling. A read holds one page of turns, which is cheap to
                         // lay out whole.
-                        VStack(alignment: .leading, spacing: 18) {
+                        VStack(alignment: .leading, spacing: 10) {
                             if !thread.loaded {
                                 ProgressView()
                                     .controlSize(.regular)
@@ -57,14 +70,32 @@ struct ChatView: View {
                                     .buttonStyle(.adi(.quiet, .small))
                                     .frame(maxWidth: .infinity)
                             }
-                            ForEach(thread.turns) { turn in
-                                TurnView(turn: turn, thread: thread) { text in
-                                    Task {
-                                        if await thread.send(text) {
-                                            withAnimation(nil) { proxy.scrollTo(Self.end, anchor: .bottom) }
-                                        }
-                                    }
+                            ForEach(Array(thread.turns.enumerated()), id: \.element.id) { index, turn in
+                                if let dayLabel = Self.dayHeader(for: turn, previous: index > 0 ? thread.turns[index - 1] : nil) {
+                                    Text(dayLabel)
+                                        .font(ADI.sans(11.5, .medium))
+                                        .foregroundStyle(ADI.ink2)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4)
+                                        .background(ADI.bgRaise.opacity(0.9), in: Capsule())
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 6)
                                 }
+                                TurnView(
+                                    node: route.node,
+                                    turn: turn,
+                                    thread: thread,
+                                    onSendSnippet: { text in
+                                        Task {
+                                            if await thread.send(text) {
+                                                withAnimation(nil) { proxy.scrollTo(Self.end, anchor: .bottom) }
+                                            }
+                                        }
+                                    },
+                                    onPreviewImage: { img, title in
+                                        previewImage = PreviewedImage(image: img, title: title)
+                                    }
+                                )
                             }
                             if let ask = thread.ask {
                                 AskCard(ask: ask) { replies in await thread.answer(ask, replies: replies) }
@@ -72,10 +103,10 @@ struct ChatView: View {
                                     // not carry over to it.
                                     .id(ask.id)
                             }
-                            Color.clear.frame(height: 4).id(Self.end)
+                            Color.clear.frame(height: 6).id(Self.end)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 14)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 12)
                         .frame(maxWidth: 720)
                         .frame(maxWidth: .infinity)
                     }
@@ -158,9 +189,107 @@ struct ChatView: View {
             return .handled
         })
         .task { await thread.follow() }
+        .onChange(of: pickerItems) { _, items in
+            guard !items.isEmpty else { return }
+            let batch = items
+            pickerItems = []
+            Task { await handlePickedPhotos(batch) }
+        }
+        .sheet(item: $previewImage) { item in
+            NavigationStack {
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    #if os(iOS)
+                    Image(uiImage: item.image)
+                        .resizable()
+                        .scaledToFit()
+                    #else
+                    Image(nsImage: item.image)
+                        .resizable()
+                        .scaledToFit()
+                    #endif
+                }
+                .navigationTitle(item.title)
+                .adiInlineTitle()
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Done") { previewImage = nil }
+                    }
+                }
+            }
+        }
     }
 
     private static let end = "end"
+
+    private static func dayHeader(for turn: Turn, previous: Turn?) -> String? {
+        guard turn.at > 0 else { return nil }
+        let date = Date(timeIntervalSince1970: Double(turn.at) / 1000)
+        let cal = Calendar.current
+        if let previous, previous.at > 0 {
+            let prevDate = Date(timeIntervalSince1970: Double(previous.at) / 1000)
+            if cal.isDate(date, inSameDayAs: prevDate) { return nil }
+        }
+        if cal.isDateInToday(date) { return "Today" }
+        if cal.isDateInYesterday(date) { return "Yesterday" }
+        return date.formatted(.dateTime.month(.abbreviated).day())
+    }
+
+    private func handlePickedPhotos(_ items: [PhotosPickerItem]) async {
+        uploadError = nil
+        for item in items {
+            guard let raw = try? await item.loadTransferable(type: Data.self),
+                  let prepared = Self.prepareImageUpload(raw)
+            else {
+                uploadError = "Could not load selected image."
+                continue
+            }
+            let entry = PendingAttachment(preview: prepared.image, uploaded: nil, uploading: true)
+            pendingUploads.append(entry)
+            let entryID = entry.id
+            do {
+                let uploaded = try await thread.uploadImage(
+                    prepared.data,
+                    filename: "photo-\(Int(Date().timeIntervalSince1970)).jpg",
+                    mediaType: "image/jpeg"
+                )
+                if let idx = pendingUploads.firstIndex(where: { $0.id == entryID }) {
+                    pendingUploads[idx].uploaded = uploaded
+                    pendingUploads[idx].uploading = false
+                }
+            } catch {
+                pendingUploads.removeAll { $0.id == entryID }
+                uploadError = error.localizedDescription
+            }
+        }
+    }
+
+    /// Resize down to max 2048px and JPEG-encode so uploads stay fast and well under 5 MB.
+    private static func prepareImageUpload(_ raw: Data) -> (data: Data, image: ChatPlatformImage)? {
+        #if os(iOS)
+        guard let original = UIImage(data: raw) else { return nil }
+        let maxSide: CGFloat = 2048
+        let size = original.size
+        let scale = min(1, maxSide / max(size.width, size.height, 1))
+        let target: UIImage
+        if scale < 1 {
+            let newSize = CGSize(width: floor(size.width * scale), height: floor(size.height * scale))
+            let renderer = UIGraphicsImageRenderer(size: newSize)
+            target = renderer.image { _ in original.draw(in: CGRect(origin: .zero, size: newSize)) }
+        } else {
+            target = original
+        }
+        guard let jpeg = target.jpegData(compressionQuality: 0.85) else { return nil }
+        return (jpeg, target)
+        #else
+        guard let original = NSImage(data: raw),
+              let tiff = original.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+        else { return nil }
+        return (jpeg, original)
+        #endif
+    }
 
     /// The conversation's own page on the panel's web UI.
     private static func panelPath(_ agent: String, _ run: String) -> String {
@@ -193,10 +322,13 @@ struct ChatView: View {
         .padding(.horizontal, 32)
     }
 
-    /// Native capsule composer bar with circular send/stop button and translucent backing.
+    /// Telegram-style native composer bar with photo upload picker, attachment strip, and circular send/stop button.
     private func composer(scroll: @escaping () -> Void) -> some View {
-        let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let stops = empty && thread.running
+        let emptyText = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let uploadedIDs = pendingUploads.compactMap { $0.uploaded?.id }
+        let anyUploading = pendingUploads.contains(where: \.uploading)
+        let hasContent = !emptyText || !uploadedIDs.isEmpty
+        let stops = !hasContent && thread.running
         return VStack(spacing: 0) {
             Hairline()
             VStack(spacing: 8) {
@@ -214,57 +346,127 @@ struct ChatView: View {
                         }
                     )
                 }
-                if let failure = thread.writeFailure ?? thread.failure {
+                if let failure = uploadError ?? thread.writeFailure ?? thread.failure {
                     Note(icon: .triangleAlert, text: failure)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                HStack(alignment: .bottom, spacing: 8) {
-                    TextField("Message", text: $draft, axis: .vertical)
-                        .lineLimit(1...6)
-                        .font(ADI.TextStyle.body)
-                        .foregroundStyle(ADI.ink)
-                        .focused($typing)
-                        .accessibilityIdentifier("composer")
-                        .padding(.vertical, 7)
-                        .padding(.leading, 6)
-                    Button {
-                        #if os(iOS)
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        #endif
-                        if stops {
-                            Task { await thread.stop() }
-                        } else {
-                            let text = draft
-                            draft = ""
-                            Task {
-                                if await thread.send(text) {
-                                    scroll()
-                                } else {
-                                    draft = ChatThread.putBack(text, above: draft)
+                if !pendingUploads.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(pendingUploads) { item in
+                                ZStack(alignment: .topTrailing) {
+                                    Group {
+                                        #if os(iOS)
+                                        Image(uiImage: item.preview)
+                                            .resizable()
+                                            .scaledToFill()
+                                        #else
+                                        Image(nsImage: item.preview)
+                                            .resizable()
+                                            .scaledToFill()
+                                        #endif
+                                    }
+                                    .frame(width: 60, height: 60)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(ADI.line, lineWidth: 1)
+                                    )
+                                    .overlay {
+                                        if item.uploading {
+                                            ZStack {
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .fill(Color.black.opacity(0.45))
+                                                ProgressView().controlSize(.small)
+                                            }
+                                        }
+                                    }
+                                    Button {
+                                        pendingUploads.removeAll { $0.id == item.id }
+                                    } label: {
+                                        LucideIcon(icon: .x, size: .sm, label: "Remove image")
+                                            .foregroundStyle(.white)
+                                            .frame(width: 20, height: 20)
+                                            .background(Color.black.opacity(0.75), in: Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .offset(x: 4, y: -4)
                                 }
+                                .padding(.top, 4)
+                                .padding(.trailing, 4)
                             }
                         }
-                    } label: {
-                        LucideIcon(icon: stops ? .square : .arrowUp, size: .md, label: stops ? "Stop" : "Send")
-                            .foregroundStyle(stops ? ADI.ink : (empty ? ADI.ink3 : ADI.onAccent))
-                            .frame(width: 32, height: 32)
-                            .background(
-                                stops ? ADI.bgActive : (empty ? ADI.chip : ADI.accent),
-                                in: Circle()
-                            )
+                        .padding(.horizontal, 4)
+                    }
+                }
+                HStack(alignment: .bottom, spacing: 8) {
+                    PhotosPicker(
+                        selection: $pickerItems,
+                        maxSelectionCount: max(1, 4 - pendingUploads.count),
+                        matching: .images
+                    ) {
+                        LucideIcon(icon: .paperclip, size: .lg, label: "Attach image")
+                            .foregroundStyle(ADI.ink2)
+                            .frame(width: 34, height: 34)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled((empty && !stops) || thread.sending)
-                    .padding(.bottom, 2)
+                    .disabled(pendingUploads.count >= 4 || thread.sending)
+                    .padding(.bottom, 3)
+
+                    HStack(alignment: .bottom, spacing: 8) {
+                        TextField("Message", text: $draft, axis: .vertical)
+                            .lineLimit(1...6)
+                            .font(ADI.TextStyle.body)
+                            .foregroundStyle(ADI.ink)
+                            .focused($typing)
+                            .accessibilityIdentifier("composer")
+                            .padding(.vertical, 7)
+                            .padding(.leading, 8)
+                        Button {
+                            #if os(iOS)
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            #endif
+                            if stops {
+                                Task { await thread.stop() }
+                            } else {
+                                let text = draft
+                                let attachments = uploadedIDs
+                                let savedPending = pendingUploads
+                                draft = ""
+                                pendingUploads = []
+                                uploadError = nil
+                                Task {
+                                    if await thread.send(text, attachments: attachments) {
+                                        scroll()
+                                    } else {
+                                        draft = ChatThread.putBack(text, above: draft)
+                                        pendingUploads = savedPending
+                                    }
+                                }
+                            }
+                        } label: {
+                            LucideIcon(icon: stops ? .square : .arrowUp, size: .md, label: stops ? "Stop" : "Send")
+                                .foregroundStyle(stops ? ADI.ink : (!hasContent ? ADI.ink3 : ADI.onAccent))
+                                .frame(width: 32, height: 32)
+                                .background(
+                                    stops ? ADI.bgActive : (!hasContent ? ADI.chip : ADI.accent),
+                                    in: Circle()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled((!hasContent && !stops) || thread.sending || anyUploading)
+                        .padding(.bottom, 2)
+                    }
+                    .padding(.leading, 6)
+                    .padding(.trailing, 5)
+                    .padding(.vertical, 4)
+                    .background(ADI.bgRaise, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .stroke(typing ? ADI.lineStrong : ADI.line, lineWidth: 1)
+                    )
                 }
-                .padding(.leading, 10)
-                .padding(.trailing, 5)
-                .padding(.vertical, 4)
-                .background(ADI.bgRaise, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .stroke(typing ? ADI.lineStrong : ADI.line, lineWidth: 1)
-                )
             }
             .padding(.horizontal, 12)
             .padding(.top, 8)
@@ -276,89 +478,208 @@ struct ChatView: View {
     }
 }
 
-// MARK: - Turns
+// MARK: - Turns (Telegram-style bubbles)
 
-/// One message: ours in a tone-shifted block at the right, the agent's as the page itself.
+#if os(iOS)
+typealias ChatPlatformImage = UIImage
+#else
+typealias ChatPlatformImage = NSImage
+#endif
+
+@MainActor
+private final class AttachmentImageCache {
+    static let shared = AttachmentImageCache()
+    private var images: [String: ChatPlatformImage] = [:]
+
+    func cached(node: String, path: String) -> ChatPlatformImage? {
+        images["\(node)::\(path)"]
+    }
+
+    func load(node: String, path: String) async -> ChatPlatformImage? {
+        let key = "\(node)::\(path)"
+        if let hit = images[key] { return hit }
+        guard let data = try? await NodeAPI(node: node).fetchData(path),
+              let img = ChatPlatformImage(data: data)
+        else { return nil }
+        images[key] = img
+        return img
+    }
+}
+
+private struct AttachmentThumbView: View {
+    let node: String
+    let attachment: ChatAttachment
+    let onTap: (ChatPlatformImage, String) -> Void
+    @State private var image: ChatPlatformImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                Button {
+                    onTap(image, attachment.name)
+                } label: {
+                    Group {
+                        #if os(iOS)
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                        #else
+                        Image(nsImage: image)
+                            .resizable()
+                            .scaledToFill()
+                        #endif
+                    }
+                    .frame(maxWidth: 240, maxHeight: 220)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            } else if attachment.isImage {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(ADI.bgRaise)
+                    ProgressView().controlSize(.small)
+                }
+                .frame(width: 160, height: 120)
+            } else {
+                HStack(spacing: 6) {
+                    LucideIcon(icon: .paperclip, size: .sm)
+                        .foregroundStyle(ADI.ink2)
+                    Text(attachment.name)
+                        .font(ADI.TextStyle.small)
+                        .foregroundStyle(ADI.ink)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(ADI.bgRaise, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .task(id: "\(node)::\(attachment.id)") {
+            guard attachment.isImage, !attachment.id.isEmpty else { return }
+            if let hit = AttachmentImageCache.shared.cached(node: node, path: attachment.path) {
+                image = hit
+            } else {
+                image = await AttachmentImageCache.shared.load(node: node, path: attachment.path)
+            }
+        }
+    }
+}
+
+/// One message: Telegram-style outgoing (right) and incoming (left) bubbles with compact timestamps.
 private struct TurnView: View {
+    let node: String
     let turn: Turn
     let thread: ChatThread
     let onSendSnippet: (String) -> Void
+    let onPreviewImage: (ChatPlatformImage, String) -> Void
+
+    private var timeText: String? {
+        guard turn.at > 0 else { return nil }
+        let date = Date(timeIntervalSince1970: Double(turn.at) / 1000)
+        return date.formatted(.dateTime.hour().minute())
+    }
 
     var body: some View {
         if turn.isUser {
             VStack(alignment: .trailing, spacing: 4) {
-                Text(Markdown.inline(turn.text))
-                    .font(ADI.TextStyle.body)
-                    .foregroundStyle(ADI.ink)
-                    .lineSpacing(3)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .background(ADI.bgActive, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .contextMenu {
+                VStack(alignment: .trailing, spacing: 6) {
+                    if !turn.images.isEmpty {
+                        VStack(alignment: .trailing, spacing: 6) {
+                            ForEach(turn.images) { att in
+                                AttachmentThumbView(node: node, attachment: att, onTap: onPreviewImage)
+                            }
+                        }
+                    }
+                    if !turn.text.isEmpty {
+                        Text(Markdown.inline(turn.text))
+                            .font(ADI.TextStyle.body)
+                            .foregroundStyle(ADI.ink)
+                            .lineSpacing(3)
+                            .multilineTextAlignment(.leading)
+                            .textSelection(.enabled)
+                    }
+                    if let timeText {
+                        Text(timeText)
+                            .font(ADI.sans(10.5).monospacedDigit())
+                            .foregroundStyle(ADI.ink3)
+                    }
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 9)
+                .background(ADI.bgActive, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .contextMenu {
+                    if !turn.text.isEmpty {
                         Button("Copy") { Platform.copy(turn.text) }
                     }
-                if turn.attachments > 0 || turn.queued {
+                }
+                if turn.queued {
                     HStack(spacing: 8) {
-                        if turn.attachments > 0 {
-                            Text(turn.attachments == 1 ? "1 attachment" : "\(turn.attachments) attachments")
-                        }
-                        if turn.queued {
-                            Text("Queued")
-                            Button("Remove") { Task { await thread.unqueue(turn) } }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(ADI.ink2)
-                        }
+                        Text("Queued")
+                        Button("Remove") { Task { await thread.unqueue(turn) } }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(ADI.ink2)
                     }
                     .font(ADI.TextStyle.label)
                     .foregroundStyle(ADI.ink3)
                 }
             }
             .opacity(turn.queued ? 0.6 : 1)
-            .padding(.leading, 48)
+            .padding(.leading, 56)
             .frame(maxWidth: .infinity, alignment: .trailing)
         } else {
-            VStack(alignment: .leading, spacing: 12) {
-                ForEach(Array(turn.steps.enumerated()), id: \.offset) { _, step in
-                    StepView(step: step, turn: turn.seq, thread: thread, onSendSnippet: onSendSnippet)
+            let hasClosingText = !turn.text.isEmpty && turn.steps.last != .message(turn.text)
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(turn.steps.enumerated()), id: \.offset) { idx, step in
+                    if case let .message(msgText) = step {
+                        let isLast = !hasClosingText && idx == turn.steps.count - 1
+                        incomingBubble(text: msgText, showTime: isLast)
+                    } else {
+                        StepView(step: step, turn: turn.seq, thread: thread, onSendSnippet: onSendSnippet)
+                    }
                 }
-                // The closing text is the answer; the same words as the last thing it said
-                // mid-turn would be the answer twice.
-                if !turn.text.isEmpty, turn.steps.last != .message(turn.text) {
-                    MarkdownView(text: turn.text, onSendSnippetMessage: onSendSnippet).equatable()
-                        .contextMenu {
-                            Button("Copy") { Platform.copy(turn.text) }
-                        }
+                if hasClosingText {
+                    incomingBubble(text: turn.text, showTime: !turn.pending)
                 }
                 if turn.pending, turn.text.isEmpty, turn.steps.isEmpty {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.mini)
-                        Text("Working…")
+                        Text("Typing…")
                             .font(ADI.TextStyle.small)
                             .foregroundStyle(ADI.ink3)
                     }
-                } else if let meta {
-                    Text(meta)
-                        .font(ADI.TextStyle.label.monospacedDigit())
-                        .foregroundStyle(ADI.ink3)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 9)
+                    .background(ADI.bgRaise, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(ADI.line, lineWidth: 1)
+                    )
                 }
             }
+            .padding(.trailing, 32)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    /// How long the answer took and what it cost — minutes rather than raw seconds, money to cents.
-    private var meta: String? {
-        guard !turn.pending else { return nil }
-        var parts: [String] = []
-        if let ms = turn.durationMs, ms >= 1000 {
-            let seconds = Int(ms / 1000)
-            parts.append(seconds >= 60 ? "\(seconds / 60)m \(seconds % 60)s" : "\(seconds)s")
+    private func incomingBubble(text: String, showTime: Bool) -> some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            MarkdownView(text: text, onSendSnippetMessage: onSendSnippet).equatable()
+            if showTime, let timeText {
+                Text(timeText)
+                    .font(ADI.sans(10.5).monospacedDigit())
+                    .foregroundStyle(ADI.ink3)
+            }
         }
-        if let micro = turn.costMicroUSD, micro > 0 {
-            parts.append(String(format: "$%.2f", Double(micro) / 1_000_000))
+        .padding(.horizontal, 13)
+        .padding(.vertical, 9)
+        .background(ADI.bgRaise, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(ADI.line, lineWidth: 1)
+        )
+        .contextMenu {
+            Button("Copy") { Platform.copy(text) }
         }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
 

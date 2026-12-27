@@ -25,7 +25,7 @@ struct NodeAPI: Sendable {
         try await send(path, body: try JSONSerialization.data(withJSONObject: body))
     }
 
-    /// Fetch raw bytes (e.g. an uploaded agent avatar) from `path` with the node's auth.
+    /// Fetch raw bytes (e.g. an uploaded agent avatar or chat attachment) from `path` with the node's auth.
     func fetchData(_ path: String) async throws -> Data {
         var req = try await request(path)
         req.httpMethod = "GET"
@@ -35,6 +35,34 @@ struct NodeAPI: Sendable {
             throw Failure(message: "\(node) answered \(status) for \(path)")
         }
         return data
+    }
+
+    /// Upload an image or file attachment to `/api/agents/attachment`, returning its attachment ID.
+    func uploadAttachment(data: Data, filename: String, mediaType: String) async throws -> ChatAttachment {
+        var req = try await request("/api/agents/attachment")
+        req.httpMethod = "POST"
+        req.httpBody = data
+        let safeName = String(filename.unicodeScalars.map {
+            ($0.value >= 0x20 && $0.value <= 0x7E) ? Character($0) : "_"
+        })
+        req.setValue(mediaType, forHTTPHeaderField: "Content-Type")
+        req.setValue(mediaType, forHTTPHeaderField: "X-Adi-Media-Type")
+        req.setValue(safeName.isEmpty ? "image.jpg" : safeName, forHTTPHeaderField: "X-Adi-Filename")
+
+        let (replyData, response) = try await Self.session.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let refusal = (try? JSONDecoder().decode(Refusal.self, from: replyData))?.sentence
+        guard (200..<300).contains(status) else {
+            throw Failure(message: refusal ?? "\(node) rejected attachment upload (\(status))")
+        }
+        if let refusal { throw Failure(message: refusal) }
+        struct UploadReply: Decodable { let id: String }
+        guard let decoded = try? JSONDecoder().decode(UploadReply.self, from: replyData),
+              !decoded.id.isEmpty
+        else {
+            throw Failure(message: "\(node) returned an invalid attachment reference")
+        }
+        return ChatAttachment(id: decoded.id, name: safeName, mediaType: mediaType, size: data.count)
     }
 
     /// Execute a GraphQL query or mutation against `/api/graphql`.
@@ -307,25 +335,31 @@ extension NodeAPI {
     }
 
     /// Start a conversation. The run id comes back empty for an agent that only runs in a terminal.
-    func start(agent: String, message: String) async throws -> Started {
+    func start(agent: String, message: String, attachments: [String] = []) async throws -> Started {
         struct DataReply: Decodable { let startConversation: Started }
+        var input: [String: Any] = ["agent": agent, "message": message, "launchedBy": "human"]
+        if !attachments.isEmpty { input["attachments"] = attachments }
         let query = """
             mutation StartConversation($input: StartConversationInput!) {
               startConversation(input: $input) { agent runId }
             }
             """
-        let reply: DataReply = try await graphql(
-            query,
-            variables: ["input": ["agent": agent, "message": message, "launchedBy": "human"]]
-        )
+        let reply: DataReply = try await graphql(query, variables: ["input": input])
         return reply.startConversation
     }
 
-    func reply(agent: String, run: String, message: String, limit: Int) async throws -> Peek {
+    func reply(
+        agent: String,
+        run: String,
+        message: String,
+        attachments: [String] = [],
+        limit: Int
+    ) async throws -> Peek {
         struct DataReply: Decodable { let sendMessage: Peek }
         var input = viewInput(agent, run, limit)
         input["message"] = message
         input["mode"] = "regular"
+        if !attachments.isEmpty { input["attachments"] = attachments }
         let query = """
             mutation SendMessage($input: SendMessageInput!) {
               sendMessage(input: $input) { \(Self.conversationFields) }
@@ -675,6 +709,40 @@ private struct AgentAwaitsReply: Decodable {
     enum CodingKeys: String, CodingKey { case awaits }
 }
 
+/// One image or file attachment attached to a turn.
+struct ChatAttachment: Decodable, Equatable, Hashable, Identifiable, Sendable {
+    let id: String
+    let name: String
+    let mediaType: String
+    let size: Int
+
+    var isImage: Bool {
+        mediaType.lowercased().hasPrefix("image/")
+    }
+
+    var path: String {
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        return "/api/agents/attachment/\(encoded)"
+    }
+
+    init(id: String, name: String, mediaType: String, size: Int) {
+        self.id = id
+        self.name = name
+        self.mediaType = mediaType
+        self.size = size
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.value(.id, or: "")
+        name = c.value(.name, or: "image")
+        mediaType = c.value(.media_type, or: "image/jpeg")
+        size = c.value(.size, or: 0)
+    }
+
+    enum CodingKeys: String, CodingKey { case id, name, media_type, size }
+}
+
 /// One message. There is no message id on the wire: `seq` is its stable index in the run.
 struct Turn: Decodable, Equatable, Identifiable {
     let role: String
@@ -686,7 +754,8 @@ struct Turn: Decodable, Equatable, Identifiable {
     let pending: Bool
     /// A message of ours waiting behind the answer in flight.
     let queued: Bool
-    let attachments: Int
+    let images: [ChatAttachment]
+    var attachments: Int { images.count }
     let steps: [Step]
     let durationMs: UInt64?
     let costMicroUSD: UInt64?
@@ -702,7 +771,7 @@ struct Turn: Decodable, Equatable, Identifiable {
         at = c.value(.at, or: 0)
         pending = c.value(.pending, or: false)
         queued = c.value(.queued, or: false)
-        attachments = (c.optional(.images) as [Ignored]?)?.count ?? 0
+        images = c.value(.images, or: [])
         steps = c.value(.steps, or: [])
         let metrics: Metrics? = c.optional(.metrics)
         durationMs = metrics?.duration_ms

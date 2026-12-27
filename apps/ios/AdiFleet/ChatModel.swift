@@ -879,19 +879,25 @@ final class ChatThread {
         refreshRunningCalls()
     }
 
+    /// Upload an image attachment to this thread's node, returning the attachment handle.
+    func uploadImage(_ data: Data, filename: String, mediaType: String) async throws -> ChatAttachment {
+        try await api.uploadAttachment(data: data, filename: filename, mediaType: mediaType)
+    }
+
     /// Send a message: the first one starts the run, every later one is a reply. While an answer
     /// is in flight the node queues it, and it comes back as a turn marked `queued`.
-    func send(_ text: String) async -> Bool {
+    func send(_ text: String, attachments: [String] = []) async -> Bool {
         let message = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !message.isEmpty, !sending else { return false }
+        guard (!message.isEmpty || !attachments.isEmpty), !sending else { return false }
         sending = true
         defer { sending = false }
         writeFailure = nil
         do {
             if let runID {
-                take(try await api.reply(agent: agent, run: runID, message: message, limit: limit))
+                take(try await api.reply(
+                    agent: agent, run: runID, message: message, attachments: attachments, limit: limit))
             } else {
-                let started = try await api.start(agent: agent, message: message)
+                let started = try await api.start(agent: agent, message: message, attachments: attachments)
                 guard !started.runID.isEmpty else {
                     writeFailure = "\(agent) runs in a terminal, so it has no chat to open here."
                     return false
