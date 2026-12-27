@@ -29,6 +29,7 @@
 		32E884A76FF8C19F251335CA /* PairTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54E2942B24066185A9373BC5 /* PairTests.swift */; };
 		3869F3D6A51A30ECD146C66F /* NodeAPI+Features.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3ACB1D3C696211D1C6D37C69 /* NodeAPI+Features.swift */; };
 		3923397D0A9DB2204EFCAC38 /* GeistMono-OFL.txt in Resources */ = {isa = PBXBuildFile; fileRef = 726E0441DA08761438379449 /* GeistMono-OFL.txt */; };
+		3AAC69C5E82EAC7B5CBB5FE3 /* NodeAPI+Fleet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 440AD85D1055B20C996D5173 /* NodeAPI+Fleet.swift */; };
 		3F136FA85EA0CC3E895AD97F /* InlineSnippetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 32C2801B30AB7ABF0CA3CE23 /* InlineSnippetView.swift */; };
 		43A9F9119E5E05F32AD4B8A2 /* EventLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FE7DC15EAC77DA2E118A134 /* EventLog.swift */; };
 		4509FBC2E4B7D6E7A39DC174 /* EventLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FE7DC15EAC77DA2E118A134 /* EventLog.swift */; };
@@ -80,6 +81,7 @@
 		DDC73AF8D27FBDA6F8900FF8 /* ServiceWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77DD2F87D343DBA3317EC8D8 /* ServiceWebView.swift */; };
 		E29D9236EF59C07FA3C60E00 /* Markdown.swift in Sources */ = {isa = PBXBuildFile; fileRef = 231BA707D93BE2B6C3EE15D6 /* Markdown.swift */; };
 		E9B0CE8336E8B6879ADB9EC3 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D074423A31FA51BC8156B3CF /* ContentView.swift */; };
+		EB2EE3DAEB7CCF17960B9B4E /* NodeAPI+Fleet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 440AD85D1055B20C996D5173 /* NodeAPI+Fleet.swift */; };
 		EB32BE372F9413FB15A49183 /* ChatsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E465914D39CE862AFF4CC787 /* ChatsView.swift */; };
 		EBB84AE0A15111FF1908D42B /* AdiFleetApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FE5E4124908EE0786E73BA6 /* AdiFleetApp.swift */; };
 		F6A40E278675D3FC64C67299 /* ServiceWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77DD2F87D343DBA3317EC8D8 /* ServiceWebView.swift */; };
@@ -116,6 +118,7 @@
 		32C2801B30AB7ABF0CA3CE23 /* InlineSnippetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InlineSnippetView.swift; sourceTree = "<group>"; };
 		34A3907AF882C7532B277894 /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
 		3ACB1D3C696211D1C6D37C69 /* NodeAPI+Features.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NodeAPI+Features.swift"; sourceTree = "<group>"; };
+		440AD85D1055B20C996D5173 /* NodeAPI+Fleet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NodeAPI+Fleet.swift"; sourceTree = "<group>"; };
 		44262FFE6FE69FE791F924BD /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		4B03BF5E1F77986CEF92AA47 /* KnowledgeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KnowledgeView.swift; sourceTree = "<group>"; };
 		54E2942B24066185A9373BC5 /* PairTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairTests.swift; sourceTree = "<group>"; };
@@ -245,6 +248,7 @@
 				A66E1344A794A23B0DFE10F7 /* NewTab.swift */,
 				2A4B68D5D65C35C2F43388E4 /* NodeAPI.swift */,
 				3ACB1D3C696211D1C6D37C69 /* NodeAPI+Features.swift */,
+				440AD85D1055B20C996D5173 /* NodeAPI+Fleet.swift */,
 				C479E979A7B9FBAE75B67D4E /* PairView.swift */,
 				7D95749CEC0FE4822660AD37 /* Platform.swift */,
 				74132D97B81E97ABFDDE8B0F /* RootView.swift */,
@@ -424,6 +428,7 @@
 				74CF7D5423A371C27830B798 /* NetworkChange.swift in Sources */,
 				ADA039DAA4FAA7E74566DC6C /* NewTab.swift in Sources */,
 				3869F3D6A51A30ECD146C66F /* NodeAPI+Features.swift in Sources */,
+				3AAC69C5E82EAC7B5CBB5FE3 /* NodeAPI+Fleet.swift in Sources */,
 				C0A95E97B5CDEC0975F38134 /* NodeAPI.swift in Sources */,
 				258DE79A1FE477BEF77454AE /* PairView.swift in Sources */,
 				AF0B38D7A4BB53E17279FEC2 /* Platform.swift in Sources */,
@@ -473,6 +478,7 @@
 				C8FA70D2A53A2AC1536BC006 /* NetworkChange.swift in Sources */,
 				18D206692F525D7732ADAB4C /* NewTab.swift in Sources */,
 				51E6CF2E7290590991A39DAA /* NodeAPI+Features.swift in Sources */,
+				EB2EE3DAEB7CCF17960B9B4E /* NodeAPI+Fleet.swift in Sources */,
 				D89B9221C8811D1F4A02ECB1 /* NodeAPI.swift in Sources */,
 				252D49A50AAD53534497362F /* PairView.swift in Sources */,
 				CD373322CC397518AEDA523D /* Platform.swift in Sources */,
