@@ -19,11 +19,6 @@ extension NodeAPI {
         try await get("/api/acl/me")
     }
 
-    func fleetPeers() async throws -> [FleetPeerDTO] {
-        let reply: FleetPeersReply = try await get("/api/fleet")
-        return reply.nodes
-    }
-
     func generatePairingCode(petname: String? = nil, role: String? = nil) async throws -> FleetInviteDTO {
         var body: [String: Any] = [:]
         if let petname, !petname.isEmpty { body["petname"] = petname }
@@ -123,32 +118,6 @@ struct MeshStateDTO: Decodable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey { case id, running, enabled }
 }
 
-private struct FleetPeersReply: Decodable {
-    let nodes: [FleetPeerDTO]
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        nodes = c.value(.nodes, or: [])
-    }
-
-    enum CodingKeys: String, CodingKey { case nodes }
-}
-
-struct FleetPeerDTO: Decodable, Equatable, Hashable, Identifiable, Sendable {
-    let petname: String
-    let active: Bool
-
-    var id: String { petname }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        petname = c.value(.petname, or: "")
-        active = c.value(.active, or: false)
-    }
-
-    enum CodingKeys: String, CodingKey { case petname, active }
-}
-
 struct FleetInviteDTO: Decodable, Equatable, Identifiable, Sendable {
     let token: String
     let expires: UInt64
@@ -175,7 +144,6 @@ struct NodeTelemetry: Equatable, Sendable {
     let system: SystemStatusDTO?
     let mesh: MeshStateDTO?
     let acl: AclMeDTO?
-    let peerCount: Int
     let failure: String?
 
     var online: Bool { system != nil || mesh != nil }
@@ -210,13 +178,11 @@ final class FleetTelemetryStore {
             async let sysReq = api.systemStatus()
             async let meshReq = try? api.meshState()
             async let aclReq = try? api.aclMe()
-            async let peersReq = try? api.fleetPeers()
-            let (sys, mesh, acl, peers) = try await (sysReq, meshReq, aclReq, peersReq)
+            let (sys, mesh, acl) = try await (sysReq, meshReq, aclReq)
             byNode[node] = NodeTelemetry(
                 system: sys,
                 mesh: mesh,
                 acl: acl,
-                peerCount: peers?.count ?? 0,
                 failure: nil
             )
             EventLog.shared.succeeded(node, "Fleet")
@@ -226,7 +192,6 @@ final class FleetTelemetryStore {
                 system: nil,
                 mesh: existing?.mesh,
                 acl: existing?.acl,
-                peerCount: existing?.peerCount ?? 0,
                 failure: error.localizedDescription
             )
             EventLog.shared.failed(node, "Fleet", error.localizedDescription)

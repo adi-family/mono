@@ -206,13 +206,10 @@ struct ContentView: View {
         model.nodes.filter { telemetry.byNode[$0.petname]?.online == true }.count
     }
 
-    private var totalPeersCount: Int {
-        model.nodes.reduce(0) { $0 + (telemetry.byNode[$1.petname]?.peerCount ?? 0) }
-    }
-
-    private var shortOwnKey: String {
-        let k = model.key
-        return k.count > 16 ? "\(k.prefix(8))…\(k.suffix(6))" : (k.isEmpty ? "—" : k)
+    private var headerDotColor: Color {
+        if !model.ready { return ADI.warn }
+        if onlineCount == model.nodes.count { return ADI.ok }
+        return onlineCount > 0 ? ADI.warn : ADI.err
     }
 
     private var panel: some View {
@@ -261,71 +258,39 @@ struct ContentView: View {
         }
     }
 
-    /// Top fleet stats row (§6 Stats: up to three numbers, no boxes, one detail line under them).
+    /// Compact single-line fleet status bar: online count + relay readiness + reconnect action.
     private var fleetSummaryHeader: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 28) {
-                stat(
-                    value: "\(onlineCount)/\(model.nodes.count)",
-                    label: "Online",
-                    dot: onlineCount == model.nodes.count ? ADI.ok : (onlineCount > 0 ? ADI.warn : ADI.err)
-                )
-                stat(
-                    value: "\(totalPeersCount)",
-                    label: "Peers",
-                    dot: nil
-                )
-                Spacer(minLength: 0)
-            }
-
-            HStack(spacing: 8) {
-                StatusDot(color: model.ready ? ADI.ok : ADI.warn)
-                Text(model.ready ? "Relay ready" : "Connecting to relay…")
-                    .font(ADI.TextStyle.label)
-                    .foregroundStyle(ADI.ink2)
-                if !model.key.isEmpty {
-                    Text("·")
-                        .foregroundStyle(ADI.ink3)
-                    Text(shortOwnKey)
-                        .font(ADI.mono(11.5))
-                        .foregroundStyle(ADI.ink3)
+        HStack(spacing: 8) {
+            StatusDot(color: headerDotColor)
+            Text("\(onlineCount)/\(model.nodes.count) online")
+                .font(ADI.sans(13.5, .medium).monospacedDigit())
+                .foregroundStyle(ADI.ink)
+            Text("·")
+                .foregroundStyle(ADI.ink3)
+            Text(model.ready ? "Relay ready" : "Connecting…")
+                .font(ADI.TextStyle.small)
+                .foregroundStyle(ADI.ink2)
+            Spacer(minLength: 8)
+            Button {
+                guard !reconnecting else { return }
+                reconnecting = true
+                Task {
+                    defer { reconnecting = false }
+                    await model.networkChanged()
+                    await telemetry.refresh(model.nodes)
                 }
-                Spacer(minLength: 8)
-                Button {
-                    guard !reconnecting else { return }
-                    reconnecting = true
-                    Task {
-                        defer { reconnecting = false }
-                        await model.networkChanged()
-                        await telemetry.refresh(model.nodes)
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        LucideIcon(icon: .refreshCw, size: .sm)
-                        Text(reconnecting ? "Reconnecting…" : "Reconnect")
-                    }
+            } label: {
+                HStack(spacing: 4) {
+                    LucideIcon(icon: .refreshCw, size: .sm)
+                    Text(reconnecting ? "Reconnecting…" : "Reconnect")
                 }
-                .buttonStyle(.adi(.quiet, .small))
-                .disabled(reconnecting)
             }
+            .buttonStyle(.adi(.quiet, .small))
+            .disabled(reconnecting)
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 14)
+        .padding(.vertical, 10)
         .background(ADI.bgSide)
-    }
-
-    private func stat(value: String, label: String, dot: Color?) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                if let dot { StatusDot(color: dot) }
-                Text(value)
-                    .font(ADI.sans(20, .medium).monospacedDigit())
-                    .foregroundStyle(ADI.ink)
-            }
-            Text(label)
-                .font(ADI.TextStyle.label)
-                .foregroundStyle(ADI.ink3)
-        }
     }
 
     private func nodeControlRow(_ node: Node) -> some View {
@@ -377,11 +342,6 @@ struct ContentView: View {
                                 Text("·")
                                 Text(mesh.running ? "Mesh on" : "Mesh off")
                                     .foregroundStyle(mesh.running ? ADI.ink2 : ADI.warn)
-                            }
-                            if info.peerCount > 0 {
-                                Text("·")
-                                Text("\(info.peerCount) peers")
-                                    .monospacedDigit()
                             }
                         }
                         .font(ADI.TextStyle.label)
