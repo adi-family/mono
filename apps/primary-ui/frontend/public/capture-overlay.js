@@ -480,6 +480,178 @@
     }
     throw new Error("Invalid ADI chat target");
   }
+  function buildProjectPathLabel(project, byId) {
+    const parts = [];
+    const seen = new Set;
+    let current = project;
+    while (current) {
+      const id = current.id?.trim() ?? "";
+      if (id && seen.has(id))
+        break;
+      if (id)
+        seen.add(id);
+      const label = (current.name || current.id || "").trim();
+      if (label)
+        parts.unshift(label);
+      const parentId = current.parent?.trim();
+      current = parentId ? byId.get(parentId) : undefined;
+    }
+    return parts.join(" / ");
+  }
+  async function fetchTaskCreateContext(baseUrl, source, fetchImpl = fetch) {
+    const clean = baseUrl ? normalizeBaseUrl(baseUrl) : "";
+    const normalizedSource = source?.trim() || undefined;
+    const [fleetJson, configJson, projectsJson, agentsJson] = await Promise.all([
+      fetchJsonWithTimeout(scopedApiUrl(clean, "/api/fleet"), { method: "GET" }, fetchImpl, 2500),
+      fetchJsonWithTimeout(scopedApiUrl(clean, "/api/user/me/config"), { method: "GET" }, fetchImpl, 2500),
+      fetchJsonWithTimeout(scopedApiUrl(clean, "/api/projects", normalizedSource), { method: "GET" }, fetchImpl, 3000),
+      fetchJsonWithTimeout(scopedApiUrl(clean, "/api/agents", normalizedSource), { method: "GET" }, fetchImpl, 3000)
+    ]);
+    if (!projectsJson && !agentsJson) {
+      throw new Error(normalizedSource ? `Could not reach ${normalizedSource} to load projects and agents.` : "Could not reach ADI to load projects and agents.");
+    }
+    const machines = [];
+    if (fleetJson && Array.isArray(fleetJson.nodes)) {
+      const seen = new Set;
+      for (const node of fleetJson.nodes) {
+        const petname = node.petname?.trim();
+        if (!petname || seen.has(petname))
+          continue;
+        if (node.source === false)
+          continue;
+        if (Array.isArray(node.grants) && !node.grants.includes("http:app"))
+          continue;
+        seen.add(petname);
+        machines.push({
+          source: petname,
+          label: (node.nickname?.trim() || petname).trim()
+        });
+      }
+      machines.sort((a, b) => a.label.localeCompare(b.label));
+    }
+    const rawProjects = projectsJson && Array.isArray(projectsJson.projects) ? projectsJson.projects : [];
+    const projectById = new Map;
+    for (const project of rawProjects) {
+      if (project.id?.trim())
+        projectById.set(project.id.trim(), project);
+    }
+    const projects = rawProjects.filter((p) => Boolean(p.id?.trim()) && p.archived_at == null).map((p) => {
+      const id = p.id.trim();
+      const label = (p.name?.trim() || id).trim();
+      const pathLabel = buildProjectPathLabel(p, projectById) || label;
+      return { id, label, pathLabel };
+    }).sort((a, b) => a.pathLabel.localeCompare(b.pathLabel));
+    const rawFeatured = Array.isArray(configJson?.featured_agents) ? configJson.featured_agents : [];
+    const featuredRank = new Map;
+    for (const raw of rawFeatured) {
+      const parsed = parseFeaturedAgentId(raw);
+      if (!parsed)
+        continue;
+      if ((parsed.source ?? undefined) !== normalizedSource)
+        continue;
+      if (!featuredRank.has(parsed.name)) {
+        featuredRank.set(parsed.name, featuredRank.size);
+      }
+    }
+    const rawAgents = agentsJson && Array.isArray(agentsJson.agents) ? agentsJson.agents : [];
+    const assignees = rawAgents.filter((a) => Boolean(a.name?.trim()) && a.runnable !== false && a.caps?.answerable !== false).map((a) => {
+      const name = a.name.trim();
+      const label = (a.display_name || a.displayName || name).trim();
+      const starred = featuredRank.has(name) || Boolean(a.starred);
+      return { name, label, starred };
+    }).sort((a, b) => {
+      const rankA = featuredRank.get(a.name);
+      const rankB = featuredRank.get(b.name);
+      if (rankA !== undefined && rankB !== undefined)
+        return rankA - rankB;
+      if (rankA !== undefined)
+        return -1;
+      if (rankB !== undefined)
+        return 1;
+      return Number(b.starred) - Number(a.starred) || a.label.localeCompare(b.label);
+    });
+    return { baseUrl: clean, machines, projects, assignees };
+  }
+  function buildTaskDetails(note, attachmentId, meta) {
+    const parts = [];
+    const trimmedNote = note.trim();
+    if (trimmedNote) {
+      parts.push(trimmedNote);
+    }
+    parts.push(`![Captured screenshot](/api/agents/attachment/${encodeURIComponent(attachmentId)})`);
+    const contextLines = [];
+    if (meta.url)
+      contextLines.push(`Page: ${meta.url}`);
+    if (meta.selector) {
+      contextLines.push(`Element: \`${meta.selector}\` (${meta.width}×${meta.height})`);
+    }
+    if (contextLines.length > 0) {
+      parts.push(contextLines.join(`
+`));
+    }
+    return parts.join(`
+
+`);
+  }
+  async function createTaskFromCapture(baseUrl, request, fetchImpl = fetch) {
+    const clean = baseUrl ? normalizeBaseUrl(baseUrl) : "";
+    const title = request.title.trim();
+    if (!title) {
+      throw new Error("Task title is required");
+    }
+    const source = request.source?.trim() || undefined;
+    const project = request.project?.trim() || undefined;
+    const assignee = request.assignee?.trim() || undefined;
+    const tag = request.tag?.trim() || undefined;
+    const attachmentId = await uploadAttachment(clean, request.imageDataUrl, request.filename, source, fetchImpl);
+    const details = buildTaskDetails(request.details, attachmentId, request.meta);
+    const payload = { title, details };
+    if (project)
+      payload.project = project;
+    if (assignee)
+      payload.assignee = assignee;
+    if (tag)
+      payload.tag = tag;
+    const res = await fetchImpl(scopedApiUrl(clean, "/api/tasks/create", source), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) {
+      throw new Error(`Could not create task: ${await readErrorMessage(res)}`);
+    }
+    const data = asRecord(await res.json());
+    const rows = Array.isArray(data.tasks) ? data.tasks : [];
+    const attachmentNeedle = `/api/agents/attachment/${encodeURIComponent(attachmentId)}`;
+    let created;
+    for (let i = rows.length - 1;i >= 0; i -= 1) {
+      if (rows[i].details?.includes(attachmentNeedle)) {
+        created = rows[i];
+        break;
+      }
+    }
+    if (!created) {
+      for (let i = rows.length - 1;i >= 0; i -= 1) {
+        const row = rows[i];
+        if (row.title === title && (!project || row.project === project)) {
+          created = row;
+          break;
+        }
+      }
+    }
+    const taskId = created?.id?.trim() || undefined;
+    const rawPath = taskId ? `/tasks/${encodeURIComponent(taskId)}` : "/tasks";
+    const taskPath = appendNodeQuery(rawPath, source);
+    const origin = clean || (typeof window !== "undefined" ? window.location.origin : "");
+    return {
+      taskId,
+      taskPath,
+      taskUrl: `${origin}${taskPath}`,
+      attachmentId,
+      title,
+      ...source ? { source } : {}
+    };
+  }
 
   // src/shared/icons.ts
   var ICON_PATHS = {
@@ -491,6 +663,7 @@
     crop: '<path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/>',
     download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
     "external-link": '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+    "list-tree": '<path d="M8 5h13"/><path d="M13 12h8"/><path d="M13 19h8"/><path d="M3 10a2 2 0 0 0 2 2h3"/><path d="M3 5v12a2 2 0 0 0 2 2h3"/>',
     "message-square": '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
     plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
     "refresh-cw": '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
@@ -586,6 +759,101 @@
     quickActions.append(copyBtn, downloadBtn);
     previewFoot.append(selectorEl, quickActions);
     previewFrame.append(previewStage, previewFoot);
+    const modeSwitch = document.createElement("div");
+    modeSwitch.className = "seg-control";
+    modeSwitch.setAttribute("role", "tablist");
+    modeSwitch.setAttribute("aria-label", "Capture action");
+    const taskModeBtn = document.createElement("button");
+    taskModeBtn.type = "button";
+    taskModeBtn.className = "seg-btn";
+    taskModeBtn.setAttribute("role", "tab");
+    taskModeBtn.setAttribute("aria-selected", "true");
+    taskModeBtn.innerHTML = `${iconSvg("list-tree", 14)}<span>Create task</span>`;
+    const chatModeBtn = document.createElement("button");
+    chatModeBtn.type = "button";
+    chatModeBtn.className = "seg-btn";
+    chatModeBtn.setAttribute("role", "tab");
+    chatModeBtn.setAttribute("aria-selected", "false");
+    chatModeBtn.innerHTML = `${iconSvg("message-square", 14)}<span>Send to chat</span>`;
+    modeSwitch.append(taskModeBtn, chatModeBtn);
+    const taskPanel = document.createElement("div");
+    taskPanel.className = "mode-panel";
+    taskPanel.setAttribute("role", "tabpanel");
+    taskPanel.setAttribute("aria-label", "Create task");
+    const taskTitleGroup = document.createElement("div");
+    taskTitleGroup.className = "field-group";
+    const taskTitleHeader = document.createElement("div");
+    taskTitleHeader.className = "section-label";
+    const taskTitleLabel = document.createElement("label");
+    taskTitleLabel.textContent = "Title";
+    const taskRefreshBtn = document.createElement("button");
+    taskRefreshBtn.type = "button";
+    taskRefreshBtn.className = "btn quiet";
+    taskRefreshBtn.style.padding = "2px 6px";
+    taskRefreshBtn.style.fontSize = "12px";
+    taskRefreshBtn.innerHTML = `${iconSvg("refresh-cw", 14)}<span>Refresh</span>`;
+    taskTitleHeader.append(taskTitleLabel, taskRefreshBtn);
+    const taskTitleInput = document.createElement("input");
+    taskTitleInput.type = "text";
+    taskTitleInput.className = "input";
+    taskTitleInput.placeholder = "What needs to be done?";
+    taskTitleInput.setAttribute("aria-label", "Task title");
+    taskTitleGroup.append(taskTitleHeader, taskTitleInput);
+    const taskErrorBanner = document.createElement("div");
+    taskErrorBanner.className = "inline-error";
+    taskErrorBanner.style.display = "none";
+    const taskMetaRow1 = document.createElement("div");
+    taskMetaRow1.className = "field-row";
+    const machineGroup = document.createElement("div");
+    machineGroup.className = "field-group";
+    machineGroup.style.display = "none";
+    const machineLabel = document.createElement("label");
+    machineLabel.className = "section-label";
+    machineLabel.textContent = "Machine";
+    const machineSelect = document.createElement("select");
+    machineSelect.className = "select";
+    machineSelect.setAttribute("aria-label", "Machine");
+    machineGroup.append(machineLabel, machineSelect);
+    const projectGroup = document.createElement("div");
+    projectGroup.className = "field-group";
+    const projectLabel = document.createElement("label");
+    projectLabel.className = "section-label";
+    projectLabel.textContent = "Project";
+    const projectSelect = document.createElement("select");
+    projectSelect.className = "select";
+    projectSelect.setAttribute("aria-label", "Project");
+    projectGroup.append(projectLabel, projectSelect);
+    const assigneeGroup = document.createElement("div");
+    assigneeGroup.className = "field-group";
+    const assigneeLabel = document.createElement("label");
+    assigneeLabel.className = "section-label";
+    assigneeLabel.textContent = "Assignee";
+    const assigneeSelect = document.createElement("select");
+    assigneeSelect.className = "select";
+    assigneeSelect.setAttribute("aria-label", "Assignee");
+    assigneeGroup.append(assigneeLabel, assigneeSelect);
+    const tagGroup = document.createElement("div");
+    tagGroup.className = "field-group";
+    const tagLabel = document.createElement("label");
+    tagLabel.className = "section-label";
+    tagLabel.textContent = "Tag (optional)";
+    const tagInput = document.createElement("input");
+    tagInput.type = "text";
+    tagInput.className = "input";
+    tagInput.placeholder = "e.g. ui, bug";
+    tagInput.setAttribute("aria-label", "Tag");
+    tagGroup.append(tagLabel, tagInput);
+    const taskMetaRow2 = document.createElement("div");
+    taskMetaRow2.className = "field-row";
+    taskMetaRow1.append(projectGroup, assigneeGroup);
+    taskMetaRow2.className = "field-row single";
+    taskMetaRow2.append(tagGroup);
+    taskPanel.append(taskTitleGroup, taskErrorBanner, taskMetaRow1, taskMetaRow2);
+    const chatPanel = document.createElement("div");
+    chatPanel.className = "mode-panel";
+    chatPanel.setAttribute("role", "tabpanel");
+    chatPanel.setAttribute("aria-label", "Send to chat");
+    chatPanel.style.display = "none";
     const destGroup = document.createElement("div");
     destGroup.className = "field-group";
     const destHeader = document.createElement("div");
@@ -634,34 +902,51 @@
     chatList.setAttribute("role", "listbox");
     chatList.setAttribute("aria-label", "Agent chat thread");
     chatGroup.append(chatHeader, chatList);
+    chatPanel.append(destGroup, chatGroup);
     const noteGroup = document.createElement("div");
     noteGroup.className = "field-group";
-    const noteLabel = document.createElement("label");
-    noteLabel.className = "section-label";
-    noteLabel.textContent = "Note (optional)";
+    const noteLabelRow = document.createElement("div");
+    noteLabelRow.className = "section-label";
+    const noteLabelText = document.createElement("span");
+    noteLabelText.textContent = "Details (optional)";
+    const noteHint = document.createElement("span");
+    noteHint.className = "section-hint";
+    noteHint.textContent = "Screenshot & element attached";
+    noteLabelRow.append(noteLabelText, noteHint);
     const noteInput = document.createElement("textarea");
     noteInput.className = "textarea";
-    noteInput.placeholder = "Add instructions or context for ADI…";
-    noteGroup.append(noteLabel, noteInput);
+    noteInput.placeholder = "Add context, expected behavior, or instructions…";
+    noteGroup.append(noteLabelRow, noteInput);
     const statusWrap = document.createElement("div");
     statusWrap.style.display = "none";
-    body.append(previewFrame, destGroup, chatGroup, noteGroup, statusWrap);
+    body.append(previewFrame, modeSwitch, taskPanel, chatPanel, noteGroup, statusWrap);
     const foot = document.createElement("div");
     foot.className = "dialog-foot";
     const cancelFootBtn = document.createElement("button");
     cancelFootBtn.type = "button";
     cancelFootBtn.className = "btn quiet";
     cancelFootBtn.textContent = "Close";
-    const sendBtn = document.createElement("button");
-    sendBtn.type = "button";
-    sendBtn.className = "btn primary";
-    sendBtn.disabled = true;
-    sendBtn.innerHTML = `${iconSvg("arrow-up", 16)}<span>Send to ADI chat</span>`;
-    foot.append(cancelFootBtn, sendBtn);
+    const submitBtn = document.createElement("button");
+    submitBtn.type = "button";
+    submitBtn.className = "btn primary";
+    submitBtn.disabled = true;
+    submitBtn.innerHTML = `${iconSvg("plus", 16)}<span>Create task</span>`;
+    foot.append(cancelFootBtn, submitBtn);
     dialog.append(head, body, foot);
     scrim.appendChild(dialog);
     shadow.appendChild(scrim);
     let closed = false;
+    let mode = "task";
+    const taskContextCache = new Map;
+    let taskDefaults = {};
+    let selectedTaskSource = "";
+    let selectedTaskProject = "";
+    let selectedTaskAssignee = "";
+    let loadingTaskContext = false;
+    let taskContextError = null;
+    let knownMachines = [];
+    let creatingTask = false;
+    let chatLoadedOnce = false;
     let destinations = [];
     let selectedDestKey = null;
     let loadingDests = false;
@@ -670,7 +955,7 @@
     let loadingChatsForKey = null;
     let chatError = null;
     let selectedChatKey = NEW_CHAT_KEY;
-    let sending = false;
+    let sendingChat = false;
     let sentResult = null;
     function selectedDestination() {
       return destinations.find((d) => d.key === selectedDestKey);
@@ -744,26 +1029,203 @@
       }
       statusWrap.appendChild(line);
     }
-    function updateSendButton() {
+    function updatePrimaryButton() {
+      if (mode === "task") {
+        const hasTitle = taskTitleInput.value.trim().length > 0;
+        submitBtn.disabled = creatingTask || !hasTitle;
+        if (creatingTask) {
+          submitBtn.innerHTML = `<span>Creating…</span>`;
+        } else {
+          submitBtn.innerHTML = `${iconSvg("plus", 16)}<span>Create task</span>`;
+        }
+        return;
+      }
       const dest = selectedDestination();
       const target = resolveSendTarget();
       const waitingChats = dest?.kind === "agent" && loadingChatsForKey === dest.key;
-      sendBtn.disabled = sending || loadingDests || waitingChats || !target;
-      if (sending) {
-        sendBtn.innerHTML = `<span>Sending…</span>`;
+      submitBtn.disabled = sendingChat || loadingDests || waitingChats || !target;
+      if (sendingChat) {
+        submitBtn.innerHTML = `<span>Sending…</span>`;
       } else if (sentResult) {
-        sendBtn.innerHTML = `${iconSvg("check", 16)}<span>Send again</span>`;
+        submitBtn.innerHTML = `${iconSvg("check", 16)}<span>Send again</span>`;
       } else if (target?.kind === "agent") {
-        sendBtn.innerHTML = `${iconSvg("arrow-up", 16)}<span>Start new chat</span>`;
+        submitBtn.innerHTML = `${iconSvg("arrow-up", 16)}<span>Start new chat</span>`;
       } else {
-        sendBtn.innerHTML = `${iconSvg("arrow-up", 16)}<span>Send to ADI chat</span>`;
+        submitBtn.innerHTML = `${iconSvg("arrow-up", 16)}<span>Send to ADI chat</span>`;
       }
+    }
+    function layoutTaskMetadata() {
+      const hasMachines = knownMachines.length > 0;
+      taskMetaRow1.innerHTML = "";
+      taskMetaRow2.innerHTML = "";
+      if (hasMachines) {
+        machineGroup.style.display = "flex";
+        taskMetaRow1.className = "field-row";
+        taskMetaRow1.append(machineGroup, projectGroup);
+        taskMetaRow2.className = "field-row";
+        taskMetaRow2.append(assigneeGroup, tagGroup);
+      } else {
+        machineGroup.style.display = "none";
+        taskMetaRow1.className = "field-row";
+        taskMetaRow1.append(projectGroup, assigneeGroup);
+        taskMetaRow2.className = "field-row single";
+        taskMetaRow2.append(tagGroup);
+      }
+    }
+    function persistTaskDefaults() {
+      const nextProjectBySource = { ...taskDefaults.projectBySource ?? {} };
+      if (selectedTaskProject) {
+        nextProjectBySource[selectedTaskSource] = selectedTaskProject;
+      } else {
+        delete nextProjectBySource[selectedTaskSource];
+      }
+      taskDefaults = {
+        ...selectedTaskSource ? { source: selectedTaskSource } : {},
+        projectBySource: nextProjectBySource
+      };
+      bridge.setLastTaskDefaults?.(taskDefaults).catch(() => {});
+    }
+    function renderTaskSelectors() {
+      layoutTaskMetadata();
+      machineSelect.innerHTML = "";
+      const localOpt = document.createElement("option");
+      localOpt.value = "";
+      localOpt.textContent = "This machine";
+      machineSelect.appendChild(localOpt);
+      for (const m of knownMachines) {
+        if (!m.source)
+          continue;
+        const opt = document.createElement("option");
+        opt.value = m.source;
+        opt.textContent = m.label;
+        machineSelect.appendChild(opt);
+      }
+      if (selectedTaskSource && !knownMachines.some((m) => m.source === selectedTaskSource)) {
+        const opt = document.createElement("option");
+        opt.value = selectedTaskSource;
+        opt.textContent = selectedTaskSource;
+        machineSelect.appendChild(opt);
+      }
+      machineSelect.value = selectedTaskSource;
+      const ctx = taskContextCache.get(selectedTaskSource);
+      projectSelect.innerHTML = "";
+      projectSelect.disabled = loadingTaskContext && !ctx;
+      const noProjOpt = document.createElement("option");
+      noProjOpt.value = "";
+      noProjOpt.textContent = loadingTaskContext && !ctx ? "Loading projects…" : "No project";
+      projectSelect.appendChild(noProjOpt);
+      if (ctx) {
+        for (const proj of ctx.projects) {
+          const opt = document.createElement("option");
+          opt.value = proj.id;
+          opt.textContent = proj.pathLabel;
+          projectSelect.appendChild(opt);
+        }
+        if (selectedTaskProject && !ctx.projects.some((p) => p.id === selectedTaskProject)) {
+          selectedTaskProject = "";
+        }
+        projectSelect.value = selectedTaskProject;
+      }
+      assigneeSelect.innerHTML = "";
+      assigneeSelect.disabled = loadingTaskContext && !ctx;
+      const unassignedOpt = document.createElement("option");
+      unassignedOpt.value = "";
+      unassignedOpt.textContent = loadingTaskContext && !ctx ? "Loading agents…" : "Unassigned";
+      assigneeSelect.appendChild(unassignedOpt);
+      if (ctx) {
+        for (const agent of ctx.assignees) {
+          const opt = document.createElement("option");
+          opt.value = agent.name;
+          opt.textContent = agent.label !== agent.name ? `${agent.label} (${agent.name})` : agent.label;
+          assigneeSelect.appendChild(opt);
+        }
+        if (selectedTaskAssignee && !ctx.assignees.some((a) => a.name === selectedTaskAssignee)) {
+          selectedTaskAssignee = "";
+        }
+        assigneeSelect.value = selectedTaskAssignee;
+      }
+      if (taskContextError) {
+        taskErrorBanner.style.display = "flex";
+        taskErrorBanner.innerHTML = "";
+        const left = document.createElement("div");
+        left.className = "status-left";
+        const dot = document.createElement("span");
+        dot.className = "dot-err";
+        const msg = document.createElement("span");
+        msg.textContent = taskContextError;
+        left.append(dot, msg);
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "btn";
+        retry.style.padding = "4px 10px";
+        retry.style.fontSize = "12px";
+        retry.textContent = "Retry";
+        retry.addEventListener("click", () => void loadTaskContext(selectedTaskSource, true));
+        taskErrorBanner.append(left, retry);
+      } else {
+        taskErrorBanner.style.display = "none";
+        taskErrorBanner.innerHTML = "";
+      }
+      updatePrimaryButton();
+    }
+    async function loadTaskContext(sourceKey, force = false) {
+      if (!force && taskContextCache.has(sourceKey)) {
+        loadingTaskContext = false;
+        taskContextError = null;
+        const savedProj = taskDefaults.projectBySource?.[sourceKey] ?? "";
+        if (!selectedTaskProject && savedProj) {
+          selectedTaskProject = savedProj;
+        }
+        renderTaskSelectors();
+        return;
+      }
+      loadingTaskContext = true;
+      taskContextError = null;
+      renderTaskSelectors();
+      try {
+        const ctx = await bridge.getTaskContext(sourceKey || undefined);
+        if (closed)
+          return;
+        taskContextCache.set(sourceKey, ctx);
+        if (ctx.machines.length > 0 || knownMachines.length === 0) {
+          knownMachines = ctx.machines;
+        }
+        if (selectedTaskSource === sourceKey) {
+          loadingTaskContext = false;
+          const savedProj = taskDefaults.projectBySource?.[sourceKey] ?? "";
+          if (!selectedTaskProject && savedProj && ctx.projects.some((p) => p.id === savedProj)) {
+            selectedTaskProject = savedProj;
+          }
+          renderTaskSelectors();
+        }
+      } catch (error) {
+        if (closed)
+          return;
+        if (selectedTaskSource === sourceKey) {
+          loadingTaskContext = false;
+          taskContextError = error instanceof Error ? error.message : "Could not load ADI projects and agents";
+          renderTaskSelectors();
+        }
+      }
+    }
+    async function initTaskContext() {
+      try {
+        const saved = await bridge.getLastTaskDefaults?.().catch(() => null);
+        if (closed)
+          return;
+        if (saved && typeof saved === "object") {
+          taskDefaults = saved;
+          selectedTaskSource = saved.source?.trim() ?? "";
+          selectedTaskProject = saved.projectBySource?.[selectedTaskSource] ?? "";
+        }
+      } catch {}
+      await loadTaskContext(selectedTaskSource);
     }
     function renderChatList() {
       const dest = selectedDestination();
       if (!dest || dest.kind !== "agent") {
         chatGroup.style.display = "none";
-        updateSendButton();
+        updatePrimaryButton();
         return;
       }
       chatGroup.style.display = "flex";
@@ -774,7 +1236,7 @@
         empty.className = "target-empty";
         empty.textContent = "Loading chats…";
         chatList.appendChild(empty);
-        updateSendButton();
+        updatePrimaryButton();
         return;
       }
       if (chatError) {
@@ -789,7 +1251,7 @@
         retry.addEventListener("click", () => void loadAgentChats(dest, true));
         empty.append(msg, retry);
         chatList.appendChild(empty);
-        updateSendButton();
+        updatePrimaryButton();
         return;
       }
       const chats = chatsCache.get(dest.key) ?? [];
@@ -856,7 +1318,7 @@
         });
         chatList.appendChild(row);
       }
-      updateSendButton();
+      updatePrimaryButton();
     }
     async function loadAgentChats(dest, force = false) {
       if (dest.kind !== "agent" || !dest.agent) {
@@ -913,7 +1375,7 @@
         empty.className = "target-empty";
         empty.textContent = "Loading ADI agents and chats…";
         destList.appendChild(empty);
-        updateSendButton();
+        updatePrimaryButton();
         return;
       }
       if (destError) {
@@ -928,7 +1390,7 @@
         retry.addEventListener("click", () => void loadDestinations(true));
         empty.append(msg, retry);
         destList.appendChild(empty);
-        updateSendButton();
+        updatePrimaryButton();
         return;
       }
       const query = searchInput.value.trim().toLowerCase();
@@ -938,7 +1400,7 @@
         empty.className = "target-empty";
         empty.textContent = query ? "No matching agents or chats." : "No agents available.";
         destList.appendChild(empty);
-        updateSendButton();
+        updatePrimaryButton();
         return;
       }
       const starredAgents = filtered.filter((d) => d.kind === "agent" && d.starred);
@@ -1001,9 +1463,10 @@
       appendGroup("Starred agents", starredAgents);
       appendGroup("Custom chats", customChats);
       appendGroup("All agents", otherAgents);
-      updateSendButton();
+      updatePrimaryButton();
     }
     async function loadDestinations(forceRefresh = false) {
+      chatLoadedOnce = true;
       loadingDests = true;
       destError = null;
       if (forceRefresh)
@@ -1038,6 +1501,26 @@
         renderDestinations();
       }
     }
+    function setMode(nextMode) {
+      mode = nextMode;
+      const isTask = mode === "task";
+      taskModeBtn.setAttribute("aria-selected", String(isTask));
+      chatModeBtn.setAttribute("aria-selected", String(!isTask));
+      taskPanel.style.display = isTask ? "flex" : "none";
+      chatPanel.style.display = isTask ? "none" : "flex";
+      noteLabelText.textContent = isTask ? "Details (optional)" : "Note (optional)";
+      noteInput.placeholder = isTask ? "Add context, expected behavior, or instructions…" : "Add instructions or context for ADI…";
+      if (!isTask && !chatLoadedOnce) {
+        loadDestinations();
+      }
+      if (isTask && !taskTitleInput.value.trim()) {
+        requestAnimationFrame(() => {
+          if (!closed && mode === "task")
+            taskTitleInput.focus();
+        });
+      }
+      updatePrimaryButton();
+    }
     async function handleCopy() {
       copyBtn.disabled = true;
       try {
@@ -1070,12 +1553,58 @@
       triggerPngDownload(blob, image.filename);
       showStatus("ok", `Saved ${image.filename}.`);
     }
-    async function handleSend() {
-      const target = resolveSendTarget();
-      if (!target || sending)
+    async function handleCreateTask() {
+      if (creatingTask)
         return;
-      sending = true;
-      updateSendButton();
+      const trimmedTitle = taskTitleInput.value.trim();
+      if (!trimmedTitle) {
+        showStatus("err", "Enter a task title first.");
+        taskTitleInput.focus();
+        return;
+      }
+      creatingTask = true;
+      updatePrimaryButton();
+      try {
+        const result = await bridge.createTask({
+          title: trimmedTitle,
+          details: noteInput.value,
+          project: selectedTaskProject || undefined,
+          assignee: selectedTaskAssignee || undefined,
+          tag: tagInput.value.trim() || undefined,
+          source: selectedTaskSource || undefined,
+          imageDataUrl: image.dataUrl,
+          filename: image.filename,
+          meta: image.meta
+        });
+        if (closed)
+          return;
+        persistTaskDefaults();
+        taskTitleInput.value = "";
+        const summary = result.taskId ? `Created task ${result.taskId}.` : `Created task “${result.title}”.`;
+        showStatus("ok", summary, {
+          label: "Open task",
+          onClick: () => {
+            bridge.openTask(result);
+            close();
+          }
+        });
+      } catch (error) {
+        if (closed)
+          return;
+        showStatus("err", error instanceof Error ? error.message : "Failed to create ADI task");
+      } finally {
+        if (!closed) {
+          creatingTask = false;
+          updatePrimaryButton();
+        }
+      }
+    }
+    async function handleSendToChat() {
+      const target = resolveSendTarget();
+      if (!target || sendingChat)
+        return;
+      sendingChat = true;
+      updatePrimaryButton();
       try {
         const result = await bridge.sendToChat({
           target,
@@ -1103,9 +1632,16 @@
         showStatus("err", error instanceof Error ? error.message : "Failed to send to ADI chat");
       } finally {
         if (!closed) {
-          sending = false;
-          updateSendButton();
+          sendingChat = false;
+          updatePrimaryButton();
         }
+      }
+    }
+    function handleSubmit() {
+      if (mode === "task") {
+        handleCreateTask();
+      } else {
+        handleSendToChat();
       }
     }
     function close() {
@@ -1128,12 +1664,39 @@
       if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
         event.preventDefault();
         event.stopPropagation();
-        handleSend();
+        handleSubmit();
       }
     }
     copyBtn.addEventListener("click", () => void handleCopy());
     downloadBtn.addEventListener("click", handleDownload);
-    sendBtn.addEventListener("click", () => void handleSend());
+    submitBtn.addEventListener("click", handleSubmit);
+    taskModeBtn.addEventListener("click", () => setMode("task"));
+    chatModeBtn.addEventListener("click", () => setMode("chat"));
+    taskTitleInput.addEventListener("input", updatePrimaryButton);
+    taskTitleInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.isComposing && !event.metaKey && !event.ctrlKey) {
+        event.preventDefault();
+        handleCreateTask();
+      }
+    });
+    taskRefreshBtn.addEventListener("click", () => {
+      taskContextCache.clear();
+      loadTaskContext(selectedTaskSource, true);
+    });
+    machineSelect.addEventListener("change", () => {
+      selectedTaskSource = machineSelect.value;
+      selectedTaskProject = taskDefaults.projectBySource?.[selectedTaskSource] ?? "";
+      selectedTaskAssignee = "";
+      persistTaskDefaults();
+      loadTaskContext(selectedTaskSource);
+    });
+    projectSelect.addEventListener("change", () => {
+      selectedTaskProject = projectSelect.value;
+      persistTaskDefaults();
+    });
+    assigneeSelect.addEventListener("change", () => {
+      selectedTaskAssignee = assigneeSelect.value;
+    });
     refreshBtn.addEventListener("click", () => void loadDestinations(true));
     newChatQuickBtn.addEventListener("click", () => {
       selectedChatKey = NEW_CHAT_KEY;
@@ -1155,7 +1718,12 @@
         close();
     });
     window.addEventListener("keydown", onKeyDown, true);
-    loadDestinations();
+    renderTaskSelectors();
+    initTaskContext();
+    requestAnimationFrame(() => {
+      if (!closed && mode === "task")
+        taskTitleInput.focus();
+    });
     return { close };
   }
 
@@ -1371,8 +1939,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  min-height: 88px;
-  max-height: 220px;
+  min-height: 84px;
+  max-height: 196px;
   overflow: hidden;
   border-radius: var(--r-sm);
   background-image:
@@ -1386,7 +1954,7 @@
 
 .preview-stage img {
   max-width: 100%;
-  max-height: 220px;
+  max-height: 196px;
   object-fit: contain;
   display: block;
 }
@@ -1416,19 +1984,81 @@
   flex-wrap: wrap;
 }
 
+/* ---- Segmented mode control (DESIGN.md §6: never orange, never outlined) ------------ */
+
+.seg-control {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  padding: 3px;
+  background: var(--bg-raise);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+}
+
+.seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.seg-btn:hover {
+  color: var(--ink);
+}
+
+.seg-btn[aria-selected="true"] {
+  background: var(--bg-active);
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.mode-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
 .section-label {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   font-size: 12px;
   font-weight: 500;
   color: var(--ink-3);
   margin-bottom: 6px;
 }
 
+.section-hint {
+  font-weight: 400;
+  color: var(--ink-3);
+}
+
 .field-group {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+}
+
+.field-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.field-row.single {
+  grid-template-columns: 1fr;
 }
 
 .search-wrap {
@@ -1445,7 +2075,7 @@
   pointer-events: none;
 }
 
-.input, .textarea {
+.input, .textarea, .select {
   width: 100%;
   background: var(--bg-raise);
   border: 1px solid var(--line-strong);
@@ -1458,6 +2088,22 @@
   outline: none;
 }
 
+.select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 28px;
+  cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23A9A6A0' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  text-overflow: ellipsis;
+}
+
+.select:disabled {
+  opacity: .55;
+  cursor: default;
+}
+
 .search-wrap .input {
   padding-left: 32px;
 }
@@ -1466,7 +2112,7 @@
   color: var(--ink-3);
 }
 
-.input:focus, .textarea:focus {
+.input:focus, .textarea:focus, .select:focus {
   border-color: var(--ink-2);
 }
 
@@ -1474,6 +2120,18 @@
   resize: vertical;
   min-height: 64px;
   max-height: 140px;
+}
+
+.inline-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--r);
+  background: var(--err-soft);
+  color: var(--ink);
+  font-size: 12.5px;
 }
 
 .target-list {
@@ -2601,6 +3259,7 @@
 
   // src/app/capture-overlay.ts
   var LAST_DEST_STORAGE_KEY = "adi.capture.lastDestinationKey.v1";
+  var LAST_TASK_DEFAULTS_STORAGE_KEY = "adi.capture.lastTaskDefaults.v1";
   var win = window;
   var pendingNative = new Map;
   var nextReqId = 1;
@@ -2667,6 +3326,38 @@
           return { method: "clipboard" };
         }
         return copyPngToClipboardOrDownload(image.dataUrl, image.filename);
+      },
+      async getTaskContext(source) {
+        return fetchTaskCreateContext("", source);
+      },
+      async createTask(request) {
+        return createTaskFromCapture("", request);
+      },
+      openTask(result) {
+        const event = new CustomEvent("adi:capture-navigate", {
+          detail: { path: result.taskPath, url: result.taskUrl },
+          cancelable: true
+        });
+        const handled = !window.dispatchEvent(event);
+        if (!handled) {
+          window.location.assign(result.taskPath);
+        }
+      },
+      async getLastTaskDefaults() {
+        try {
+          const raw = localStorage.getItem(LAST_TASK_DEFAULTS_STORAGE_KEY);
+          if (!raw)
+            return null;
+          const parsed = JSON.parse(raw);
+          return parsed && typeof parsed === "object" ? parsed : null;
+        } catch {
+          return null;
+        }
+      },
+      async setLastTaskDefaults(defaults) {
+        try {
+          localStorage.setItem(LAST_TASK_DEFAULTS_STORAGE_KEY, JSON.stringify(defaults));
+        } catch {}
       },
       async listDestinations() {
         return fetchAdiDestinations("");

@@ -1,12 +1,14 @@
 import {
+  createTaskFromCapture,
   deliverToChat,
   fetchAdiDestinations,
   fetchAgentChats,
+  fetchTaskCreateContext,
   normalizeBaseUrl,
   probeAdiHealth,
   resolveAdiBaseUrl,
 } from "../shared/api";
-import type { SendToChatRequest } from "../shared/types";
+import type { CreateTaskRequest, SendToChatRequest, TaskDefaults } from "../shared/types";
 import {
   getExt,
   scriptingInject,
@@ -21,6 +23,7 @@ import {
 
 const CONFIG_URL_KEY = "adi.capture.baseUrl";
 const LAST_DEST_KEY = "adi.capture.lastDestinationKey";
+const LAST_TASK_DEFAULTS_KEY = "adi.capture.lastTaskDefaults";
 const CONTEXT_MENU_ID = "adi-capture-element";
 
 type BgRequest =
@@ -29,10 +32,15 @@ type BgRequest =
   | { type: "check-health" }
   | { type: "get-config" }
   | { type: "set-config"; baseUrl: string }
+  | { type: "get-task-context"; source?: string }
+  | { type: "create-task"; request: CreateTaskRequest }
+  | { type: "get-last-task-defaults" }
+  | { type: "set-last-task-defaults"; defaults: TaskDefaults }
   | { type: "list-destinations" }
   | { type: "list-agent-chats"; agent: string; source?: string }
   | { type: "send-to-chat"; request: SendToChatRequest }
   | { type: "open-chat"; url: string }
+  | { type: "open-url"; url: string }
   | { type: "get-last-destination" }
   | { type: "set-last-destination"; key: string };
 
@@ -115,6 +123,28 @@ async function handleMessage(
         }
       }
 
+      case "get-task-context": {
+        const baseUrl = await resolveActiveBaseUrl();
+        const data = await fetchTaskCreateContext(baseUrl, msg.source);
+        return { ok: true, ...data };
+      }
+
+      case "create-task": {
+        const baseUrl = await resolveActiveBaseUrl();
+        const result = await createTaskFromCapture(baseUrl, msg.request);
+        return { ok: true, result };
+      }
+
+      case "get-last-task-defaults": {
+        const defaults = await storageGet<TaskDefaults>(LAST_TASK_DEFAULTS_KEY);
+        return { ok: true, defaults };
+      }
+
+      case "set-last-task-defaults": {
+        await storageSet(LAST_TASK_DEFAULTS_KEY, msg.defaults);
+        return { ok: true };
+      }
+
       case "list-destinations": {
         const baseUrl = await resolveActiveBaseUrl();
         const data = await fetchAdiDestinations(baseUrl);
@@ -133,7 +163,8 @@ async function handleMessage(
         return { ok: true, result };
       }
 
-      case "open-chat": {
+      case "open-chat":
+      case "open-url": {
         if (typeof msg.url === "string" && /^https?:\/\//i.test(msg.url)) {
           await tabsCreate(msg.url);
         }

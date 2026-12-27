@@ -9,9 +9,12 @@ import type {
   AgentChatOption,
   CapturedImage,
   CaptureHostBridge,
+  CaptureMode,
   ChatTarget,
   DestinationOption,
   SendToChatResult,
+  TaskContextResponse,
+  TaskDefaults,
 } from "./types";
 
 export interface CaptureModalCallbacks {
@@ -45,13 +48,16 @@ function formatRelativeAge(timestampMs: number): string {
 /**
  * Post-capture action modal rendered inside the Shadow DOM.
  *
+ * Defaults to **Create task** so captured screenshots turn into actionable tasks immediately,
+ * while keeping **Send to chat** one click away in the segmented mode switcher.
+ *
  * Flow:
  * 1. Preview + Copy image / Save PNG.
- * 2. Pick Agent or Custom Chat (ordered like the ADI sidebar: featured/starred agents, custom
- *    chats, then all agents).
- * 3. For an agent, pick which chat to send to — defaults automatically to the latest active
- *    (running -> starred -> most recent) chat, or `+ New chat`.
- * 4. Page URL and element selector are always attached automatically.
+ * 2. Segmented control: `Create task` (default) | `Send to chat`.
+ * 3a. Create task: Title (auto-focused), Machine (when paired nodes exist), Project, Assignee,
+ *     optional Tag, and optional Details. Screenshot, page URL, and selector are attached automatically.
+ * 3b. Send to chat: Agent or Custom Chat (ordered like the ADI sidebar), latest active chat or
+ *     `+ New chat`, and optional Note.
  */
 export function openCaptureModal(
   shadow: ShadowRoot,
@@ -137,6 +143,124 @@ export function openCaptureModal(
   previewFoot.append(selectorEl, quickActions);
   previewFrame.append(previewStage, previewFoot);
 
+  // Segmented mode switcher: Create task (default) | Send to chat
+  const modeSwitch = document.createElement("div");
+  modeSwitch.className = "seg-control";
+  modeSwitch.setAttribute("role", "tablist");
+  modeSwitch.setAttribute("aria-label", "Capture action");
+
+  const taskModeBtn = document.createElement("button");
+  taskModeBtn.type = "button";
+  taskModeBtn.className = "seg-btn";
+  taskModeBtn.setAttribute("role", "tab");
+  taskModeBtn.setAttribute("aria-selected", "true");
+  taskModeBtn.innerHTML = `${iconSvg("list-tree", 14)}<span>Create task</span>`;
+
+  const chatModeBtn = document.createElement("button");
+  chatModeBtn.type = "button";
+  chatModeBtn.className = "seg-btn";
+  chatModeBtn.setAttribute("role", "tab");
+  chatModeBtn.setAttribute("aria-selected", "false");
+  chatModeBtn.innerHTML = `${iconSvg("message-square", 14)}<span>Send to chat</span>`;
+
+  modeSwitch.append(taskModeBtn, chatModeBtn);
+
+  // ---- Task creation panel (default) --------------------------------------------------
+  const taskPanel = document.createElement("div");
+  taskPanel.className = "mode-panel";
+  taskPanel.setAttribute("role", "tabpanel");
+  taskPanel.setAttribute("aria-label", "Create task");
+
+  const taskTitleGroup = document.createElement("div");
+  taskTitleGroup.className = "field-group";
+
+  const taskTitleHeader = document.createElement("div");
+  taskTitleHeader.className = "section-label";
+  const taskTitleLabel = document.createElement("label");
+  taskTitleLabel.textContent = "Title";
+  const taskRefreshBtn = document.createElement("button");
+  taskRefreshBtn.type = "button";
+  taskRefreshBtn.className = "btn quiet";
+  taskRefreshBtn.style.padding = "2px 6px";
+  taskRefreshBtn.style.fontSize = "12px";
+  taskRefreshBtn.innerHTML = `${iconSvg("refresh-cw", 14)}<span>Refresh</span>`;
+  taskTitleHeader.append(taskTitleLabel, taskRefreshBtn);
+
+  const taskTitleInput = document.createElement("input");
+  taskTitleInput.type = "text";
+  taskTitleInput.className = "input";
+  taskTitleInput.placeholder = "What needs to be done?";
+  taskTitleInput.setAttribute("aria-label", "Task title");
+  taskTitleGroup.append(taskTitleHeader, taskTitleInput);
+
+  const taskErrorBanner = document.createElement("div");
+  taskErrorBanner.className = "inline-error";
+  taskErrorBanner.style.display = "none";
+
+  const taskMetaRow1 = document.createElement("div");
+  taskMetaRow1.className = "field-row";
+
+  const machineGroup = document.createElement("div");
+  machineGroup.className = "field-group";
+  machineGroup.style.display = "none";
+  const machineLabel = document.createElement("label");
+  machineLabel.className = "section-label";
+  machineLabel.textContent = "Machine";
+  const machineSelect = document.createElement("select");
+  machineSelect.className = "select";
+  machineSelect.setAttribute("aria-label", "Machine");
+  machineGroup.append(machineLabel, machineSelect);
+
+  const projectGroup = document.createElement("div");
+  projectGroup.className = "field-group";
+  const projectLabel = document.createElement("label");
+  projectLabel.className = "section-label";
+  projectLabel.textContent = "Project";
+  const projectSelect = document.createElement("select");
+  projectSelect.className = "select";
+  projectSelect.setAttribute("aria-label", "Project");
+  projectGroup.append(projectLabel, projectSelect);
+
+  const assigneeGroup = document.createElement("div");
+  assigneeGroup.className = "field-group";
+  const assigneeLabel = document.createElement("label");
+  assigneeLabel.className = "section-label";
+  assigneeLabel.textContent = "Assignee";
+  const assigneeSelect = document.createElement("select");
+  assigneeSelect.className = "select";
+  assigneeSelect.setAttribute("aria-label", "Assignee");
+  assigneeGroup.append(assigneeLabel, assigneeSelect);
+
+  const tagGroup = document.createElement("div");
+  tagGroup.className = "field-group";
+  const tagLabel = document.createElement("label");
+  tagLabel.className = "section-label";
+  tagLabel.textContent = "Tag (optional)";
+  const tagInput = document.createElement("input");
+  tagInput.type = "text";
+  tagInput.className = "input";
+  tagInput.placeholder = "e.g. ui, bug";
+  tagInput.setAttribute("aria-label", "Tag");
+  tagGroup.append(tagLabel, tagInput);
+
+  const taskMetaRow2 = document.createElement("div");
+  taskMetaRow2.className = "field-row";
+
+  // Default 2-column layout when no remote machines exist: [Project | Assignee] + [Tag].
+  // When paired fleet nodes exist: [Machine | Project] + [Assignee | Tag].
+  taskMetaRow1.append(projectGroup, assigneeGroup);
+  taskMetaRow2.className = "field-row single";
+  taskMetaRow2.append(tagGroup);
+
+  taskPanel.append(taskTitleGroup, taskErrorBanner, taskMetaRow1, taskMetaRow2);
+
+  // ---- Chat delivery panel (secondary) ------------------------------------------------
+  const chatPanel = document.createElement("div");
+  chatPanel.className = "mode-panel";
+  chatPanel.setAttribute("role", "tabpanel");
+  chatPanel.setAttribute("aria-label", "Send to chat");
+  chatPanel.style.display = "none";
+
   // Step 1: Select Agent or Custom Chat (matching ADI sidebar)
   const destGroup = document.createElement("div");
   destGroup.className = "field-group";
@@ -195,22 +319,29 @@ export function openCaptureModal(
   chatList.setAttribute("aria-label", "Agent chat thread");
 
   chatGroup.append(chatHeader, chatList);
+  chatPanel.append(destGroup, chatGroup);
 
-  // Optional Note (page URL and element selector are always included automatically)
+  // Shared Details / Note field (preserved if the user switches between Task and Chat)
   const noteGroup = document.createElement("div");
   noteGroup.className = "field-group";
-  const noteLabel = document.createElement("label");
-  noteLabel.className = "section-label";
-  noteLabel.textContent = "Note (optional)";
+  const noteLabelRow = document.createElement("div");
+  noteLabelRow.className = "section-label";
+  const noteLabelText = document.createElement("span");
+  noteLabelText.textContent = "Details (optional)";
+  const noteHint = document.createElement("span");
+  noteHint.className = "section-hint";
+  noteHint.textContent = "Screenshot & element attached";
+  noteLabelRow.append(noteLabelText, noteHint);
+
   const noteInput = document.createElement("textarea");
   noteInput.className = "textarea";
-  noteInput.placeholder = "Add instructions or context for ADI…";
-  noteGroup.append(noteLabel, noteInput);
+  noteInput.placeholder = "Add context, expected behavior, or instructions…";
+  noteGroup.append(noteLabelRow, noteInput);
 
   const statusWrap = document.createElement("div");
   statusWrap.style.display = "none";
 
-  body.append(previewFrame, destGroup, chatGroup, noteGroup, statusWrap);
+  body.append(previewFrame, modeSwitch, taskPanel, chatPanel, noteGroup, statusWrap);
 
   // Footer
   const foot = document.createElement("div");
@@ -221,30 +352,44 @@ export function openCaptureModal(
   cancelFootBtn.className = "btn quiet";
   cancelFootBtn.textContent = "Close";
 
-  const sendBtn = document.createElement("button");
-  sendBtn.type = "button";
-  sendBtn.className = "btn primary";
-  sendBtn.disabled = true;
-  sendBtn.innerHTML = `${iconSvg("arrow-up", 16)}<span>Send to ADI chat</span>`;
+  const submitBtn = document.createElement("button");
+  submitBtn.type = "button";
+  submitBtn.className = "btn primary";
+  submitBtn.disabled = true;
+  submitBtn.innerHTML = `${iconSvg("plus", 16)}<span>Create task</span>`;
 
-  foot.append(cancelFootBtn, sendBtn);
+  foot.append(cancelFootBtn, submitBtn);
   dialog.append(head, body, foot);
   scrim.appendChild(dialog);
   shadow.appendChild(scrim);
 
   let closed = false;
+  let mode: CaptureMode = "task";
+
+  // ---- Task mode state ----------------------------------------------------------------
+  const taskContextCache = new Map<string, TaskContextResponse>();
+  let taskDefaults: TaskDefaults = {};
+  let selectedTaskSource = "";
+  let selectedTaskProject = "";
+  let selectedTaskAssignee = "";
+  let loadingTaskContext = false;
+  let taskContextError: string | null = null;
+  let knownMachines: TaskContextResponse["machines"] = [];
+  let creatingTask = false;
+
+  // ---- Chat mode state ----------------------------------------------------------------
+  let chatLoadedOnce = false;
   let destinations: DestinationOption[] = [];
   let selectedDestKey: string | null = null;
   let loadingDests = false;
   let destError: string | null = null;
 
-  // Per-agent chat cache and current selection state.
   const chatsCache = new Map<string, AgentChatOption[]>();
   let loadingChatsForKey: string | null = null;
   let chatError: string | null = null;
   let selectedChatKey: string = NEW_CHAT_KEY;
 
-  let sending = false;
+  let sendingChat = false;
   let sentResult: SendToChatResult | null = null;
 
   function selectedDestination(): DestinationOption | undefined {
@@ -331,27 +476,224 @@ export function openCaptureModal(
     statusWrap.appendChild(line);
   }
 
-  function updateSendButton() {
+  function updatePrimaryButton() {
+    if (mode === "task") {
+      const hasTitle = taskTitleInput.value.trim().length > 0;
+      submitBtn.disabled = creatingTask || !hasTitle;
+      if (creatingTask) {
+        submitBtn.innerHTML = `<span>Creating…</span>`;
+      } else {
+        submitBtn.innerHTML = `${iconSvg("plus", 16)}<span>Create task</span>`;
+      }
+      return;
+    }
+
     const dest = selectedDestination();
     const target = resolveSendTarget();
     const waitingChats = dest?.kind === "agent" && loadingChatsForKey === dest.key;
-    sendBtn.disabled = sending || loadingDests || waitingChats || !target;
-    if (sending) {
-      sendBtn.innerHTML = `<span>Sending…</span>`;
+    submitBtn.disabled = sendingChat || loadingDests || waitingChats || !target;
+    if (sendingChat) {
+      submitBtn.innerHTML = `<span>Sending…</span>`;
     } else if (sentResult) {
-      sendBtn.innerHTML = `${iconSvg("check", 16)}<span>Send again</span>`;
+      submitBtn.innerHTML = `${iconSvg("check", 16)}<span>Send again</span>`;
     } else if (target?.kind === "agent") {
-      sendBtn.innerHTML = `${iconSvg("arrow-up", 16)}<span>Start new chat</span>`;
+      submitBtn.innerHTML = `${iconSvg("arrow-up", 16)}<span>Start new chat</span>`;
     } else {
-      sendBtn.innerHTML = `${iconSvg("arrow-up", 16)}<span>Send to ADI chat</span>`;
+      submitBtn.innerHTML = `${iconSvg("arrow-up", 16)}<span>Send to ADI chat</span>`;
     }
+  }
+
+  function layoutTaskMetadata() {
+    const hasMachines = knownMachines.length > 0;
+    taskMetaRow1.innerHTML = "";
+    taskMetaRow2.innerHTML = "";
+    if (hasMachines) {
+      machineGroup.style.display = "flex";
+      taskMetaRow1.className = "field-row";
+      taskMetaRow1.append(machineGroup, projectGroup);
+      taskMetaRow2.className = "field-row";
+      taskMetaRow2.append(assigneeGroup, tagGroup);
+    } else {
+      machineGroup.style.display = "none";
+      taskMetaRow1.className = "field-row";
+      taskMetaRow1.append(projectGroup, assigneeGroup);
+      taskMetaRow2.className = "field-row single";
+      taskMetaRow2.append(tagGroup);
+    }
+  }
+
+  function persistTaskDefaults() {
+    const nextProjectBySource = { ...(taskDefaults.projectBySource ?? {}) };
+    if (selectedTaskProject) {
+      nextProjectBySource[selectedTaskSource] = selectedTaskProject;
+    } else {
+      delete nextProjectBySource[selectedTaskSource];
+    }
+    taskDefaults = {
+      ...(selectedTaskSource ? { source: selectedTaskSource } : {}),
+      projectBySource: nextProjectBySource,
+    };
+    void bridge.setLastTaskDefaults?.(taskDefaults).catch(() => {});
+  }
+
+  function renderTaskSelectors() {
+    layoutTaskMetadata();
+
+    // Machine options (always include local first, then paired fleet nodes)
+    machineSelect.innerHTML = "";
+    const localOpt = document.createElement("option");
+    localOpt.value = "";
+    localOpt.textContent = "This machine";
+    machineSelect.appendChild(localOpt);
+    for (const m of knownMachines) {
+      if (!m.source) continue;
+      const opt = document.createElement("option");
+      opt.value = m.source;
+      opt.textContent = m.label;
+      machineSelect.appendChild(opt);
+    }
+    if (selectedTaskSource && !knownMachines.some((m) => m.source === selectedTaskSource)) {
+      const opt = document.createElement("option");
+      opt.value = selectedTaskSource;
+      opt.textContent = selectedTaskSource;
+      machineSelect.appendChild(opt);
+    }
+    machineSelect.value = selectedTaskSource;
+
+    const ctx = taskContextCache.get(selectedTaskSource);
+
+    // Project options
+    projectSelect.innerHTML = "";
+    projectSelect.disabled = loadingTaskContext && !ctx;
+    const noProjOpt = document.createElement("option");
+    noProjOpt.value = "";
+    noProjOpt.textContent = loadingTaskContext && !ctx ? "Loading projects…" : "No project";
+    projectSelect.appendChild(noProjOpt);
+
+    if (ctx) {
+      for (const proj of ctx.projects) {
+        const opt = document.createElement("option");
+        opt.value = proj.id;
+        opt.textContent = proj.pathLabel;
+        projectSelect.appendChild(opt);
+      }
+      if (selectedTaskProject && !ctx.projects.some((p) => p.id === selectedTaskProject)) {
+        selectedTaskProject = "";
+      }
+      projectSelect.value = selectedTaskProject;
+    }
+
+    // Assignee options
+    assigneeSelect.innerHTML = "";
+    assigneeSelect.disabled = loadingTaskContext && !ctx;
+    const unassignedOpt = document.createElement("option");
+    unassignedOpt.value = "";
+    unassignedOpt.textContent = loadingTaskContext && !ctx ? "Loading agents…" : "Unassigned";
+    assigneeSelect.appendChild(unassignedOpt);
+
+    if (ctx) {
+      for (const agent of ctx.assignees) {
+        const opt = document.createElement("option");
+        opt.value = agent.name;
+        opt.textContent =
+          agent.label !== agent.name ? `${agent.label} (${agent.name})` : agent.label;
+        assigneeSelect.appendChild(opt);
+      }
+      if (selectedTaskAssignee && !ctx.assignees.some((a) => a.name === selectedTaskAssignee)) {
+        selectedTaskAssignee = "";
+      }
+      assigneeSelect.value = selectedTaskAssignee;
+    }
+
+    // Inline error banner if loading task metadata failed
+    if (taskContextError) {
+      taskErrorBanner.style.display = "flex";
+      taskErrorBanner.innerHTML = "";
+      const left = document.createElement("div");
+      left.className = "status-left";
+      const dot = document.createElement("span");
+      dot.className = "dot-err";
+      const msg = document.createElement("span");
+      msg.textContent = taskContextError;
+      left.append(dot, msg);
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "btn";
+      retry.style.padding = "4px 10px";
+      retry.style.fontSize = "12px";
+      retry.textContent = "Retry";
+      retry.addEventListener("click", () => void loadTaskContext(selectedTaskSource, true));
+      taskErrorBanner.append(left, retry);
+    } else {
+      taskErrorBanner.style.display = "none";
+      taskErrorBanner.innerHTML = "";
+    }
+
+    updatePrimaryButton();
+  }
+
+  async function loadTaskContext(sourceKey: string, force = false) {
+    if (!force && taskContextCache.has(sourceKey)) {
+      loadingTaskContext = false;
+      taskContextError = null;
+      const savedProj = taskDefaults.projectBySource?.[sourceKey] ?? "";
+      if (!selectedTaskProject && savedProj) {
+        selectedTaskProject = savedProj;
+      }
+      renderTaskSelectors();
+      return;
+    }
+
+    loadingTaskContext = true;
+    taskContextError = null;
+    renderTaskSelectors();
+
+    try {
+      const ctx = await bridge.getTaskContext(sourceKey || undefined);
+      if (closed) return;
+      taskContextCache.set(sourceKey, ctx);
+      if (ctx.machines.length > 0 || knownMachines.length === 0) {
+        knownMachines = ctx.machines;
+      }
+      if (selectedTaskSource === sourceKey) {
+        loadingTaskContext = false;
+        const savedProj = taskDefaults.projectBySource?.[sourceKey] ?? "";
+        if (!selectedTaskProject && savedProj && ctx.projects.some((p) => p.id === savedProj)) {
+          selectedTaskProject = savedProj;
+        }
+        renderTaskSelectors();
+      }
+    } catch (error) {
+      if (closed) return;
+      if (selectedTaskSource === sourceKey) {
+        loadingTaskContext = false;
+        taskContextError =
+          error instanceof Error ? error.message : "Could not load ADI projects and agents";
+        renderTaskSelectors();
+      }
+    }
+  }
+
+  async function initTaskContext() {
+    try {
+      const saved = await bridge.getLastTaskDefaults?.().catch(() => null);
+      if (closed) return;
+      if (saved && typeof saved === "object") {
+        taskDefaults = saved;
+        selectedTaskSource = saved.source?.trim() ?? "";
+        selectedTaskProject = saved.projectBySource?.[selectedTaskSource] ?? "";
+      }
+    } catch {
+      // Ignore storage read failure.
+    }
+    await loadTaskContext(selectedTaskSource);
   }
 
   function renderChatList() {
     const dest = selectedDestination();
     if (!dest || dest.kind !== "agent") {
       chatGroup.style.display = "none";
-      updateSendButton();
+      updatePrimaryButton();
       return;
     }
 
@@ -364,7 +706,7 @@ export function openCaptureModal(
       empty.className = "target-empty";
       empty.textContent = "Loading chats…";
       chatList.appendChild(empty);
-      updateSendButton();
+      updatePrimaryButton();
       return;
     }
 
@@ -380,13 +722,12 @@ export function openCaptureModal(
       retry.addEventListener("click", () => void loadAgentChats(dest, true));
       empty.append(msg, retry);
       chatList.appendChild(empty);
-      updateSendButton();
+      updatePrimaryButton();
       return;
     }
 
     const chats = chatsCache.get(dest.key) ?? [];
 
-    // Option to start a fresh chat with this agent.
     const newRow = document.createElement("button");
     newRow.type = "button";
     newRow.className = "target-item";
@@ -458,7 +799,7 @@ export function openCaptureModal(
       chatList.appendChild(row);
     }
 
-    updateSendButton();
+    updatePrimaryButton();
   }
 
   async function loadAgentChats(dest: DestinationOption, force = false) {
@@ -485,7 +826,6 @@ export function openCaptureModal(
       chatsCache.set(dest.key, res.chats);
       if (selectedDestKey === dest.key) {
         loadingChatsForKey = null;
-        // Auto-select the latest active chat (running -> starred -> most recent), or New chat.
         selectedChatKey = res.chats.length > 0 ? res.chats[0].key : NEW_CHAT_KEY;
         renderChatList();
       }
@@ -521,7 +861,7 @@ export function openCaptureModal(
       empty.className = "target-empty";
       empty.textContent = "Loading ADI agents and chats…";
       destList.appendChild(empty);
-      updateSendButton();
+      updatePrimaryButton();
       return;
     }
 
@@ -537,7 +877,7 @@ export function openCaptureModal(
       retry.addEventListener("click", () => void loadDestinations(true));
       empty.append(msg, retry);
       destList.appendChild(empty);
-      updateSendButton();
+      updatePrimaryButton();
       return;
     }
 
@@ -557,7 +897,7 @@ export function openCaptureModal(
       empty.className = "target-empty";
       empty.textContent = query ? "No matching agents or chats." : "No agents available.";
       destList.appendChild(empty);
-      updateSendButton();
+      updatePrimaryButton();
       return;
     }
 
@@ -629,10 +969,11 @@ export function openCaptureModal(
     appendGroup("Starred agents", starredAgents);
     appendGroup("Custom chats", customChats);
     appendGroup("All agents", otherAgents);
-    updateSendButton();
+    updatePrimaryButton();
   }
 
   async function loadDestinations(forceRefresh = false) {
+    chatLoadedOnce = true;
     loadingDests = true;
     destError = null;
     if (forceRefresh) chatsCache.clear();
@@ -668,6 +1009,28 @@ export function openCaptureModal(
     }
   }
 
+  function setMode(nextMode: CaptureMode) {
+    mode = nextMode;
+    const isTask = mode === "task";
+    taskModeBtn.setAttribute("aria-selected", String(isTask));
+    chatModeBtn.setAttribute("aria-selected", String(!isTask));
+    taskPanel.style.display = isTask ? "flex" : "none";
+    chatPanel.style.display = isTask ? "none" : "flex";
+    noteLabelText.textContent = isTask ? "Details (optional)" : "Note (optional)";
+    noteInput.placeholder = isTask
+      ? "Add context, expected behavior, or instructions…"
+      : "Add instructions or context for ADI…";
+    if (!isTask && !chatLoadedOnce) {
+      void loadDestinations();
+    }
+    if (isTask && !taskTitleInput.value.trim()) {
+      requestAnimationFrame(() => {
+        if (!closed && mode === "task") taskTitleInput.focus();
+      });
+    }
+    updatePrimaryButton();
+  }
+
   async function handleCopy() {
     copyBtn.disabled = true;
     try {
@@ -701,11 +1064,58 @@ export function openCaptureModal(
     showStatus("ok", `Saved ${image.filename}.`);
   }
 
-  async function handleSend() {
+  async function handleCreateTask() {
+    if (creatingTask) return;
+    const trimmedTitle = taskTitleInput.value.trim();
+    if (!trimmedTitle) {
+      showStatus("err", "Enter a task title first.");
+      taskTitleInput.focus();
+      return;
+    }
+
+    creatingTask = true;
+    updatePrimaryButton();
+    try {
+      const result = await bridge.createTask({
+        title: trimmedTitle,
+        details: noteInput.value,
+        project: selectedTaskProject || undefined,
+        assignee: selectedTaskAssignee || undefined,
+        tag: tagInput.value.trim() || undefined,
+        source: selectedTaskSource || undefined,
+        imageDataUrl: image.dataUrl,
+        filename: image.filename,
+        meta: image.meta,
+      });
+      if (closed) return;
+      persistTaskDefaults();
+      taskTitleInput.value = "";
+      const summary = result.taskId
+        ? `Created task ${result.taskId}.`
+        : `Created task “${result.title}”.`;
+      showStatus("ok", summary, {
+        label: "Open task",
+        onClick: () => {
+          bridge.openTask(result);
+          close();
+        },
+      });
+    } catch (error) {
+      if (closed) return;
+      showStatus("err", error instanceof Error ? error.message : "Failed to create ADI task");
+    } finally {
+      if (!closed) {
+        creatingTask = false;
+        updatePrimaryButton();
+      }
+    }
+  }
+
+  async function handleSendToChat() {
     const target = resolveSendTarget();
-    if (!target || sending) return;
-    sending = true;
-    updateSendButton();
+    if (!target || sendingChat) return;
+    sendingChat = true;
+    updatePrimaryButton();
     try {
       const result = await bridge.sendToChat({
         target,
@@ -731,9 +1141,17 @@ export function openCaptureModal(
       showStatus("err", error instanceof Error ? error.message : "Failed to send to ADI chat");
     } finally {
       if (!closed) {
-        sending = false;
-        updateSendButton();
+        sendingChat = false;
+        updatePrimaryButton();
       }
+    }
+  }
+
+  function handleSubmit() {
+    if (mode === "task") {
+      void handleCreateTask();
+    } else {
+      void handleSendToChat();
     }
   }
 
@@ -756,19 +1174,50 @@ export function openCaptureModal(
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
       event.preventDefault();
       event.stopPropagation();
-      void handleSend();
+      handleSubmit();
     }
   }
 
   copyBtn.addEventListener("click", () => void handleCopy());
   downloadBtn.addEventListener("click", handleDownload);
-  sendBtn.addEventListener("click", () => void handleSend());
+  submitBtn.addEventListener("click", handleSubmit);
+
+  taskModeBtn.addEventListener("click", () => setMode("task"));
+  chatModeBtn.addEventListener("click", () => setMode("chat"));
+
+  taskTitleInput.addEventListener("input", updatePrimaryButton);
+  taskTitleInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing && !event.metaKey && !event.ctrlKey) {
+      event.preventDefault();
+      void handleCreateTask();
+    }
+  });
+  taskRefreshBtn.addEventListener("click", () => {
+    taskContextCache.clear();
+    void loadTaskContext(selectedTaskSource, true);
+  });
+  machineSelect.addEventListener("change", () => {
+    selectedTaskSource = machineSelect.value;
+    selectedTaskProject = taskDefaults.projectBySource?.[selectedTaskSource] ?? "";
+    selectedTaskAssignee = "";
+    persistTaskDefaults();
+    void loadTaskContext(selectedTaskSource);
+  });
+  projectSelect.addEventListener("change", () => {
+    selectedTaskProject = projectSelect.value;
+    persistTaskDefaults();
+  });
+  assigneeSelect.addEventListener("change", () => {
+    selectedTaskAssignee = assigneeSelect.value;
+  });
+
   refreshBtn.addEventListener("click", () => void loadDestinations(true));
   newChatQuickBtn.addEventListener("click", () => {
     selectedChatKey = NEW_CHAT_KEY;
     renderChatList();
   });
   searchInput.addEventListener("input", renderDestinations);
+
   closeBtn.addEventListener("click", close);
   cancelFootBtn.addEventListener("click", close);
   retakeBtn.addEventListener("click", () => {
@@ -783,7 +1232,11 @@ export function openCaptureModal(
   });
 
   window.addEventListener("keydown", onKeyDown, true);
-  void loadDestinations();
+  renderTaskSelectors();
+  void initTaskContext();
+  requestAnimationFrame(() => {
+    if (!closed && mode === "task") taskTitleInput.focus();
+  });
 
   return { close };
 }

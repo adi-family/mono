@@ -100,6 +100,63 @@ export interface AgentChatsResponse {
   chats: AgentChatOption[];
 }
 
+export type CaptureMode = "task" | "chat";
+
+export interface TaskMachineOption {
+  /** Paired remote fleet node petname; omitted for this local machine. */
+  source?: string;
+  label: string;
+}
+
+export interface TaskProjectOption {
+  id: string;
+  label: string;
+  /** Hierarchical path label such as `ADI / ADI Design`. */
+  pathLabel: string;
+}
+
+export interface TaskAssigneeOption {
+  name: string;
+  label: string;
+  starred: boolean;
+}
+
+export interface TaskContextResponse {
+  baseUrl: string;
+  /** Remote paired machines available in addition to this local machine. */
+  machines: TaskMachineOption[];
+  projects: TaskProjectOption[];
+  assignees: TaskAssigneeOption[];
+}
+
+export interface CreateTaskRequest {
+  title: string;
+  details: string;
+  project?: string;
+  assignee?: string;
+  tag?: string;
+  /** Paired remote fleet node petname; omitted for this machine. */
+  source?: string;
+  imageDataUrl: string;
+  filename: string;
+  meta: ElementMeta;
+}
+
+export interface CreateTaskResult {
+  taskId?: string;
+  taskUrl: string;
+  taskPath: string;
+  attachmentId: string;
+  title: string;
+  source?: string;
+}
+
+export interface TaskDefaults {
+  source?: string;
+  /** Last selected project id per machine key (`""` for local, or node petname). */
+  projectBySource?: Record<string, string>;
+}
+
 export interface CopyResult {
   method: "clipboard" | "download";
 }
@@ -121,6 +178,19 @@ export interface CaptureHostBridge {
 
   /** Copy the PNG image to the system clipboard (or fall back to download). */
   copyImage?(image: CapturedImage): Promise<CopyResult>;
+
+  /** Load paired machines, active projects, and assignees for creating a task. */
+  getTaskContext(source?: string): Promise<TaskContextResponse>;
+
+  /** Upload the screenshot and create a new ADI task with the image and element context. */
+  createTask(request: CreateTaskRequest): Promise<CreateTaskResult>;
+
+  /** Open the newly created task (new tab in browser, or SPA navigate in ADI.app). */
+  openTask(result: CreateTaskResult): void;
+
+  /** Read/write remembered task machine & project defaults for fast repeat captures. */
+  getLastTaskDefaults?(): Promise<TaskDefaults | null>;
+  setLastTaskDefaults?(defaults: TaskDefaults): Promise<void>;
 
   /** Load sidebar-ordered agents (including featured fleet agents) and custom chat rooms. */
   listDestinations(): Promise<DestinationsResponse>;

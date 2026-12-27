@@ -213,8 +213,8 @@ export const OVERLAY_CSS = `
   display: flex;
   align-items: center;
   justify-content: center;
-  min-height: 88px;
-  max-height: 220px;
+  min-height: 84px;
+  max-height: 196px;
   overflow: hidden;
   border-radius: var(--r-sm);
   background-image:
@@ -228,7 +228,7 @@ export const OVERLAY_CSS = `
 
 .preview-stage img {
   max-width: 100%;
-  max-height: 220px;
+  max-height: 196px;
   object-fit: contain;
   display: block;
 }
@@ -258,19 +258,81 @@ export const OVERLAY_CSS = `
   flex-wrap: wrap;
 }
 
+/* ---- Segmented mode control (DESIGN.md §6: never orange, never outlined) ------------ */
+
+.seg-control {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  padding: 3px;
+  background: var(--bg-raise);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+}
+
+.seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.seg-btn:hover {
+  color: var(--ink);
+}
+
+.seg-btn[aria-selected="true"] {
+  background: var(--bg-active);
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.mode-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
 .section-label {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   font-size: 12px;
   font-weight: 500;
   color: var(--ink-3);
   margin-bottom: 6px;
 }
 
+.section-hint {
+  font-weight: 400;
+  color: var(--ink-3);
+}
+
 .field-group {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+}
+
+.field-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.field-row.single {
+  grid-template-columns: 1fr;
 }
 
 .search-wrap {
@@ -287,7 +349,7 @@ export const OVERLAY_CSS = `
   pointer-events: none;
 }
 
-.input, .textarea {
+.input, .textarea, .select {
   width: 100%;
   background: var(--bg-raise);
   border: 1px solid var(--line-strong);
@@ -300,6 +362,22 @@ export const OVERLAY_CSS = `
   outline: none;
 }
 
+.select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 28px;
+  cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23A9A6A0' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  text-overflow: ellipsis;
+}
+
+.select:disabled {
+  opacity: .55;
+  cursor: default;
+}
+
 .search-wrap .input {
   padding-left: 32px;
 }
@@ -308,7 +386,7 @@ export const OVERLAY_CSS = `
   color: var(--ink-3);
 }
 
-.input:focus, .textarea:focus {
+.input:focus, .textarea:focus, .select:focus {
   border-color: var(--ink-2);
 }
 
@@ -316,6 +394,18 @@ export const OVERLAY_CSS = `
   resize: vertical;
   min-height: 64px;
   max-height: 140px;
+}
+
+.inline-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--r);
+  background: var(--err-soft);
+  color: var(--ink);
+  font-size: 12.5px;
 }
 
 .target-list {

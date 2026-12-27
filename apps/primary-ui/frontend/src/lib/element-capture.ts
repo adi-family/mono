@@ -19,7 +19,7 @@ function ensureCaptureOverlay(): Promise<AppCaptureApi> {
 
   loadPromise = new Promise<AppCaptureApi>((resolve, reject) => {
     const script = document.createElement("script");
-    script.src = "/capture-overlay.js?v=3";
+    script.src = "/capture-overlay.js?v=4";
     script.async = true;
     script.onload = () => {
       if (win.__adiAppCapture) {

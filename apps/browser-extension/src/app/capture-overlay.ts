@@ -1,4 +1,10 @@
-import { deliverToChat, fetchAdiDestinations, fetchAgentChats } from "../shared/api";
+import {
+  createTaskFromCapture,
+  deliverToChat,
+  fetchAdiDestinations,
+  fetchAgentChats,
+  fetchTaskCreateContext,
+} from "../shared/api";
 import { CaptureController } from "../shared/controller";
 import { captureElementInPage } from "../shared/dom-capture";
 import { copyPngToClipboardOrDownload } from "../shared/image";
@@ -7,11 +13,15 @@ import type {
   CaptureHostBridge,
   CaptureRect,
   CopyResult,
+  CreateTaskRequest,
+  CreateTaskResult,
   SendToChatRequest,
   SendToChatResult,
+  TaskDefaults,
 } from "../shared/types";
 
 const LAST_DEST_STORAGE_KEY = "adi.capture.lastDestinationKey.v1";
+const LAST_TASK_DEFAULTS_STORAGE_KEY = "adi.capture.lastTaskDefaults.v1";
 
 interface NativeHandler {
   postMessage(payload: unknown): void;
@@ -115,6 +125,44 @@ function createAppBridge(): CaptureHostBridge {
         return { method: "clipboard" };
       }
       return copyPngToClipboardOrDownload(image.dataUrl, image.filename);
+    },
+
+    async getTaskContext(source?: string) {
+      return fetchTaskCreateContext("", source);
+    },
+
+    async createTask(request: CreateTaskRequest) {
+      return createTaskFromCapture("", request);
+    },
+
+    openTask(result: CreateTaskResult) {
+      const event = new CustomEvent("adi:capture-navigate", {
+        detail: { path: result.taskPath, url: result.taskUrl },
+        cancelable: true,
+      });
+      const handled = !window.dispatchEvent(event);
+      if (!handled) {
+        window.location.assign(result.taskPath);
+      }
+    },
+
+    async getLastTaskDefaults() {
+      try {
+        const raw = localStorage.getItem(LAST_TASK_DEFAULTS_STORAGE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw) as TaskDefaults;
+        return parsed && typeof parsed === "object" ? parsed : null;
+      } catch {
+        return null;
+      }
+    },
+
+    async setLastTaskDefaults(defaults: TaskDefaults) {
+      try {
+        localStorage.setItem(LAST_TASK_DEFAULTS_STORAGE_KEY, JSON.stringify(defaults));
+      } catch {
+        // Ignore private browsing / quota errors.
+      }
     },
 
     async listDestinations() {

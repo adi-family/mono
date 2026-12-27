@@ -2,9 +2,13 @@ import { CaptureController } from "../shared/controller";
 import type {
   AgentChatsResponse,
   CaptureHostBridge,
+  CreateTaskRequest,
+  CreateTaskResult,
   DestinationsResponse,
   SendToChatRequest,
   SendToChatResult,
+  TaskContextResponse,
+  TaskDefaults,
 } from "../shared/types";
 import { getExt, runtimeSendMessage } from "./webext";
 
@@ -15,7 +19,11 @@ interface BgResponse {
   baseUrl?: string;
   destinations?: DestinationsResponse["destinations"];
   chats?: AgentChatsResponse["chats"];
-  result?: SendToChatResult;
+  machines?: TaskContextResponse["machines"];
+  projects?: TaskContextResponse["projects"];
+  assignees?: TaskContextResponse["assignees"];
+  result?: SendToChatResult | CreateTaskResult;
+  defaults?: TaskDefaults | null;
   key?: string | null;
 }
 
@@ -27,6 +35,40 @@ function createWebExtensionBridge(): CaptureHostBridge {
         throw new Error(res?.error || "Browser refused to capture this tab");
       }
       return { dataUrl: res.dataUrl, cropped: false };
+    },
+
+    async getTaskContext(source?: string) {
+      const res = await runtimeSendMessage<BgResponse>({ type: "get-task-context", source });
+      if (!res?.ok || !Array.isArray(res.projects) || !Array.isArray(res.assignees)) {
+        throw new Error(res?.error || "Could not load ADI projects and agents");
+      }
+      return {
+        baseUrl: res.baseUrl ?? "https://app.adi",
+        machines: Array.isArray(res.machines) ? res.machines : [],
+        projects: res.projects,
+        assignees: res.assignees,
+      };
+    },
+
+    async createTask(request: CreateTaskRequest) {
+      const res = await runtimeSendMessage<BgResponse>({ type: "create-task", request });
+      if (!res?.ok || !res.result) {
+        throw new Error(res?.error || "Could not create ADI task");
+      }
+      return res.result as CreateTaskResult;
+    },
+
+    openTask(result: CreateTaskResult) {
+      void runtimeSendMessage({ type: "open-url", url: result.taskUrl });
+    },
+
+    async getLastTaskDefaults() {
+      const res = await runtimeSendMessage<BgResponse>({ type: "get-last-task-defaults" });
+      return res?.ok ? (res.defaults ?? null) : null;
+    },
+
+    async setLastTaskDefaults(defaults: TaskDefaults) {
+      await runtimeSendMessage({ type: "set-last-task-defaults", defaults });
     },
 
     async listDestinations() {
@@ -54,7 +96,7 @@ function createWebExtensionBridge(): CaptureHostBridge {
       if (!res?.ok || !res.result) {
         throw new Error(res?.error || "Could not send screenshot to ADI chat");
       }
-      return res.result;
+      return res.result as SendToChatResult;
     },
 
     openChat(result: SendToChatResult) {

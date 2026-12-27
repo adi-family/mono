@@ -34,23 +34,72 @@ pub fn tasks_state(store: &Tasks) -> Result<TasksState, TaskStoreError> {
     })
 }
 
+/// Owner namespace stamped into `attachments.agent` for images embedded in task details or
+/// comments, keeping them out of the 24-hour unclaimed upload sweep until the task is deleted.
+pub const TASK_ATTACHMENT_OWNER: &str = "__task__";
+
+const ATTACHMENT_URL_PREFIX: &str = "/api/agents/attachment/";
+
+/// Extract deduplicated attachment ids referenced via `/api/agents/attachment/<id>` in markdown.
+#[must_use]
+pub fn extract_task_attachment_ids(text: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find(ATTACHMENT_URL_PREFIX) {
+        let after = &rest[pos + ATTACHMENT_URL_PREFIX.len()..];
+        let len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            .count();
+        if len > 0 {
+            let id = &after[..len];
+            if !ids.iter().any(|existing: &String| existing == id) {
+                ids.push(id.to_string());
+            }
+        }
+        rest = &after[len..];
+    }
+    ids
+}
+
+/// Claim any uploaded attachments referenced in a task's details or comment text so the unclaimed
+/// sweep retains them for the task's lifetime.
+pub fn claim_task_attachments(agents: &Agents, task_id: &str, text: Option<&str>) {
+    let Some(text) = text else {
+        return;
+    };
+    let ids = extract_task_attachment_ids(text);
+    if !ids.is_empty() {
+        agents.claim_attachments(TASK_ATTACHMENT_OWNER, task_id, &ids);
+    }
+}
+
+/// Remove every attachment claimed by `task_id` when that task is permanently deleted.
+pub fn delete_task_attachments(agents: &Agents, task_id: &str) {
+    agents.delete_attachments_for(TASK_ATTACHMENT_OWNER, task_id);
+}
+
 /// `POST /api/tasks/create` — create a task (stored status `open`), then report the fresh tree.
 /// Only `title` is required; a given `parent` must be an existing task id.
 #[must_use]
-pub fn create_task(store: &Tasks, body: &[u8]) -> Response {
+pub fn create_task(store: &Tasks, agents: Option<&Agents>, body: &[u8]) -> Response {
     mutate(
         body,
         |req: NewTask| {
-            store.create_full(StoreNewTask {
+            let created = store.create_full(StoreNewTask {
                 title: req.title.trim().to_string(),
-                details: req.details,
+                details: req.details.clone(),
                 project: req.project,
                 tag: req.tag,
                 parent: req.parent,
                 cwd: req.cwd,
                 assignee: req.assignee,
                 ..StoreNewTask::default()
-            })
+            })?;
+            if let Some(agents) = agents {
+                claim_task_attachments(agents, &created.task.id, req.details.as_deref());
+            }
+            Ok::<_, TaskStoreError>(created)
         },
         || tasks(store),
     )
@@ -58,12 +107,14 @@ pub fn create_task(store: &Tasks, body: &[u8]) -> Response {
 
 /// `POST /api/tasks/update` — edit mutable fields of a task, then report the fresh tree.
 #[must_use]
-pub fn update_task(store: &Tasks, body: &[u8]) -> Response {
+pub fn update_task(store: &Tasks, agents: Option<&Agents>, body: &[u8]) -> Response {
     mutate(
         body,
         |req: UpdateTask| {
-            store.update(
-                req.id.trim(),
+            let id = req.id.trim().to_string();
+            let details_for_claim = req.details.clone();
+            let updated = store.update(
+                &id,
                 TaskPatch {
                     title: req.title,
                     details: req.details,
@@ -72,7 +123,11 @@ pub fn update_task(store: &Tasks, body: &[u8]) -> Response {
                     cwd: req.cwd,
                     parent: req.parent,
                 },
-            )
+            )?;
+            if let Some(agents) = agents {
+                claim_task_attachments(agents, &id, details_for_claim.as_deref());
+            }
+            Ok::<_, TaskStoreError>(updated)
         },
         || tasks(store),
     )
@@ -300,7 +355,12 @@ pub fn task_comments_state(store: &Tasks, id: &str) -> Result<TaskCommentsState,
 
 /// `POST /api/tasks/comments/add` — append a comment to a task and return the fresh comment list.
 #[must_use]
-pub fn add_task_comment(store: &Tasks, body: &[u8], default_author: Option<&str>) -> Response {
+pub fn add_task_comment(
+    store: &Tasks,
+    agents: Option<&Agents>,
+    body: &[u8],
+    default_author: Option<&str>,
+) -> Response {
     let req = match serde_json::from_slice::<AddTaskComment>(body) {
         Ok(r) if r.is_complete() => r,
         _ => return error(400, AddTaskComment::EXPECTED),
@@ -318,8 +378,14 @@ pub fn add_task_comment(store: &Tasks, body: &[u8], default_author: Option<&str>
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
         });
-    match store.add_comment(&id, req.body, author) {
-        Ok(_) => task_comments(store, &id),
+    let comment_body = req.body;
+    match store.add_comment(&id, comment_body.clone(), author) {
+        Ok(_) => {
+            if let Some(agents) = agents {
+                claim_task_attachments(agents, &id, Some(&comment_body));
+            }
+            task_comments(store, &id)
+        }
         Err(e) => Response::from(&e),
     }
 }
@@ -375,10 +441,17 @@ pub fn reopen_task(store: &Tasks, body: &[u8]) -> Response {
 /// deleted task's parent so no dangling links remain, then report the fresh tree. Irreversible —
 /// the UI gates it behind a confirm. The body's `cascade` is ignored (children are kept, reparented).
 #[must_use]
-pub fn delete_task(store: &Tasks, body: &[u8]) -> Response {
+pub fn delete_task(store: &Tasks, agents: Option<&Agents>, body: &[u8]) -> Response {
     mutate(
         body,
-        |req: TaskRef| store.delete(req.id.trim()),
+        |req: TaskRef| {
+            let id = req.id.trim().to_string();
+            store.delete(&id)?;
+            if let Some(agents) = agents {
+                delete_task_attachments(agents, &id);
+            }
+            Ok::<_, TaskStoreError>(())
+        },
         || tasks(store),
     )
 }
@@ -511,6 +584,26 @@ impl FromBody for DeleteTaskComment {
 
     fn is_complete(&self) -> bool {
         !self.id.trim().is_empty() && !self.comment_id.trim().is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_task_attachment_ids_finds_unique_ids_from_markdown() {
+        let md = "Fix header\n\n![Captured](/api/agents/attachment/0123456789abcdef01234567)\n\
+                  Duplicate: ![again](/api/agents/attachment/0123456789abcdef01234567?v=1)\n\
+                  Second: [file](/api/agents/attachment/fedcba9876543210fedcba98#top)";
+        assert_eq!(
+            extract_task_attachment_ids(md),
+            vec![
+                "0123456789abcdef01234567".to_string(),
+                "fedcba9876543210fedcba98".to_string(),
+            ]
+        );
+        assert!(extract_task_attachment_ids("no attachments here").is_empty());
     }
 }
 

@@ -26,8 +26,8 @@ use async_graphql::{
 use serde::de::DeserializeOwned;
 
 use crate::handlers::{
-    FleetSender, Response, error, ok_json, projects_state, task_comments_state,
-    task_conversations_state, task_detail_state, tasks_state,
+    FleetSender, Response, claim_task_attachments, delete_task_attachments, error, ok_json,
+    projects_state, task_comments_state, task_conversations_state, task_detail_state, tasks_state,
 };
 use crate::types::{
     Project as ProjectDto, TaskActivityDto, TaskCommentDto, TaskConversationDto, TaskDetailState,
@@ -956,8 +956,10 @@ impl CoreMutation {
             return Err(GqlError::new("task title is required"));
         }
         let store = app_ctx(ctx)?.tasks.clone();
+        let agents = app_ctx(ctx)?.agents.clone();
         let state = run_blocking(move || {
-            store.create_full(StoreNewTask {
+            let details_for_claim = input.details.clone();
+            let created = store.create_full(StoreNewTask {
                 title: input.title.trim().to_string(),
                 details: input.details,
                 project: input.project,
@@ -967,6 +969,7 @@ impl CoreMutation {
                 assignee: input.assignee,
                 ..StoreNewTask::default()
             })?;
+            claim_task_attachments(&agents, &created.task.id, details_for_claim.as_deref());
             tasks_state(&store)
         })
         .await?;
@@ -985,7 +988,9 @@ impl CoreMutation {
             return Err(GqlError::new("task id is required"));
         }
         let store = app_ctx(ctx)?.tasks.clone();
+        let agents = app_ctx(ctx)?.agents.clone();
         let state = run_blocking(move || {
+            let details_for_claim = input.details.clone();
             store.update(
                 &id,
                 TaskPatch {
@@ -997,6 +1002,7 @@ impl CoreMutation {
                     parent: input.parent,
                 },
             )?;
+            claim_task_attachments(&agents, &id, details_for_claim.as_deref());
             tasks_state(&store)
         })
         .await?;
@@ -1057,8 +1063,10 @@ impl CoreMutation {
             return Err(GqlError::new("task id is required"));
         }
         let store = app_ctx(ctx)?.tasks.clone();
+        let agents = app_ctx(ctx)?.agents.clone();
         let state = run_blocking(move || {
             store.delete(&id)?;
+            delete_task_attachments(&agents, &id);
             tasks_state(&store)
         })
         .await?;
@@ -1139,8 +1147,10 @@ impl CoreMutation {
             })
             .or(default_author);
         let store = app_ctx(ctx)?.tasks.clone();
+        let agents = app_ctx(ctx)?.agents.clone();
         let state = run_blocking(move || {
-            store.add_comment(&id, body, resolved_author)?;
+            store.add_comment(&id, body.clone(), resolved_author)?;
+            claim_task_attachments(&agents, &id, Some(&body));
             task_comments_state(&store, &id)
         })
         .await?;

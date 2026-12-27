@@ -2,11 +2,17 @@ import { dataUrlToBytes } from "./image";
 import type {
   AgentChatOption,
   AgentChatsResponse,
+  CreateTaskRequest,
+  CreateTaskResult,
   DestinationOption,
   DestinationsResponse,
   ElementMeta,
   SendToChatRequest,
   SendToChatResult,
+  TaskAssigneeOption,
+  TaskContextResponse,
+  TaskMachineOption,
+  TaskProjectOption,
 } from "./types";
 
 export const DEFAULT_ADI_BASE_URLS = ["https://app.adi", "http://127.0.0.1:8000"] as const;
@@ -145,6 +151,28 @@ interface RawCustomChat {
   running_agents?: string[];
   hidden?: boolean;
   updated_at?: number;
+}
+
+interface RawFleetNode {
+  petname?: string;
+  nickname?: string | null;
+  grants?: string[];
+  source?: boolean;
+}
+
+interface RawProject {
+  id?: string;
+  name?: string;
+  parent?: string | null;
+  archived_at?: number | null;
+}
+
+interface RawTaskRow {
+  id?: string;
+  title?: string;
+  project?: string | null;
+  details?: string | null;
+  created_at?: number;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -574,4 +602,229 @@ export async function deliverToChat(
   }
 
   throw new Error("Invalid ADI chat target");
+}
+
+function buildProjectPathLabel(project: RawProject, byId: Map<string, RawProject>): string {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  let current: RawProject | undefined = project;
+  while (current) {
+    const id = current.id?.trim() ?? "";
+    if (id && seen.has(id)) break;
+    if (id) seen.add(id);
+    const label = (current.name || current.id || "").trim();
+    if (label) parts.unshift(label);
+    const parentId: string | undefined = current.parent?.trim();
+    current = parentId ? byId.get(parentId) : undefined;
+  }
+  return parts.join(" / ");
+}
+
+/**
+ * Load paired fleet machines, active projects, and launchable agents for creating a task on
+ * `source` (or this local machine when `source` is omitted).
+ */
+export async function fetchTaskCreateContext(
+  baseUrl: string,
+  source?: string,
+  fetchImpl: FetchLike = fetch,
+): Promise<TaskContextResponse> {
+  const clean = baseUrl ? normalizeBaseUrl(baseUrl) : "";
+  const normalizedSource = source?.trim() || undefined;
+
+  const [fleetJson, configJson, projectsJson, agentsJson] = await Promise.all([
+    fetchJsonWithTimeout(scopedApiUrl(clean, "/api/fleet"), { method: "GET" }, fetchImpl, 2500),
+    fetchJsonWithTimeout(
+      scopedApiUrl(clean, "/api/user/me/config"),
+      { method: "GET" },
+      fetchImpl,
+      2500,
+    ),
+    fetchJsonWithTimeout(
+      scopedApiUrl(clean, "/api/projects", normalizedSource),
+      { method: "GET" },
+      fetchImpl,
+      3000,
+    ),
+    fetchJsonWithTimeout(
+      scopedApiUrl(clean, "/api/agents", normalizedSource),
+      { method: "GET" },
+      fetchImpl,
+      3000,
+    ),
+  ]);
+
+  if (!projectsJson && !agentsJson) {
+    throw new Error(
+      normalizedSource
+        ? `Could not reach ${normalizedSource} to load projects and agents.`
+        : "Could not reach ADI to load projects and agents.",
+    );
+  }
+
+  const machines: TaskMachineOption[] = [];
+  if (fleetJson && Array.isArray(fleetJson.nodes)) {
+    const seen = new Set<string>();
+    for (const node of fleetJson.nodes as RawFleetNode[]) {
+      const petname = node.petname?.trim();
+      if (!petname || seen.has(petname)) continue;
+      if (node.source === false) continue;
+      if (Array.isArray(node.grants) && !node.grants.includes("http:app")) continue;
+      seen.add(petname);
+      machines.push({
+        source: petname,
+        label: (node.nickname?.trim() || petname).trim(),
+      });
+    }
+    machines.sort((a, b) => a.label.localeCompare(b.label));
+  }
+
+  const rawProjects =
+    projectsJson && Array.isArray(projectsJson.projects)
+      ? (projectsJson.projects as RawProject[])
+      : [];
+  const projectById = new Map<string, RawProject>();
+  for (const project of rawProjects) {
+    if (project.id?.trim()) projectById.set(project.id.trim(), project);
+  }
+  const projects: TaskProjectOption[] = rawProjects
+    .filter((p) => Boolean(p.id?.trim()) && p.archived_at == null)
+    .map((p) => {
+      const id = p.id!.trim();
+      const label = (p.name?.trim() || id).trim();
+      const pathLabel = buildProjectPathLabel(p, projectById) || label;
+      return { id, label, pathLabel };
+    })
+    .sort((a, b) => a.pathLabel.localeCompare(b.pathLabel));
+
+  const rawFeatured = Array.isArray((configJson as RawUserConfig | null)?.featured_agents)
+    ? ((configJson as RawUserConfig).featured_agents as string[])
+    : [];
+  const featuredRank = new Map<string, number>();
+  for (const raw of rawFeatured) {
+    const parsed = parseFeaturedAgentId(raw);
+    if (!parsed) continue;
+    if ((parsed.source ?? undefined) !== normalizedSource) continue;
+    if (!featuredRank.has(parsed.name)) {
+      featuredRank.set(parsed.name, featuredRank.size);
+    }
+  }
+
+  const rawAgents =
+    agentsJson && Array.isArray(agentsJson.agents) ? (agentsJson.agents as RawAgent[]) : [];
+  const assignees: TaskAssigneeOption[] = rawAgents
+    .filter((a) => Boolean(a.name?.trim()) && a.runnable !== false && a.caps?.answerable !== false)
+    .map((a) => {
+      const name = a.name!.trim();
+      const label = (a.display_name || a.displayName || name).trim();
+      const starred = featuredRank.has(name) || Boolean(a.starred);
+      return { name, label, starred };
+    })
+    .sort((a, b) => {
+      const rankA = featuredRank.get(a.name);
+      const rankB = featuredRank.get(b.name);
+      if (rankA !== undefined && rankB !== undefined) return rankA - rankB;
+      if (rankA !== undefined) return -1;
+      if (rankB !== undefined) return 1;
+      return Number(b.starred) - Number(a.starred) || a.label.localeCompare(b.label);
+    });
+
+  return { baseUrl: clean, machines, projects, assignees };
+}
+
+/**
+ * Compose task details markdown with the uploaded screenshot and captured page/element metadata.
+ * Uses `/api/agents/attachment/<id>` so `ChatMarkdown` renders the screenshot on both local and
+ * remote machines and the server claims the upload for the task's lifetime.
+ */
+export function buildTaskDetails(note: string, attachmentId: string, meta: ElementMeta): string {
+  const parts: string[] = [];
+  const trimmedNote = note.trim();
+  if (trimmedNote) {
+    parts.push(trimmedNote);
+  }
+  parts.push(`![Captured screenshot](/api/agents/attachment/${encodeURIComponent(attachmentId)})`);
+  const contextLines: string[] = [];
+  if (meta.url) contextLines.push(`Page: ${meta.url}`);
+  if (meta.selector) {
+    contextLines.push(`Element: \`${meta.selector}\` (${meta.width}×${meta.height})`);
+  }
+  if (contextLines.length > 0) {
+    parts.push(contextLines.join("\n"));
+  }
+  return parts.join("\n\n");
+}
+
+/** Upload the captured PNG and create an ADI task referencing the screenshot and element. */
+export async function createTaskFromCapture(
+  baseUrl: string,
+  request: CreateTaskRequest,
+  fetchImpl: FetchLike = fetch,
+): Promise<CreateTaskResult> {
+  const clean = baseUrl ? normalizeBaseUrl(baseUrl) : "";
+  const title = request.title.trim();
+  if (!title) {
+    throw new Error("Task title is required");
+  }
+  const source = request.source?.trim() || undefined;
+  const project = request.project?.trim() || undefined;
+  const assignee = request.assignee?.trim() || undefined;
+  const tag = request.tag?.trim() || undefined;
+
+  const attachmentId = await uploadAttachment(
+    clean,
+    request.imageDataUrl,
+    request.filename,
+    source,
+    fetchImpl,
+  );
+  const details = buildTaskDetails(request.details, attachmentId, request.meta);
+
+  const payload: Record<string, string> = { title, details };
+  if (project) payload.project = project;
+  if (assignee) payload.assignee = assignee;
+  if (tag) payload.tag = tag;
+
+  const res = await fetchImpl(scopedApiUrl(clean, "/api/tasks/create", source), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(`Could not create task: ${await readErrorMessage(res)}`);
+  }
+
+  const data = asRecord(await res.json());
+  const rows = Array.isArray(data.tasks) ? (data.tasks as RawTaskRow[]) : [];
+  const attachmentNeedle = `/api/agents/attachment/${encodeURIComponent(attachmentId)}`;
+
+  let created: RawTaskRow | undefined;
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    if (rows[i].details?.includes(attachmentNeedle)) {
+      created = rows[i];
+      break;
+    }
+  }
+  if (!created) {
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const row = rows[i];
+      if (row.title === title && (!project || row.project === project)) {
+        created = row;
+        break;
+      }
+    }
+  }
+
+  const taskId = created?.id?.trim() || undefined;
+  const rawPath = taskId ? `/tasks/${encodeURIComponent(taskId)}` : "/tasks";
+  const taskPath = appendNodeQuery(rawPath, source);
+  const origin = clean || (typeof window !== "undefined" ? window.location.origin : "");
+  return {
+    taskId,
+    taskPath,
+    taskUrl: `${origin}${taskPath}`,
+    attachmentId,
+    title,
+    ...(source ? { source } : {}),
+  };
 }

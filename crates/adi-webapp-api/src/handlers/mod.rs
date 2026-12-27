@@ -491,7 +491,7 @@ mod tests {
         let store = temp_tasks();
 
         // A parent with one child.
-        let _ = create_task(&store, br#"{"title":"parent"}"#);
+        let _ = create_task(&store, None, br#"{"title":"parent"}"#);
         let Response { body, .. } = tasks(&store);
         let v: Value = serde_json::from_str(&body).unwrap();
         let parent_id = v["tasks"]
@@ -507,11 +507,11 @@ mod tests {
             r#"{{"title":"child","parent":{}}}"#,
             serde_json::to_string(&parent_id).unwrap()
         );
-        let _ = create_task(&store, child_body.as_bytes());
+        let _ = create_task(&store, None, child_body.as_bytes());
 
         // Deleting the parent removes it and reparents the child to the root (no dangling link).
         let ref_body = format!(r#"{{"id":{}}}"#, serde_json::to_string(&parent_id).unwrap());
-        let Response { status, body } = delete_task(&store, ref_body.as_bytes());
+        let Response { status, body } = delete_task(&store, None, ref_body.as_bytes());
         assert_eq!(status, 200, "{body}");
         let v: Value = serde_json::from_str(&body).unwrap();
         let list = v["tasks"].as_array().unwrap();
@@ -525,8 +525,8 @@ mod tests {
             "child reparented to root: {body}"
         );
 
-        assert_eq!(delete_task(&store, br#"{"id":"ghost"}"#).status, 404);
-        assert_eq!(delete_task(&store, br#"{"id":""}"#).status, 400);
+        assert_eq!(delete_task(&store, None, br#"{"id":"ghost"}"#).status, 404);
+        assert_eq!(delete_task(&store, None, br#"{"id":""}"#).status, 400);
     }
 
     /// Spec section F: the panel's own completion form validates against `output_schema` exactly
@@ -610,6 +610,7 @@ mod tests {
         let store = temp_tasks();
         let Response { status, body } = create_task(
             &store,
+            None,
             br#"{"title":"ship it","assignee":"igor","tag":"v1"}"#,
         );
         assert_eq!(status, 200, "{body}");
@@ -620,7 +621,7 @@ mod tests {
         let patch = format!(
             r#"{{"id":"{id}","title":"ship it now","assignee":"solver","details":"notes"}}"#
         );
-        let Response { status, body } = update_task(&store, patch.as_bytes());
+        let Response { status, body } = update_task(&store, None, patch.as_bytes());
         assert_eq!(status, 200, "{body}");
         let v: Value = serde_json::from_str(&body).unwrap();
         let row = &v["tasks"][0];
@@ -629,10 +630,10 @@ mod tests {
         assert_eq!(row["details"], "notes");
 
         assert_eq!(
-            update_task(&store, br#"{"id":"ghost","title":"x"}"#).status,
+            update_task(&store, None, br#"{"id":"ghost","title":"x"}"#).status,
             404
         );
-        assert_eq!(update_task(&store, br#"{"id":""}"#).status, 400);
+        assert_eq!(update_task(&store, None, br#"{"id":""}"#).status, 400);
     }
 
     #[test]

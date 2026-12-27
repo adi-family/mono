@@ -35,7 +35,7 @@ function buildManifest(target: BrowserTarget): Record<string, unknown> {
     name: "ADI Capture",
     version: EXTENSION_VERSION,
     description:
-      "Select any element on a page, take a crisp screenshot, and copy it or send it straight to ADI chat.",
+      "Select any element on a page, take a crisp screenshot, and create an ADI task, copy it, or send it to chat.",
     icons: ICONS,
     permissions: ["activeTab", "scripting", "storage", "contextMenus", "clipboardWrite"],
     host_permissions: HOST_PERMISSIONS,
