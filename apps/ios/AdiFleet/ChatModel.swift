@@ -12,9 +12,14 @@ struct Chat: Identifiable, Hashable {
     let starred: Bool
     /// The agent is waiting on an answer from its person.
     let asking: Bool
-    /// The run is waiting on the world: a wake it registered has not landed yet.
-    let awaiting: Bool
+    /// Active awaits registered by this run.
+    let awaits: [AgentAwait]
+    /// Who started this run (`human`, `human:<user>`, `agent:<name>`, etc.).
+    let launchedBy: String?
+    /// Optional project owning this agent, used for folder project rules.
+    let project: String?
 
+    var awaiting: Bool { !awaits.isEmpty }
     var id: String { "\(node)/\(agent)/\(runID)" }
 
     /// What the chat is doing, most pressing first. It is both the dot before the title and the
@@ -43,6 +48,7 @@ struct Chat: Identifiable, Hashable {
 struct ChatAgent: Identifiable, Hashable {
     let node: String
     let name: String
+    let project: String?
     /// Starred on its machine, by whoever runs that machine — for everybody.
     let starred: Bool
 
@@ -73,16 +79,53 @@ enum ChatFilter: String, CaseIterable, Identifiable {
 @MainActor
 @Observable
 final class ChatStore {
-    /// Started by a person, by default: on a machine whose agents launch each other, the runs
-    /// nobody typed outnumber the conversations by an order of magnitude.
-    ///
-    /// The node applies it, and keeps a chat whose agent is waiting on an answer whatever the
-    /// choice — a question nobody is shown is a question nobody answers.
-    var filter: ChatFilter = ChatFilter(rawValue: UserDefaults.standard.string(forKey: "chat.filter") ?? "") ?? .mine {
+    /// Started by *me*, by default: on a shared machine or fleet where other people and agents
+    /// launch runs, only this person's own sessions belong in the default inbox.
+    var filter: ChatFilter = ChatFilter(rawValue: UserDefaults.standard.string(forKey: "chat.filter") ?? "") ?? .me {
         didSet { UserDefaults.standard.set(filter.rawValue, forKey: "chat.filter") }
     }
 
+    /// Selected chat folder/dir ID (`nil` means "All").
+    var activeFolderID: String? = UserDefaults.standard.string(forKey: "chat.activeFolder") {
+        didSet {
+            if let activeFolderID {
+                UserDefaults.standard.set(activeFolderID, forKey: "chat.activeFolder")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "chat.activeFolder")
+            }
+        }
+    }
+
     private(set) var chats: [Chat] = []
+    /// Synced + locally saved chat folders (dirs).
+    private(set) var folders: [ChatFolder] = ChatStore.loadLocalFolders()
+    /// Raw server user configs per node (for saving folder edits back cleanly).
+    private var serverConfigs: [String: UserConfigDTO] = [:]
+    /// Cached project per `node/agent` so folder project rules match chats.
+    private var agentProjects: [String: String] = [:]
+    /// Every active await across all chats and paired nodes.
+    var allAwaits: [PendingAwait] {
+        chats
+            .flatMap { chat in
+                chat.awaits.map { item in
+                    PendingAwait(
+                        node: chat.node,
+                        agent: chat.agent,
+                        runID: chat.runID,
+                        chatTitle: chat.title,
+                        item: item
+                    )
+                }
+            }
+            .sorted { lhs, rhs in
+                switch (lhs.item.at, rhs.item.at) {
+                case let (a?, b?) where a != b: return a < b
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default: return lhs.item.createdAt > rhs.item.createdAt
+                }
+            }
+    }
     /// Every agent a chat can be started with, starred first and then by name — the order the
     /// control panel's own picker lists them in.
     private(set) var agents: [ChatAgent] = []
@@ -115,9 +158,15 @@ final class ChatStore {
                     do {
                         // One that lives in a terminal has no transcript to chat in, and one that
                         // cannot run has nothing to start.
-                        self.agentsByNode[node.petname] = try await NodeAPI(node: node.petname).agents()
+                        let loaded = try await NodeAPI(node: node.petname).agents()
+                        for info in loaded {
+                            if let project = info.project, !project.isEmpty {
+                                self.agentProjects["\(node.petname)/\(info.name)"] = project
+                            }
+                        }
+                        self.agentsByNode[node.petname] = loaded
                             .filter { $0.runnable && !$0.interactive }
-                            .map { ChatAgent(node: node.petname, name: $0.name, starred: $0.starred) }
+                            .map { ChatAgent(node: node.petname, name: $0.name, project: $0.project, starred: $0.starred) }
                         self.agentFailures[node.petname] = nil
                         EventLog.shared.succeeded(node.petname, "Agents")
                     } catch {
@@ -151,6 +200,153 @@ final class ChatStore {
             }
         }
         publish()
+        Task { await refreshFolders(nodes) }
+    }
+
+    /// Refresh chat folders (dirs) from each node's `/api/user/me/config`.
+    func refreshFolders(_ nodes: [Node]) async {
+        let known = Set(nodes.map(\.petname))
+        serverConfigs = serverConfigs.filter { known.contains($0.key) }
+        await withTaskGroup(of: (String, UserConfigDTO?).self) { group in
+            for node in nodes {
+                let petname = node.petname
+                group.addTask {
+                    let cfg = try? await NodeAPI(node: petname).userConfig()
+                    return (petname, cfg)
+                }
+            }
+            for await (petname, cfg) in group {
+                if let cfg { serverConfigs[petname] = cfg }
+            }
+        }
+        rebuildFolders(nodes: nodes)
+    }
+
+    private func rebuildFolders(nodes: [Node]) {
+        var merged: [ChatFolder] = []
+        var seen: Set<String> = []
+        for node in nodes {
+            guard let cfg = serverConfigs[node.petname] else { continue }
+            for var folder in cfg.chat_folders {
+                guard !folder.id.isEmpty, seen.insert(folder.id).inserted else { continue }
+                // A folder stored on `node` with `"local"` means `node` itself on a multi-node viewer.
+                folder.include_sources = folder.include_sources.map { $0 == "local" ? node.petname : $0 }
+                merged.append(folder)
+            }
+        }
+        for local in Self.loadLocalFolders() where seen.insert(local.id).inserted {
+            merged.append(local)
+        }
+        folders = merged
+        if let activeFolderID, !folders.contains(where: { $0.id == activeFolderID }) {
+            self.activeFolderID = nil
+        }
+    }
+
+    func saveFolder(_ folder: ChatFolder, nodes: [Node]) async {
+        var local = Self.loadLocalFolders()
+        if let idx = local.firstIndex(where: { $0.id == folder.id }) {
+            local[idx] = folder
+        } else {
+            local.append(folder)
+        }
+        Self.saveLocalFolders(local)
+        if let firstNode = nodes.first?.petname {
+            var cfg = serverConfigs[firstNode] ?? UserConfigDTO()
+            var wireFolder = folder
+            wireFolder.include_sources = wireFolder.include_sources.map { $0 == firstNode ? "local" : $0 }
+            if let idx = cfg.chat_folders.firstIndex(where: { $0.id == wireFolder.id }) {
+                cfg.chat_folders[idx] = wireFolder
+            } else {
+                cfg.chat_folders.append(wireFolder)
+            }
+            if let saved = try? await NodeAPI(node: firstNode).saveUserConfig(cfg) {
+                serverConfigs[firstNode] = saved
+            }
+        }
+        rebuildFolders(nodes: nodes)
+    }
+
+    func deleteFolder(_ id: String, nodes: [Node]) async {
+        let local = Self.loadLocalFolders().filter { $0.id != id }
+        Self.saveLocalFolders(local)
+        for node in nodes {
+            guard var cfg = serverConfigs[node.petname],
+                  cfg.chat_folders.contains(where: { $0.id == id })
+            else { continue }
+            cfg.chat_folders.removeAll { $0.id == id }
+            if let saved = try? await NodeAPI(node: node.petname).saveUserConfig(cfg) {
+                serverConfigs[node.petname] = saved
+            }
+        }
+        if activeFolderID == id { activeFolderID = nil }
+        rebuildFolders(nodes: nodes)
+    }
+
+    /// Whether `chat` belongs in `folder`, mirroring `apps/primary-ui/frontend/src/lib/chat-folders.ts`.
+    func matchesFolder(_ folder: ChatFolder, chat: Chat) -> Bool {
+        let agentKeys = ["agent:\(chat.agent)", "agent:\(chat.node):\(chat.agent)"]
+        let threadKeys = [
+            "thread:\(chat.node):\(chat.agent):\(chat.runID)",
+            "thread::\(chat.agent):\(chat.runID)",
+            "pinned:\(chat.node):\(chat.agent):\(chat.runID)",
+            "pinned::\(chat.agent):\(chat.runID)",
+        ]
+        for key in threadKeys where folder.exclude_items.contains(key) { return false }
+        for key in agentKeys where folder.exclude_items.contains(key) { return false }
+        for key in threadKeys where folder.include_items.contains(key) { return true }
+        for key in agentKeys where folder.include_items.contains(key) { return true }
+
+        let hasType = !folder.include_types.isEmpty
+        let hasSource = !folder.include_sources.isEmpty
+        let hasProject = !folder.include_projects.isEmpty
+        guard hasType || hasSource || hasProject else { return false }
+
+        if hasType {
+            let allowsThreads = folder.include_types.contains("threads")
+                || folder.include_types.contains("agents")
+                || (chat.starred && folder.include_types.contains("pinned"))
+            if !allowsThreads { return false }
+        }
+        if hasSource {
+            if !folder.include_sources.contains(chat.node) { return false }
+        }
+        if hasProject {
+            guard let project = chat.project ?? agentProjects["\(chat.node)/\(chat.agent)"],
+                  folder.include_projects.contains(project)
+            else { return false }
+        }
+        return true
+    }
+
+    func findChat(node: String, runID: String) -> Chat? {
+        chats.first { $0.node == node && $0.runID == runID }
+            ?? chats.first { $0.runID == runID }
+    }
+
+    @discardableResult
+    func ignoreAwait(_ pending: PendingAwait) async -> String? {
+        do {
+            _ = try await NodeAPI(node: pending.node).ignoreAwait(
+                agent: pending.agent, run: pending.runID, id: pending.item.id)
+        } catch {
+            return error.localizedDescription
+        }
+        await refresh(pending.node)
+        return nil
+    }
+
+    private static func loadLocalFolders() -> [ChatFolder] {
+        guard let data = UserDefaults.standard.data(forKey: "chat.localFolders"),
+              let decoded = try? JSONDecoder().decode([ChatFolder].self, from: data)
+        else { return [] }
+        return decoded
+    }
+
+    private static func saveLocalFolders(_ folders: [ChatFolder]) {
+        if let data = try? JSONEncoder().encode(folders) {
+            UserDefaults.standard.set(data, forKey: "chat.localFolders")
+        }
     }
 
     func refresh(_ node: String) async {
@@ -168,7 +364,9 @@ final class ChatStore {
                         node: node, agent: agent.name, runID: run.runID,
                         title: Self.title(run),
                         lastActivity: Date(timeIntervalSince1970: Double(active) / 1000),
-                        running: run.running, starred: run.starred, asking: run.asking, awaiting: run.awaiting))
+                        running: run.running, starred: run.starred, asking: run.asking,
+                        awaits: run.awaits, launchedBy: run.launchedBy,
+                        project: agentProjects["\(node)/\(agent.name)"]))
                 }
             }
             byNode[node] = chats
@@ -192,12 +390,13 @@ final class ChatStore {
         }
     }
 
-    /// What a chat is called: its title, else how it opened.
+    /// What a chat is called: its title, else how it opened — with `[[adi:...]]` tokens cleaned.
     private static func title(_ run: RunInfo) -> String {
-        if let title = run.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
-            return title
+        if let raw = run.title?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            let cleaned = AdiRef.cleanPlainText(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty { return cleaned }
         }
-        let opening = run.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let opening = AdiRef.cleanPlainText(run.message).trimmingCharacters(in: .whitespacesAndNewlines)
         return opening.isEmpty ? "Untitled chat" : String(opening.prefix(120))
     }
 
@@ -229,6 +428,8 @@ final class ChatThread {
     private(set) var totalTurns = 0
     private(set) var running = false
     private(set) var ask: Ask?
+    private(set) var awaits: [AgentAwait] = []
+    private(set) var cwd: String?
     private(set) var loaded = false
     private(set) var sending = false
     /// Why the last read failed. A failed poll does not clear the transcript: what was read is
@@ -285,6 +486,8 @@ final class ChatThread {
         if totalTurns != peek.totalTurns { totalTurns = peek.totalTurns }
         if running != peek.running { running = peek.running }
         if ask != peek.ask { ask = peek.ask }
+        if awaits != peek.awaits { awaits = peek.awaits }
+        if cwd != peek.cwd { cwd = peek.cwd }
         loaded = true
         refreshRunningCalls()
     }
@@ -344,6 +547,38 @@ final class ChatThread {
         writeFailure = nil
         do {
             take(try await api.answer(agent: agent, run: runID, ask: ask.id, replies: replies, limit: limit))
+        } catch {
+            writeFailure = error.localizedDescription
+        }
+    }
+
+    func ignoreAwait(_ id: String) async {
+        guard let runID else { return }
+        writeFailure = nil
+        do {
+            awaits = try await api.ignoreAwait(agent: agent, run: runID, id: id)
+        } catch {
+            writeFailure = error.localizedDescription
+        }
+    }
+
+    func approveAdiReport(_ id: String) async {
+        guard let runID else { return }
+        writeFailure = nil
+        do {
+            try await api.approveAdiReport(agent: agent, run: runID, id: id)
+            await read()
+        } catch {
+            writeFailure = error.localizedDescription
+        }
+    }
+
+    func declineAdiReport(_ id: String) async {
+        guard let runID else { return }
+        writeFailure = nil
+        do {
+            try await api.declineAdiReport(agent: agent, run: runID, id: id)
+            await read()
         } catch {
             writeFailure = error.localizedDescription
         }

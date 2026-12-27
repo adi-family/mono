@@ -10,6 +10,7 @@ options:
   bundleIdPrefix: family.adi
   deploymentTarget:
     iOS: "17.0"
+    macOS: "14.0"
   createIntermediateGroups: true
   # The Rust staticlib is built by `build.sh`, not by Xcode, so a stale artifact must never be
   # silently linked: `build.sh` builds it before every `xcodebuild` invocation it makes.
@@ -104,6 +105,40 @@ targets:
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework
 
+  # Native macOS target sharing the exact same SwiftUI app code and Rust mesh core.
+  AdiFleetMac:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: AdiFleet
+        excludes:
+          - Info.plist
+          - Assets.xcassets
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: family.adi.fleet.macos
+        PRODUCT_NAME: AdiFleet
+        INFOPLIST_FILE: AdiFleetMac/Info.plist
+        CURRENT_PROJECT_VERSION: 9
+        MARKETING_VERSION: 1.1.0
+        SWIFT_OBJC_BRIDGING_HEADER: AdiFleet/Bridging-Header.h
+        HEADER_SEARCH_PATHS: $(SRCROOT)/../../crates/adi-mesh-ffi/include
+        OTHER_LDFLAGS: -ladi_mesh_ffi
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/../../target/aarch64-apple-darwin/release
+        ARCHS: arm64
+        SUPPORTED_PLATFORMS: macosx
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_HARDENED_RUNTIME: NO
+      configs:
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG
+    dependencies:
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: WebKit.framework
+
   # The screenshot harness. It exists because `simctl` can boot, install and screenshot but cannot
   # **tap** — so without a UI test nothing can navigate to the screen being photographed, and the
   # only shot obtainable is the launch screen. (The other way round is granting osascript
@@ -150,6 +185,15 @@ schemes:
     # Release, because this is the configuration TestFlight ships. Archiving Debug would upload a
     # build with assertions live and optimisation off — it would install and run, which is exactly
     # what makes the mistake survive review.
+    archive:
+      config: Release
+
+  AdiFleetMac:
+    build:
+      targets:
+        AdiFleetMac: all
+    run:
+      config: Debug
     archive:
       config: Release
 

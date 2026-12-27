@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// adi Fleet — a phone as a viewer on the mesh.
+/// adi Fleet — a native viewer on the mesh for iOS and macOS.
 ///
 /// The device holds an Ed25519 identity and dials nodes by key. It runs no services and answers no
 /// ALPN but the pairing one, which is why it needs no entitlement, no VPN profile and no open port:
@@ -8,9 +8,12 @@ import SwiftUI
 @main
 struct AdiFleetApp: App {
     init() {
+        Platform.registerBundledFonts()
+        #if canImport(UIKit)
         // The navigation bar and the segmented control are UIKit's; they take the tokens here,
         // once, rather than per screen.
         ADI.applyAppearance()
+        #endif
     }
 
     var body: some Scene {
@@ -21,9 +24,12 @@ struct AdiFleetApp: App {
                 // orange is never a selected state or a link).
                 .preferredColorScheme(.dark)
                 .tint(ADI.ink)
-            // Coming back from the background and changing network are handled in `RootView`,
-            // beside the model: both end in re-reading what the screens show, and the model is
-            // what knows how.
+                #if os(macOS)
+                .frame(minWidth: 860, minHeight: 580)
+                #endif
         }
+        #if os(macOS)
+        .defaultSize(width: 1180, height: 780)
+        #endif
     }
 }

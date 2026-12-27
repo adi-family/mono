@@ -10,18 +10,18 @@ struct ChatView: View {
     let route: ChatRoute
     let model: FleetModel
     let store: ChatStore
-    /// Push a page of a service on a node — where a link to one of the machine's own apps goes.
-    let open: (AppRoute) -> Void
+    /// Navigate natively to another chat, task, knowledge note, file, or app.
+    let navigate: (AdiDestination) -> Void
 
     @State private var thread: ChatThread
     @State private var draft = ""
     @FocusState private var typing: Bool
 
-    init(route: ChatRoute, model: FleetModel, store: ChatStore, open: @escaping (AppRoute) -> Void) {
+    init(route: ChatRoute, model: FleetModel, store: ChatStore, navigate: @escaping (AdiDestination) -> Void) {
         self.route = route
         self.model = model
         self.store = store
-        self.open = open
+        self.navigate = navigate
         _thread = State(initialValue: ChatThread(node: route.node, agent: route.agent, runID: route.runID))
     }
 
@@ -48,7 +48,13 @@ struct ChatView: View {
                             .frame(maxWidth: .infinity)
                     }
                     ForEach(thread.turns) { turn in
-                        TurnView(turn: turn, thread: thread)
+                        TurnView(turn: turn, thread: thread) { text in
+                            Task {
+                                if await thread.send(text) {
+                                    withAnimation(nil) { proxy.scrollTo(Self.end, anchor: .bottom) }
+                                }
+                            }
+                        }
                     }
                     if let ask = thread.ask {
                         AskCard(ask: ask) { replies in await thread.answer(ask, replies: replies) }
@@ -73,32 +79,43 @@ struct ChatView: View {
         }
         .background(ADI.bg)
         // The bottom edge belongs to the composer here; the tabs come back with the list.
-        .toolbar(.hidden, for: .tabBar)
+        .adiHideTabBar()
         .navigationTitle(route.title)
-        .navigationBarTitleDisplayMode(.inline)
+        .adiInlineTitle()
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     if let runID = thread.runID {
                         Button("Open in the control panel") {
-                            open(AppRoute(node: route.node, service: "app", path: Self.panelPath(route.agent, runID)))
+                            navigate(.app(AppRoute(
+                                node: route.node, service: "app", path: Self.panelPath(route.agent, runID))))
+                        }
+                        Button("Copy ADI link") {
+                            Platform.copy("[[adi:chat:\(route.agent)/\(runID)|\(route.title)]]")
                         }
                     }
+                    Button("Browse files on \(route.node)") {
+                        navigate(.file(FileRoute(node: route.node, path: "", isDirectory: true)))
+                    }
                     Button("Open \(route.node)’s control panel") {
-                        open(AppRoute(node: route.node, service: "app"))
+                        navigate(.app(AppRoute(node: route.node, service: "app")))
                     }
                 } label: {
                     LucideIcon(icon: .ellipsis, label: "More")
                 }
             }
         }
-        // A link an agent writes to one of its machine's own apps (`http://shop.adi/…`) names a
-        // host only that machine can resolve. Opened here it becomes the same service over the
-        // mesh; every other link goes to the browser as usual.
+        // Links to ADI entities (`[[adi:...]]`), panel routes (`/tasks/...`, `/files?path=...`,
+        // `/knowledge?...`, `/chats/...`), and `<service>.adi` apps all stay native inside the app.
         .environment(\.openURL, OpenURLAction { url in
             let paired = model.nodes.map(\.petname)
-            guard let target = AppRoute(url, from: route.node, paired: paired) else { return .systemAction }
-            open(target)
+            guard let target = AdiRef.resolveURL(
+                url,
+                defaultNode: route.node,
+                paired: paired,
+                chatLookup: { node, runID in store.findChat(node: node, runID: runID) }
+            ) else { return .systemAction }
+            navigate(target)
             return .handled
         })
         .task { await thread.follow() }
@@ -136,6 +153,20 @@ struct ChatView: View {
         // the send arrow back: a message sent mid-answer is queued behind it.
         let stops = empty && thread.running
         return VStack(spacing: 8) {
+            if !thread.awaits.isEmpty {
+                ChatAwaitsPanel(
+                    node: route.node,
+                    awaits: thread.awaits,
+                    onIgnore: { id in await thread.ignoreAwait(id) },
+                    onApproveReport: { id in await thread.approveAdiReport(id) },
+                    onDeclineReport: { id in await thread.declineAdiReport(id) },
+                    onOpenTarget: { target in navigate(.chat(target)) },
+                    onOpenPanel: {
+                        let path = thread.runID.map { Self.panelPath(route.agent, $0) } ?? "/"
+                        navigate(.app(AppRoute(node: route.node, service: "app", path: path)))
+                    }
+                )
+            }
             if let failure = thread.writeFailure ?? thread.failure {
                 Note(icon: .triangleAlert, text: failure)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -192,11 +223,12 @@ struct ChatView: View {
 private struct TurnView: View {
     let turn: Turn
     let thread: ChatThread
+    let onSendSnippet: (String) -> Void
 
     var body: some View {
         if turn.isUser {
             VStack(alignment: .trailing, spacing: 4) {
-                Text(turn.text)
+                Text(Markdown.inline(turn.text))
                     .font(ADI.TextStyle.body)
                     .foregroundStyle(ADI.ink)
                     .lineSpacing(4)
@@ -226,12 +258,12 @@ private struct TurnView: View {
         } else {
             VStack(alignment: .leading, spacing: 12) {
                 ForEach(Array(turn.steps.enumerated()), id: \.offset) { _, step in
-                    StepView(step: step, turn: turn.seq, thread: thread)
+                    StepView(step: step, turn: turn.seq, thread: thread, onSendSnippet: onSendSnippet)
                 }
                 // The closing text is the answer; the same words as the last thing it said
                 // mid-turn would be the answer twice.
                 if !turn.text.isEmpty, turn.steps.last != .message(turn.text) {
-                    MarkdownView(text: turn.text).equatable()
+                    MarkdownView(text: turn.text, onSendSnippetMessage: onSendSnippet).equatable()
                 }
                 if turn.pending, turn.text.isEmpty, turn.steps.isEmpty {
                     HStack(spacing: 8) {
@@ -270,17 +302,24 @@ private struct StepView: View {
     let step: Step
     let turn: Int
     let thread: ChatThread
+    let onSendSnippet: (String) -> Void
 
     var body: some View {
         switch step {
         case let .message(text):
-            MarkdownView(text: text).equatable()
+            MarkdownView(text: text, onSendSnippetMessage: onSendSnippet).equatable()
         case let .thinking(text):
             ThinkingRow(text: text)
         case let .tool(name, input, output, status):
-            Receipt {
-                ToolDetail(name: name, input: input, output: output, status: status)
-                    .padding(10)
+            VStack(alignment: .leading, spacing: 8) {
+                Receipt {
+                    ToolDetail(name: name, input: input, output: output, status: status)
+                        .padding(10)
+                }
+                let snippets = InlineSnippet.extractFromOutput(output)
+                ForEach(Array(snippets.enumerated()), id: \.offset) { _, snippet in
+                    InlineSnippetView(snippet: snippet, onSendMessage: onSendSnippet)
+                }
             }
         case let .calls(from, to, count, tools, preview, status):
             let key = ChatThread.key(turn: turn, from: from)
@@ -317,8 +356,14 @@ private struct StepView: View {
                     ForEach(Array(steps.enumerated()), id: \.offset) { _, inner in
                         if case let .tool(name, input, output, status) = inner {
                             Hairline()
-                            ToolDetail(name: name, input: input, output: output, status: status)
-                                .padding(10)
+                            VStack(alignment: .leading, spacing: 8) {
+                                ToolDetail(name: name, input: input, output: output, status: status)
+                                let snippets = InlineSnippet.extractFromOutput(output)
+                                ForEach(Array(snippets.enumerated()), id: \.offset) { _, snippet in
+                                    InlineSnippetView(snippet: snippet, onSendMessage: onSendSnippet)
+                                }
+                            }
+                            .padding(10)
                         }
                     }
                 }

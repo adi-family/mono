@@ -155,7 +155,6 @@ extension View {
     func adiCodeBlock() -> some View { modifier(ADICodeBlock()) }
 }
 
-#if os(iOS)
 extension View {
     /// A row in a list on the page surface: the page's fill, a hairline under it, the shell's
     /// inset. Every row in the app wears this, so a list is one surface cut by hairlines.
@@ -165,4 +164,3 @@ extension View {
             .listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 8, trailing: 20))
     }
 }
-#endif

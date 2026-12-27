@@ -126,8 +126,10 @@ struct HomeScreenLinkSheet: View {
                             .font(ADI.TextStyle.small)
                             .foregroundStyle(ADI.ink3)
                         Button {
-                            UIPasteboard.general.string = link?.absoluteString
-                            copied = true
+                            if let value = link?.absoluteString {
+                                Platform.copy(value)
+                                copied = true
+                            }
                         } label: {
                             HStack(spacing: 6) {
                                 LucideIcon(icon: copied ? .check : .copy)
@@ -159,7 +161,7 @@ struct HomeScreenLinkSheet: View {
             }
             .background(ADI.bg)
             .navigationTitle("Add to Home Screen")
-            .navigationBarTitleDisplayMode(.inline)
+            .adiInlineTitle()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }

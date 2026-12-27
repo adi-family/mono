@@ -52,9 +52,31 @@ Things worth knowing before changing it:
   agent works and every five seconds otherwise, and the list every five seconds while it is on
   screen. The panel's own web client keeps the same paces.
 - **The list is filtered by the node.** The four choices are the panel's own (`?filter=`), and
-  the default is *Only started by any user*: on a machine whose agents launch each other, the runs
-  nobody typed bury the conversations. A chat whose agent is waiting on an answer is listed
-  whatever the choice.
+  the default is *Only started by me*: on a shared machine or fleet where agents and other people
+  launch runs, only this person's own sessions fill the default inbox.
+- **Chat folders (dirs)** are synced from `/api/user/me/config` (`chat_folders`) across paired
+  machines and shown as filter tabs above the chat list (plus in the macOS sidebar), with a native
+  folder editor to create, edit, or delete folders.
+- **Awaits list**: active awaits appear both in-chat above the composer (with one-tap ignore,
+  sub-agent jump links, MCP auth, and ADI report confirmation) and in the global Awaits list across
+  all paired machines.
+- **Inline HTML widgets**: fenced `adi-ui` / `adi-snippet` blocks and `ADI_SNIPPET:{...}` tool
+  outputs render interactively in a sandboxed `WKWebView` with strict no-network CSP, dark ADI
+  tokens, auto-sizing, and `window.adiSnippet` chat triggers.
+- **Native ADI links**: `[[adi:kind:target|Label]]` pills, `![[adi:...]]` resource cards, and panel
+  URLs (`/chats/...`, `/tasks/...`, `/knowledge?...`, `/files?path=...`, `http://<label>.adi/…`)
+  open natively in Chats, Tasks, Knowledge, Files, or Apps.
+
+## Tasks, Knowledge, and Files
+
+- **Tasks** (`/api/tasks`, `/api/tasks/detail`, `/api/tasks/conversations`): multi-machine task list
+  with status and project filters, running-agent indicators, subtasks, linked chats, comments, and
+  task creation/completion/archive actions.
+- **Knowledge** (`/api/knowledge`, `/api/knowledge/notes`, `/api/knowledge/search`): multi-machine
+  knowledge base browser with scope filters, semantic and exact-text search, markdown note viewer,
+  and note creation/editing.
+- **Files & directories** (`/api/fs/list`, `/api/fs/read`): native store directory browser and
+  file viewer reachable from Fleet, Chats, and `[[adi:file:...]]` links.
 - **A message has no id.** A turn is `(agent, run, seq)`. A chat is a run of an agent on a node.
 - **Tool calls arrive folded** (`fold: true`): one `calls` step per run of calls, drawn as a
   one-line receipt, and fetched (`/api/agents/run/steps`) only when opened.
@@ -86,9 +108,11 @@ send one message to.
 ## Build and run
 
 ```bash
-./build.sh              # simulator: builds the core, generates the project, installs, launches
-./build.sh device       # device build (open the project once to pick a signing team)
-./build.sh core         # just the Rust staticlibs, both targets
+./build.sh              # iOS simulator: builds the core, generates the project, installs, launches
+./build.sh macos        # native macOS app: builds the macOS core, generates project, builds & launches
+./build.sh macos-build  # native macOS app build only
+./build.sh device       # iOS device build (open the project once to pick a signing team)
+./build.sh core         # just the Rust staticlibs (iOS simulator, iOS device, macOS)
 ./build.sh project      # just regenerate AdiFleet.xcodeproj from project.yml
 ```
 

@@ -2,8 +2,10 @@
 # Build the iOS app: the Rust core first, then the Xcode project that links it.
 #
 #   ./build.sh              # simulator build, and boot it
+#   ./build.sh macos        # native macOS build, and launch it
+#   ./build.sh macos-build  # native macOS build only (no launch)
 #   ./build.sh device       # device build (needs a signing team; see README)
-#   ./build.sh core         # just the Rust staticlibs
+#   ./build.sh core         # just the Rust staticlibs (iOS + macOS)
 #   ./build.sh project      # just regenerate AdiFleet.xcodeproj from project.yml
 #   ./build.sh --regen-icon # redraw the app icon from the shared Trefoil geometry
 #
@@ -22,6 +24,7 @@ sim_name="${ADI_IOS_SIM:-iPhone 17 Pro}"
 # symbol rather than a wrong platform.
 sim_target="aarch64-apple-ios-sim"
 device_target="aarch64-apple-ios"
+mac_target="aarch64-apple-darwin"
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
@@ -51,6 +54,31 @@ case "${1:-simulator}" in
 core)
 	build_core "$sim_target"
 	build_core "$device_target"
+	build_core "$mac_target"
+	;;
+
+macos | macos-build)
+	need xcodebuild
+	build_core "$mac_target"
+	generate_project
+
+	log "building native macOS app"
+	local target_dir="${CARGO_TARGET_DIR:-$repo/target}"
+	xcodebuild \
+		-project "$here/$scheme.xcodeproj" \
+		-scheme "${scheme}Mac" \
+		-configuration Debug \
+		-sdk macosx \
+		LIBRARY_SEARCH_PATHS="$target_dir/$mac_target/release" \
+		-derivedDataPath "$here/.build-mac" \
+		build
+
+	app="$here/.build-mac/Build/Products/Debug/$scheme.app"
+	log "built $app"
+	if [ "$1" = "macos" ]; then
+		log "launching $app"
+		open "$app"
+	fi
 	;;
 
 project)

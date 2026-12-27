@@ -1,3 +1,4 @@
+#if os(iOS)
 import AVFoundation
 import SwiftUI
 
@@ -136,3 +137,21 @@ enum CameraAccess {
         return current()
     }
 }
+#else
+import SwiftUI
+
+/// Placeholder on macOS, where pairing uses the paste field rather than a rear camera scanner.
+struct ScanView: View {
+    let onFound: (String) -> Void
+    var body: some View { EmptyView() }
+}
+
+enum CameraAccess {
+    case ready
+    case denied
+    case unavailable
+
+    static func current() -> CameraAccess { .unavailable }
+    static func request() async -> CameraAccess { .unavailable }
+}
+#endif

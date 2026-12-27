@@ -12,6 +12,8 @@ indirect enum MarkdownBlock: Equatable {
     case paragraph(String)
     case heading(level: Int, text: String)
     case code(language: String, text: String)
+    case snippet(InlineSnippet)
+    case adiRef(AdiRef)
     case list([Item])
     case quote([MarkdownBlock])
     case table(header: [String], rows: [[String]])
@@ -81,7 +83,22 @@ enum Markdown {
                     i += 1
                 }
                 i += 1
-                blocks.append(.code(language: fence.language, text: body.joined(separator: "\n")))
+                let content = body.joined(separator: "\n")
+                let parts = fence.language.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+                let lang = parts.first.map(String.init) ?? ""
+                let meta = parts.count > 1 ? String(parts[1]) : ""
+                if let snippet = InlineSnippet.parseFenced(language: lang, meta: meta, body: content) {
+                    blocks.append(.snippet(snippet))
+                } else {
+                    blocks.append(.code(language: lang, text: content))
+                }
+                continue
+            }
+
+            if let ref = AdiRef.parseStandalone(trimmed) {
+                flush()
+                blocks.append(.adiRef(ref))
+                i += 1
                 continue
             }
 
@@ -255,13 +272,14 @@ enum Markdown {
         return (indent(line), lead.count + digits.count + 2, "\(digits).")
     }
 
-    /// The inline half: emphasis, code spans, links.
+    /// The inline half: emphasis, code spans, links (including `[[adi:...]]` references).
     static func inline(_ text: String) -> AttributedString {
+        let rewritten = AdiRef.rewriteInlineTokens(text)
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace,
             failurePolicy: .returnPartiallyParsedIfPossible)
-        guard var string = try? AttributedString(markdown: text, options: options) else {
-            return AttributedString(text)
+        guard var string = try? AttributedString(markdown: rewritten, options: options) else {
+            return AttributedString(rewritten)
         }
         for run in string.runs {
             if let intent = run.inlinePresentationIntent, intent.contains(.code) {
@@ -269,10 +287,13 @@ enum Markdown {
                 string[run.range].foregroundColor = ADI.code
                 string[run.range].backgroundColor = ADI.chip
             }
-            if run.link != nil {
+            if let link = run.link {
                 // A link is ink, underlined (§2.4: orange is never a link inside the app).
                 string[run.range].foregroundColor = ADI.ink
                 string[run.range].underlineStyle = .single
+                if link.scheme?.lowercased() == "adiref" {
+                    string[run.range].backgroundColor = ADI.chip
+                }
             }
         }
         return string
@@ -283,15 +304,25 @@ enum Markdown {
 struct MarkdownView: View, Equatable {
     let text: String
     var ink: Color = ADI.ink
+    var onSendSnippetMessage: ((String) -> Void)? = nil
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text && lhs.ink == rhs.ink
+    }
 
     var body: some View {
-        MarkdownBlocks(blocks: Markdown.blocks(text), ink: ink)
+        MarkdownBlocks(
+            blocks: Markdown.blocks(text),
+            ink: ink,
+            onSendSnippetMessage: onSendSnippetMessage
+        )
     }
 }
 
 private struct MarkdownBlocks: View {
     let blocks: [MarkdownBlock]
     let ink: Color
+    let onSendSnippetMessage: ((String) -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -318,6 +349,12 @@ private struct MarkdownBlocks: View {
         case let .code(language, text):
             CodeBlock(language: language, text: text)
 
+        case let .snippet(snippet):
+            InlineSnippetView(snippet: snippet, onSendMessage: onSendSnippetMessage)
+
+        case let .adiRef(ref):
+            AdiRefCard(ref: ref)
+
         case let .list(items):
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
@@ -325,17 +362,25 @@ private struct MarkdownBlocks: View {
                         Text(item.marker)
                             .font(ADI.TextStyle.body.monospacedDigit())
                             .foregroundStyle(ADI.ink3)
-                        MarkdownBlocks(blocks: item.blocks, ink: ink)
+                        MarkdownBlocks(
+                            blocks: item.blocks,
+                            ink: ink,
+                            onSendSnippetMessage: onSendSnippetMessage
+                        )
                     }
                 }
             }
 
         case let .quote(inner):
-            MarkdownBlocks(blocks: inner, ink: ADI.ink2)
-                .padding(.leading, 12)
-                .overlay(alignment: .leading) {
-                    Rectangle().fill(ADI.lineStrong).frame(width: 2)
-                }
+            MarkdownBlocks(
+                blocks: inner,
+                ink: ADI.ink2,
+                onSendSnippetMessage: onSendSnippetMessage
+            )
+            .padding(.leading, 12)
+            .overlay(alignment: .leading) {
+                Rectangle().fill(ADI.lineStrong).frame(width: 2)
+            }
 
         case let .table(header, rows):
             TableBlock(header: header, rows: rows)
@@ -370,7 +415,7 @@ private struct CodeBlock: View {
                     .foregroundStyle(ADI.ink3)
                 Spacer()
                 Button {
-                    UIPasteboard.general.string = text
+                    Platform.copy(text)
                     copied = true
                 } label: {
                     LucideIcon(icon: copied ? .check : .copy, size: .sm, label: "Copy code")

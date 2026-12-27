@@ -7,11 +7,14 @@ import SwiftUI
 /// rows under it are what it runs. The one filled orange on the screen is the pairing action.
 struct ContentView: View {
     let model: FleetModel
+    let chats: ChatStore
+    let tasks: TaskStore
+    let knowledge: KnowledgeStore
     /// A Home Screen shortcut's target, set by the root when one is opened.
     @Binding var pending: PendingLink?
     @State private var pairing = false
     /// The pushed screens, owned here so a Home Screen shortcut can push one.
-    @State private var path: [Route] = []
+    @State private var path = NavigationPath()
     @State private var sharing: ShareTarget?
     @State private var showingLog = false
     /// An `adi://` deep link waiting for the user to pick which paired machine to open it on.
@@ -28,8 +31,9 @@ struct ContentView: View {
             }
             .background(ADI.bg)
             .navigationTitle("Fleet")
+            .adiInlineTitle()
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .adiLeading) {
                     Button {
                         showingLog = true
                     } label: {
@@ -53,9 +57,17 @@ struct ContentView: View {
                     .disabled(!model.ready)
                 }
             }
+            .adiDestinations(model: model, chats: chats, tasks: tasks, knowledge: knowledge) {
+                path.append($0)
+            }
             .refreshable { await model.refresh() }
             .sheet(isPresented: $pairing) { PairView(model: model) }
-            .sheet(isPresented: $showingLog) { EventLogView() }
+            .sheet(isPresented: $showingLog) {
+                EventLogView()
+                    #if os(macOS)
+                    .frame(minWidth: 480, minHeight: 380)
+                    #endif
+            }
             .sheet(item: $sharing) { target in
                 HomeScreenLinkSheet(node: target.node, service: target.service, title: target.title)
             }
@@ -123,12 +135,12 @@ struct ContentView: View {
     }
 
     private func push(node: Node, service: String, path targetPath: String) {
-        path = [Route(
+        path = NavigationPath([Route(
             node: node,
             service: service,
             share: !model.granted(service, on: node),
             path: targetPath
-        )]
+        )])
     }
 
     /// Nothing paired yet: the one icon size reserved for an empty state (§9), a section title,
@@ -213,6 +225,12 @@ struct ContentView: View {
                     }
                     .adiRow()
                 }
+                NavigationLink(value: AdiDestination.file(
+                    FileRoute(node: node.petname, path: "", isDirectory: true))
+                ) {
+                    ServiceLabel(icon: .folder, title: "Files & directories", ink: ADI.ink2)
+                }
+                .adiRow()
                 footer(for: node)
             }
         }
@@ -389,7 +407,7 @@ private struct AnyServiceView: View {
                 .font(ADI.TextStyle.small)
                 .foregroundStyle(ADI.ink2)
             TextField("service label", text: $service)
-                .textInputAutocapitalization(.never)
+                .adiNoAutocap()
                 .autocorrectionDisabled()
                 .font(ADI.mono(16))
                 .foregroundStyle(ADI.ink)
@@ -412,6 +430,6 @@ private struct AnyServiceView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(ADI.bg)
         .navigationTitle(node.petname)
-        .navigationBarTitleDisplayMode(.inline)
+        .adiInlineTitle()
     }
 }
