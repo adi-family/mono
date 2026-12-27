@@ -2,6 +2,7 @@ import type {
   ActiveThreadsQuery,
   ConversationQuery,
   ConversationsQuery,
+  LegacyConversationQuery,
 } from "../../graphql/generated/graphql";
 import { formatAdiRefsAsText } from "../adi-refs";
 import { stripMarkdown } from "../strip-markdown";
@@ -655,7 +656,7 @@ export function conversationIndexFromGraphql(
   };
 }
 
-export function peekFromGraphql(data: ConversationQuery): AgentPeek {
+export function peekFromGraphql(data: ConversationQuery | LegacyConversationQuery): AgentPeek {
   return peekOf(conversationToWire(data.conversation));
 }
 
@@ -956,6 +957,69 @@ export async function cancelQueuedMessage(
       ref.source,
     ),
   );
+}
+
+/** Toggles an emoji reaction by the current user on turn `seq` of a 1:1 conversation. */
+export async function reactToConversationMessage(
+  ref: ConversationRef,
+  seq: number,
+  emoji: string,
+  signal?: AbortSignal,
+): Promise<AgentPeek> {
+  return peekOf(
+    await request(
+      "/agents/run/react",
+      signal,
+      {
+        ...runBody(ref),
+        seq,
+        emoji,
+        limit: snapshotPageSize,
+        ...foldViewBody(),
+      },
+      ref.source,
+    ),
+  );
+}
+
+/** Optimistically toggles a human emoji reaction on turn `seq` of a cached `AgentPeek`. */
+export function toggleTurnReactionOptimistically(
+  peek: AgentPeek,
+  seq: number,
+  emoji: string,
+  viewerId = "local",
+): AgentPeek {
+  const trimmedEmoji = emoji.trim();
+  const normalizedViewer = viewerId.trim();
+  if (!trimmedEmoji || !normalizedViewer) return peek;
+  const viewerLower = normalizedViewer.toLowerCase();
+  let changed = false;
+  const turns = peek.turns.map((turn) => {
+    if (turn.seq !== seq) return turn;
+    changed = true;
+    const prev = turn.reactions ?? [];
+    const idx = prev.findIndex((r) => r.emoji === trimmedEmoji);
+    let next;
+    if (idx >= 0) {
+      const target = prev[idx]!;
+      const hasViewer = target.users.some((u) => u.trim().toLowerCase() === viewerLower);
+      const nextUsers = hasViewer
+        ? target.users.filter((u) => u.trim().toLowerCase() !== viewerLower)
+        : [...target.users, normalizedViewer];
+      next =
+        nextUsers.length === 0
+          ? [...prev.slice(0, idx), ...prev.slice(idx + 1)]
+          : [...prev.slice(0, idx), { ...target, users: nextUsers }, ...prev.slice(idx + 1)];
+    } else {
+      next = [...prev, { emoji: trimmedEmoji, users: [normalizedViewer] }];
+    }
+    if (next.length === 0) {
+      const { reactions: _removed, ...rest } = turn;
+      return rest;
+    }
+    return { ...turn, reactions: next };
+  });
+  return changed ? { ...peek, turns } : peek;
 }
 
 /**

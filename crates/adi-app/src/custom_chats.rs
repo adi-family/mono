@@ -616,6 +616,7 @@ async fn sync_room(app: &Arc<App>, room: &mut CustomChatRoom) -> SyncRoomResult 
                     "run_id": run_id,
                     "fold": true,
                     "limit": REMOTE_PEEK_TURN_LIMIT,
+                    "visible_events": ["message.reaction"],
                 });
                 let body = serde_json::to_vec(&payload).unwrap_or_default();
                 let resp = match tokio::time::timeout(

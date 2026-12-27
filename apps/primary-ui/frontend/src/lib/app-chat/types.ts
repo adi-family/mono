@@ -177,6 +177,11 @@ export type TurnMarker =
   | { kind: "pre-run"; ran: number; dropped: number }
   | { kind: "unknown" };
 
+export interface MessageReaction {
+  emoji: string;
+  users: string[];
+}
+
 export interface AgentTurn {
   role: string;
   text: string;
@@ -188,6 +193,7 @@ export interface AgentTurn {
   images: AgentAttachment[];
   steps: AgentStep[];
   markers?: TurnMarker[];
+  reactions?: MessageReaction[];
 }
 
 export interface AgentQuestion {

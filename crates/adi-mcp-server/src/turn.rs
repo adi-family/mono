@@ -139,6 +139,7 @@ mod tests {
             steps: Vec::new(),
             metrics: None,
             markers: Vec::new(),
+            reactions: Vec::new(),
         }
     }
 

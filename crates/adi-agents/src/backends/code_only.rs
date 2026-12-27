@@ -557,7 +557,7 @@ mod tests {
     #[test]
     fn the_description_leads_with_what_became_of_the_other_tools() {
         let ts = describe("BASE.", Language::TypeScript);
-        assert!(ts.starts_with("**This is your only tool.** Your other tools — `Read`, `Write`, `Edit`, `Bash`, `Glob`, `Grep`, `Await`, `Ask`, `McpAuth`, `Report`, `ReportToAdi`, and each MCP server as `mcp.<server>` — are functions to `await` in this code."), "{ts}");
+        assert!(ts.starts_with("**This is your only tool.** Your other tools — `Read`, `Write`, `Edit`, `Bash`, `Glob`, `Grep`, `Await`, `Ask`, `McpAuth`, `Report`, `React`, `ReportToAdi`, and each MCP server as `mcp.<server>` — are functions to `await` in this code."), "{ts}");
         assert!(
             ts.contains("\"What your code can call\" in your instructions"),
             "{ts}"

@@ -55,6 +55,12 @@ import {
 } from "../components/MessengerMediaPicker";
 import { gifMarkdown, parseStandaloneGifMessage, type GifItem } from "../lib/chat-gifs";
 import { areGifsEnabledFor, useGifPreferences, type GifSendBehavior } from "../lib/gif-preferences";
+import {
+  formatAgentReactorLabel,
+  hasAgentReactor,
+  isAgentReactorId,
+  parseAgentReactorId,
+} from "../lib/message-reactions";
 import { renderRoomMessagesContext } from "../lib/voice-realtime";
 import { RichComposerInput, serializeRichComposer } from "../components/RichComposerInput";
 import { copyAdiRef } from "../lib/adi-refs";
@@ -2253,9 +2259,31 @@ export function CustomChat() {
                             .toLowerCase();
                           const reactedByMe =
                             Boolean(viewerLower) &&
-                            reaction.users.some((u) => u.trim().toLowerCase() === viewerLower);
+                            reaction.users.some(
+                              (u) => !isAgentReactorId(u) && u.trim().toLowerCase() === viewerLower,
+                            );
+                          const reactedByAgent = hasAgentReactor(reaction.users);
                           const reactorNames = reaction.users
                             .map((userId) => {
+                              const parsedAgent = parseAgentReactorId(userId);
+                              if (parsedAgent) {
+                                const agentParticipant = room.participants.find(
+                                  (p) =>
+                                    p.kind === "agent" &&
+                                    p.id.trim().toLowerCase() === parsedAgent.id.toLowerCase() &&
+                                    (p.source?.trim().toLowerCase() ?? "") ===
+                                      (parsedAgent.source?.toLowerCase() ?? ""),
+                                );
+                                const agentMetaMatch = agentsByKey.get(
+                                  agentRunningKey(parsedAgent.id, parsedAgent.source ?? source),
+                                );
+                                const agentName =
+                                  agentParticipant?.label ||
+                                  agentMetaMatch?.displayName ||
+                                  agentMetaMatch?.name ||
+                                  parsedAgent.id;
+                                return formatAgentReactorLabel(parsedAgent, agentName);
+                              }
                               const lower = userId.trim().toLowerCase();
                               if (viewerLower && lower === viewerLower) return "You";
                               const profile = profilesById.get(lower);
@@ -2275,6 +2303,7 @@ export function CustomChat() {
                               type="button"
                               data-slot="messenger-reaction-pill"
                               data-reacted={reactedByMe ? "true" : undefined}
+                              data-agent-reacted={reactedByAgent ? "true" : undefined}
                               aria-pressed={reactedByMe}
                               aria-label={`${reaction.emoji} ${reaction.users.length} (${reactorNames})`}
                               title={reactorNames}
@@ -2289,6 +2318,13 @@ export function CustomChat() {
                               <span aria-hidden="true" className="text-[13px] leading-none">
                                 {reaction.emoji}
                               </span>
+                              {reactedByAgent && (
+                                <Bot
+                                  aria-hidden="true"
+                                  strokeWidth={1.5}
+                                  className="text-muted-foreground size-3 shrink-0"
+                                />
+                              )}
                               <span className="text-[11px] font-medium tabular-nums">
                                 {reaction.users.length}
                               </span>
@@ -2346,7 +2382,11 @@ export function CustomChat() {
                                     .toLowerCase();
                                   return (
                                     Boolean(viewerLower) &&
-                                    r.users.some((u) => u.trim().toLowerCase() === viewerLower)
+                                    r.users.some(
+                                      (u) =>
+                                        !isAgentReactorId(u) &&
+                                        u.trim().toLowerCase() === viewerLower,
+                                    )
                                   );
                                 })
                                 .map((r) => r.emoji),

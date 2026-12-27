@@ -1166,6 +1166,7 @@ mod tests {
                 steps: Vec::new(),
                 metrics: None,
                 markers: Vec::new(),
+                reactions: Vec::new(),
             },
             Turn {
                 role: "assistant".to_string(),
@@ -1186,6 +1187,7 @@ mod tests {
                     ..Default::default()
                 }),
                 markers: Vec::new(),
+                reactions: Vec::new(),
             },
         ]
     }
@@ -1333,6 +1335,7 @@ mod tests {
                 )],
                 metrics: None,
                 markers: Vec::new(),
+                reactions: Vec::new(),
             });
         }
         let doc = document(
@@ -1386,6 +1389,7 @@ mod tests {
                 steps: Vec::new(),
                 metrics: None,
                 markers: Vec::new(),
+                reactions: Vec::new(),
             },
             Turn {
                 role: "assistant".to_string(),
@@ -1398,6 +1402,7 @@ mod tests {
                 steps,
                 metrics: None,
                 markers: Vec::new(),
+                reactions: Vec::new(),
             },
         ];
 

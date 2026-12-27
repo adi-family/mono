@@ -8,6 +8,7 @@ import {
   HideConversationDocument,
   IgnoreAwaitDocument,
   LegacyActiveThreadsDocument,
+  LegacyConversationDocument,
   MessageStepsDocument,
   ProjectsDocument,
   RenameConversationDocument,
@@ -19,6 +20,7 @@ import {
   type ActiveThreadsQuery,
   type ConversationFieldsFragment,
   type ConversationsQuery,
+  type LegacyConversationFieldsFragment,
 } from "../graphql/generated/graphql";
 import type { ProjectName } from "./app-chat/types";
 import { graphqlRequest, isRemoteGraphqlUnavailable } from "./graphql-client";
@@ -28,7 +30,9 @@ export { isRemoteGraphqlUnavailable };
 type JsonObject = Record<string, unknown>;
 
 /** Map a GraphQL ConversationFieldsFragment into the snake_case wire shape `peekOf()` expects. */
-export function conversationToWire(conv: ConversationFieldsFragment): JsonObject {
+export function conversationToWire(
+  conv: ConversationFieldsFragment | LegacyConversationFieldsFragment,
+): JsonObject {
   return {
     name: conv.agent.name,
     run_id: conv.id,
@@ -54,6 +58,7 @@ export function conversationToWire(conv: ConversationFieldsFragment): JsonObject
       steps: m.steps,
       metrics: m.metrics,
       markers: m.markers,
+      ...("reactions" in m ? { reactions: m.reactions } : {}),
     })),
     total_turns: conv.totalMessages,
     stats: conv.stats,
@@ -322,8 +327,27 @@ export async function graphqlConversationWire(
   },
   signal?: AbortSignal,
 ): Promise<JsonObject> {
-  const { conversation } = await graphqlRequest(source, ConversationDocument, { input }, signal);
-  return conversationToWire(conversation);
+  try {
+    const { conversation } = await graphqlRequest(source, ConversationDocument, { input }, signal);
+    return conversationToWire(conversation);
+  } catch (error) {
+    // Older remote nodes lack `Message.reactions`.
+    if (
+      source !== undefined &&
+      error instanceof Error &&
+      /unknown field/i.test(error.message) &&
+      /reactions/i.test(error.message)
+    ) {
+      const { conversation } = await graphqlRequest(
+        source,
+        LegacyConversationDocument,
+        { input },
+        signal,
+      );
+      return conversationToWire(conversation);
+    }
+    throw error;
+  }
 }
 
 export async function graphqlMessageStepsWire(

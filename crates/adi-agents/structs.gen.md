@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-215 structs · 65 enums · 9 type aliases across 75 files.
+216 structs · 65 enums · 9 type aliases across 75 files.
 
 ## Index
 
@@ -81,7 +81,7 @@
 - [`src/store/queue.rs`](#srcstorequeuers) — `QueueMode`, `QueuedMessage`
 - [`src/store/record.rs`](#srcstorerecordrs) — `SessionRecord`, `RunOutcome`
 - [`src/store/session.rs`](#srcstoresessionrs) — `SessionRef`, `StateSource`, `LaunchSession`, `StoredState`
-- [`src/store/transcript.rs`](#srcstoretranscriptrs) — `Turn`, `TranscriptPage`
+- [`src/store/transcript.rs`](#srcstoretranscriptrs) — `TurnReaction`, `Turn`, `TranscriptPage`
 - [`src/trace.rs`](#srctracers) — `TraceOptions`, `TraceStatus`, `TraceSpanKind`, `RunTrace`, `TraceSummary`, `TraceNode`, `TraceSpan`, `TraceTool`, `TraceEvent`, `TraceLink`, `TraceProblem`, `ConvKey`, `LoadedConv`
 
 ---
@@ -4546,6 +4546,19 @@ struct StoredState {
 
 ## `src/store/transcript.rs`
 
+### struct `TurnReaction`
+
+One emoji reaction entry attached to a message or transcript turn.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnReaction {
+    pub emoji: String,
+    #[serde(default)]
+    pub users: Vec<String>,
+}
+```
+
 ### struct `Turn`
 
 One message in a session's transcript.
@@ -4571,6 +4584,8 @@ pub struct Turn {
     pub metrics: Option<TurnMetrics>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<Marker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<TurnReaction>,
 }
 ```
 

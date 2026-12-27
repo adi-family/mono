@@ -111,6 +111,10 @@ pub use run::{
     Launch, LaunchOptions, Peek, RunInfo, RunLifecycle, Sent, Turn, capture_pane, is_runnable,
     running_sessions, send_keys, session_name,
 };
+pub use store::{
+    MAX_REACTION_EMOJI_BYTES, MAX_REACTIONS_PER_MESSAGE, TurnReaction, agent_reactor_id,
+    valid_reaction_emoji,
+};
 
 use agent::validate_name;
 use backends::adi_events as turn_events;
@@ -3199,6 +3203,24 @@ impl Agents {
     /// queued behind it, that message's turn starts here. Nothing else moves the queue — the same
     /// lazy clock that settles a finished answer.
     #[must_use]
+    /// Toggle an emoji reaction on turn `seq` of a conversation.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotFound`] if the agent, session, or turn does not exist, or
+    /// [`Error::Session`] if the emoji is invalid or the per-turn reaction cap is reached.
+    pub fn toggle_turn_reaction(
+        &self,
+        agent: &str,
+        conv_id: &str,
+        seq: usize,
+        reactor_id: &str,
+        reactor_ids: &[String],
+        emoji: &str,
+    ) -> Result<Vec<TurnReaction>> {
+        self.sessions()
+            .toggle_turn_reaction(agent, conv_id, seq, reactor_id, reactor_ids, emoji)
+    }
+
     pub fn transcript(&self, agent: &StoredAgent, conv_id: &str) -> Vec<Turn> {
         self.advance_queue(agent, conv_id);
         let store = self.sessions();

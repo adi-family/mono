@@ -821,7 +821,7 @@ mod tests {
             "Agent" => json!({ "name": "writer" }),
             "Conversations" => json!({ "agents": ["writer"], "hidden": false, "chatLimit": 5 }),
             "ActiveThreads" => json!({ "recentMs": 43_200_000, "hidden": false }),
-            "Conversation" => json!({
+            "Conversation" | "LegacyConversation" => json!({
                 "input": { "agent": "writer", "runId": "r1", "limit": 40, "hiddenEvents": ["tool"] }
             }),
             "MessageSteps" => {
@@ -874,6 +874,7 @@ mod tests {
                 "Health",
                 "KnowledgeNote",
                 "KnowledgeNotes",
+                "LegacyConversation",
                 "MessageSteps",
                 "Project",
                 "SimilarKnowledgeNotes",

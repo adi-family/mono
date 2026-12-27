@@ -22,12 +22,12 @@ use crate::types::{
     AgentSimResult, AgentSimSection, AgentSimState, AgentSimTool, AgentSimTurn, AgentStep,
     AgentSteps, AgentToken, AgentTokenSite, AgentTokenSource, AgentTokenSplit, AgentTokens,
     AgentToolStatus, AgentTurn, AgentTurnMetrics, AgentsState, AllAgentRuns, AnswerRun,
-    CanSpawnRuleDto, CloseGoal, GoalsOf, HideRun, IgnoreAwait, PendingAsk, PendingAsks,
-    ProjectRunLimit, PromptsOf, QueueMode, RenameRun, ReplyToRun, ResolveAdiReport, ReviewRun,
-    RewindConversation, RunAgent, RunGroup, RunRef, RunState, RunSteps, RunTraceRequest, SaveAgent,
-    SecretRef, SetAgentAvatar, SetAutoTitle, SetGoal, SetRunLimit, SetSpawnPolicy, SimulateAgent,
-    SimulateTurn, SpawnRefusalDto, SpawnRuleEdit, SpawnedByDto, StarRun, TranscriptView,
-    TurnMarker, UnqueueFromRun,
+    CanSpawnRuleDto, CloseGoal, CustomChatReaction, GoalsOf, HideRun, IgnoreAwait, PendingAsk,
+    PendingAsks, ProjectRunLimit, PromptsOf, QueueMode, ReactToRunMessage, RenameRun, ReplyToRun,
+    ResolveAdiReport, ReviewRun, RewindConversation, RunAgent, RunGroup, RunRef, RunState,
+    RunSteps, RunTraceRequest, SaveAgent, SecretRef, SetAgentAvatar, SetAutoTitle, SetGoal,
+    SetRunLimit, SetSpawnPolicy, SimulateAgent, SimulateTurn, SpawnRefusalDto, SpawnRuleEdit,
+    SpawnedByDto, StarRun, TranscriptView, TurnMarker, UnqueueFromRun,
 };
 
 use super::response::{FromBody, Response, clean, error, ok_json, parse_body};
@@ -1062,6 +1062,31 @@ pub fn reply_run(store: &Agents, body: &[u8], sender: Option<FleetSender<'_>>) -
         &req.attachments,
         &markers,
         store_queue_mode(req.mode),
+    ) {
+        return Response::from(&e);
+    }
+    conversation_snapshot(store, &agent, run_id, &req.view)
+}
+
+/// `POST /api/agents/run/react` — toggle an emoji reaction by the caller on turn `seq` of a run
+/// and return a fresh conversation snapshot.
+#[must_use]
+pub fn react_run_message(store: &Agents, body: &[u8], sender: Option<FleetSender<'_>>) -> Response {
+    let req = require!(body, ReactToRunMessage);
+    let agent = match get_agent(store, req.name.trim()) {
+        Ok(agent) => agent,
+        Err(e) => return Response::from(&e),
+    };
+    let run_id = req.run_id.trim();
+    let viewer_id = super::custom_chats::custom_chat_viewer_id(sender);
+    let viewer_siblings = super::siblings::sibling_member_ids(store.config(), sender);
+    if let Err(e) = store.toggle_turn_reaction(
+        &agent.name,
+        run_id,
+        req.seq,
+        &viewer_id,
+        &viewer_siblings,
+        &req.emoji,
     ) {
         return Response::from(&e);
     }
@@ -2752,6 +2777,14 @@ fn agent_turn(seq: usize, t: adi_agents::Turn) -> AgentTurn {
         steps: t.steps.into_iter().map(agent_step).collect(),
         metrics: t.metrics.map(agent_metrics),
         markers: markers.iter().map(turn_marker).collect(),
+        reactions: t
+            .reactions
+            .into_iter()
+            .map(|r| CustomChatReaction {
+                emoji: r.emoji,
+                users: r.users,
+            })
+            .collect(),
     }
 }
 
@@ -4825,6 +4858,17 @@ impl FromBody for ReplyToRun {
         !self.name.trim().is_empty()
             && !self.run_id.trim().is_empty()
             && !self.message.trim().is_empty()
+    }
+}
+
+impl FromBody for ReactToRunMessage {
+    const EXPECTED: &'static str =
+        "expected JSON body { \"name\": \"…\", \"run_id\": \"…\", \"seq\": 0, \"emoji\": \"👍\" }";
+
+    fn is_complete(&self) -> bool {
+        !self.name.trim().is_empty()
+            && !self.run_id.trim().is_empty()
+            && !self.emoji.trim().is_empty()
     }
 }
 

@@ -286,13 +286,24 @@ export function useLiveGraphql<TResult, TVariables, TData>(options: {
   enabled?: boolean;
   source?: string;
   document: TypedDocumentString<TResult, TVariables>;
+  /** Optional older-schema document to switch to when a remote node rejects an unknown field. */
+  fallbackDocument?: TypedDocumentString<TResult, TVariables>;
   variables?: TVariables;
   queryKey: QueryKey;
   transform: (data: TResult) => TData;
 }): boolean {
-  const { enabled = true, source, document, variables, queryKey, transform } = options;
+  const {
+    enabled = true,
+    source,
+    document,
+    fallbackDocument,
+    variables,
+    queryKey,
+    transform,
+  } = options;
   const cache = useQueryClient();
   const connected = useLiveConnected();
+  const [useFallback, setUseFallback] = useState(false);
   const [remoteState, setRemoteState] = useState<"supported" | "unsupported" | "checking">(() => {
     if (source === undefined) return "supported";
     if (isCachedRemoteGraphqlUnavailable(source)) return "unsupported";
@@ -349,10 +360,16 @@ export function useLiveGraphql<TResult, TVariables, TData>(options: {
     return () => clearInterval(timer);
   }, [remoteState]);
 
+  useEffect(() => {
+    setUseFallback(false);
+  }, [source, document]);
+
+  const activeDocument = useFallback && fallbackDocument ? fallbackDocument : document;
+
   const body = useMemo(() => {
-    const query = document.toString();
+    const query = activeDocument.toString();
     return JSON.stringify(variables === undefined ? { query } : { query, variables });
-  }, [document, variables]);
+  }, [activeDocument, variables]);
 
   const active =
     enabled && IS_PRIMARY_APP && typeof WebSocket !== "undefined" && remoteState === "supported";
@@ -362,12 +379,27 @@ export function useLiveGraphql<TResult, TVariables, TData>(options: {
     const path = graphqlEndpoint(source);
     return liveHub.subscribe({ method: "POST", path, body }, (frame) => {
       if (frame.status === 200 && frame.data && typeof frame.data === "object") {
-        const payload = frame.data as { data?: TResult | null; errors?: unknown[] };
+        const payload = frame.data as {
+          data?: TResult | null;
+          errors?: Array<{ message?: unknown }>;
+        };
         if (
           payload.data != null &&
           (!Array.isArray(payload.errors) || payload.errors.length === 0)
         ) {
           storeLiveAnswer(cache, queryKeyRef.current, transformRef.current(payload.data));
+          return;
+        }
+        if (
+          source !== undefined &&
+          fallbackDocument &&
+          !useFallback &&
+          Array.isArray(payload.errors) &&
+          payload.errors.some(
+            (e) => typeof e?.message === "string" && /unknown field/i.test(e.message),
+          )
+        ) {
+          setUseFallback(true);
           return;
         }
       }
@@ -385,7 +417,7 @@ export function useLiveGraphql<TResult, TVariables, TData>(options: {
       }
       readAfterFailedLive(cache, queryKeyRef.current);
     });
-  }, [active, body, cache, source]);
+  }, [active, body, cache, source, fallbackDocument, useFallback]);
 
   return active && connected;
 }

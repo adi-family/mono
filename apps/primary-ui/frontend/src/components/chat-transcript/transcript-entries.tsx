@@ -17,6 +17,7 @@ import { AppChatAttachments } from "./AppChatAttachments";
 import { EventRow } from "./EventRow";
 import { Activity } from "./FoldedActivity";
 import { PlatformNoteRow } from "./PlatformNoteRow";
+import { TurnReactions, TurnReactTrigger } from "./TurnReactions";
 import type { AppChatTranscriptProps } from "./types";
 
 /** Pass these entries directly to ChatThread to let it control message direction. */
@@ -26,6 +27,7 @@ export function appChatTranscriptEntries({
   conversations,
   onOpenConversation,
   onEditMessage,
+  onReactMessage,
   editDisabledReason,
   preferences,
   mcpAppServers,
@@ -75,7 +77,21 @@ export function appChatTranscriptEntries({
               </ChatMessageContent>
             )}
             <AppChatAttachments turn={turn} source={conversation.source} />
+            <TurnReactions
+              reactions={turn.reactions}
+              align="end"
+              placement={index < 2 ? "bottom" : "top"}
+              onToggle={onReactMessage ? (emoji) => onReactMessage(turn, emoji) : undefined}
+            />
           </div>
+          {onReactMessage && !turn.queued && !(turn.reactions && turn.reactions.length > 0) && (
+            <TurnReactTrigger
+              reactions={turn.reactions}
+              placement={index < 2 ? "bottom" : "top"}
+              onToggle={(emoji) => onReactMessage(turn, emoji)}
+              className="self-end"
+            />
+          )}
           {/* Messages sent as one batch reached the agent as one message: only the first can be cut back to. */}
           {editable && !sentWithPrevious(snapshot.turns, index) && (
             <Button
@@ -103,7 +119,7 @@ export function appChatTranscriptEntries({
       <ChatMessage
         key={key}
         from="assistant"
-        className="w-full"
+        className="relative w-full"
         data-pending={turn.pending || undefined}
       >
         <div className="min-w-0 flex-1 space-y-3">
@@ -148,8 +164,24 @@ export function appChatTranscriptEntries({
             ),
           )}
           <AppChatAttachments turn={turn} source={conversation.source} />
+          {!turn.pending && (
+            <TurnReactions
+              reactions={turn.reactions}
+              align="start"
+              placement={index < 2 ? "bottom" : "top"}
+              onToggle={onReactMessage ? (emoji) => onReactMessage(turn, emoji) : undefined}
+            />
+          )}
           {turn.pending && <ChatTypingIndicator label="Agent is responding" />}
         </div>
+        {onReactMessage && !turn.pending && !(turn.reactions && turn.reactions.length > 0) && (
+          <TurnReactTrigger
+            reactions={turn.reactions}
+            placement={index < 2 ? "bottom" : "top"}
+            onToggle={(emoji) => onReactMessage(turn, emoji)}
+            className="absolute top-0 right-0"
+          />
+        )}
       </ChatMessage>,
     );
   });

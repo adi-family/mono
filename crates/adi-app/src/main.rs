@@ -1617,6 +1617,9 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         ("POST", "/api/agents/run/reply") => {
             handlers::reply_run(agents, &req.body, fleet_sender(req))
         }
+        ("POST", "/api/agents/run/react") => {
+            handlers::react_run_message(agents, &req.body, fleet_sender(req))
+        }
         ("POST", "/api/agents/attachment") => handlers::store_attachment(
             agents,
             req.header("x-adi-media-type")

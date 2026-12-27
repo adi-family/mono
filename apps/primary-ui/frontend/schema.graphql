@@ -413,6 +413,7 @@ type Message {
 	steps: JSON!
 	metrics: JSON
 	markers: JSON!
+	reactions: JSON!
 }
 
 """

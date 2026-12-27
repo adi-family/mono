@@ -96,6 +96,7 @@ const SERVED: &[&str] = &[
     "Await",
     "Ask",
     "McpAuth",
+    "React",
     "ReportToAdi",
 ];
 
@@ -755,7 +756,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["Bash", "Await", "Ask", "McpAuth", "ReportToAdi"],
+            ["Bash", "Await", "Ask", "McpAuth", "React", "ReportToAdi"],
             "the file tools stay the CLI's own, and a code tool nobody switched on is not there"
         );
 
@@ -793,11 +794,27 @@ mod tests {
         };
         assert_eq!(
             names(python),
-            ["Bash", "PyCode", "Await", "Ask", "McpAuth", "ReportToAdi"]
+            [
+                "Bash",
+                "PyCode",
+                "Await",
+                "Ask",
+                "McpAuth",
+                "React",
+                "ReportToAdi"
+            ]
         );
         assert_eq!(
             names(typescript),
-            ["Bash", "TsCode", "Await", "Ask", "McpAuth", "ReportToAdi"]
+            [
+                "Bash",
+                "TsCode",
+                "Await",
+                "Ask",
+                "McpAuth",
+                "React",
+                "ReportToAdi"
+            ]
         );
         assert_eq!(names(CodeTools::BOTH), SERVED);
 

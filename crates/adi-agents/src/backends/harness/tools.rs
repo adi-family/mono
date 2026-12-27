@@ -318,9 +318,8 @@ const TSCODE: &str = "Run TypeScript in this conversation's own interpreter (Bun
                       and every variable in it. So set `background` for code that will outlast the \
                       turn: it runs as a script of its own — same directory, same environment, same \
                       `$` and `sh` — and you **end your turn** and are woken when it exits, with its \
-                      status and the tail of its output. A background script does not see your \
-                      variables and nothing it defines comes back, so have it `share` its result or \
-                      write it to a file.";
+                      status and the tail of its output. Background scripts share no variables or \
+                      definitions, so have them `share` results or write to a file.";
 
 /// Everything a turn may call. Order is the order they're advertised, which is the order a model
 /// tends to consider them in: look before you write, and shell out only when nothing else fits.
@@ -625,6 +624,39 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
                     "text": { "type": "string", "description": "The report itself — what you would tell whoever started you if they asked how it's going." },
                 },
                 "required": ["text"],
+            })
+        },
+    },
+    ToolSpec {
+        name: "React",
+        description: "React to a message with an emoji (e.g. `👍`, `❤️`, `🔥`, `😂`, `👀`, `🎉`). \
+             Use this for lightweight acknowledgments, agreement, or emotional feedback — with or \
+             without a text reply. In a 1:1 conversation, omit `message_id` (and optionally pass \
+             `turn`) to react to the latest user message. In a custom chat room, pass the target \
+             `message_id` shown in the prompt (e.g. `msg-...`), or omit it to react to the latest \
+             room message. Set `remove: true` to take back a reaction you previously added.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "emoji": {
+                        "type": "string",
+                        "description": "Single emoji reaction, e.g. `👍`, `❤️`, `🔥`, `😂`, `👀`, `🎉`."
+                    },
+                    "message_id": {
+                        "type": "string",
+                        "description": "Custom chat room message id (e.g. `msg-...`). Omit in 1:1 chats, or omit in a room to react to the latest message."
+                    },
+                    "turn": {
+                        "type": "integer",
+                        "description": "0-based turn index in a 1:1 conversation. Omit to react to the latest user message."
+                    },
+                    "remove": {
+                        "type": "boolean",
+                        "description": "Set true to remove your emoji reaction instead of adding it."
+                    }
+                },
+                "required": ["emoji"],
             })
         },
     },
@@ -949,6 +981,7 @@ fn plain(
         "Ask" => ask(input, ctx),
         "McpAuth" => mcp_auth(input, ctx),
         "Report" => report(input, ctx),
+        "React" => react(input, ctx),
         "ReportToAdi" => report_to_adi(input, ctx),
         _ => return None,
     })
@@ -1817,6 +1850,85 @@ fn report(input: &Value, ctx: &Ctx<'_>) -> std::result::Result<String, String> {
          told. Carry on, or end your turn."
             .to_string(),
     )
+}
+
+fn react(input: &Value, ctx: &Ctx<'_>) -> std::result::Result<String, String> {
+    let raw_emoji = arg_str(input, "emoji")?;
+    let Some(emoji) = crate::store::valid_reaction_emoji(raw_emoji) else {
+        return Err(
+            "invalid `emoji` — pass a single emoji without whitespace or control characters (max 32 bytes)"
+                .to_string(),
+        );
+    };
+    let message_id = input
+        .get("message_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let turn_seq = match input.get("turn") {
+        Some(Value::Null) | None => None,
+        Some(v) => {
+            let Some(n) = v.as_u64() else {
+                return Err("`turn` must be a non-negative integer".to_string());
+            };
+            let seq = usize::try_from(n).map_err(|_| "`turn` is too large".to_string())?;
+            Some(seq)
+        }
+    };
+    let remove = input
+        .get("remove")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut meta = serde_json::Map::new();
+    meta.insert("emoji".to_string(), json!(emoji));
+    meta.insert("remove".to_string(), json!(remove));
+    meta.insert("agent".to_string(), json!(ctx.agent));
+    if let Some(msg_id) = message_id {
+        meta.insert("message_id".to_string(), json!(msg_id));
+    }
+    if let Some(seq) = turn_seq {
+        meta.insert("turn".to_string(), json!(seq));
+    }
+
+    let event_name = if remove {
+        format!("Removed {emoji} reaction")
+    } else {
+        format!("Reacted {emoji}")
+    };
+
+    // Always record a `message.reaction` milestone on the active turn so custom chat hubs (both
+    // local and remote over `/api/agents/run/peek`) pick up the reaction even across machines.
+    let _ = ctx.sessions.record_event(
+        ctx.agent,
+        ctx.conv,
+        usize::MAX,
+        crate::progress::Step::Event {
+            name: event_name,
+            event_type: "message.reaction".to_string(),
+            metadata: Value::Object(meta),
+        },
+    );
+
+    if let Some(msg_id) = message_id {
+        return Ok(if remove {
+            format!("Removed {emoji} reaction from message {msg_id}.")
+        } else {
+            format!("Reacted with {emoji} on message {msg_id}.")
+        });
+    }
+
+    let reactor_id = crate::store::agent_reactor_id(ctx.agent, None);
+    let seq = ctx
+        .sessions
+        .set_turn_reaction(ctx.agent, ctx.conv, turn_seq, &reactor_id, emoji, remove)
+        .map_err(|e| format!("couldn't react to message: {e}"))?;
+
+    Ok(if remove {
+        format!("Removed {emoji} reaction from message (turn #{seq}).")
+    } else {
+        format!("Reacted with {emoji} on message (turn #{seq}).")
+    })
 }
 
 fn report_to_adi(input: &Value, ctx: &Ctx<'_>) -> std::result::Result<String, String> {
@@ -4190,7 +4302,7 @@ print(','.join(offered), '|', said.split('\\n')[0], '|', counted['calls'], '|', 
         .expect("the cell runs");
         assert_eq!(
             asked,
-            "`await Edit({ new_string, old_string, path, replace_all? })` | true | true | Read Write Edit Bash Glob Grep Await Ask McpAuth Report ReportToAdi",
+            "`await Edit({ new_string, old_string, path, replace_all? })` | true | true | Read Write Edit Bash Glob Grep Await Ask McpAuth Report React ReportToAdi",
             "each says how it is called, and the list is in the order the instructions give it"
         );
 
@@ -4257,7 +4369,7 @@ print(','.join(offered), '|', said.split('\\n')[0], '|', counted['calls'], '|', 
         let unknown = execute_inner("Fetch", &json!({}), &ctx, soon).expect_err("no such tool");
         assert_eq!(
             unknown,
-            "no tool named Fetch — the functions there are: Read, Write, Edit, Bash, Glob, Grep, Await, Ask, McpAuth, Report, ReportToAdi"
+            "no tool named Fetch — the functions there are: Read, Write, Edit, Bash, Glob, Grep, Await, Ask, McpAuth, Report, React, ReportToAdi"
         );
         assert!(
             !dir.join("conv-1.ts-kernel").exists(),
@@ -4347,6 +4459,77 @@ print(','.join(offered), '|', said.split('\\n')[0], '|', counted['calls'], '|', 
         assert_eq!(
             pending[0].events,
             vec![crate::feedback::REPORT_RESOLVED_EVENT]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn react_tool_updates_turns_and_records_room_events() {
+        let dir = scratch("react-tool");
+        let mut ctx = ctx_in(&dir, "react-tool");
+        let session = ctx
+            .sessions
+            .create(ctx.agent, crate::Backend::HarnessAdi, ctx.cwd, "Ship it!")
+            .expect("create session");
+        ctx.conv = &session.id;
+        ctx.sessions
+            .append_turn(ctx.agent, ctx.conv, crate::store::user_turn("Ship it!"))
+            .expect("append user turn");
+
+        // Rejects invalid emoji.
+        let bad = execute("React", &json!({ "emoji": "   " }), &ctx).expect_err("blank emoji");
+        assert!(bad.contains("invalid `emoji`"), "{bad}");
+
+        // Reacts to latest user turn (seq 0) and records a message.reaction live event.
+        let ok = execute("React", &json!({ "emoji": "🔥" }), &ctx).expect("react");
+        assert!(ok.contains("🔥") && ok.contains("#0"), "{ok}");
+        let turns = ctx.sessions.turns(ctx.agent, ctx.conv);
+        assert_eq!(
+            turns[0].reactions,
+            vec![crate::TurnReaction {
+                emoji: "🔥".to_string(),
+                users: vec![format!("agent:{}", ctx.agent)],
+            }]
+        );
+
+        // Idempotent repeat does not duplicate the agent entry.
+        let _ = execute("React", &json!({ "emoji": "🔥" }), &ctx).expect("idempotent react");
+        assert_eq!(
+            ctx.sessions.turns(ctx.agent, ctx.conv)[0].reactions[0]
+                .users
+                .len(),
+            1
+        );
+
+        // Remove drops the reaction cleanly.
+        let removed = execute("React", &json!({ "emoji": "🔥", "remove": true }), &ctx)
+            .expect("remove reaction");
+        assert!(removed.contains("Removed"), "{removed}");
+        assert!(
+            ctx.sessions.turns(ctx.agent, ctx.conv)[0]
+                .reactions
+                .is_empty()
+        );
+
+        // Custom chat message_id records a `message.reaction` event for the hub to sync.
+        let room_ok = execute(
+            "React",
+            &json!({ "emoji": "👍", "message_id": "msg-abc123" }),
+            &ctx,
+        )
+        .expect("room react");
+        assert!(room_ok.contains("msg-abc123"), "{room_ok}");
+        let live = ctx.sessions.live_events(ctx.agent, ctx.conv);
+        assert!(
+            live.iter().any(|(_, step)| matches!(
+                step,
+                crate::progress::Step::Event { event_type, metadata, .. }
+                if event_type == "message.reaction"
+                    && metadata.get("emoji").and_then(Value::as_str) == Some("👍")
+                    && metadata.get("message_id").and_then(Value::as_str) == Some("msg-abc123")
+            )),
+            "expected message.reaction event in live_events: {live:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

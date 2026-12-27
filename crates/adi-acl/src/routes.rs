@@ -674,6 +674,7 @@ pub fn http_route_requirement(
             "POST",
             "/api/agents/run"
             | "/api/agents/run/reply"
+            | "/api/agents/run/react"
             | "/api/agents/run/answer"
             | "/api/agents/goal/set"
             | "/api/agents/goal/close"

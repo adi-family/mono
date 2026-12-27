@@ -19,10 +19,11 @@ use adi_config::Config;
 use super::agents::{FleetSender, attribute_human};
 use super::response::{FromBody, Response, error, ok_json};
 use crate::types::{
-    AgentAttachment, AgentTurn, CreateCustomChat, CustomChatAgentLink, CustomChatMessage,
-    CustomChatParticipant, CustomChatParticipantKind, CustomChatReaction, CustomChatRef,
-    CustomChatReplyRef, CustomChatRoom, CustomChatRoomView, CustomChatSummary, CustomChatsState,
-    EditCustomChatMessage, ReactCustomChatMessage, SendCustomChatMessage, UpdateCustomChat,
+    AgentAttachment, AgentStep, AgentTurn, CreateCustomChat, CustomChatAgentLink,
+    CustomChatMessage, CustomChatParticipant, CustomChatParticipantKind, CustomChatReaction,
+    CustomChatRef, CustomChatReplyRef, CustomChatRoom, CustomChatRoomView, CustomChatSummary,
+    CustomChatsState, EditCustomChatMessage, ReactCustomChatMessage, SendCustomChatMessage,
+    UpdateCustomChat,
 };
 
 const MODULE_NAME: &str = "custom-chats";
@@ -1063,21 +1064,339 @@ pub fn apply_custom_chat_message_edit_for_ids(
     Ok(true)
 }
 
-const MAX_REACTION_EMOJI_BYTES: usize = 32;
-const MAX_REACTIONS_PER_MESSAGE: usize = 24;
+const MAX_REACTIONS_PER_MESSAGE: usize = adi_agents::MAX_REACTIONS_PER_MESSAGE;
 
 fn valid_reaction_emoji(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_REACTION_EMOJI_BYTES {
+    adi_agents::valid_reaction_emoji(raw)
+}
+
+/// Stable reactor identifier for an agent reacting in a custom chat room:
+/// `"agent:<id>"` for local agents and `"agent:<source>:<id>"` for remote paired-node agents.
+#[must_use]
+pub fn custom_chat_agent_reactor_id(agent: &str, source: Option<&str>) -> String {
+    adi_agents::agent_reactor_id(agent, source)
+}
+
+/// Idempotently add or remove an emoji reaction by `reactor_id` on `message_id` inside `room`.
+///
+/// Unlike [`apply_custom_chat_message_reaction`], this never toggles off an already-present
+/// reaction when `remove == false`, so re-applying reactions from pending and settled turns is
+/// safe. Returns `Ok(true)` only when `room.messages` actually changed.
+pub fn set_custom_chat_message_reaction(
+    room: &mut CustomChatRoom,
+    reactor_id: &str,
+    message_id: &str,
+    emoji: &str,
+    remove: bool,
+) -> Result<bool, (u16, String)> {
+    let message_id = message_id.trim();
+    if message_id.is_empty() {
+        return Err((400, "message_id is required".to_string()));
+    }
+    let reactor_id = reactor_id.trim();
+    if reactor_id.is_empty() {
+        return Err((400, "reactor_id is required".to_string()));
+    }
+    let Some(emoji) = valid_reaction_emoji(emoji) else {
+        return Err((400, "valid reaction emoji is required".to_string()));
+    };
+    let Some(idx) = room.messages.iter().position(|m| m.id == message_id) else {
+        return Err((404, "message not found".to_string()));
+    };
+    if room.messages[idx].sender_id == CUSTOM_CHAT_SYSTEM_SENDER_ID {
+        return Err((400, "cannot react to system notices".to_string()));
+    }
+
+    let reactions = &mut room.messages[idx].reactions;
+    if remove {
+        if let Some(pos) = reactions.iter().position(|r| r.emoji == emoji) {
+            if let Some(user_pos) = reactions[pos]
+                .users
+                .iter()
+                .position(|u| u.eq_ignore_ascii_case(reactor_id))
+            {
+                reactions[pos].users.remove(user_pos);
+                if reactions[pos].users.is_empty() {
+                    reactions.remove(pos);
+                }
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+
+    if let Some(pos) = reactions.iter().position(|r| r.emoji == emoji) {
+        if reactions[pos]
+            .users
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(reactor_id))
+        {
+            return Ok(false);
+        }
+        reactions[pos].users.push(reactor_id.to_string());
+        return Ok(true);
+    }
+
+    if reactions.len() >= MAX_REACTIONS_PER_MESSAGE {
+        return Err((
+            400,
+            "too many distinct reactions on this message".to_string(),
+        ));
+    }
+    reactions.push(CustomChatReaction {
+        emoji: emoji.to_string(),
+        users: vec![reactor_id.to_string()],
+    });
+    Ok(true)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedAgentReaction {
+    message_id: Option<String>,
+    emoji: String,
+    remove: bool,
+}
+
+fn parse_reaction_metadata(metadata: &serde_json::Value) -> Option<ParsedAgentReaction> {
+    let emoji = valid_reaction_emoji(metadata.get("emoji")?.as_str()?)?.to_string();
+    let message_id = metadata
+        .get("message_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let remove = metadata
+        .get("remove")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    Some(ParsedAgentReaction {
+        message_id,
+        emoji,
+        remove,
+    })
+}
+
+fn extract_step_reactions_local(steps: &[adi_agents::Step]) -> Vec<ParsedAgentReaction> {
+    steps
+        .iter()
+        .filter_map(|step| match step {
+            adi_agents::Step::Event {
+                event_type,
+                metadata,
+                ..
+            } if event_type == "message.reaction" => parse_reaction_metadata(metadata),
+            _ => None,
+        })
+        .collect()
+}
+
+fn extract_step_reactions_remote(steps: &[AgentStep]) -> Vec<ParsedAgentReaction> {
+    steps
+        .iter()
+        .filter_map(|step| match step {
+            AgentStep::Event {
+                event_type,
+                metadata,
+                ..
+            } if event_type == "message.reaction" => parse_reaction_metadata(metadata),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Parse one `[[react:...]]` or `[[unreact:...]]` directive body (without outer brackets).
+fn parse_inline_reaction_body(body: &str, remove: bool) -> Option<ParsedAgentReaction> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c.is_ascii_whitespace())
-    {
-        return None;
+    if let Some((first, second)) = trimmed.split_once(':') {
+        let msg_id = first.trim();
+        let emoji = valid_reaction_emoji(second)?;
+        let message_id = (!msg_id.is_empty()).then(|| msg_id.to_string());
+        return Some(ParsedAgentReaction {
+            message_id,
+            emoji: emoji.to_string(),
+            remove,
+        });
     }
-    Some(trimmed)
+    let emoji = valid_reaction_emoji(trimmed)?;
+    Some(ParsedAgentReaction {
+        message_id: None,
+        emoji: emoji.to_string(),
+        remove,
+    })
+}
+
+/// Extract and strip inline `[[react:<message_id>:<emoji>]]`, `[[react:<emoji>]]`,
+/// `[[unreact:<message_id>:<emoji>]]`, and `[[unreact:<emoji>]]` directives from an agent's reply,
+/// ignoring fenced code blocks and inline code spans.
+fn extract_inline_reactions(text: &str) -> (String, Vec<ParsedAgentReaction>) {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut reactions = Vec::new();
+    let mut in_fence: Option<(char, usize)> = None;
+
+    for segment in text.split_inclusive('\n') {
+        let (line, newline) = match segment.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (segment, ""),
+        };
+        let trimmed_start = line.trim_start_matches(' ');
+        let leading_spaces = line.len() - trimmed_start.len();
+
+        if let Some((fence_ch, fence_len)) = in_fence {
+            cleaned.push_str(segment);
+            if leading_spaces <= 3 {
+                let run = trimmed_start.chars().take_while(|&c| c == fence_ch).count();
+                if run >= fence_len && trimmed_start[run..].trim().is_empty() {
+                    in_fence = None;
+                }
+            }
+            continue;
+        }
+
+        if leading_spaces <= 3
+            && let Some(first) = trimmed_start.chars().next()
+            && (first == '`' || first == '~')
+        {
+            let run = trimmed_start.chars().take_while(|&c| c == first).count();
+            let info = &trimmed_start[run..];
+            if run >= 3 && (first == '~' || !info.contains('`')) {
+                in_fence = Some((first, run));
+                cleaned.push_str(segment);
+                continue;
+            }
+        }
+
+        let mut line_out = String::with_capacity(line.len());
+        let mut line_had_directive = false;
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            // Preserve inline code spans untouched.
+            if bytes[i] == b'`' {
+                let mut k = 0;
+                while i + k < bytes.len() && bytes[i + k] == b'`' {
+                    k += 1;
+                }
+                let mut j = i + k;
+                let mut found_close = None;
+                while j < bytes.len() {
+                    if bytes[j] == b'`' {
+                        let mut close_k = 0;
+                        while j + close_k < bytes.len() && bytes[j + close_k] == b'`' {
+                            close_k += 1;
+                        }
+                        if close_k == k {
+                            found_close = Some(j + close_k);
+                            break;
+                        }
+                        j += close_k;
+                    } else {
+                        let ch = line[j..].chars().next().unwrap_or(' ');
+                        j += ch.len_utf8();
+                    }
+                }
+                let end = found_close.unwrap_or(i + k);
+                line_out.push_str(&line[i..end]);
+                i = end;
+                continue;
+            }
+
+            let rest = &line[i..];
+            let directive = if let Some(after) = rest.strip_prefix("[[react:") {
+                Some((after, false, "[[react:".len()))
+            } else if let Some(after) = rest.strip_prefix("[[unreact:") {
+                Some((after, true, "[[unreact:".len()))
+            } else {
+                None
+            };
+            if let Some((after, remove, prefix_len)) = directive
+                && let Some(rel_end) = after.find("]]")
+                && let Some(parsed) = parse_inline_reaction_body(&after[..rel_end], remove)
+            {
+                reactions.push(parsed);
+                line_had_directive = true;
+                i += prefix_len + rel_end + 2;
+                continue;
+            }
+
+            let ch = rest.chars().next().unwrap_or(' ');
+            line_out.push(ch);
+            i += ch.len_utf8();
+        }
+
+        if line_had_directive && line_out.trim().is_empty() {
+            continue;
+        }
+        if line_had_directive {
+            cleaned.push_str(line_out.trim());
+        } else {
+            cleaned.push_str(&line_out);
+        }
+        cleaned.push_str(newline);
+    }
+
+    (cleaned.trim().to_string(), reactions)
+}
+
+fn default_agent_reaction_target_id(
+    room: &CustomChatRoom,
+    agent: &str,
+    source: Option<&str>,
+) -> Option<String> {
+    let is_self = |msg: &CustomChatMessage| {
+        msg.sender_kind == CustomChatParticipantKind::Agent
+            && msg.sender_id.eq_ignore_ascii_case(agent)
+            && match (msg.sender_source.as_deref(), source) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (None, None) => true,
+                _ => false,
+            }
+    };
+    room.messages
+        .iter()
+        .rev()
+        .find(|m| m.sender_id != CUSTOM_CHAT_SYSTEM_SENDER_ID && !is_self(m))
+        .or_else(|| {
+            room.messages
+                .iter()
+                .rev()
+                .find(|m| m.sender_id != CUSTOM_CHAT_SYSTEM_SENDER_ID)
+        })
+        .map(|m| m.id.clone())
+}
+
+fn apply_agent_reactions(
+    room: &mut CustomChatRoom,
+    agent: &str,
+    source: Option<&str>,
+    reactions: &[ParsedAgentReaction],
+) -> bool {
+    if reactions.is_empty() {
+        return false;
+    }
+    let reactor_id = custom_chat_agent_reactor_id(agent, source);
+    let mut mutated = false;
+    for item in reactions {
+        let target_id = match item.message_id.as_deref() {
+            Some(id) => id.to_string(),
+            None => match default_agent_reaction_target_id(room, agent, source) {
+                Some(id) => id,
+                None => continue,
+            },
+        };
+        if let Ok(true) = set_custom_chat_message_reaction(
+            room,
+            &reactor_id,
+            &target_id,
+            &item.emoji,
+            item.remove,
+        ) {
+            mutated = true;
+        }
+    }
+    mutated
 }
 
 /// Toggle an emoji reaction by `sender` (or any confirmed sibling) on `message_id` inside `room`.
@@ -1308,12 +1627,23 @@ pub fn apply_custom_chat_remote_turns(
             continue;
         }
         if turn.pending || turn.queued {
+            if turn.pending && turn.role == "assistant" {
+                let pending_reactions = extract_step_reactions_remote(&turn.steps);
+                if apply_agent_reactions(room, &agent, source.as_deref(), &pending_reactions) {
+                    mutated = true;
+                }
+            }
             break;
         }
         synced_seq = seq + 1;
         mutated = true;
         if turn.role == "assistant" {
-            let body = turn.text.trim();
+            let mut turn_reactions = extract_step_reactions_remote(&turn.steps);
+            let (cleaned_text, inline_reactions) = extract_inline_reactions(&turn.text);
+            turn_reactions.extend(inline_reactions);
+            let _ = apply_agent_reactions(room, &agent, source.as_deref(), &turn_reactions);
+
+            let body = cleaned_text.trim();
             if !body.is_empty() {
                 let at = if turn.at > 0 {
                     turn.at
@@ -1388,17 +1718,28 @@ pub fn sync_local_room_agent_turns_detailed(
                 continue;
             }
             if turn.pending || turn.queued {
+                if turn.pending && turn.role == "assistant" {
+                    let pending_reactions = extract_step_reactions_local(&turn.steps);
+                    if apply_agent_reactions(room, &agent_name, None, &pending_reactions) {
+                        mutated = true;
+                    }
+                }
                 break;
             }
             synced_seq = seq + 1;
             mutated = true;
             if turn.role == "assistant" {
+                let mut turn_reactions = extract_step_reactions_local(&turn.steps);
                 let raw_text = if turn.markers.is_empty() {
                     adi_agents::marker::split(&turn.text).1.to_string()
                 } else {
                     turn.text
                 };
-                let body = raw_text.trim();
+                let (cleaned_text, inline_reactions) = extract_inline_reactions(&raw_text);
+                turn_reactions.extend(inline_reactions);
+                let _ = apply_agent_reactions(room, &agent_name, None, &turn_reactions);
+
+                let body = cleaned_text.trim();
                 if !body.is_empty() {
                     let at = if turn.at > 0 {
                         turn.at
@@ -1485,7 +1826,7 @@ pub fn build_custom_chat_prompt(
     ));
     if is_first {
         lines.push(format!(
-            "You are @{self_handle} participating in this shared custom chat room. Reply concisely and directly to the room. You can tag another participating agent with @handle (or @all) to ask them to respond."
+            "You are @{self_handle} participating in this shared custom chat room. Reply concisely and directly to the room. You can tag another participating agent with @handle (or @all) to ask them to respond. You can react to messages with an emoji using the `React` tool (pass `message_id` from the `[msg-...]` prefix) or inline `[[react:<message_id>:<emoji>]]` / `[[react:<emoji>]]`; if you only want to react without posting a message, omit text."
         ));
     }
     lines.push(String::new());
@@ -1528,14 +1869,36 @@ pub fn build_custom_chat_prompt(
                 format!("{} {note}", msg.text)
             }
         };
+        let reactions_suffix = if msg.reactions.is_empty() {
+            String::new()
+        } else {
+            let summary = msg
+                .reactions
+                .iter()
+                .map(|r| {
+                    if r.users.len() > 1 {
+                        format!("{}×{}", r.emoji, r.users.len())
+                    } else {
+                        r.emoji.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(" [reactions: {summary}]")
+        };
+        let id_prefix = if msg.sender_id == CUSTOM_CHAT_SYSTEM_SENDER_ID {
+            String::new()
+        } else {
+            format!("[{}] ", msg.id)
+        };
         if let Some(reply) = &msg.reply_to {
             let quoted: String = reply.text.chars().take(120).collect();
             lines.push(format!(
-                "{prefix} (replying to {}: \"{quoted}\"): {body}",
+                "{id_prefix}{prefix} (replying to {}: \"{quoted}\"): {body}{reactions_suffix}",
                 reply.sender_label
             ));
         } else {
-            lines.push(format!("{prefix}: {body}"));
+            lines.push(format!("{id_prefix}{prefix}: {body}{reactions_suffix}"));
         }
     }
 
@@ -3138,5 +3501,180 @@ mod tests {
             .unwrap();
         assert_eq!(reloaded.messages[0].reactions.len(), 2);
         assert_eq!(reloaded.messages[0].reactions[1].emoji, "🎉");
+    }
+
+    #[test]
+    fn agent_reactions_apply_from_step_events_and_inline_directives() {
+        let mut room = CustomChatRoom {
+            id: "cc-agent-react".to_string(),
+            title: "Team".to_string(),
+            participants: vec![
+                CustomChatParticipant {
+                    kind: CustomChatParticipantKind::User,
+                    id: "local".to_string(),
+                    label: "You".to_string(),
+                    source: None,
+                },
+                CustomChatParticipant {
+                    kind: CustomChatParticipantKind::Agent,
+                    id: "helper".to_string(),
+                    label: "Helper".to_string(),
+                    source: Some("hetzner".to_string()),
+                },
+            ],
+            messages: vec![CustomChatMessage {
+                id: "msg-1".to_string(),
+                sender_kind: CustomChatParticipantKind::User,
+                sender_id: "local".to_string(),
+                sender_label: "You".to_string(),
+                sender_source: None,
+                text: "Ship it!".to_string(),
+                at: 1_000,
+                run_id: None,
+                reply_to: None,
+                edited_at: None,
+                attachments: Vec::new(),
+                reactions: Vec::new(),
+            }],
+            agent_links: vec![CustomChatAgentLink {
+                agent: "helper".to_string(),
+                source: Some("hetzner".to_string()),
+                run_id: "run-1".to_string(),
+                synced_turn_seq: 0,
+                last_prompted_msg_idx: 1,
+            }],
+            hidden: false,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+
+        // Prompt includes message id prefix and React instructions.
+        let prompt = build_custom_chat_prompt(&room, "helper", Some("hetzner"), 0, true);
+        assert!(prompt.contains("[msg-1] You: Ship it!"), "{prompt}");
+        assert!(prompt.contains("`React`"), "{prompt}");
+
+        let reaction_step = AgentStep::Event {
+            name: "Reacted 🔥".to_string(),
+            event_type: "message.reaction".to_string(),
+            metadata: serde_json::json!({
+                "emoji": "🔥",
+                "message_id": "msg-1",
+                "remove": false,
+            }),
+        };
+
+        // Pending turn applies reaction idempotently without advancing synced_turn_seq.
+        let pending_turn = AgentTurn {
+            role: "assistant".to_string(),
+            text: String::new(),
+            seq: 0,
+            at: 0,
+            pending: true,
+            queued: false,
+            mode: crate::types::QueueMode::Regular,
+            images: Vec::new(),
+            steps: vec![reaction_step.clone()],
+            metrics: None,
+            markers: Vec::new(),
+            reactions: Vec::new(),
+        };
+        assert!(apply_custom_chat_remote_turns(
+            &mut room,
+            0,
+            &[pending_turn.clone()]
+        ));
+        assert_eq!(room.agent_links[0].synced_turn_seq, 0);
+        assert_eq!(room.messages.len(), 1);
+        assert_eq!(
+            room.messages[0].reactions,
+            vec![CustomChatReaction {
+                emoji: "🔥".to_string(),
+                users: vec!["agent:hetzner:helper".to_string()],
+            }]
+        );
+
+        // Re-syncing the same pending turn is a no-op (idempotent).
+        assert!(!apply_custom_chat_remote_turns(
+            &mut room,
+            0,
+            &[pending_turn]
+        ));
+
+        // Settled silent reaction-only turn (via inline directive) adds 👍 without appending an empty bubble.
+        let settled_silent = AgentTurn {
+            role: "assistant".to_string(),
+            text: "[[react:msg-1:👍]]".to_string(),
+            seq: 0,
+            at: 2_000,
+            pending: false,
+            queued: false,
+            mode: crate::types::QueueMode::Regular,
+            images: Vec::new(),
+            steps: vec![reaction_step],
+            metrics: None,
+            markers: Vec::new(),
+            reactions: Vec::new(),
+        };
+        assert!(apply_custom_chat_remote_turns(
+            &mut room,
+            0,
+            &[settled_silent]
+        ));
+        assert_eq!(room.agent_links[0].synced_turn_seq, 1);
+        assert_eq!(
+            room.messages.len(),
+            1,
+            "silent reaction-only turn must not post an empty message bubble"
+        );
+        assert_eq!(
+            room.messages[0].reactions,
+            vec![
+                CustomChatReaction {
+                    emoji: "🔥".to_string(),
+                    users: vec!["agent:hetzner:helper".to_string()],
+                },
+                CustomChatReaction {
+                    emoji: "👍".to_string(),
+                    users: vec!["agent:hetzner:helper".to_string()],
+                },
+            ]
+        );
+
+        // Inline directive inside code block is ignored; real directive alongside reply text is stripped.
+        let settled_reply = AgentTurn {
+            role: "assistant".to_string(),
+            text: "[[unreact:msg-1:👍]] On it! Use `[[react:msg-1:🎉]]` in docs.".to_string(),
+            seq: 1,
+            at: 3_000,
+            pending: false,
+            queued: false,
+            mode: crate::types::QueueMode::Regular,
+            images: Vec::new(),
+            steps: Vec::new(),
+            metrics: None,
+            markers: Vec::new(),
+            reactions: Vec::new(),
+        };
+        assert!(apply_custom_chat_remote_turns(
+            &mut room,
+            0,
+            &[settled_reply]
+        ));
+        assert_eq!(room.messages.len(), 2);
+        assert_eq!(
+            room.messages[1].text,
+            "On it! Use `[[react:msg-1:🎉]]` in docs."
+        );
+        assert_eq!(
+            room.messages[0].reactions,
+            vec![CustomChatReaction {
+                emoji: "🔥".to_string(),
+                users: vec!["agent:hetzner:helper".to_string()],
+            }]
+        );
+
+        // Prompt shows current reactions summary.
+        let prompt2 = build_custom_chat_prompt(&room, "helper", Some("hetzner"), 0, false);
+        assert!(prompt2.contains("[reactions: 🔥]"), "{prompt2}");
     }
 }

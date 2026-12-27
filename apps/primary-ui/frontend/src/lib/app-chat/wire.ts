@@ -13,6 +13,7 @@ import {
   type AgentToolStatus,
   type AgentTurn,
   type ConversationRef,
+  type MessageReaction,
   type TurnMarker,
 } from "./types";
 
@@ -275,10 +276,27 @@ export function awaitOf(value: unknown): AgentAwait {
   };
 }
 
+function reactionsOf(value: unknown): MessageReaction[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const out: MessageReaction[] = [];
+  for (const item of value) {
+    if (!isObject(item)) continue;
+    const emoji = text(item.emoji).trim();
+    if (!emoji) continue;
+    const users = Array.isArray(item.users)
+      ? item.users.filter((u): u is string => typeof u === "string" && u.trim().length > 0)
+      : [];
+    if (users.length === 0) continue;
+    out.push({ emoji, users });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 export function peekOf(data: JsonObject): AgentPeek {
   const stats = statsOf(data.stats);
   const turns = (Array.isArray(data.turns) ? data.turns : []).map((value, position): AgentTurn => {
     const turn = object(value);
+    const reactions = reactionsOf(turn.reactions);
     return {
       role: text(turn.role),
       text: text(turn.text),
@@ -298,6 +316,7 @@ export function peekOf(data: JsonObject): AgentPeek {
       }),
       steps: (Array.isArray(turn.steps) ? turn.steps : []).map(stepOf),
       ...(Array.isArray(turn.markers) ? { markers: turn.markers.map(markerOf) } : {}),
+      ...(reactions ? { reactions } : {}),
     };
   });
   return {

@@ -484,6 +484,21 @@ export type MessageFieldsFragment = {
   steps: unknown;
   metrics: unknown;
   markers: unknown;
+  reactions: unknown;
+};
+
+export type LegacyMessageFieldsFragment = {
+  role: string;
+  text: string;
+  seq: number;
+  at: number;
+  pending: boolean;
+  queued: boolean;
+  mode: string;
+  images: unknown;
+  steps: unknown;
+  metrics: unknown;
+  markers: unknown;
 };
 
 export type ConversationAgentInfoFragment = {
@@ -504,6 +519,52 @@ export type ConversationAgentInfoFragment = {
 };
 
 export type ConversationFieldsFragment = {
+  id: string;
+  running: boolean;
+  state: string | null;
+  output: string;
+  attach: string;
+  interactive: boolean;
+  answerable: boolean;
+  cwd: string;
+  caps: unknown;
+  pendingQuestion: unknown;
+  awaits: unknown;
+  totalMessages: number;
+  stats: unknown;
+  agent: {
+    id: string;
+    name: string;
+    image: string | null;
+    project: string | null;
+    avatar: string | null;
+    avatarUrl: string | null;
+    starred: boolean;
+    backend: string;
+    runnable: boolean;
+    running: boolean;
+    state: string | null;
+    tags: Array<string>;
+    createdBy: string;
+    caps: unknown;
+  };
+  messages: Array<{
+    role: string;
+    text: string;
+    seq: number;
+    at: number;
+    pending: boolean;
+    queued: boolean;
+    mode: string;
+    images: unknown;
+    steps: unknown;
+    metrics: unknown;
+    markers: unknown;
+    reactions: unknown;
+  }>;
+};
+
+export type LegacyConversationFieldsFragment = {
   id: string;
   running: boolean;
   state: string | null;
@@ -719,6 +780,58 @@ export type ConversationQuery = {
       steps: unknown;
       metrics: unknown;
       markers: unknown;
+      reactions: unknown;
+    }>;
+  };
+};
+
+export type LegacyConversationQueryVariables = Exact<{
+  input: ConversationViewInput;
+}>;
+
+export type LegacyConversationQuery = {
+  conversation: {
+    id: string;
+    running: boolean;
+    state: string | null;
+    output: string;
+    attach: string;
+    interactive: boolean;
+    answerable: boolean;
+    cwd: string;
+    caps: unknown;
+    pendingQuestion: unknown;
+    awaits: unknown;
+    totalMessages: number;
+    stats: unknown;
+    agent: {
+      id: string;
+      name: string;
+      image: string | null;
+      project: string | null;
+      avatar: string | null;
+      avatarUrl: string | null;
+      starred: boolean;
+      backend: string;
+      runnable: boolean;
+      running: boolean;
+      state: string | null;
+      tags: Array<string>;
+      createdBy: string;
+      caps: unknown;
+    };
+    messages: Array<{
+      role: string;
+      text: string;
+      seq: number;
+      at: number;
+      pending: boolean;
+      queued: boolean;
+      mode: string;
+      images: unknown;
+      steps: unknown;
+      metrics: unknown;
+      markers: unknown;
     }>;
   };
 };
@@ -786,6 +899,7 @@ export type SendMessageMutation = {
       steps: unknown;
       metrics: unknown;
       markers: unknown;
+      reactions: unknown;
     }>;
   };
 };
@@ -881,6 +995,7 @@ export type CancelQueuedMessageMutation = {
       steps: unknown;
       metrics: unknown;
       markers: unknown;
+      reactions: unknown;
     }>;
   };
 };
@@ -938,6 +1053,7 @@ export type RewindConversationMutation = {
       steps: unknown;
       metrics: unknown;
       markers: unknown;
+      reactions: unknown;
     }>;
   };
 };
@@ -996,6 +1112,7 @@ export type AnswerQuestionMutation = {
       steps: unknown;
       metrics: unknown;
       markers: unknown;
+      reactions: unknown;
     }>;
   };
 };
@@ -2000,6 +2117,7 @@ export const MessageFieldsFragmentDoc = new TypedDocumentString(
   steps
   metrics
   markers
+  reactions
 }
     `,
   { fragmentName: "MessageFields" },
@@ -2039,6 +2157,7 @@ export const ConversationFieldsFragmentDoc = new TypedDocumentString(
   steps
   metrics
   markers
+  reactions
 }
 fragment ConversationAgentInfo on Agent {
   id
@@ -2058,6 +2177,78 @@ fragment ConversationAgentInfo on Agent {
 }`,
   { fragmentName: "ConversationFields" },
 ) as unknown as TypedDocumentString<ConversationFieldsFragment, unknown>;
+export const LegacyMessageFieldsFragmentDoc = new TypedDocumentString(
+  `
+    fragment LegacyMessageFields on Message {
+  role
+  text
+  seq
+  at
+  pending
+  queued
+  mode
+  images
+  steps
+  metrics
+  markers
+}
+    `,
+  { fragmentName: "LegacyMessageFields" },
+) as unknown as TypedDocumentString<LegacyMessageFieldsFragment, unknown>;
+export const LegacyConversationFieldsFragmentDoc = new TypedDocumentString(
+  `
+    fragment LegacyConversationFields on Conversation {
+  id
+  agent {
+    ...ConversationAgentInfo
+  }
+  running
+  state
+  output
+  attach
+  interactive
+  answerable
+  cwd
+  caps
+  pendingQuestion
+  awaits
+  messages {
+    ...LegacyMessageFields
+  }
+  totalMessages
+  stats
+}
+    fragment LegacyMessageFields on Message {
+  role
+  text
+  seq
+  at
+  pending
+  queued
+  mode
+  images
+  steps
+  metrics
+  markers
+}
+fragment ConversationAgentInfo on Agent {
+  id
+  name
+  image
+  project
+  avatar
+  avatarUrl
+  starred
+  backend
+  runnable
+  running
+  state
+  tags
+  createdBy
+  caps
+}`,
+  { fragmentName: "LegacyConversationFields" },
+) as unknown as TypedDocumentString<LegacyConversationFieldsFragment, unknown>;
 export const KnowledgeBaseFieldsFragmentDoc = new TypedDocumentString(
   `
     fragment KnowledgeBaseFields on KnowledgeBase {
@@ -2621,6 +2812,7 @@ export const ConversationDocument = new TypedDocumentString(`
   steps
   metrics
   markers
+  reactions
 }
 fragment ConversationAgentInfo on Agent {
   id
@@ -2659,6 +2851,62 @@ fragment ConversationFields on Conversation {
   totalMessages
   stats
 }`) as unknown as TypedDocumentString<ConversationQuery, ConversationQueryVariables>;
+export const LegacyConversationDocument = new TypedDocumentString(`
+    query LegacyConversation($input: ConversationViewInput!) {
+  conversation(input: $input) {
+    ...LegacyConversationFields
+  }
+}
+    fragment LegacyMessageFields on Message {
+  role
+  text
+  seq
+  at
+  pending
+  queued
+  mode
+  images
+  steps
+  metrics
+  markers
+}
+fragment ConversationAgentInfo on Agent {
+  id
+  name
+  image
+  project
+  avatar
+  avatarUrl
+  starred
+  backend
+  runnable
+  running
+  state
+  tags
+  createdBy
+  caps
+}
+fragment LegacyConversationFields on Conversation {
+  id
+  agent {
+    ...ConversationAgentInfo
+  }
+  running
+  state
+  output
+  attach
+  interactive
+  answerable
+  cwd
+  caps
+  pendingQuestion
+  awaits
+  messages {
+    ...LegacyMessageFields
+  }
+  totalMessages
+  stats
+}`) as unknown as TypedDocumentString<LegacyConversationQuery, LegacyConversationQueryVariables>;
 export const MessageStepsDocument = new TypedDocumentString(`
     query MessageSteps($agent: String!, $runId: String!, $turn: Int!, $from: Int!, $to: Int!) {
   messageSteps(agent: $agent, runId: $runId, turn: $turn, from: $from, to: $to)
@@ -2693,6 +2941,7 @@ export const SendMessageDocument = new TypedDocumentString(`
   steps
   metrics
   markers
+  reactions
 }
 fragment ConversationAgentInfo on Agent {
   id
@@ -2797,6 +3046,7 @@ export const CancelQueuedMessageDocument = new TypedDocumentString(`
   steps
   metrics
   markers
+  reactions
 }
 fragment ConversationAgentInfo on Agent {
   id
@@ -2864,6 +3114,7 @@ export const RewindConversationDocument = new TypedDocumentString(`
   steps
   metrics
   markers
+  reactions
 }
 fragment ConversationAgentInfo on Agent {
   id
@@ -2932,6 +3183,7 @@ export const AnswerQuestionDocument = new TypedDocumentString(`
   steps
   metrics
   markers
+  reactions
 }
 fragment ConversationAgentInfo on Agent {
   id

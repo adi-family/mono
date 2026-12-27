@@ -32,6 +32,7 @@ export interface ChatBodyProps {
   onLoadEarlier: () => void;
   onOpenConversation: (conversation: ConversationRef) => void;
   onEditMessage: (turn: AgentTurn) => void;
+  onReactMessage?: (turn: AgentTurn, emoji: string) => void;
   onSubmitAnswer: (id: string, replies: string[]) => Promise<void>;
   onRetry: () => void;
   mcpAppServers?: McpAppServerCatalogDto[];
@@ -55,6 +56,7 @@ export function ChatBody({
   onLoadEarlier,
   onOpenConversation,
   onEditMessage,
+  onReactMessage,
   onSubmitAnswer,
   onRetry,
   mcpAppServers,
@@ -92,6 +94,7 @@ export function ChatBody({
               conversations,
               onOpenConversation,
               onEditMessage,
+              onReactMessage,
               editDisabledReason: isRewinding
                 ? "The chat is being reset to an earlier message."
                 : undefined,

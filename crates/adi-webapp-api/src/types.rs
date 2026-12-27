@@ -2608,6 +2608,18 @@ pub struct AgentSteps {
     pub steps: Vec<AgentStep>,
 }
 
+/// `POST /api/agents/run/react` request — toggles an emoji reaction on turn `seq` of a run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactToRunMessage {
+    #[serde(default)]
+    pub name: String,
+    pub run_id: String,
+    pub seq: usize,
+    pub emoji: String,
+    #[serde(default, flatten)]
+    pub view: TranscriptView,
+}
+
 /// `POST /api/agents/run/hide` request — hide one session from the chat rail, or (`hidden: false`)
 /// bring it back. Nothing about the run changes: it keeps running, and keeps its log and transcript.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3080,6 +3092,9 @@ pub struct AgentTurn {
     /// reader gets one shape whichever it is, and `text` is always the message itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<TurnMarker>,
+    /// Emoji reactions added to this turn by agents or humans.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<CustomChatReaction>,
 }
 
 impl AgentTurn {
@@ -3250,7 +3265,7 @@ pub enum EventVisibility {
 }
 
 /// Event types hidden completely from the transcript by default.
-pub const DEFAULT_HIDDEN_EVENTS: &[&str] = &["agent.stopped", "agent.updated"];
+pub const DEFAULT_HIDDEN_EVENTS: &[&str] = &["agent.stopped", "agent.updated", "message.reaction"];
 
 /// Event type prefixes that stay visible outside compacted action groups by default (unless listed
 /// in [`DEFAULT_HIDDEN_EVENTS`]).
@@ -9021,6 +9036,7 @@ mod tests {
             steps,
             metrics: None,
             markers: Vec::new(),
+            reactions: Vec::new(),
         };
         let turns = vec![
             turn(0, "user", Vec::new()),

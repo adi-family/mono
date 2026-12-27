@@ -532,6 +532,7 @@ pub struct MessageGql {
     pub steps: Json<serde_json::Value>,
     pub metrics: Option<Json<serde_json::Value>>,
     pub markers: Json<serde_json::Value>,
+    pub reactions: Json<serde_json::Value>,
 }
 
 impl From<AgentTurn> for MessageGql {
@@ -549,6 +550,7 @@ impl From<AgentTurn> for MessageGql {
             steps: to_json_value(&t.steps),
             metrics: t.metrics.as_ref().map(to_json_value),
             markers: to_json_value(&t.markers),
+            reactions: to_json_value(&t.reactions),
         }
     }
 }

@@ -10,6 +10,21 @@ fragment MessageFields on Message {
   steps
   metrics
   markers
+  reactions
+}
+
+fragment LegacyMessageFields on Message {
+  role
+  text
+  seq
+  at
+  pending
+  queued
+  mode
+  images
+  steps
+  metrics
+  markers
 }
 
 fragment ConversationAgentInfo on Agent {
@@ -46,6 +61,28 @@ fragment ConversationFields on Conversation {
   awaits
   messages {
     ...MessageFields
+  }
+  totalMessages
+  stats
+}
+
+fragment LegacyConversationFields on Conversation {
+  id
+  agent {
+    ...ConversationAgentInfo
+  }
+  running
+  state
+  output
+  attach
+  interactive
+  answerable
+  cwd
+  caps
+  pendingQuestion
+  awaits
+  messages {
+    ...LegacyMessageFields
   }
   totalMessages
   stats
@@ -176,6 +213,12 @@ query LegacyActiveThreads(
 query Conversation($input: ConversationViewInput!) {
   conversation(input: $input) {
     ...ConversationFields
+  }
+}
+
+query LegacyConversation($input: ConversationViewInput!) {
+  conversation(input: $input) {
+    ...LegacyConversationFields
   }
 }
 

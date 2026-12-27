@@ -9,7 +9,7 @@ import {
 } from "react";
 import { partialMatchKey, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { ConversationDocument } from "../graphql/generated/graphql";
+import { ConversationDocument, LegacyConversationDocument } from "../graphql/generated/graphql";
 import {
   answerQuestion,
   cancelAwait,
@@ -17,10 +17,12 @@ import {
   foldViewGql,
   getConversation,
   peekFromGraphql,
+  reactToConversationMessage,
   rewindConversation,
   savedConversation,
   snapshotPageSize,
   stopConversation,
+  toggleTurnReactionOptimistically,
   type AgentPeek,
   type AgentTurn,
 } from "./app-chat";
@@ -72,6 +74,7 @@ function useThreadState() {
     enabled: threadEnabled,
     source: activeSource,
     document: ConversationDocument,
+    fallbackDocument: LegacyConversationDocument as unknown as typeof ConversationDocument,
     variables: liveVars,
     queryKey: snapshotKey,
     transform: peekFromGraphql,
@@ -221,6 +224,27 @@ function useThreadState() {
     }
   }
 
+  async function reactToMessage(turn: AgentTurn, emoji: string) {
+    const trimmed = emoji.trim();
+    if (!active || !trimmed) return;
+    const [target, key, cacheKey, adopt] = [active, selectionKey, snapshotKey, adoptResponse];
+    const previous = client.getQueryData<AgentPeek>(cacheKey);
+    if (previous) {
+      client.setQueryData<AgentPeek>(
+        cacheKey,
+        toggleTurnReactionOptimistically(previous, turn.seq, trimmed),
+      );
+    }
+    actionErrors.dismiss(key);
+    try {
+      adopt(await reactToConversationMessage(target, turn.seq, trimmed));
+      void client.invalidateQueries({ queryKey: chatQueryKeys.thread(target) });
+    } catch (error) {
+      if (previous) client.setQueryData(cacheKey, previous);
+      actionErrors.report(key, errorText(error));
+    }
+  }
+
   function conversationError() {
     if (invalidSource) return invalidSourceMessage;
     return threadError;
@@ -236,6 +260,7 @@ function useThreadState() {
     cancelQueued,
     cancelWaiting,
     rewindTo,
+    reactToMessage,
     isRewinding: rewinding === selectionKey,
     isCancellingQueued: (turn: AgentTurn) => cancelling.includes(queuedToken(turn)),
     cancellingWaits: (snapshot?.awaits ?? []).flatMap((item) =>

@@ -146,7 +146,11 @@ export function appConversationHref(ref: ConversationRef): string {
 export type EventStep = Extract<AgentStep, { kind: "event" }>;
 type ActivityStep = Exclude<AgentStep, { kind: "message" } | { kind: "unknown" }>;
 
-export const DEFAULT_HIDDEN_EVENT_TYPES = ["agent.stopped", "agent.updated"] as const;
+export const DEFAULT_HIDDEN_EVENT_TYPES = [
+  "agent.stopped",
+  "agent.updated",
+  "message.reaction",
+] as const;
 
 /**
  * Event type prefixes that remain visible outside compacted action groups by default (unless

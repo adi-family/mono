@@ -41,6 +41,47 @@ use super::attachments::Attachment;
 use super::db::{now_ms, sql_err};
 use super::queue::QueueMode;
 
+/// Maximum UTF-8 byte length of a single emoji reaction.
+pub const MAX_REACTION_EMOJI_BYTES: usize = 32;
+/// Maximum number of distinct emoji reactions allowed on one message/turn.
+pub const MAX_REACTIONS_PER_MESSAGE: usize = 24;
+
+/// Validate and normalize a reaction emoji string.
+#[must_use]
+pub fn valid_reaction_emoji(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_REACTION_EMOJI_BYTES {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Stable reactor identifier for an agent in reaction lists: `"agent:<name>"` for local agents
+/// and `"agent:<source>:<name>"` for remote paired-node agents.
+#[must_use]
+pub fn agent_reactor_id(agent: &str, source: Option<&str>) -> String {
+    match source.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(node) => format!("agent:{node}:{}", agent.trim()),
+        None => format!("agent:{}", agent.trim()),
+    }
+}
+
+/// One emoji reaction entry attached to a message or transcript turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnReaction {
+    pub emoji: String,
+    /// Reactor ids: `"agent:<name>"` (or `"agent:<node>:<name>"`) for agents, `"local"` or peer
+    /// petname for humans.
+    #[serde(default)]
+    pub users: Vec<String>,
+}
+
 /// One message in a session's transcript.
 ///
 /// Engine-agnostic on purpose: a turn is a role, some text, and what the engine reported doing to
@@ -91,6 +132,9 @@ pub struct Turn {
     /// [`marker::split`](crate::marker::split).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<Marker>,
+    /// Emoji reactions added to this turn by agents or humans.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<TurnReaction>,
 }
 
 /// Taking `&bool` is what serde's `skip_serializing_if` requires — it hands the predicate a
@@ -137,6 +181,7 @@ pub fn user_turn_with(text: impl Into<String>, images: Vec<Attachment>) -> Turn 
         steps: Vec::new(),
         metrics: None,
         markers: Vec::new(),
+        reactions: Vec::new(),
     }
 }
 
@@ -157,6 +202,7 @@ pub fn assistant_turn(content: &TurnContent) -> Turn {
         steps: content.steps.clone(),
         metrics: content.metrics.clone(),
         markers: Vec::new(),
+        reactions: Vec::new(),
     }
 }
 
@@ -650,6 +696,252 @@ pub(super) fn record_event(
     Ok(())
 }
 
+/// Idempotently add or remove a reaction by `reactor_id` on a turn in `(agent, id)`.
+///
+/// When `target_seq` is `None`, targets the newest `"user"` turn in the session (preferring one
+/// that has human-authored content rather than purely a platform wake/nudge, falling back to the
+/// latest `"user"` turn). Returns the resolved turn sequence number.
+///
+/// # Errors
+/// Returns [`Error::NotFound`] when the session or target turn does not exist, [`Error::Session`]
+/// when `emoji` is invalid or the per-turn reaction cap is exceeded, and database errors.
+pub(super) fn set_reaction(
+    conn: &Connection,
+    agent: &str,
+    id: &str,
+    target_seq: Option<usize>,
+    reactor_id: &str,
+    emoji: &str,
+    remove: bool,
+) -> Result<usize> {
+    let Some(emoji) = valid_reaction_emoji(emoji) else {
+        return Err(Error::Session(
+            "valid reaction emoji is required".to_string(),
+        ));
+    };
+    let reactor_id = reactor_id.trim();
+    if reactor_id.is_empty() {
+        return Err(Error::Session("reactor_id is required".to_string()));
+    }
+
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| sql_err("react to a turn in", e))?;
+
+    let (seq, mut turn) = load_target_turn(&tx, agent, id, target_seq)?;
+
+    let mut changed = false;
+    if remove {
+        if let Some(pos) = turn.reactions.iter().position(|r| r.emoji == emoji) {
+            if let Some(user_pos) = turn.reactions[pos]
+                .users
+                .iter()
+                .position(|u| u.eq_ignore_ascii_case(reactor_id))
+            {
+                turn.reactions[pos].users.remove(user_pos);
+                if turn.reactions[pos].users.is_empty() {
+                    turn.reactions.remove(pos);
+                }
+                changed = true;
+            }
+        }
+    } else if let Some(pos) = turn.reactions.iter().position(|r| r.emoji == emoji) {
+        if !turn.reactions[pos]
+            .users
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(reactor_id))
+        {
+            turn.reactions[pos].users.push(reactor_id.to_string());
+            changed = true;
+        }
+    } else {
+        if turn.reactions.len() >= MAX_REACTIONS_PER_MESSAGE {
+            return Err(Error::Session(
+                "too many distinct reactions on this message".to_string(),
+            ));
+        }
+        turn.reactions.push(TurnReaction {
+            emoji: emoji.to_string(),
+            users: vec![reactor_id.to_string()],
+        });
+        changed = true;
+    }
+
+    if changed {
+        persist_turn_update(&tx, agent, id, seq, &turn)?;
+    }
+    tx.commit().map_err(|e| sql_err("react to a turn in", e))?;
+    Ok(seq)
+}
+
+/// Toggle an emoji reaction by `reactor_id` (recognizing any sibling id in `reactor_ids`) on
+/// `seq` in `(agent, id)`. Returns the updated reactions list.
+///
+/// # Errors
+/// Returns [`Error::NotFound`] when the session or turn does not exist, [`Error::Session`] when
+/// `emoji` is invalid or the per-turn reaction cap is exceeded, and database errors.
+pub(super) fn toggle_reaction(
+    conn: &Connection,
+    agent: &str,
+    id: &str,
+    seq: usize,
+    reactor_id: &str,
+    reactor_ids: &[String],
+    emoji: &str,
+) -> Result<Vec<TurnReaction>> {
+    let Some(emoji) = valid_reaction_emoji(emoji) else {
+        return Err(Error::Session(
+            "valid reaction emoji is required".to_string(),
+        ));
+    };
+    let reactor_id = reactor_id.trim();
+    if reactor_id.is_empty() {
+        return Err(Error::Session("reactor_id is required".to_string()));
+    }
+
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| sql_err("toggle a reaction in", e))?;
+
+    let (resolved_seq, mut turn) = load_target_turn(&tx, agent, id, Some(seq))?;
+
+    if let Some(pos) = turn.reactions.iter().position(|r| r.emoji == emoji) {
+        if let Some(user_pos) = turn.reactions[pos]
+            .users
+            .iter()
+            .position(|u| reactor_ids.iter().any(|rid| u.eq_ignore_ascii_case(rid)))
+        {
+            turn.reactions[pos].users.remove(user_pos);
+            if turn.reactions[pos].users.is_empty() {
+                turn.reactions.remove(pos);
+            }
+        } else {
+            turn.reactions[pos].users.push(reactor_id.to_string());
+        }
+    } else {
+        if turn.reactions.len() >= MAX_REACTIONS_PER_MESSAGE {
+            return Err(Error::Session(
+                "too many distinct reactions on this message".to_string(),
+            ));
+        }
+        turn.reactions.push(TurnReaction {
+            emoji: emoji.to_string(),
+            users: vec![reactor_id.to_string()],
+        });
+    }
+
+    persist_turn_update(&tx, agent, id, resolved_seq, &turn)?;
+    tx.commit()
+        .map_err(|e| sql_err("toggle a reaction in", e))?;
+    Ok(turn.reactions)
+}
+
+fn load_target_turn(
+    tx: &Connection,
+    agent: &str,
+    id: &str,
+    target_seq: Option<usize>,
+) -> Result<(usize, Turn)> {
+    let known: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM sessions WHERE agent = ?1 AND id = ?2",
+            [agent, id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| sql_err("react to a turn in", e))?;
+    if known.is_none() {
+        return Err(Error::NotFound(format!("{agent}: no session {id}")));
+    }
+
+    if let Some(seq) = target_seq {
+        let seq_i64 = i64::try_from(seq)
+            .map_err(|_| Error::NotFound(format!("{agent}: no turn {seq} in session {id}")))?;
+        let row: Option<String> = tx
+            .query_row(
+                "SELECT json FROM turns WHERE agent = ?1 AND session = ?2 AND seq = ?3",
+                rusqlite::params![agent, id, seq_i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| sql_err("react to a turn in", e))?;
+        let Some(json) = row else {
+            return Err(Error::NotFound(format!(
+                "{agent}: no turn {seq} in session {id}"
+            )));
+        };
+        let turn: Turn = serde_json::from_str(&json).map_err(|e| {
+            Error::Session(format!("couldn't decode turn {seq} of session {id}: {e}"))
+        })?;
+        return Ok((seq, turn));
+    }
+
+    // Default target: newest user turn, preferring a non-platform-only message if available.
+    let mut stmt = tx
+        .prepare(
+            "SELECT seq, json FROM turns WHERE agent = ?1 AND session = ?2 AND role = ?3
+             ORDER BY seq DESC LIMIT 16",
+        )
+        .map_err(|e| sql_err("react to a turn in", e))?;
+    let rows = stmt
+        .query_map(rusqlite::params![agent, id, ROLE_USER], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| sql_err("react to a turn in", e))?;
+    let mut fallback: Option<(usize, Turn)> = None;
+    for row in rows.flatten() {
+        let Ok(seq) = usize::try_from(row.0) else {
+            continue;
+        };
+        let Ok(turn) = serde_json::from_str::<Turn>(&row.1) else {
+            continue;
+        };
+        let is_platform_only = !turn.markers.is_empty()
+            && turn.markers.iter().all(|m| {
+                matches!(
+                    m,
+                    Marker::AwaitWoken { .. } | Marker::GoalCheck { .. } | Marker::PreRun { .. }
+                )
+            });
+        if !is_platform_only {
+            return Ok((seq, turn));
+        }
+        if fallback.is_none() {
+            fallback = Some((seq, turn));
+        }
+    }
+    fallback.ok_or_else(|| {
+        Error::NotFound(format!(
+            "{agent}: no user message to react to in session {id}"
+        ))
+    })
+}
+
+fn persist_turn_update(
+    tx: &Connection,
+    agent: &str,
+    id: &str,
+    seq: usize,
+    turn: &Turn,
+) -> Result<()> {
+    let seq_i64 = i64::try_from(seq)
+        .map_err(|_| Error::Session(format!("invalid turn seq {seq} in session {id}")))?;
+    let updated = serde_json::to_string(turn)
+        .map_err(|e| Error::Session(format!("couldn't encode turn {seq} of session {id}: {e}")))?;
+    tx.execute(
+        "UPDATE turns SET json = ?4 WHERE agent = ?1 AND session = ?2 AND seq = ?3",
+        rusqlite::params![agent, id, seq_i64, updated],
+    )
+    .map_err(|e| sql_err("react to a turn in", e))?;
+    let now = now_ms();
+    tx.execute(
+        "UPDATE sessions SET last_activity = MAX(last_activity, ?3) WHERE agent = ?1 AND id = ?2",
+        rusqlite::params![agent, id, now],
+    )
+    .map_err(|e| sql_err("react to a turn in", e))?;
+    Ok(())
+}
+
 /// The events waiting for the answer still being written: one query, the turn's `seq` worked out
 /// in SQL rather than by a second round trip for the count.
 pub(super) fn live_events(conn: &Connection, agent: &str, id: &str) -> Vec<(usize, Step)> {
@@ -761,6 +1053,7 @@ pub(super) fn page_view(
                 steps,
                 metrics: content.metrics,
                 markers: Vec::new(),
+                reactions: Vec::new(),
             },
         ));
         page.total += 1;
@@ -779,6 +1072,7 @@ pub(super) fn page_view(
                 steps: Vec::new(),
                 metrics: None,
                 markers: message.markers,
+                reactions: Vec::new(),
             },
         ));
         page.total += 1;
@@ -822,6 +1116,7 @@ pub(super) fn view(
             steps,
             metrics: content.metrics,
             markers: Vec::new(),
+            reactions: Vec::new(),
         });
     }
     turns.extend(queued.into_iter().map(|message| Turn {
@@ -837,6 +1132,7 @@ pub(super) fn view(
         // Carried onto the synthesized turn so a queued message reads as what it is before it is
         // ever asked: the chat draws its bubble from this, minutes before the turn exists.
         markers: message.markers,
+        reactions: Vec::new(),
     }));
     turns
 }

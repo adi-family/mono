@@ -64,7 +64,10 @@ pub use record::{RunOutcome, SessionRecord};
 pub(crate) use record::{head, started_at};
 pub(crate) use session::LaunchSession;
 pub use session::SessionRef;
-pub use transcript::{TranscriptPage, Turn, assistant_turn, user_turn, user_turn_with};
+pub use transcript::{
+    MAX_REACTION_EMOJI_BYTES, MAX_REACTIONS_PER_MESSAGE, TranscriptPage, Turn, TurnReaction,
+    agent_reactor_id, assistant_turn, user_turn, user_turn_with, valid_reaction_emoji,
+};
 
 pub(crate) use transcript::ROLE_ASSISTANT;
 /// The role a question carries — what the agent layer reads to tell an unanswered turn from a
@@ -2359,6 +2362,44 @@ impl SessionStore {
     ) -> Result<()> {
         let conn = self.conn()?;
         transcript::record_event(&conn, agent, id, after_step, step)
+    }
+
+    /// Idempotently add or remove an emoji reaction on a turn in `(agent, id)`.
+    /// See [`transcript::set_reaction`].
+    ///
+    /// # Errors
+    /// Returns [`Error::NotFound`] when the session or turn does not exist, [`Error::Session`] on
+    /// invalid emoji or reaction limit exceeded, and database errors.
+    pub fn set_turn_reaction(
+        &self,
+        agent: &str,
+        id: &str,
+        target_seq: Option<usize>,
+        reactor_id: &str,
+        emoji: &str,
+        remove: bool,
+    ) -> Result<usize> {
+        let conn = self.conn()?;
+        transcript::set_reaction(&conn, agent, id, target_seq, reactor_id, emoji, remove)
+    }
+
+    /// Toggle an emoji reaction on turn `seq` in `(agent, id)`.
+    /// See [`transcript::toggle_reaction`].
+    ///
+    /// # Errors
+    /// Returns [`Error::NotFound`] when the session or turn does not exist, [`Error::Session`] on
+    /// invalid emoji or reaction limit exceeded, and database errors.
+    pub fn toggle_turn_reaction(
+        &self,
+        agent: &str,
+        id: &str,
+        seq: usize,
+        reactor_id: &str,
+        reactor_ids: &[String],
+        emoji: &str,
+    ) -> Result<Vec<TurnReaction>> {
+        let conn = self.conn()?;
+        transcript::toggle_reaction(&conn, agent, id, seq, reactor_id, reactor_ids, emoji)
     }
 
     /// The platform events waiting for the answer still being written, ordered by

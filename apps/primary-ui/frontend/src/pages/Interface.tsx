@@ -61,6 +61,7 @@ export function Interface() {
     cancelWaiting,
     cancellingWaits,
     isRewinding,
+    reactToMessage,
   } = useChatThread();
   const { conversations, isLoading, renameChat, starChat } = useChatList();
   const { conversationUnread, markConversationRead } = useChatUnread();
@@ -386,6 +387,9 @@ export function Interface() {
         onOpenConversation={openConversation}
         onEditMessage={(turn) => {
           void edit(turn);
+        }}
+        onReactMessage={(turn, emoji) => {
+          void reactToMessage(turn, emoji);
         }}
         onSubmitAnswer={submitAnswer}
         onRetry={retry}
