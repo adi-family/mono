@@ -1,6 +1,11 @@
 # adi-family — project instructions
 
-please prefer working on the main unless asked to checkout. we value speed over stability now.
+We value speed over stability — land completed work on `main` quickly, unless asked to
+keep a branch. For code-changing agent tasks (especially when multiple runs execute in
+parallel), isolate edits in a git worktree under `~/.adi/mono/work/<slug>` (branch
+`wt/<slug>`, sharing `CARGO_TARGET_DIR=/Users/mgorunuch/adi-family/target`), then merge
+back into `main`, rebuild/deploy, and remove the worktree once verified (or leave the
+branch for review if `main` is dirty or conflicts).
 
 ## Build directories: which `target/` is which, and what `target/release` is load-bearing for
 
