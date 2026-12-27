@@ -60,11 +60,7 @@ struct ContentView: View {
                     Button {
                         pairing = true
                     } label: {
-                        Label {
-                            Text("Pair a node")
-                        } icon: {
-                            LucideIcon(icon: .plus)
-                        }
+                        LucideIcon(icon: .plus, label: "Pair a node")
                     }
                     .disabled(!model.ready)
                 }

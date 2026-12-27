@@ -30,11 +30,7 @@ struct AppsView: View {
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button(action: newChat) {
-                        Label {
-                            Text("New chat")
-                        } icon: {
-                            LucideIcon(icon: .plus)
-                        }
+                        LucideIcon(icon: .plus, label: "New chat")
                     }
                     .disabled(model.nodes.isEmpty)
                 }

@@ -157,33 +157,11 @@ struct TasksView: View {
             .navigationTitle("Tasks")
             .adiInlineTitle()
             .toolbar {
-                ToolbarItem(placement: .adiLeading) {
-                    if !store.projects.isEmpty {
-                        Menu {
-                            Button("All projects") { store.selectedProject = nil }
-                            ForEach(store.projects, id: \.self) { project in
-                                Button(project) { store.selectedProject = project }
-                            }
-                        } label: {
-                            Label {
-                                Text(store.selectedProject ?? "All projects")
-                            } icon: {
-                                LucideIcon(icon: .listFilter)
-                                    .foregroundStyle(store.selectedProject == nil ? ADI.ink3 : ADI.ink)
-                            }
-                            .labelStyle(.iconOnly)
-                        }
-                    }
-                }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         creating = true
                     } label: {
-                        Label {
-                            Text("New task")
-                        } icon: {
-                            LucideIcon(icon: .plus)
-                        }
+                        LucideIcon(icon: .plus, label: "New task")
                     }
                     .disabled(model.nodes.isEmpty)
                 }
@@ -223,61 +201,111 @@ struct TasksView: View {
         }
     }
 
-    private var filterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(statusChoices, id: \.key) { choice in
-                    let on = store.selectedStatuses.contains(choice.key)
-                    Button {
-                        if on {
-                            if store.selectedStatuses.count > 1 { store.selectedStatuses.remove(choice.key) }
-                        } else {
-                            store.selectedStatuses.insert(choice.key)
-                        }
-                    } label: {
-                        Text(choice.label)
-                            .font(ADI.sans(12.5, on ? .medium : .regular))
-                            .foregroundStyle(on ? ADI.ink : ADI.ink2)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(on ? ADI.bgActive : ADI.chip, in: Capsule())
-                            .overlay(Capsule().stroke(on ? ADI.lineStrong : Color.clear, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                }
+    private var statusSummary: String {
+        if store.selectedStatuses.count == statusChoices.count { return "All statuses" }
+        let ordered = statusChoices.filter { store.selectedStatuses.contains($0.key) }.map(\.label)
+        if ordered.count <= 2 { return ordered.joined(separator: ", ") }
+        return "\(ordered.count) statuses"
+    }
 
-                if model.nodes.count > 1 {
-                    Rectangle().fill(ADI.line).frame(width: 1, height: 18).padding(.horizontal, 4)
-                    ForEach(model.nodes) { node in
-                        let on = store.selectedNodes.isEmpty || store.selectedNodes.contains(node.petname)
-                        let explicit = store.selectedNodes.contains(node.petname)
-                        Button {
-                            if explicit {
-                                store.selectedNodes.remove(node.petname)
-                            } else {
-                                store.selectedNodes.insert(node.petname)
+    private var machineSummary: String {
+        if store.selectedNodes.isEmpty || store.selectedNodes.count == model.nodes.count {
+            return "All machines"
+        }
+        if store.selectedNodes.count == 1, let only = store.selectedNodes.first {
+            return only
+        }
+        return "\(store.selectedNodes.count) machines"
+    }
+
+    private var filterBar: some View {
+        HStack(spacing: 8) {
+            Menu {
+                ForEach(statusChoices, id: \.key) { choice in
+                    Toggle(choice.label, isOn: Binding(
+                        get: { store.selectedStatuses.contains(choice.key) },
+                        set: { on in
+                            if on {
+                                store.selectedStatuses.insert(choice.key)
+                            } else if store.selectedStatuses.count > 1 {
+                                store.selectedStatuses.remove(choice.key)
                             }
-                        } label: {
-                            HStack(spacing: 5) {
-                                LucideIcon(icon: .monitor, size: .sm)
-                                    .foregroundStyle(explicit ? ADI.ink : ADI.ink3)
-                                Text(node.petname)
-                                    .font(ADI.sans(12.5, explicit ? .medium : .regular))
-                                    .foregroundStyle(on ? ADI.ink : ADI.ink3)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(explicit ? ADI.bgActive : ADI.chip, in: Capsule())
-                            .overlay(Capsule().stroke(explicit ? ADI.lineStrong : Color.clear, lineWidth: 1))
                         }
-                        .buttonStyle(.plain)
+                    ))
+                }
+                Divider()
+                Button("Open & blocked") { store.selectedStatuses = ["open", "blocked"] }
+                Button("All statuses") { store.selectedStatuses = Set(statusChoices.map(\.key)) }
+            } label: {
+                filterMenuPill(
+                    label: statusSummary,
+                    active: store.selectedStatuses != Set(statusChoices.map(\.key))
+                )
+            }
+
+            if !store.projects.isEmpty {
+                Menu {
+                    Picker("Project", selection: Binding(
+                        get: { store.selectedProject ?? "" },
+                        set: { store.selectedProject = $0.isEmpty ? nil : $0 }
+                    )) {
+                        Text("All projects").tag("")
+                        ForEach(store.projects, id: \.self) { project in
+                            Text(project).tag(project)
+                        }
                     }
+                } label: {
+                    filterMenuPill(
+                        label: store.selectedProject ?? "Project",
+                        active: store.selectedProject != nil
+                    )
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+
+            if model.nodes.count > 1 {
+                Menu {
+                    Toggle("All machines", isOn: Binding(
+                        get: { store.selectedNodes.isEmpty },
+                        set: { if $0 { store.selectedNodes.removeAll() } }
+                    ))
+                    Divider()
+                    ForEach(model.nodes) { node in
+                        Toggle(node.petname, isOn: Binding(
+                            get: { store.selectedNodes.contains(node.petname) },
+                            set: { on in
+                                if on { store.selectedNodes.insert(node.petname) }
+                                else { store.selectedNodes.remove(node.petname) }
+                            }
+                        ))
+                    }
+                } label: {
+                    filterMenuPill(
+                        label: machineSummary,
+                        active: !store.selectedNodes.isEmpty
+                    )
+                }
+            }
+
+            Spacer(minLength: 0)
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
         .background(ADI.bgSide)
+    }
+
+    private func filterMenuPill(label: String, active: Bool) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(ADI.sans(12.5, active ? .medium : .regular))
+                .foregroundStyle(active ? ADI.ink : ADI.ink2)
+                .lineLimit(1)
+            LucideIcon(icon: .chevronDown, size: .sm)
+                .foregroundStyle(ADI.ink3)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(active ? ADI.bgActive : ADI.chip, in: Capsule())
+        .overlay(Capsule().stroke(active ? ADI.lineStrong : Color.clear, lineWidth: 1))
     }
 
     private var shown: [TaskItem] {
@@ -301,7 +329,10 @@ struct TasksView: View {
         List {
             ForEach(shown) { item in
                 NavigationLink(value: AdiDestination.task(TaskRoute(node: item.node, taskID: item.row.id))) {
-                    TaskRowView(item: item, showsNode: model.nodes.count > 1)
+                    TaskRowView(
+                        item: item,
+                        showsNode: model.nodes.count > 1 && store.selectedNodes.count != 1
+                    )
                 }
                 .adiRow()
                 .swipeActions {
@@ -412,50 +443,68 @@ private struct TaskRowView: View {
     let item: TaskItem
     let showsNode: Bool
 
-    private var dotColor: Color {
+    /// Only show a status dot when it signals state beyond an ordinary open task.
+    private var dotColor: Color? {
         if !item.runningAgents.isEmpty { return ADI.accent }
         if item.row.giveUpReason != nil || item.uiStatus == "blocked" { return ADI.warn }
         if item.uiStatus == "done" { return ADI.ok }
-        return ADI.ink3
+        return nil
+    }
+
+    /// Skip repeating the project when the task ID already starts with it (e.g. `NESTJS-BACKEND-2-111`).
+    private var distinctProject: String? {
+        guard let project = item.row.project, !project.isEmpty else { return nil }
+        if item.row.id.lowercased().hasPrefix(project.lowercased() + "-") { return nil }
+        return project
+    }
+
+    private var metaParts: [String] {
+        var parts: [String] = []
+        if let project = distinctProject { parts.append(project) }
+        if let assignee = item.row.assignee, !assignee.isEmpty { parts.append(assignee) }
+        if item.row.childrenTotal > 0 {
+            let done = item.row.childrenTotal - item.row.childrenOpen
+            parts.append("\(done)/\(item.row.childrenTotal) sub")
+        }
+        if item.chatsCount > 0 {
+            parts.append("\(item.chatsCount) chat\(item.chatsCount == 1 ? "" : "s")")
+        }
+        if showsNode { parts.append(item.node) }
+        return parts
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                StatusDot(color: dotColor)
-                Text(item.row.id)
-                    .font(ADI.mono(12))
-                    .foregroundStyle(ADI.ink3)
+                if let dotColor {
+                    StatusDot(color: dotColor)
+                }
                 Text(item.row.title)
-                    .font(ADI.sans(14.5, .medium))
+                    .font(ADI.sans(15, .medium))
                     .foregroundStyle(item.uiStatus == "done" || item.uiStatus == "archived" ? ADI.ink2 : ADI.ink)
                     .lineLimit(2)
             }
-            HStack(spacing: 6) {
+
+            HStack(spacing: 5) {
                 if !item.runningAgents.isEmpty {
-                    Text("Running: \(item.runningAgents.joined(separator: ", "))")
+                    Text(item.runningAgents.joined(separator: ", "))
+                        .font(ADI.sans(12, .medium))
                         .foregroundStyle(ADI.ink2)
+                    Text("·")
                 }
-                if let project = item.row.project, !project.isEmpty {
-                    Text(project)
+                Text(item.row.id)
+                    .font(ADI.mono(11.5))
+                    .foregroundStyle(ADI.ink3)
+                    .lineLimit(1)
+                if !metaParts.isEmpty {
+                    Text("·")
+                    Text(metaParts.joined(separator: " · "))
+                        .lineLimit(1)
                 }
-                if let assignee = item.row.assignee, !assignee.isEmpty {
-                    Text(assignee)
-                }
-                if item.row.childrenTotal > 0 {
-                    let done = item.row.childrenTotal - item.row.childrenOpen
-                    Text("\(done)/\(item.row.childrenTotal) sub")
-                        .monospacedDigit()
-                }
-                if item.chatsCount > 0 {
-                    Text("\(item.chatsCount) chat\(item.chatsCount == 1 ? "" : "s")")
-                        .monospacedDigit()
-                }
-                if showsNode {
-                    Text(item.node)
-                }
+                Text("·")
                 Text(item.updatedDate, format: .relative(presentation: .named, unitsStyle: .abbreviated))
                     .monospacedDigit()
+                    .layoutPriority(1)
             }
             .font(ADI.TextStyle.label)
             .foregroundStyle(ADI.ink3)

@@ -188,70 +188,91 @@ struct KnowledgeView: View {
         let nodes: Set<String>
     }
 
+    private var scopeLabel: String {
+        levels.first(where: { $0.id == store.selectedLevel })?.label ?? "All"
+    }
+
+    private var machineLabel: String {
+        if store.selectedNodes.isEmpty || store.selectedNodes.count == model.nodes.count {
+            return "All machines"
+        }
+        if store.selectedNodes.count == 1, let only = store.selectedNodes.first {
+            return only
+        }
+        return "\(store.selectedNodes.count) machines"
+    }
+
     private var filterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(levels, id: \.id) { level in
-                    let on = store.selectedLevel == level.id
-                    Button {
-                        store.selectedLevel = level.id
-                    } label: {
-                        Text(level.label)
-                            .font(ADI.sans(12.5, on ? .medium : .regular))
-                            .foregroundStyle(on ? ADI.ink : ADI.ink2)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(on ? ADI.bgActive : ADI.chip, in: Capsule())
-                            .overlay(Capsule().stroke(on ? ADI.lineStrong : Color.clear, lineWidth: 1))
+        HStack(spacing: 8) {
+            Menu {
+                Picker("Scope", selection: Binding(
+                    get: { store.selectedLevel },
+                    set: { store.selectedLevel = $0 }
+                )) {
+                    ForEach(levels, id: \.id) { level in
+                        Text(level.label).tag(level.id)
                     }
-                    .buttonStyle(.plain)
                 }
+            } label: {
+                filterPill(label: store.selectedLevel == "all" ? "Scope" : scopeLabel, active: store.selectedLevel != "all")
+            }
 
-                if !query.trimmingCharacters(in: .whitespaces).isEmpty {
-                    Rectangle().fill(ADI.line).frame(width: 1, height: 18).padding(.horizontal, 4)
-                    Button {
-                        store.textSearchOnly.toggle()
-                    } label: {
-                        Text(store.textSearchOnly ? "Exact text" : "Semantic")
-                            .font(ADI.sans(12.5, .medium))
-                            .foregroundStyle(ADI.ink)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(ADI.bgRaise, in: Capsule())
-                            .overlay(Capsule().stroke(ADI.lineStrong, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                if model.nodes.count > 1 {
-                    Rectangle().fill(ADI.line).frame(width: 1, height: 18).padding(.horizontal, 4)
+            if model.nodes.count > 1 {
+                Menu {
+                    Toggle("All machines", isOn: Binding(
+                        get: { store.selectedNodes.isEmpty },
+                        set: { if $0 { store.selectedNodes.removeAll() } }
+                    ))
+                    Divider()
                     ForEach(model.nodes) { node in
-                        let explicit = store.selectedNodes.contains(node.petname)
-                        let on = store.selectedNodes.isEmpty || explicit
-                        Button {
-                            if explicit { store.selectedNodes.remove(node.petname) }
-                            else { store.selectedNodes.insert(node.petname) }
-                        } label: {
-                            HStack(spacing: 5) {
-                                LucideIcon(icon: .monitor, size: .sm)
-                                    .foregroundStyle(explicit ? ADI.ink : ADI.ink3)
-                                Text(node.petname)
-                                    .font(ADI.sans(12.5, explicit ? .medium : .regular))
-                                    .foregroundStyle(on ? ADI.ink : ADI.ink3)
+                        Toggle(node.petname, isOn: Binding(
+                            get: { store.selectedNodes.contains(node.petname) },
+                            set: { on in
+                                if on { store.selectedNodes.insert(node.petname) }
+                                else { store.selectedNodes.remove(node.petname) }
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(explicit ? ADI.bgActive : ADI.chip, in: Capsule())
-                            .overlay(Capsule().stroke(explicit ? ADI.lineStrong : Color.clear, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
+                        ))
                     }
+                } label: {
+                    filterPill(label: machineLabel, active: !store.selectedNodes.isEmpty)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+
+            if !query.trimmingCharacters(in: .whitespaces).isEmpty {
+                Button {
+                    store.textSearchOnly.toggle()
+                } label: {
+                    Text(store.textSearchOnly ? "Exact text" : "Semantic")
+                        .font(ADI.sans(12.5, .medium))
+                        .foregroundStyle(ADI.ink)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(ADI.bgRaise, in: Capsule())
+                        .overlay(Capsule().stroke(ADI.lineStrong, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer(minLength: 0)
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
         .background(ADI.bgSide)
+    }
+
+    private func filterPill(label: String, active: Bool) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(ADI.sans(12.5, active ? .medium : .regular))
+                .foregroundStyle(active ? ADI.ink : ADI.ink2)
+                .lineLimit(1)
+            LucideIcon(icon: .chevronDown, size: .sm)
+                .foregroundStyle(ADI.ink3)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(active ? ADI.bgActive : ADI.chip, in: Capsule())
+        .overlay(Capsule().stroke(active ? ADI.lineStrong : Color.clear, lineWidth: 1))
     }
 
     private var filteredBases: [ScopedKnowledgeBase] {

@@ -68,15 +68,10 @@ struct ChatsView: View {
                         Divider()
                         Button("New folder…") { creatingFolder = true }
                     } label: {
-                        Label {
-                            Text("Show sessions")
-                        } icon: {
-                            // Ink when a filter is narrowing the list, dim when it is not: the
-                            // state is the control's own tone, never the accent.
-                            LucideIcon(icon: .listFilter, label: "Show sessions: \(store.filter.label)")
-                                .foregroundStyle(store.filter == .all ? ADI.ink3 : ADI.ink)
-                        }
-                        .labelStyle(.iconOnly)
+                        // Ink when a filter is narrowing the list, dim when it is not: the
+                        // state is the control's own tone, never the accent.
+                        LucideIcon(icon: .listFilter, label: "Show sessions: \(store.filter.label)")
+                            .foregroundStyle(store.filter == .all ? ADI.ink3 : ADI.ink)
                     }
                     .disabled(model.nodes.isEmpty)
                     .accessibilityIdentifier("filter")
@@ -102,11 +97,7 @@ struct ChatsView: View {
                         Button {
                             starting = true
                         } label: {
-                            Label {
-                                Text("New chat")
-                            } icon: {
-                                LucideIcon(icon: .plus)
-                            }
+                            LucideIcon(icon: .plus, label: "New chat")
                         }
                         .disabled(model.nodes.isEmpty)
                     }

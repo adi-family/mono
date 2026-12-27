@@ -225,13 +225,8 @@ struct AwaitsView: View {
                                 Button(node.petname) { selectedNode = node.petname }
                             }
                         } label: {
-                            Label {
-                                Text(selectedNode ?? "All machines")
-                            } icon: {
-                                LucideIcon(icon: .listFilter)
-                                    .foregroundStyle(selectedNode == nil ? ADI.ink3 : ADI.ink)
-                            }
-                            .labelStyle(.iconOnly)
+                            LucideIcon(icon: .listFilter, label: selectedNode ?? "All machines")
+                                .foregroundStyle(selectedNode == nil ? ADI.ink3 : ADI.ink)
                         }
                     }
                 }
