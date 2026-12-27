@@ -89,6 +89,9 @@ export const ADI_REF_MIME = "application/x-adi-ref";
 export const ADI_REF_HTML_ATTR = "data-adi-ref";
 
 const TOKEN_RE = /(!?)\[\[adi:([a-zA-Z][a-zA-Z0-9_-]*):([^\]|\r\n]+?)(?:\|([^\]\r\n]+?))?\]\]/g;
+const PLAIN_TEXT_TOKEN_RE =
+  /!?\[\[adi:([a-zA-Z][a-zA-Z0-9_-]*):([^\]|\r\n]+?)(?:\|([^\]\r\n]*))?\]\]/g;
+const TRUNCATED_TOKEN_RE = /!?\[\[adi:([a-zA-Z][a-zA-Z0-9_-]*):([^\]|\r\n]*)(?:\|([^\]\r\n]*))?$/;
 const NODE_SUFFIX_RE = /@([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)$/;
 const REMOTE_APP_HOST_RE = /^app\.([a-z0-9-]+)\.n\.adi$/i;
 const TRAILING_LINE_RE = /:(\d+)$/;
@@ -324,6 +327,53 @@ export function formatAdiRef(ref: AdiRef, options?: { embed?: boolean }): string
     return `${prefix}adi:${ref.kind}:${target}|${label}]]`;
   }
   return `${prefix}adi:${ref.kind}:${target}]]`;
+}
+
+function plainTextForAdiRef(
+  rawKind: string,
+  rawTarget: string,
+  rawLabel?: string,
+  truncated = false,
+): string {
+  const trimmedLabel = rawLabel?.trim();
+  if (trimmedLabel) return trimmedLabel;
+  const cleanedTarget = truncated
+    ? rawTarget
+        .trim()
+        .replace(/@[^\s|]*$/, "")
+        .replace(/…+$/, "")
+        .trim()
+    : rawTarget.trim();
+  if (!cleanedTarget) return "";
+  const kind = normalizeKind(rawKind);
+  if (kind) {
+    const ref = parseTarget(kind, cleanedTarget, undefined, false);
+    if (ref) {
+      const display = describeAdiRef(ref);
+      return display.prefix === "@" ? `@${display.name}` : display.name;
+    }
+  }
+  return cleanedTarget.replace(/@[^\s|]*$/, "").trim() || cleanedTarget;
+}
+
+/**
+ * Replace `[[adi:kind:target|Label]]` and `![[adi:...]]` tokens with human-readable text for
+ * plain-text surfaces such as conversation titles, sidebar rows, and previews.
+ * Also handles trailing tokens cut off mid-syntax by an earlier length limit.
+ */
+export function formatAdiRefsAsText(text: string): string {
+  if (!text.includes("[[adi:")) return text;
+  const replaced = text.replace(
+    PLAIN_TEXT_TOKEN_RE,
+    (_full, rawKind: string, rawTarget: string, rawLabel?: string) =>
+      plainTextForAdiRef(rawKind, rawTarget, rawLabel),
+  );
+  if (!replaced.includes("[[adi:")) return replaced;
+  return replaced.replace(
+    TRUNCATED_TOKEN_RE,
+    (_full, rawKind: string, rawTarget: string, rawLabel?: string) =>
+      plainTextForAdiRef(rawKind, rawTarget, rawLabel, true),
+  );
 }
 
 /** Return the raw entity ID/path (useful for fallback "Copy raw ID" actions and tooltips). */

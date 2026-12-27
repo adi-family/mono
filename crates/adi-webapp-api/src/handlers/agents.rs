@@ -1253,7 +1253,11 @@ pub fn pending_questions(store: &Agents) -> Response {
                         .runs(&agent)
                         .into_iter()
                         .find(|r| r.run_id == ask.conv)
-                        .map(|r| title_of(&r.message))
+                        .map(|r| {
+                            title_of(&adi_agents::clean_adi_refs(
+                                adi_agents::marker::split(&r.message).1,
+                            ))
+                        })
                         .unwrap_or_default()
                 })
                 .unwrap_or_default(),

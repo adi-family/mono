@@ -3,6 +3,7 @@ import type {
   ConversationQuery,
   ConversationsQuery,
 } from "../../graphql/generated/graphql";
+import { formatAdiRefsAsText } from "../adi-refs";
 import { appApiBase, IS_PRIMARY_APP } from "../app-api";
 import { foldEventRulesForRequest, readChatPreferences } from "../chat-preferences";
 import {
@@ -81,6 +82,40 @@ const savedActiveThreadLists: SavedFamily = {
 const savedThreads: SavedFamily = { prefix: "adi.chat.thread.v1:", keep: 8 };
 /** The list's first message is only ever shown as a preview; a stored copy needs no more of it. */
 const savedMessageLength = 600;
+const derivedTitleLength = 120;
+
+function cleanConversationTitle(raw: string): string {
+  return formatAdiRefsAsText(raw).trim().replace(/\s+/g, " ");
+}
+
+function conversationTitleOf(
+  rawTitle: string,
+  agentTitle: string,
+  message: string,
+  fromSaved = false,
+): string {
+  const trimmedRaw = rawTitle.trim();
+  // Earlier cached rows stored the uncleaned 120-char slice of `message` as `title`, which could
+  // cut an opening `[[adi:...]]` token in half. Re-derive from `message` when that matches.
+  if (
+    fromSaved &&
+    trimmedRaw.includes("[[adi:") &&
+    message &&
+    message.trim().replace(/\s+/g, " ").startsWith(trimmedRaw)
+  ) {
+    return (
+      cleanConversationTitle(agentTitle) ||
+      cleanConversationTitle(message).slice(0, derivedTitleLength) ||
+      "Untitled chat"
+    );
+  }
+  return (
+    cleanConversationTitle(trimmedRaw) ||
+    cleanConversationTitle(agentTitle) ||
+    cleanConversationTitle(message).slice(0, derivedTitleLength) ||
+    "Untitled chat"
+  );
+}
 
 function conversationIndexOf(data: JsonObject, source?: string): ConversationIndex {
   const askingUser = typeof data.asking_user === "string" ? data.asking_user : null;
@@ -109,16 +144,12 @@ function conversationIndexOf(data: JsonObject, source?: string): ConversationInd
         // A historical session keeps its own backend even if the agent definition changed.
         const runCaps = isObject(run.caps) ? caps(run.caps) : agentCaps;
         const message = text(run.message);
-        const agentTitle = text(run.agent_title).trim();
+        const agentTitle = cleanConversationTitle(text(run.agent_title));
         return {
           agent: agentName,
           runId: requiredText(run.run_id),
           ...(source === undefined ? {} : { source }),
-          title:
-            text(run.title).trim() ||
-            agentTitle ||
-            message.trim().replace(/\s+/g, " ").slice(0, 120) ||
-            "Untitled chat",
+          title: conversationTitleOf(text(run.title), agentTitle, message),
           ...(agentTitle ? { agentTitle } : {}),
           message,
           running: run.running === true,
@@ -455,12 +486,8 @@ export function activeThreadsFromGraphql(
   return data.activeThreads.map((item): Conversation => {
     const message = text(item.message);
     const runCaps = caps(item.caps);
-    const agentTitle = text(item.agentTitle).trim();
-    const title =
-      text(item.title).trim() ||
-      agentTitle ||
-      message.trim().replace(/\s+/g, " ").slice(0, 120) ||
-      "Untitled chat";
+    const agentTitle = cleanConversationTitle(text(item.agentTitle));
+    const title = conversationTitleOf(text(item.title), agentTitle, message);
     return {
       ...(source ? { source } : {}),
       agent: item.agent.name,
@@ -505,12 +532,8 @@ function activeThreadRowFromSaved(value: unknown, source?: string): Conversation
   const runId = text(value.runId);
   if (!agent || !runId) return null;
   const message = text(value.message);
-  const agentTitle = text(value.agentTitle).trim();
-  const title =
-    text(value.title).trim() ||
-    agentTitle ||
-    message.trim().replace(/\s+/g, " ").slice(0, 120) ||
-    "Untitled chat";
+  const agentTitle = cleanConversationTitle(text(value.agentTitle));
+  const title = conversationTitleOf(text(value.title), agentTitle, message, true);
   return {
     ...(source ? { source } : {}),
     agent,

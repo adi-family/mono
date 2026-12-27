@@ -156,20 +156,22 @@ fn session_title(record: &SessionRecord) -> String {
     if let Some(t) = record
         .title
         .as_deref()
-        .map(str::trim)
+        .map(|s| adi_agents::clean_adi_refs(s).trim().to_string())
         .filter(|s| !s.is_empty())
     {
-        return t.to_string();
+        return t;
     }
     if let Some(t) = record
         .agent_title
         .as_deref()
-        .map(str::trim)
+        .map(|s| adi_agents::clean_adi_refs(s).trim().to_string())
         .filter(|s| !s.is_empty())
     {
-        return t.to_string();
+        return t;
     }
-    title_of(&record.message)
+    title_of(&adi_agents::clean_adi_refs(
+        adi_agents::marker::split(&record.message).1,
+    ))
 }
 
 fn session_owned_by_caller(record: &SessionRecord, caller_user: Option<&str>) -> bool {

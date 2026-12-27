@@ -21,6 +21,7 @@ import {
   type TaskListFieldsFragment,
   type TasksWorkspaceQuery,
 } from "../../graphql/generated/graphql";
+import { formatAdiRefsAsText } from "../adi-refs";
 import { appApiBase } from "../app-api";
 import { graphqlRequest, isRemoteGraphqlUnavailable } from "../graphql-client";
 import { loadSettingsProjects, type SettingsProject } from "../settings-api";
@@ -152,7 +153,7 @@ export function mapTaskDetail(data: TaskDetailQuery): TaskDetailState {
     conversations: taskDetail.conversations.map((c) => ({
       agent: c.agent,
       run_id: c.runId,
-      title: c.title,
+      title: formatAdiRefsAsText(c.title).trim().replace(/\s+/g, " "),
       preview: c.preview,
       turn_count: c.turnCount,
       last_activity: c.lastActivity,
@@ -292,7 +293,10 @@ export const loadTaskDetail =
           );
           return {
             id: rest.id,
-            conversations: rest.conversations ?? [],
+            conversations: (rest.conversations ?? []).map((c) => ({
+              ...c,
+              title: formatAdiRefsAsText(c.title).trim().replace(/\s+/g, " "),
+            })),
             activity: rest.activity ?? [],
             comments: rest.comments ?? [],
           };

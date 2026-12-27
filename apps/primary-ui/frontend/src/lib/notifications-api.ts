@@ -1,3 +1,4 @@
+import { formatAdiRefsAsText } from "./adi-refs";
 import { appApiBase } from "./app-api";
 import type { AgentAsk, Conversation } from "./app-chat/types";
 
@@ -246,7 +247,9 @@ export function normalizeNotificationsState(raw: unknown, source?: string): Noti
       room_title: typeof item.room_title === "string" ? item.room_title : undefined,
       sender_label: typeof item.sender_label === "string" ? item.sender_label : undefined,
       conversation_title:
-        typeof item.conversation_title === "string" ? item.conversation_title : undefined,
+        typeof item.conversation_title === "string"
+          ? formatAdiRefsAsText(item.conversation_title).trim().replace(/\s+/g, " ") || undefined
+          : undefined,
       created_at: typeof item.created_at === "number" ? item.created_at : 0,
       read: item.read === true,
       resolved: item.resolved === true,

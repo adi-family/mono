@@ -357,6 +357,42 @@ test("conversation index flattens and sorts history using each historical run's 
   assert.equal(conversations[2].lastActivity, 100);
 });
 
+test("conversation titles strip [[adi:...]] syntax while keeping raw message for entity linking", async () => {
+  const rawMessage =
+    "[[adi:task:NESTJS-BACKEND-2-108@hetzner-nosh|sentry BACKEND-NEST-31: restaurant reject 500s — reject() wrote…]]\n\nАктуально?";
+  mockResponse({
+    agents: [
+      {
+        name: "ihor-base",
+        runs: [
+          {
+            run_id: "task-chat",
+            started_at: 200,
+            last_activity: 200,
+            message: rawMessage,
+            running: true,
+          },
+          {
+            run_id: "app-chat",
+            started_at: 100,
+            last_activity: 100,
+            message: "[[adi:app:test]]\n\nDrop this app please.",
+            running: false,
+          },
+        ],
+      },
+    ],
+  });
+  const conversations = await getConversations();
+  assert.equal(
+    conversations[0].title,
+    "sentry BACKEND-NEST-31: restaurant reject 500s — reject() wrote… Актуально?",
+  );
+  assert.equal(conversations[0].message, rawMessage);
+  assert.equal(conversations[1].title, "test Drop this app please.");
+  assert.equal(conversations[1].message, "[[adi:app:test]]\n\nDrop this app please.");
+});
+
 test("peek sends flattened pagination and tolerates future steps and old missing fields", async () => {
   mockResponse({
     name: ref.agent,

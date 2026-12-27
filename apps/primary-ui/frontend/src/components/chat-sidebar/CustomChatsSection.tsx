@@ -4,6 +4,7 @@ import { Bot, EyeOff, MoreHorizontal, PhoneCall, Star, User, Users } from "lucid
 
 import { cn } from "@design-system/ui";
 
+import { formatAdiRefsAsText } from "../../lib/adi-refs";
 import type { Agent } from "../../lib/app-chat";
 import { useCall } from "../../lib/call-context";
 import { callRoomKeyForCustomChat } from "../../lib/call-protocol";
@@ -70,7 +71,9 @@ export function customChatRoomSubtitle(
 
   if (room.last_message) {
     const msg = room.last_message;
-    const snippet = formatMessengerPreview(msg.text).replace(/\s+/g, " ").trim();
+    const snippet = formatAdiRefsAsText(formatMessengerPreview(msg.text))
+      .replace(/\s+/g, " ")
+      .trim();
     const attachmentSnippet = formatAttachmentsPreview(msg.attachments);
     const preview = snippet || attachmentSnippet;
     const senderLower = msg.sender_id.trim().toLowerCase();

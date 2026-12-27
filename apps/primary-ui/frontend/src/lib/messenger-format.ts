@@ -1,3 +1,4 @@
+import { formatAdiRefsAsText } from "./adi-refs";
 import type { CustomChatMessage } from "./custom-chats";
 
 export const MESSENGER_GROUP_WINDOW_MS = 5 * 60 * 1000;
@@ -169,15 +170,8 @@ export function formatSidebarTimestamp(atMs: number, nowMs = Date.now()): string
   });
 }
 
-const ADI_REF_TOKEN_RE = /!?\[\[adi:([^|\]]+?)(?:\|([^\]]*))?\]\]/g;
-
 export function replyPreviewText(text: string, maxLength = 140): string {
-  const humanReadable = text.replace(ADI_REF_TOKEN_RE, (_full, target: string, label?: string) => {
-    const trimmedLabel = label?.trim();
-    if (trimmedLabel) return trimmedLabel;
-    return target.trim();
-  });
-  const collapsed = humanReadable.replace(/\s+/g, " ").trim();
+  const collapsed = formatAdiRefsAsText(text).replace(/\s+/g, " ").trim();
   if (collapsed.length <= maxLength) return collapsed;
   return `${collapsed.slice(0, maxLength - 1).trimEnd()}…`;
 }

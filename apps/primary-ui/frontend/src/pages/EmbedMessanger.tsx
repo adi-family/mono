@@ -33,6 +33,7 @@ import {
 } from "../lib/app-chat";
 import type { DraftImage } from "../lib/app-chat-composer";
 import { errorText } from "../lib/app-chat-errors";
+import { cleanTitleText, previewText } from "../lib/app-chat-model";
 import { conversationAge } from "../lib/app-chat-sidebar";
 import { conversationKey, sameConversation } from "../lib/app-chat-sources";
 import { useChatPreferences } from "../lib/chat-preferences";
@@ -52,7 +53,9 @@ function parseAgentFilter(params: URLSearchParams): string[] {
 }
 
 function conversationTitle(c: Conversation): string {
-  return (c.title || c.message || c.agent || "Untitled conversation").trim();
+  return (
+    cleanTitleText(c.title) || previewText(c.message) || c.agent.trim() || "Untitled conversation"
+  );
 }
 
 /** What a message tells the agent of a context that goes with it. */

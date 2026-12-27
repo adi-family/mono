@@ -1,3 +1,4 @@
+import { formatAdiRefsAsText } from "./adi-refs";
 import type { AgentDto } from "./agents";
 import type { AgentRunInfo, AgentRunsGroup, AllAgentRuns } from "./analytics";
 
@@ -165,7 +166,9 @@ function markOf(run: AgentRunInfo): LiveGraphMark {
 }
 
 function titleOf(run: AgentRunInfo): string {
-  const raw = (run.title && run.title.trim() ? run.title : (run.message ?? "")).trim();
+  const raw = formatAdiRefsAsText(
+    run.title && run.title.trim() ? run.title : (run.message ?? ""),
+  ).trim();
   if (!raw) return "Untitled";
   return raw.split(/\s+/).join(" ");
 }

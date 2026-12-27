@@ -12,6 +12,7 @@ import { loadTools, toolsKey } from "../lib/agents";
 import type { AgentTurn } from "../lib/app-chat";
 import { useChatComposer } from "../lib/app-chat-composer";
 import { useChatList } from "../lib/app-chat-list";
+import { previewText } from "../lib/app-chat-model";
 import { useChatSelection } from "../lib/app-chat-selection";
 import { sameConversation } from "../lib/app-chat-sources";
 import { conversationHref } from "../lib/app-chat-transcript";
@@ -161,7 +162,8 @@ export function Interface() {
   const conversation = active && conversations.find((item) => sameConversation(item, active));
   const title = (() => {
     if (active) return conversation?.title || "Thread";
-    if (pendingSend?.isNewThread) return pendingSend.text.trim().slice(0, 64) || "New thread";
+    if (pendingSend?.isNewThread)
+      return previewText(pendingSend.text)?.slice(0, 64) || "New thread";
     if (selected) return selected.displayName ?? selected.name;
     return "New thread";
   })();

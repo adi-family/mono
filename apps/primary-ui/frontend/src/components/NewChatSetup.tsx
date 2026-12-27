@@ -13,7 +13,7 @@ import { errorText } from "../lib/app-chat-errors";
 import { useChatList } from "../lib/app-chat-list";
 import { chatQueryKeys, indexPollMs } from "../lib/app-chat-queries";
 import { useChatSelection } from "../lib/app-chat-selection";
-import { isLaunchable } from "../lib/app-chat-model";
+import { cleanTitleText, isLaunchable, previewText } from "../lib/app-chat-model";
 import { conversationAge, paginationTokens } from "../lib/app-chat-sidebar";
 import { conversationKey, selectedSources, sourceKey, sourceName } from "../lib/app-chat-sources";
 import { loadMeta, metaKey, readCachedMeta } from "../lib/onboarding";
@@ -294,8 +294,8 @@ export function NewChatSetup() {
               >
                 {visibleThreads.map((thread) => {
                   const age = conversationAge(thread.lastActivity);
-                  const title = thread.title.trim() || "Untitled thread";
-                  const snippet = thread.message.trim();
+                  const title = cleanTitleText(thread.title) || "Untitled thread";
+                  const snippet = previewText(thread.message) ?? "";
                   const showSnippet = snippet.length > 0 && snippet !== title;
                   return (
                     <li key={conversationKey(thread)}>

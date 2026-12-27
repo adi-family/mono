@@ -19,6 +19,7 @@
 //! well under a second on a CPU and, unlike the smaller Qwen2.5 0.5B tried against it, reliably stops
 //! at the words asked for instead of padding the line with an explanation of what it did.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -103,11 +104,157 @@ const MAX_INPUT_CHARS: usize = 600;
 /// naming the chat — at which point it is worth nothing over the title `message` derives anyway.
 const MAX_TITLE_CHARS: usize = 80;
 
+/// Replace `[[adi:kind:target|Label]]` and `![[adi:...]]` reference tokens with human-readable
+/// text for plain-text titles and previews (also handling trailing tokens cut off mid-syntax).
+#[must_use]
+pub fn clean_adi_refs(text: &str) -> Cow<'_, str> {
+    if !text.contains("[[adi:") {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(rel) = text[cursor..].find("[[adi:") {
+        let bracket_start = cursor + rel;
+        let token_start = if bracket_start > cursor && text.as_bytes()[bracket_start - 1] == b'!' {
+            bracket_start - 1
+        } else {
+            bracket_start
+        };
+        let after_prefix = bracket_start + "[[adi:".len();
+        let line_end = text[after_prefix..]
+            .find(['\r', '\n'])
+            .map_or(text.len(), |i| after_prefix + i);
+        let slice = &text[after_prefix..line_end];
+
+        let Some(colon) = slice.find(':') else {
+            out.push_str(&text[cursor..after_prefix]);
+            cursor = after_prefix;
+            continue;
+        };
+        let kind = &slice[..colon];
+        if !is_valid_ref_kind(kind) {
+            out.push_str(&text[cursor..after_prefix]);
+            cursor = after_prefix;
+            continue;
+        }
+        let body_start = after_prefix + colon + 1;
+        let rest_on_line = &text[body_start..line_end];
+
+        if let Some(close) = rest_on_line.find("]]") {
+            let body = &rest_on_line[..close];
+            if body.contains('[') {
+                out.push_str(&text[cursor..after_prefix]);
+                cursor = after_prefix;
+                continue;
+            }
+            out.push_str(&text[cursor..token_start]);
+            let (target, label) = match body.split_once('|') {
+                Some((t, l)) => (t, Some(l)),
+                None => (body, None),
+            };
+            out.push_str(&plain_text_for_adi_ref(kind, target, label, false));
+            cursor = body_start + close + 2;
+        } else if line_end == text.len() {
+            // Trailing token cut off before `]]` by an earlier length cap.
+            out.push_str(&text[cursor..token_start]);
+            let (target, label) = match rest_on_line.split_once('|') {
+                Some((t, l)) => (t, Some(l)),
+                None => (rest_on_line, None),
+            };
+            out.push_str(&plain_text_for_adi_ref(kind, target, label, true));
+            cursor = text.len();
+        } else {
+            out.push_str(&text[cursor..after_prefix]);
+            cursor = after_prefix;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    Cow::Owned(out)
+}
+
+fn is_valid_ref_kind(kind: &str) -> bool {
+    let mut chars = kind.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic() && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn strip_node_suffix(target: &str, truncated: bool) -> &str {
+    let trimmed = target.trim();
+    if let Some(at) = trimmed.rfind('@') {
+        let before = &trimmed[..at];
+        let after = &trimmed[at + 1..];
+        let valid_node = if truncated {
+            !before.is_empty() && !after.contains(char::is_whitespace)
+        } else {
+            !before.is_empty()
+                && !after.is_empty()
+                && after
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        };
+        if valid_node {
+            return before;
+        }
+    }
+    trimmed
+}
+
+fn plain_text_for_adi_ref(
+    raw_kind: &str,
+    raw_target: &str,
+    raw_label: Option<&str>,
+    truncated: bool,
+) -> String {
+    if let Some(label) = raw_label.map(str::trim).filter(|l| !l.is_empty()) {
+        return label.to_string();
+    }
+    let target = strip_node_suffix(raw_target, truncated);
+    let target = if truncated {
+        target.trim_end_matches('…').trim()
+    } else {
+        target
+    };
+    if target.is_empty() {
+        return String::new();
+    }
+    match raw_kind.to_ascii_lowercase().as_str() {
+        "agent" => format!("@{target}"),
+        "chat" | "conversation" | "thread" => target
+            .split_once('/')
+            .map_or(target, |(_, run_id)| run_id.trim())
+            .to_string(),
+        "file" => target.rsplit('/').next().unwrap_or(target).to_string(),
+        "knowledge" | "kb" | "note" => {
+            if let Some((_, note)) = target.split_once('#') {
+                let note = note.trim();
+                if !note.is_empty() {
+                    return note.to_string();
+                }
+            }
+            let parts: Vec<&str> = target.split('/').filter(|p| !p.is_empty()).collect();
+            let scoped = parts.first().is_some_and(|p| {
+                *p == "global" || p.starts_with("project:") || p.starts_with("agent:")
+            });
+            if scoped && parts.len() > 2 {
+                parts[2..].join("/")
+            } else if !scoped && parts.len() > 1 {
+                parts.last().copied().unwrap_or(target).to_string()
+            } else {
+                target.to_string()
+            }
+        }
+        _ => target.to_string(),
+    }
+}
+
 /// Ask the local model for a short title. `None` covers every way this can fail to help — the host
 /// unreachable, the model not pulled, an answer with nothing usable in it — and every one of them
 /// is the same outcome to a caller: nothing to write down.
 fn ask(message: &str) -> Option<String> {
-    let input: String = message.trim().chars().take(MAX_INPUT_CHARS).collect();
+    let cleaned = clean_adi_refs(crate::marker::split(message).1);
+    let input: String = cleaned.trim().chars().take(MAX_INPUT_CHARS).collect();
     if input.is_empty() {
         return None;
     }
@@ -159,7 +306,7 @@ fn env_or(key: &str, fallback: &str) -> String {
 /// left is empty or absurdly long — either means the model answered something other than a title,
 /// and a caller should treat that exactly like no answer at all.
 fn clean(raw: &str) -> Option<String> {
-    let line = raw.lines().next().unwrap_or("").trim();
+    let line = clean_adi_refs(raw.lines().next().unwrap_or("").trim());
     let trimmed = line.trim_matches(|c: char| "\"'.“”‘’".contains(c) || c.is_whitespace());
     if trimmed.is_empty() || trimmed.chars().count() > MAX_TITLE_CHARS {
         return None;
@@ -327,5 +474,38 @@ mod tests {
             None,
             "a runaway answer is refused rather than truncated into a fake title"
         );
+    }
+
+    #[test]
+    fn clean_adi_refs_strips_tokens_to_readable_titles() {
+        assert_eq!(
+            clean_adi_refs(
+                "[[adi:task:NESTJS-BACKEND-2-108@hetzner-nosh|sentry BACKEND-NEST-31: restaurant reject 500s]]\n\nАктуально?"
+            ),
+            "sentry BACKEND-NEST-31: restaurant reject 500s\n\nАктуально?"
+        );
+        assert_eq!(
+            clean_adi_refs("![[adi:task:T-42@studio|Refactor auth]]\n\nPlease review"),
+            "Refactor auth\n\nPlease review"
+        );
+        assert_eq!(
+            clean_adi_refs("[[adi:app:test]]\n\nDrop this app please."),
+            "test\n\nDrop this app please."
+        );
+        assert_eq!(
+            clean_adi_refs(
+                "Check [[adi:task:T-42@hetzner-nosh]], [[adi:agent:coder@studio]], [[adi:file:agents/a.toml:12@studio]], and [[adi:knowledge:global/ops/deploy@studio]]"
+            ),
+            "Check T-42, @coder, a.toml:12, and deploy"
+        );
+        assert_eq!(
+            clean_adi_refs("[[adi:task:NESTJS-BACKEND-2-108@h…"),
+            "NESTJS-BACKEND-2-108"
+        );
+        assert_eq!(
+            clean_adi_refs("[[adi:task:NESTJS-BACKEND-2-108@hetzner-nosh|sentry BACKEND-NEST-31"),
+            "sentry BACKEND-NEST-31"
+        );
+        assert_eq!(clean_adi_refs("Plain title"), "Plain title");
     }
 }

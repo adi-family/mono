@@ -79,7 +79,7 @@ pub use agent::{
     Agent, AgentManifest, CodeOnly, MANIFEST_VERSION, RawAgentArguments, SecretAttachment,
     StoredAgent, StoredAgentManifest, UNVERSIONED, contains_json_null,
 };
-pub use auto_title::AutoTitleSettings;
+pub use auto_title::{AutoTitleSettings, clean_adi_refs};
 pub use avatar::{AvatarBytes, AvatarError, MAX_AVATAR_BYTES};
 pub use backend::Backend;
 /// A tool as a model is told about it — see [`Agents::simulated_tools`].
@@ -1420,18 +1420,17 @@ impl Agents {
             let running = store
                 .get(&agent, &run_id)
                 .is_some_and(|record| Self::session_is_alive(&store, &record));
-            let clean_message = collapse_whitespace(&message);
+            let clean_message = collapse_whitespace(&clean_adi_refs(&message));
             let display_title = title
                 .as_deref()
-                .map(str::trim)
+                .map(|t| collapse_whitespace(&clean_adi_refs(t)))
                 .filter(|t| !t.is_empty())
                 .or_else(|| {
                     agent_title
                         .as_deref()
-                        .map(str::trim)
+                        .map(|t| collapse_whitespace(&clean_adi_refs(t)))
                         .filter(|t| !t.is_empty())
                 })
-                .map(ToString::to_string)
                 .unwrap_or_else(|| {
                     let truncated: String = clean_message.chars().take(120).collect();
                     if truncated.is_empty() {
@@ -1440,7 +1439,7 @@ impl Agents {
                         truncated
                     }
                 });
-            let preview: String = clean_message.chars().take(200).collect();
+            let preview: String = collapse_whitespace(&message).chars().take(200).collect();
             let turn_count = store.turn_count(&agent, &run_id);
             results.push(TaskSessionSummary {
                 agent,

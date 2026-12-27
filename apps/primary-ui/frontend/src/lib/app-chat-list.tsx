@@ -46,6 +46,7 @@ import { persistedEndpointOptions, useStableList } from "./local-model-store";
 import { errorText } from "./app-chat-errors";
 import {
   buildSourceRows,
+  cleanTitleText,
   clearOverlayField,
   indexRows,
   mergeAgentsInfo,
@@ -666,11 +667,11 @@ function useListState() {
   async function renameChat(ref: ConversationRef, title: string) {
     const existing = remembered.get(conversationKey(ref));
     const defaultTitle =
-      existing?.agentTitle?.trim() || previewText(existing?.message) || "Untitled chat";
+      cleanTitleText(existing?.agentTitle) || previewText(existing?.message) || "Untitled chat";
     await editChat({
       ref,
       field: "title",
-      value: title.trim() || defaultTitle,
+      value: cleanTitleText(title) || defaultTitle,
       write: () => renameConversation(ref, title),
       failure: "Could not rename this chat.",
     });

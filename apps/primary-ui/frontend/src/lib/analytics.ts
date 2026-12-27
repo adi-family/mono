@@ -1,3 +1,4 @@
+import { formatAdiRefsAsText } from "./adi-refs";
 import {
   projectLabel,
   settingsRequest,
@@ -286,9 +287,13 @@ export function parseDatetimeLocalInput(value: string): number | null {
 }
 
 export function runDisplayTitle(run: Pick<AgentRunInfo, "title" | "message">): string {
-  const title = run.title?.trim();
+  const title = formatAdiRefsAsText(run.title ?? "")
+    .trim()
+    .replace(/\s+/g, " ");
   if (title) return title;
-  const msg = run.message?.trim();
+  const msg = formatAdiRefsAsText(run.message ?? "")
+    .trim()
+    .replace(/\s+/g, " ");
   return msg || "";
 }
 

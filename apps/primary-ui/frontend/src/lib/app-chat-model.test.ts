@@ -150,10 +150,20 @@ test("new chat links carry the node only for a paired machine", () => {
   );
 });
 
-test("previews collapse whitespace and stop at a title's length", () => {
+test("previews collapse whitespace, clean adi refs, and stop at a title's length", () => {
   assert.equal(previewText("  one\n\ttwo  "), "one two");
   assert.equal(previewText("x".repeat(200))?.length, 120);
   assert.equal(previewText(undefined), undefined);
+  assert.equal(
+    previewText(
+      "[[adi:task:NESTJS-BACKEND-2-108@hetzner-nosh|sentry BACKEND-NEST-31: restaurant reject 500s]]\n\nАктуально?",
+    ),
+    "sentry BACKEND-NEST-31: restaurant reject 500s Актуально?",
+  );
+  assert.equal(
+    previewText("[[adi:app:test]]\n\nDrop this app please."),
+    "test Drop this app please.",
+  );
 });
 
 test("a new chat's selection key is distinct per agent and machine", () => {

@@ -1,5 +1,6 @@
 import { jsonStorageCodec, type LocalStorageCodec } from "@design-system/ui";
 
+import { formatAdiRefsAsText } from "./adi-refs";
 import {
   projectLabel,
   runDisplayTitle,
@@ -888,8 +889,9 @@ export function computeWeekTimeline(params: {
       if (!inCurrent && !inPrev) continue;
 
       const title = runDisplayTitle(run);
-      const preview = run.message?.trim() || "";
-      const linkedTaskIds = extractMentionedTaskIds(`${title}\n${preview}`, knownTaskIds);
+      const rawPreview = run.message?.trim() || "";
+      const preview = formatAdiRefsAsText(rawPreview).trim().replace(/\s+/g, " ");
+      const linkedTaskIds = extractMentionedTaskIds(`${title}\n${rawPreview}`, knownTaskIds);
 
       // Determine project from linked task if agent has no project
       let effectiveProjectId = agentProjectId;

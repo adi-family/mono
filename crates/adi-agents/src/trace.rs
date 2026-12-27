@@ -1969,10 +1969,12 @@ fn conversation_title(record: &SessionRecord) -> String {
     let raw = record
         .effective_title()
         .unwrap_or_else(|| record.message.trim());
-    if raw.is_empty() {
+    let cleaned = crate::clean_adi_refs(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
         return "Untitled".to_string();
     }
-    head_text(raw, 120)
+    head_text(trimmed, 120)
 }
 
 fn await_target_agent(aw: &Await) -> Option<(String, String)> {

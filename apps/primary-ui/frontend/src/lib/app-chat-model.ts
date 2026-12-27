@@ -6,6 +6,7 @@ import {
   type QueryState,
 } from "@tanstack/react-query";
 
+import { formatAdiRefsAsText } from "./adi-refs";
 import type {
   Agent,
   AgentPeek,
@@ -81,9 +82,16 @@ export function newChatHref(agent: string, source?: string, draft?: string): str
   })}`;
 }
 
+/** Single-line display text with `[[adi:...]]` reference tokens expanded to readable labels. */
+export function cleanTitleText(text: string | undefined): string {
+  if (!text) return "";
+  return formatAdiRefsAsText(text).trim().replace(/\s+/g, " ");
+}
+
 /** One line of text, short enough to stand in for a chat title. */
 export function previewText(text: string | undefined): string | undefined {
-  return text?.trim().replace(/\s+/g, " ").slice(0, previewLength);
+  if (text === undefined) return undefined;
+  return cleanTitleText(text).slice(0, previewLength);
 }
 
 /** Identifies a conversation, or the new chat being composed for an agent on a machine. */

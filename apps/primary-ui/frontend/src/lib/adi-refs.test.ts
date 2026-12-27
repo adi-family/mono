@@ -8,6 +8,7 @@ import {
   describeAdiRef,
   findAdiRefMatches,
   formatAdiRef,
+  formatAdiRefsAsText,
   parseAdiHref,
   parseAdiRefFromHtml,
   parseAdiRefJson,
@@ -240,5 +241,38 @@ describe("adi-refs URL parsing, display badges, and clipboard HTML codec", () =>
     assert.equal(knowledgeDisplay.prefix, "global/ops/");
     assert.equal(knowledgeDisplay.name, "Deploy Steps");
     assert.equal(knowledgeDisplay.badgeId, "deploy-steps");
+  });
+
+  it("cleans [[adi:...]] and ![[adi:...]] tokens into human-readable text for titles", () => {
+    assert.equal(
+      formatAdiRefsAsText(
+        "[[adi:task:NESTJS-BACKEND-2-108@hetzner-nosh|sentry BACKEND-NEST-31: restaurant reject 500s]]\n\nАктуально?",
+      ),
+      "sentry BACKEND-NEST-31: restaurant reject 500s\n\nАктуально?",
+    );
+    assert.equal(
+      formatAdiRefsAsText("![[adi:task:T-42@studio|Refactor auth]]\n\nPlease review"),
+      "Refactor auth\n\nPlease review",
+    );
+    assert.equal(
+      formatAdiRefsAsText("[[adi:app:test]]\n\nDrop this app please."),
+      "test\n\nDrop this app please.",
+    );
+    assert.equal(
+      formatAdiRefsAsText(
+        "Check [[adi:task:T-42@hetzner-nosh]], [[adi:agent:coder@studio]], [[adi:file:agents/a.toml:12@studio]], and [[adi:knowledge:global/ops/deploy@studio]]",
+      ),
+      "Check T-42, @coder, a.toml:12, and deploy",
+    );
+    assert.equal(formatAdiRefsAsText("[[adi:task:T-42|]]"), "T-42");
+    assert.equal(
+      formatAdiRefsAsText("[[adi:task:NESTJS-BACKEND-2-108@hetzner-nosh|sentry BACKEND-NEST-31"),
+      "sentry BACKEND-NEST-31",
+    );
+    assert.equal(formatAdiRefsAsText("[[adi:task:NESTJS-BACKEND-2-108@h…"), "NESTJS-BACKEND-2-108");
+    assert.equal(
+      formatAdiRefsAsText("See [[note:foo]] without adi prefix"),
+      "See [[note:foo]] without adi prefix",
+    );
   });
 });
