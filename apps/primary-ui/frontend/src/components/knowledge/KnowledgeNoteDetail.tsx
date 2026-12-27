@@ -7,6 +7,7 @@ import {
   Copy,
   ExternalLink,
   MoreHorizontal,
+  Network,
   Pencil,
   Plus,
   Sparkles,
@@ -18,6 +19,7 @@ import { Button, cn } from "@design-system/ui";
 
 import { ChatMarkdown } from "../ChatMarkdown";
 import { copyAdiRef, formatAdiRef, type KnowledgeAdiRef } from "../../lib/adi-refs";
+import { sourceName } from "../../lib/app-chat-sources";
 import { copyText } from "../../lib/copy-text";
 import {
   formatKnowledgeAge,
@@ -33,6 +35,7 @@ import { SimilarNotesSection } from "./SimilarNotesSection";
 
 export function KnowledgeNoteDetail({
   source,
+  multiSource = false,
   mobileVisible,
   selectedNote,
   noteBase,
@@ -52,6 +55,7 @@ export function KnowledgeNoteDetail({
   onNewNote,
 }: {
   source?: string;
+  multiSource?: boolean;
   mobileVisible: boolean;
   selectedNote: KnowledgeNoteDto | null;
   noteBase: KnowledgeBaseDto | null;
@@ -63,12 +67,12 @@ export function KnowledgeNoteDetail({
   labelForBase: (base: KnowledgeBaseDto | null | undefined, fallbackId?: string) => string;
   onChangeSimilarityScope: (next: SimilarityScope) => void;
   onBackToNotes: () => void;
-  onOpenBase: (baseId: string, noteId?: string) => void;
+  onOpenBase: (source: string | undefined, baseId: string, noteId?: string) => void;
   onOpenSimilarity: () => void;
   onReembed: (base: KnowledgeBaseDto) => void;
   onEditNote: (note: KnowledgeNoteDto) => void;
   onDeleteNote: (note: KnowledgeNoteDto) => void;
-  onNewNote: (baseId: string) => void;
+  onNewNote: (base: KnowledgeBaseDto) => void;
 }) {
   const [noteMenuOpen, setNoteMenuOpen] = useState(false);
   const [copiedNoteId, setCopiedNoteId] = useState(false);
@@ -148,7 +152,7 @@ export function KnowledgeNoteDetail({
             {noteBase ? (
               <button
                 type="button"
-                onClick={() => onOpenBase(noteBase.id, selectedNote.id)}
+                onClick={() => onOpenBase(noteBase.node, noteBase.id, selectedNote.id)}
                 className="hover:text-foreground max-w-52 truncate transition-colors"
               >
                 {labelForBase(noteBase, selectedNote.base)}
@@ -276,6 +280,15 @@ export function KnowledgeNoteDetail({
 
           {/* Metadata row */}
           <div className="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-2 text-[13px]">
+            {multiSource && (
+              <span
+                data-slot="knowledge-detail-source"
+                className="inline-flex items-center gap-1.5"
+              >
+                <Network aria-hidden="true" strokeWidth={1.5} className="size-3.5 shrink-0" />
+                {sourceName(source)}
+              </span>
+            )}
             <span className="inline-flex items-center gap-1.5 font-mono text-xs">
               <ScopeIcon level={noteBase?.level ?? "global"} className="size-3.5 shrink-0" />
               {selectedNote.base}
@@ -361,7 +374,7 @@ export function KnowledgeNoteDetail({
             busy={busy}
             labelForBase={labelForBase}
             onChangeScope={onChangeSimilarityScope}
-            onOpenNote={onOpenBase}
+            onOpenNote={(baseId, noteId) => onOpenBase(source, baseId, noteId)}
             onOpenSimilarity={onOpenSimilarity}
             onReembed={onReembed}
           />
@@ -389,7 +402,7 @@ export function KnowledgeNoteDetail({
               : "Select a knowledge base or search across all bases."}
           </p>
           {activeBase && !isGlobalSearch && (
-            <Button type="button" size="sm" onClick={() => onNewNote(activeBase.id)}>
+            <Button type="button" size="sm" onClick={() => onNewNote(activeBase)}>
               <Plus aria-hidden="true" className="size-3.5" />
               New note
             </Button>

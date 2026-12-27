@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import { Button, useLocalStorageState } from "@design-system/ui";
@@ -6,7 +6,11 @@ import { Button, useLocalStorageState } from "@design-system/ui";
 import { NotificationPopover } from "../components/NotificationPopover";
 import { PageLoader } from "../components/PageLoader";
 
-import { KnowledgeDialogs, type NoteDialogState } from "../components/knowledge/KnowledgeDialogs";
+import {
+  KnowledgeDialogs,
+  type BaseDialogState,
+  type NoteDialogState,
+} from "../components/knowledge/KnowledgeDialogs";
 import { KnowledgeHomeView } from "../components/knowledge/KnowledgeHomeView";
 import { KnowledgeNoteDetail } from "../components/knowledge/KnowledgeNoteDetail";
 import { KnowledgeNotesPane } from "../components/knowledge/KnowledgeNotesPane";
@@ -14,13 +18,15 @@ import { KnowledgeSidebar } from "../components/knowledge/KnowledgeSidebar";
 import { KnowledgeSimilarityView } from "../components/knowledge/KnowledgeSimilarityView";
 import { useKnowledgeActions, type SearchMode } from "../components/knowledge/useKnowledgeActions";
 import { useKnowledgeData } from "../components/knowledge/useKnowledgeData";
-import { sourceName } from "../lib/app-chat-sources";
+import { hasSource, routeNode, sourceKey, sourceName } from "../lib/app-chat-sources";
 import { copyAdiRef } from "../lib/adi-refs";
 import { copyText } from "../lib/copy-text";
 import {
   baseDisplayName,
+  parseScopedNoteKey,
+  scopedBaseKey,
+  scopedNoteKey,
   type KnowledgeBaseDto,
-  type KnowledgeLevel,
   type KnowledgeNoteDto,
 } from "../lib/knowledge";
 import {
@@ -37,32 +43,41 @@ import {
   type SimilarityScope,
   type SimilarityTab,
 } from "../lib/knowledge-similarity";
-import { useKnowledgeSource } from "../lib/knowledge-source";
-import { useLinkedMachine } from "../lib/linked-machine";
+import { useKnowledgeSources } from "../lib/knowledge-source";
+import { useLinkedMachineSources } from "../lib/linked-machine";
 
 const NOTES_PAGE_SIZE = 200;
+const emptyBaseMap: ReadonlyMap<string, KnowledgeBaseDto> = new Map();
 
 export function Knowledge() {
-  const source = useLinkedMachine(useKnowledgeSource);
-  // Another machine has its own knowledge bases: reset local selection when switching machines.
-  return <KnowledgeWorkspace key={source ?? ""} source={source} />;
-}
+  const { sources, sourceList, linkedSource } = useLinkedMachineSources(useKnowledgeSources);
+  const multiSource = sourceList.length > 1;
+  const machineLabel =
+    sourceList.length === 1
+      ? sourceList[0]
+        ? sourceName(sourceList[0])
+        : "this machine"
+      : `${sourceList.length} machines`;
 
-function KnowledgeWorkspace({ source }: { source?: string }) {
-  const machine = source ? sourceName(source) : "this machine";
   const [searchParams, setSearchParams] = useSearchParams();
   const initialBase = searchParams.get("base");
   const initialNote = searchParams.get("note");
   const initialQuery = searchParams.get("q") ?? "";
   const initialViewParam = searchParams.get("view");
   const initialTabParam = searchParams.get("tab");
+  const initialNode = routeNode(searchParams.get("node"));
 
   const [view, setView] = useState<"home" | "base" | "similarity">(
     initialViewParam === "similarity" ? "similarity" : initialBase ? "base" : "home",
   );
-  const [selectedBaseId, setSelectedBaseId] = useState<string | null>(initialBase);
-  const [selectedNoteKey, setSelectedNoteKey] = useState<string | null>(
-    initialBase && initialNote ? `${initialBase}\0${initialNote}` : null,
+  const [selectedBaseKey, setSelectedBaseKey] = useState<string | null>(() =>
+    initialBase ? scopedBaseKey(initialNode, initialBase) : null,
+  );
+  const [selectedNoteKey, setSelectedNoteKey] = useState<string | null>(() =>
+    initialBase && initialNote ? scopedNoteKey(initialNode, initialBase, initialNote) : null,
+  );
+  const [similaritySource, setSimilaritySource] = useState<string | undefined>(
+    () => initialNode ?? sourceList[0],
   );
   const [globalQuery, setGlobalQuery] = useState(initialQuery);
   const [baseQuery, setBaseQuery] = useState("");
@@ -125,7 +140,7 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
   );
 
   const [noteDialog, setNoteDialog] = useState<NoteDialogState>(null);
-  const [baseDialogLevel, setBaseDialogLevel] = useState<KnowledgeLevel | null>(null);
+  const [baseDialog, setBaseDialog] = useState<BaseDialogState>(null);
   const [deleteBaseTarget, setDeleteBaseTarget] = useState<KnowledgeBaseDto | null>(null);
   const [deleteNoteTarget, setDeleteNoteTarget] = useState<KnowledgeNoteDto | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -138,19 +153,27 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
 
   // Not among `actions`, whose progress and error a dialog shows as its own: one can open while a
   // re-embed runs.
-  const reembeds = useKnowledgeActions(source);
-  const actions = useKnowledgeActions(source, reembeds.busy ? reembedBase?.id : undefined);
+  const reembeds = useKnowledgeActions();
+  const reembedKey =
+    reembeds.busy && reembedBase ? scopedBaseKey(reembedBase.node, reembedBase.id) : undefined;
+  const actions = useKnowledgeActions(reembedKey);
   const busy = actions.busy || reembeds.busy;
   const data = useKnowledgeData({
-    source,
+    sourceList,
+    preferredSource: linkedSource,
     view,
-    selectedBaseId,
+    selectedBaseKey,
     selectedNoteKey,
     globalQuery,
     baseQuery,
     searchMode,
     notesLimit,
   });
+
+  // Keep similaritySource pointing at a currently selected machine.
+  const effectiveSimilaritySource = hasSource(sources, similaritySource)
+    ? similaritySource
+    : sourceList[0];
 
   useEffect(() => {
     document.title = "Knowledge — ADI";
@@ -196,6 +219,7 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
       const urlQuery = searchParams.get("q") ?? "";
       const urlView = searchParams.get("view");
       const urlTab = searchParams.get("tab");
+      const urlNode = routeNode(searchParams.get("node"));
 
       if (urlQuery) {
         setGlobalQuery(urlQuery);
@@ -207,8 +231,9 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
         if (urlTab === "map" || urlTab === "pairs") {
           setSimilarityTab(urlTab);
         }
+        if (urlNode) setSimilaritySource(urlNode);
         if (urlBase) {
-          setSelectedBaseId(urlBase);
+          setSelectedBaseKey(scopedBaseKey(urlNode, urlBase));
           setSimilarityScope("base");
         } else {
           setSimilarityScope("all");
@@ -218,15 +243,15 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
         setGlobalQuery("");
         setBaseQuery("");
         setView("base");
-        setSelectedBaseId(urlBase);
-        setSelectedNoteKey(urlNote ? `${urlBase}\0${urlNote}` : null);
+        setSelectedBaseKey(scopedBaseKey(urlNode, urlBase));
+        setSelectedNoteKey(urlNote ? scopedNoteKey(urlNode, urlBase, urlNote) : null);
         setNotesLimit(NOTES_PAGE_SIZE);
         setMobilePane(urlNote ? "note" : "notes");
       } else {
         setGlobalQuery("");
         setBaseQuery("");
         setView("home");
-        setSelectedBaseId(null);
+        setSelectedBaseKey(null);
         setSelectedNoteKey(null);
         setMobilePane("bases");
       }
@@ -236,18 +261,39 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
     const next = new URLSearchParams();
     if (data.trimmedGlobal) {
       next.set("q", data.trimmedGlobal);
+      if (linkedSource && hasSource(sources, linkedSource)) {
+        next.set("node", linkedSource);
+      }
     } else if (view === "similarity") {
       next.set("view", "similarity");
       next.set("tab", similarityTab);
-      if (similarityScope === "base" && selectedBaseId) {
-        next.set("base", selectedBaseId);
+      if (similarityScope === "base" && data.activeBase) {
+        next.set("base", data.activeBase.id);
+        if (data.activeBase.node) next.set("node", data.activeBase.node);
+      } else if (effectiveSimilaritySource) {
+        next.set("node", effectiveSimilaritySource);
       }
-    } else if (view === "base" && selectedBaseId) {
-      next.set("base", selectedBaseId);
-      if (selectedNoteKey) {
-        const [noteBase, noteId] = selectedNoteKey.split("\0");
-        if (noteBase === selectedBaseId && noteId) {
-          next.set("note", noteId);
+    } else if (view === "base" && selectedBaseKey) {
+      const targetBase = data.baseByKey.get(selectedBaseKey);
+      const sep = selectedBaseKey.indexOf("\0");
+      const parsedNode = sep === -1 ? undefined : selectedBaseKey.slice(0, sep);
+      const parsedBaseId = sep === -1 ? selectedBaseKey : selectedBaseKey.slice(sep + 1);
+      const node = targetBase ? targetBase.node : parsedNode;
+      const baseId = targetBase ? targetBase.id : parsedBaseId;
+      // If the user unchecked this base's machine, switch to the active fallback base instead.
+      if (node && !hasSource(sources, node)) {
+        if (data.activeBase) {
+          next.set("base", data.activeBase.id);
+          if (data.activeBase.node) next.set("node", data.activeBase.node);
+        }
+      } else {
+        next.set("base", baseId);
+        if (node) next.set("node", node);
+        if (selectedNoteKey) {
+          const parsedNote = parseScopedNoteKey(selectedNoteKey);
+          if (parsedNote.node === node && parsedNote.baseId === baseId && parsedNote.noteId) {
+            next.set("note", parsedNote.noteId);
+          }
         }
       }
     }
@@ -262,9 +308,14 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
     view,
     similarityTab,
     similarityScope,
-    selectedBaseId,
+    effectiveSimilaritySource,
+    selectedBaseKey,
     selectedNoteKey,
     data.trimmedGlobal,
+    data.baseByKey,
+    data.activeBase,
+    linkedSource,
+    sources,
     setSearchParams,
     setSimilarityTab,
     setSimilarityScope,
@@ -279,30 +330,34 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
   }, []);
 
   const openSimilarity = useCallback(
-    (scopeBaseId?: string) => {
+    (scopeBase?: KnowledgeBaseDto) => {
       setView("similarity");
       setGlobalQuery("");
       setBaseQuery("");
       setNotice(null);
       setMobilePane("notes");
-      if (scopeBaseId) {
-        setSelectedBaseId(scopeBaseId);
+      if (scopeBase) {
+        setSelectedBaseKey(scopedBaseKey(scopeBase.node, scopeBase.id));
+        setSimilaritySource(scopeBase.node);
         setSimilarityScope("base");
       }
     },
     [setSimilarityScope],
   );
 
-  const openBase = useCallback((baseId: string, noteId?: string | null) => {
-    setView("base");
-    setSelectedBaseId(baseId);
-    setSelectedNoteKey(noteId ? `${baseId}\0${noteId}` : null);
-    setGlobalQuery("");
-    setBaseQuery("");
-    setNotesLimit(NOTES_PAGE_SIZE);
-    setNotice(null);
-    setMobilePane(noteId ? "note" : "notes");
-  }, []);
+  const openBase = useCallback(
+    (node: string | undefined, baseId: string, noteId?: string | null) => {
+      setView("base");
+      setSelectedBaseKey(scopedBaseKey(node, baseId));
+      setSelectedNoteKey(noteId ? scopedNoteKey(node, baseId, noteId) : null);
+      setGlobalQuery("");
+      setBaseQuery("");
+      setNotesLimit(NOTES_PAGE_SIZE);
+      setNotice(null);
+      setMobilePane(noteId ? "note" : "notes");
+    },
+    [],
+  );
 
   const pickNote = useCallback((entryKey: string) => {
     setSelectedNoteKey(entryKey);
@@ -311,10 +366,13 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
 
   const labelForBase = useCallback(
     (base: KnowledgeBaseDto | null | undefined, fallbackId?: string): string => {
-      if (base) return baseDisplayName(base, data.projectNames);
+      if (base) {
+        const names = data.projectNamesBySource.get(sourceKey(base.node));
+        return baseDisplayName(base, names);
+      }
       return fallbackId || "Knowledge";
     },
-    [data.projectNames],
+    [data.projectNamesBySource],
   );
 
   async function handleReembed(base: KnowledgeBaseDto) {
@@ -322,7 +380,7 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
     setReembedBase(base);
     setReembedFailures(null);
     setNotice(null);
-    const report = await reembeds.reembed(base.id);
+    const report = await reembeds.reembed(base.node, base.id);
     if (!report) return;
     setReembedBase(null);
     // An older machine answers over REST, which leaves an empty list out.
@@ -344,23 +402,40 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
   // of time goes on with it. The page sees either only in how many notes of the base are still
   // stale. It reads the notes again once that has changed and once it is 0, and not at every
   // change, because a search shows no results while it runs again.
-  const staleLeft = reembeds.busy ? undefined : data.baseById.get(reembedBase?.id ?? "")?.stale;
+  const reembedLookupKey = reembedBase ? scopedBaseKey(reembedBase.node, reembedBase.id) : "";
+  const staleLeft = reembeds.busy ? undefined : data.baseByKey.get(reembedLookupKey)?.stale;
   const someEmbedded = staleLeft !== undefined && staleLeft !== reembedBase?.stale;
   const allEmbedded = staleLeft === 0;
   const { refreshNotes } = reembeds;
   useEffect(() => {
-    if (someEmbedded && reembedBase) refreshNotes(reembedBase.id);
+    if (someEmbedded && reembedBase) refreshNotes(reembedBase.node, reembedBase.id);
   }, [someEmbedded, allEmbedded, reembedBase, refreshNotes]);
 
   // This machine waits 30 seconds for a paired one, whose work goes on after that. The hook keeps no
   // status, so the words of `unreachable` in `crates/adi-app/src/node.rs` have to tell.
   const reembedLabel = labelForBase(reembedBase);
+  const reembedSource = reembedBase?.node;
   const reembedError =
-    reembeds.error === `${source} did not answer in time`
+    reembedSource && reembeds.error === `${reembedSource} did not answer in time`
       ? `${reembeds.error}. It may still be re-embedding the notes in ${reembedLabel}.`
       : reembeds.error
         ? `Couldn’t re-embed the notes in ${reembedLabel}: ${reembeds.error}`
         : reembedFailures;
+
+  const noteDetailBaseById = useMemo(
+    () => data.baseByIdBySource.get(sourceKey(data.noteSource)) ?? emptyBaseMap,
+    [data.baseByIdBySource, data.noteSource],
+  );
+
+  const defaultNewBaseSource =
+    data.activeBase && hasSource(sources, data.activeBase.node)
+      ? data.activeBase.node
+      : sourceList[0];
+
+  const partialFailureSummary =
+    data.sourceFailures.length === 1
+      ? `Couldn’t load knowledge from ${data.sourceFailures[0].machine}: ${data.sourceFailures[0].message}`
+      : `Couldn’t load knowledge from ${data.sourceFailures.map((f) => f.machine).join(", ")}.`;
 
   return (
     <main
@@ -369,224 +444,265 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
       className="bg-background text-foreground flex min-h-0 flex-1 overflow-hidden text-sm"
     >
       <KnowledgeSidebar
+        multiSource={multiSource}
         isHome={data.isHome}
         isSimilarity={data.isSimilarity}
         isGlobalSearch={data.isGlobalSearch}
         mobileVisible={mobilePane === "bases" || data.isHome}
         totalNotes={data.totalNotes}
         grouped={data.grouped}
-        activeBaseId={data.activeBase?.id ?? null}
+        activeBaseKey={
+          data.activeBase ? scopedBaseKey(data.activeBase.node, data.activeBase.id) : null
+        }
         labelForBase={labelForBase}
         onGoHome={goHome}
         onOpenSimilarity={() => openSimilarity()}
-        onOpenBase={(baseId) => openBase(baseId)}
+        onOpenBase={(base) => openBase(base.node, base.id)}
         onNewBase={(level) => {
           actions.clearError();
-          setBaseDialogLevel(level ?? "global");
+          setBaseDialog({ level: level ?? "global", source: defaultNewBaseSource });
         }}
       />
 
-      {data.knowledgeQuery.isPending && !data.knowledgeQuery.data ? (
-        <PageLoader label={`Loading knowledge on ${machine}…`} />
-      ) : data.knowledgeQuery.isError && !data.knowledgeQuery.data ? (
-        <div className="flex flex-1 items-center justify-center p-8">
-          <div role="alert" className="max-w-md rounded-xl border p-6">
-            <p className="font-medium">Couldn’t load knowledge on {machine}.</p>
-            <p className="text-muted-foreground mt-1 text-sm">
-              {data.knowledgeQuery.error instanceof Error
-                ? data.knowledgeQuery.error.message
-                : "The request failed."}
-            </p>
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {data.anyData && data.sourceFailures.length > 0 && (
+          <div
+            role="alert"
+            data-slot="knowledge-source-error"
+            className="border-destructive/30 bg-destructive/10 text-destructive flex shrink-0 items-center justify-between gap-3 border-b px-5 py-2 text-xs lg:px-6"
+          >
+            <span className="min-w-0 truncate">{partialFailureSummary}</span>
             <Button
               type="button"
               variant="outline"
-              className="mt-4"
-              onClick={() => void data.knowledgeQuery.refetch()}
+              size="sm"
+              className="h-6 shrink-0 px-2 text-[11px]"
+              onClick={data.retryFailedKnowledge}
             >
               Try again
             </Button>
           </div>
-        </div>
-      ) : data.isHome ? (
-        <KnowledgeHomeView
-          baseCount={data.bases.length}
-          totalNotes={data.totalNotes}
-          loadedModel={data.loadedModel}
-          globalQuery={globalQuery}
-          searchMode={searchMode}
-          homeSearchRef={homeSearchRef}
-          onChangeGlobalQuery={(value) => {
-            setGlobalQuery(value);
-            if (value.trim()) setMobilePane("notes");
-          }}
-          onChangeSearchMode={setSearchMode}
-          onNewBase={(level) => {
-            actions.clearError();
-            setBaseDialogLevel(level);
-          }}
-        />
-      ) : data.isSimilarity ? (
-        <KnowledgeSimilarityView
-          source={source}
-          mobileVisible={mobilePane !== "bases"}
-          bases={data.bases}
-          baseById={data.baseById}
-          activeBase={data.activeBase}
-          scope={similarityScope}
-          tab={similarityTab}
-          threshold={similarityThreshold}
-          colorBy={similarityColorBy}
-          labelForBase={labelForBase}
-          onBackToBases={() => setMobilePane("bases")}
-          onChangeScope={setSimilarityScope}
-          onSelectScopedBase={(baseId) => setSelectedBaseId(baseId)}
-          onChangeTab={setSimilarityTab}
-          onChangeThreshold={setSimilarityThreshold}
-          onChangeColorBy={setSimilarityColorBy}
-          onOpenNote={(baseId, noteId) => openBase(baseId, noteId)}
-          onEditNote={(note) => {
-            actions.clearError();
-            setNoteDialog({ mode: "edit", note });
-          }}
-          onDeleteNote={(note) => {
-            actions.clearError();
-            setDeleteNoteTarget(note);
-          }}
-        />
-      ) : (
-        <>
-          <KnowledgeNotesPane
-            mobileVisible={mobilePane === "notes"}
-            isGlobalSearch={data.isGlobalSearch}
-            trimmedGlobal={data.trimmedGlobal}
-            globalQuery={globalQuery}
-            globalResultsSearchRef={globalResultsSearchRef}
-            globalResultBaseCount={data.globalResultBaseCount}
-            globalSearchSemantic={data.globalSearchSemantic}
-            activeBase={data.activeBase}
-            baseById={data.baseById}
-            baseQuery={baseQuery}
-            trimmedBaseQuery={data.trimmedBaseQuery}
-            searchMode={searchMode}
-            isSearching={data.isSearching}
-            activeSearchError={data.activeSearchError}
-            notesPending={data.notesQuery.isPending && !data.notesQuery.data}
-            notesError={data.notesQuery.isError ? data.notesQuery.error : null}
-            baseNotesLoadedCount={data.baseNotesLoadedCount}
-            visibleEntries={data.visibleEntries}
-            selectedEntryKey={data.selectedEntry?.key ?? null}
-            busy={busy}
-            labelForBase={labelForBase}
-            onBackToBases={() => setMobilePane("bases")}
-            onChangeGlobalQuery={setGlobalQuery}
-            onChangeBaseQuery={setBaseQuery}
-            onChangeSearchMode={setSearchMode}
-            onReembed={(base) => void handleReembed(base)}
-            onOpenBaseSimilarity={(base) => openSimilarity(base.id)}
-            onNewNote={(baseId) => {
-              actions.clearError();
-              setNoteDialog({ mode: "create", baseId });
-            }}
-            onCopyBaseRef={(base) =>
-              void copyAdiRef({
-                kind: "knowledge",
-                base: base.id,
-                ...(source ? { source } : {}),
-                label: labelForBase(base, base.id),
-              })
-            }
-            onCopyBaseId={(baseId) => void copyText(baseId)}
-            onDeleteBase={(base) => {
-              actions.clearError();
-              setDeleteBaseTarget(base);
-            }}
-            onPickNote={pickNote}
-            onLoadMore={() => setNotesLimit((current) => current + NOTES_PAGE_SIZE)}
-          />
+        )}
 
-          <KnowledgeNoteDetail
-            source={source}
-            mobileVisible={mobilePane === "note"}
-            selectedNote={data.selectedNote}
-            noteBase={data.noteBase}
-            activeBase={data.activeBase}
-            baseById={data.baseById}
-            isGlobalSearch={data.isGlobalSearch}
-            similarityScope={similarityScope}
-            busy={busy}
-            labelForBase={labelForBase}
-            onChangeSimilarityScope={setSimilarityScope}
-            onBackToNotes={() => setMobilePane("notes")}
-            onOpenBase={(baseId, noteId) => openBase(baseId, noteId)}
-            onOpenSimilarity={() => openSimilarity()}
-            onReembed={(base) => void handleReembed(base)}
-            onEditNote={(note) => {
-              actions.clearError();
-              setNoteDialog({ mode: "edit", note });
-            }}
-            onDeleteNote={(note) => {
-              actions.clearError();
-              setDeleteNoteTarget(note);
-            }}
-            onNewNote={(baseId) => {
-              actions.clearError();
-              setNoteDialog({ mode: "create", baseId });
-            }}
-          />
-        </>
-      )}
+        <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+          {data.allPending ? (
+            <PageLoader label={`Loading knowledge on ${machineLabel}…`} />
+          ) : data.allErrored ? (
+            <div className="flex flex-1 items-center justify-center p-8">
+              <div role="alert" className="max-w-md rounded-xl border p-6">
+                <p className="font-medium">Couldn’t load knowledge on {machineLabel}.</p>
+                <p className="text-muted-foreground mt-1 text-sm">
+                  {data.firstError instanceof Error
+                    ? data.firstError.message
+                    : "The request failed."}
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="mt-4"
+                  onClick={data.retryFailedKnowledge}
+                >
+                  Try again
+                </Button>
+              </div>
+            </div>
+          ) : data.isHome ? (
+            <KnowledgeHomeView
+              baseCount={data.bases.length}
+              totalNotes={data.totalNotes}
+              loadedModel={data.loadedModel}
+              globalQuery={globalQuery}
+              searchMode={searchMode}
+              homeSearchRef={homeSearchRef}
+              onChangeGlobalQuery={(value) => {
+                setGlobalQuery(value);
+                if (value.trim()) setMobilePane("notes");
+              }}
+              onChangeSearchMode={setSearchMode}
+              onNewBase={(level) => {
+                actions.clearError();
+                setBaseDialog({ level, source: defaultNewBaseSource });
+              }}
+            />
+          ) : data.isSimilarity ? (
+            <KnowledgeSimilarityView
+              source={effectiveSimilaritySource}
+              sourceList={sourceList}
+              mobileVisible={mobilePane !== "bases"}
+              bases={data.bases}
+              baseByIdBySource={data.baseByIdBySource}
+              activeBase={data.activeBase}
+              scope={similarityScope}
+              tab={similarityTab}
+              threshold={similarityThreshold}
+              colorBy={similarityColorBy}
+              labelForBase={labelForBase}
+              onBackToBases={() => setMobilePane("bases")}
+              onChangeSource={setSimilaritySource}
+              onChangeScope={setSimilarityScope}
+              onSelectScopedBase={(baseKey) => {
+                setSelectedBaseKey(baseKey);
+                const chosen = data.baseByKey.get(baseKey);
+                if (chosen) setSimilaritySource(chosen.node);
+              }}
+              onChangeTab={setSimilarityTab}
+              onChangeThreshold={setSimilarityThreshold}
+              onChangeColorBy={setSimilarityColorBy}
+              onOpenNote={(node, baseId, noteId) => openBase(node, baseId, noteId)}
+              onEditNote={(note) => {
+                actions.clearError();
+                setNoteDialog({ mode: "edit", note });
+              }}
+              onDeleteNote={(note) => {
+                actions.clearError();
+                setDeleteNoteTarget(note);
+              }}
+            />
+          ) : (
+            <>
+              <KnowledgeNotesPane
+                multiSource={multiSource}
+                mobileVisible={mobilePane === "notes"}
+                isGlobalSearch={data.isGlobalSearch}
+                trimmedGlobal={data.trimmedGlobal}
+                globalQuery={globalQuery}
+                globalResultsSearchRef={globalResultsSearchRef}
+                globalResultBaseCount={data.globalResultBaseCount}
+                globalSearchSemantic={data.globalSearchSemantic}
+                activeBase={data.activeBase}
+                baseByKey={data.baseByKey}
+                baseQuery={baseQuery}
+                trimmedBaseQuery={data.trimmedBaseQuery}
+                searchMode={searchMode}
+                isSearching={data.isSearching}
+                activeSearchError={data.activeSearchError}
+                notesPending={data.notesQuery.isPending && !data.notesQuery.data}
+                notesError={data.notesQuery.isError ? data.notesQuery.error : null}
+                baseNotesLoadedCount={data.baseNotesLoadedCount}
+                visibleEntries={data.visibleEntries}
+                selectedEntryKey={data.selectedEntry?.key ?? null}
+                busy={busy}
+                labelForBase={labelForBase}
+                onBackToBases={() => setMobilePane("bases")}
+                onChangeGlobalQuery={setGlobalQuery}
+                onChangeBaseQuery={setBaseQuery}
+                onChangeSearchMode={setSearchMode}
+                onReembed={(base) => void handleReembed(base)}
+                onOpenBaseSimilarity={(base) => openSimilarity(base)}
+                onNewNote={(base) => {
+                  actions.clearError();
+                  setNoteDialog({ mode: "create", source: base.node, baseId: base.id });
+                }}
+                onCopyBaseRef={(base) =>
+                  void copyAdiRef({
+                    kind: "knowledge",
+                    base: base.id,
+                    ...(base.node ? { source: base.node } : {}),
+                    label: labelForBase(base, base.id),
+                  })
+                }
+                onCopyBaseId={(baseId) => void copyText(baseId)}
+                onDeleteBase={(base) => {
+                  actions.clearError();
+                  setDeleteBaseTarget(base);
+                }}
+                onPickNote={pickNote}
+                onLoadMore={() => setNotesLimit((current) => current + NOTES_PAGE_SIZE)}
+              />
+
+              <KnowledgeNoteDetail
+                source={data.noteSource}
+                multiSource={multiSource}
+                mobileVisible={mobilePane === "note"}
+                selectedNote={data.selectedNote}
+                noteBase={data.noteBase}
+                activeBase={data.activeBase}
+                baseById={noteDetailBaseById}
+                isGlobalSearch={data.isGlobalSearch}
+                similarityScope={similarityScope}
+                busy={busy}
+                labelForBase={labelForBase}
+                onChangeSimilarityScope={setSimilarityScope}
+                onBackToNotes={() => setMobilePane("notes")}
+                onOpenBase={(node, baseId, noteId) => openBase(node, baseId, noteId)}
+                onOpenSimilarity={() => openSimilarity()}
+                onReembed={(base) => void handleReembed(base)}
+                onEditNote={(note) => {
+                  actions.clearError();
+                  setNoteDialog({ mode: "edit", note });
+                }}
+                onDeleteNote={(note) => {
+                  actions.clearError();
+                  setDeleteNoteTarget(note);
+                }}
+                onNewNote={(base) => {
+                  actions.clearError();
+                  setNoteDialog({ mode: "create", source: base.node, baseId: base.id });
+                }}
+              />
+            </>
+          )}
+        </div>
+      </div>
 
       <KnowledgeDialogs
-        source={source}
+        availableSources={sourceList}
         noteDialog={noteDialog}
-        baseDialogLevel={baseDialogLevel}
+        baseDialog={baseDialog}
         deleteBaseTarget={deleteBaseTarget}
         deleteNoteTarget={deleteNoteTarget}
-        baseById={data.baseById}
-        projects={data.projects}
-        agents={data.agents}
-        providers={data.providers}
+        baseByIdBySource={data.baseByIdBySource}
+        projectsBySource={data.projectsBySource}
+        agentsBySource={data.agentsBySource}
+        providersBySource={data.providersBySource}
         similarityScope={similarityScope}
         busy={actions.busy}
         error={actions.error}
         labelForBase={labelForBase}
         onChangeSimilarityScope={setSimilarityScope}
-        onOpenExistingNote={(baseId, noteId) => openBase(baseId, noteId)}
-        onCreateNote={async (input) => {
-          const saved = await actions.addNote(input);
+        onOpenExistingNote={(node, baseId, noteId) => openBase(node, baseId, noteId)}
+        onCreateNote={async (targetSource, input) => {
+          const saved = await actions.addNote(targetSource, input);
           if (!saved) return false;
-          setSelectedNoteKey(`${saved.note.base || input.base}\0${saved.note.id}`);
+          setSelectedNoteKey(
+            scopedNoteKey(targetSource, saved.note.base || input.base, saved.note.id),
+          );
           if (saved.embed_error) {
             setNotice(`Saved note, but embedding failed: ${saved.embed_error}`);
           }
           return true;
         }}
-        onEditNote={async (input) => {
-          const saved = await actions.editNote(input);
+        onEditNote={async (targetSource, input) => {
+          const saved = await actions.editNote(targetSource, input);
           if (!saved) return false;
-          setSelectedNoteKey(`${saved.note.base || input.base}\0${saved.note.id}`);
+          setSelectedNoteKey(
+            scopedNoteKey(targetSource, saved.note.base || input.base, saved.note.id),
+          );
           if (saved.embed_error) {
             setNotice(`Saved changes, but embedding failed: ${saved.embed_error}`);
           }
           return true;
         }}
         onCloseNoteDialog={() => setNoteDialog(null)}
-        onCreateBase={async (input) => {
-          const next = await actions.createBase(input);
+        onChangeBaseDialogSource={(nextSource) =>
+          setBaseDialog((current) => (current ? { ...current, source: nextSource } : null))
+        }
+        onCreateBase={async (targetSource, input) => {
+          const next = await actions.createBase(targetSource, input);
           if (!next) return false;
-          openBase(input.base);
+          openBase(targetSource, input.base);
           return true;
         }}
-        onCloseBaseDialog={() => setBaseDialogLevel(null)}
+        onCloseBaseDialog={() => setBaseDialog(null)}
         onConfirmDeleteBase={async (target) => {
-          const removed = await actions.removeBase(target.id);
+          const removed = await actions.removeBase(target.node, target.id);
           if (!removed) return;
           setDeleteBaseTarget(null);
-          if (selectedBaseId === target.id) goHome();
+          if (selectedBaseKey === scopedBaseKey(target.node, target.id)) goHome();
         }}
         onCloseDeleteBase={() => setDeleteBaseTarget(null)}
         onConfirmDeleteNote={async (target) => {
-          const next = await actions.removeNote(target.base, target.id);
+          const next = await actions.removeNote(target.node, target.base, target.id);
           if (!next) return;
           setDeleteNoteTarget(null);
           setSelectedNoteKey(null);

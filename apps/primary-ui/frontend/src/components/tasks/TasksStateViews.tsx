@@ -89,6 +89,39 @@ export function TasksSearchErrorBar({ error, onRetry }: { error: Error; onRetry:
   );
 }
 
+/** Shown when at least one selected machine loaded while one or more other machines failed. */
+export function TasksSourceErrorBar({
+  failures,
+  onRetry,
+}: {
+  failures: ReadonlyArray<{ machine: string; message: string }>;
+  onRetry: () => void;
+}) {
+  if (failures.length === 0) return null;
+  const summary =
+    failures.length === 1
+      ? `Couldn’t load tasks from ${failures[0].machine}: ${failures[0].message}`
+      : `Couldn’t load tasks from ${failures.map((f) => f.machine).join(", ")}.`;
+  return (
+    <div
+      role="alert"
+      data-slot="tasks-source-error"
+      className="border-destructive/30 bg-destructive/10 text-destructive flex shrink-0 items-center justify-between gap-3 border-b px-5 py-2 text-xs lg:px-7"
+    >
+      <span className="min-w-0 truncate">{summary}</span>
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="h-6 shrink-0 px-2 text-[11px]"
+        onClick={onRetry}
+      >
+        Try again
+      </Button>
+    </div>
+  );
+}
+
 export function TasksEmptyState({
   machine,
   hasAnyTasks,

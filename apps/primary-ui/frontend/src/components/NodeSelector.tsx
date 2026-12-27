@@ -10,11 +10,11 @@ import { useChatFleet } from "../lib/app-chat-selection";
 import { hasSource, selectedSources, sourceName } from "../lib/app-chat-sources";
 import { useEventsSource } from "../lib/events-source";
 import { useFilesSource } from "../lib/files-source";
-import { useKnowledgeSource } from "../lib/knowledge-source";
+import { useKnowledgeSources } from "../lib/knowledge-source";
 import { useDropLinkedMachine } from "../lib/linked-machine";
 import { useMarketplaceSource } from "../lib/marketplace-source";
 import { useSettingsSource } from "../lib/settings-source";
-import { useTasksSource } from "../lib/tasks-source";
+import { useTasksSources } from "../lib/tasks-source";
 import { useIsMobile } from "../lib/use-is-mobile";
 
 const menuItemClass =
@@ -57,15 +57,31 @@ function singleMachineSelection(
   };
 }
 
+function multiMachineSelection(
+  heading: string,
+  label: string,
+  sources: Parameters<typeof selectedSources>[0],
+  toggle: (source?: string) => void,
+): NodeSelection {
+  return {
+    heading,
+    label,
+    multiple: true,
+    chosen: selectedSources(sources),
+    isChosen: (source) => hasSource(sources, source),
+    choose: toggle,
+  };
+}
+
 function useSelection(pathname: string): NodeSelection {
   const { sources, toggleSource } = useChatFleet();
   const [analyticsSource, setAnalyticsSource] = useAnalyticsSource();
   const [eventsSource, setEventsSource] = useEventsSource();
   const [filesSource, setFilesSource] = useFilesSource();
-  const [knowledgeSource, setKnowledgeSource] = useKnowledgeSource();
+  const [knowledgeSources, { toggle: toggleKnowledgeSource }] = useKnowledgeSources();
   const [marketplaceSource, setMarketplaceSource] = useMarketplaceSource();
   const [settingsSource, setSettingsSource] = useSettingsSource();
-  const [tasksSource, setTasksSource] = useTasksSource();
+  const [tasksSources, { toggle: toggleTasksSource }] = useTasksSources();
 
   const singleRoutes: ReadonlyArray<{
     prefix: string;
@@ -105,22 +121,6 @@ function useSelection(pathname: string): NodeSelection {
       followsAddress: true,
     },
     {
-      prefix: "/knowledge",
-      heading: "Knowledge on",
-      label: "Knowledge machine",
-      source: knowledgeSource,
-      choose: setKnowledgeSource,
-      followsAddress: true,
-    },
-    {
-      prefix: "/tasks",
-      heading: "Tasks on",
-      label: "Tasks machine",
-      source: tasksSource,
-      choose: setTasksSource,
-      followsAddress: true,
-    },
-    {
       prefix: "/settings",
       heading: "Settings of",
       label: "Settings machine",
@@ -147,14 +147,25 @@ function useSelection(pathname: string): NodeSelection {
     );
   }
 
-  return {
-    heading: pathname === "/" ? "Apps and sessions from" : "Sessions from",
-    label: "Conversation sources",
-    multiple: true,
-    chosen: selectedSources(sources),
-    isChosen: (source) => hasSource(sources, source),
-    choose: toggleSource,
-  };
+  if (matchesRoute(pathname, "/tasks")) {
+    return multiMachineSelection("Tasks from", "Task sources", tasksSources, toggleTasksSource);
+  }
+
+  if (matchesRoute(pathname, "/knowledge")) {
+    return multiMachineSelection(
+      "Knowledge from",
+      "Knowledge sources",
+      knowledgeSources,
+      toggleKnowledgeSource,
+    );
+  }
+
+  return multiMachineSelection(
+    pathname === "/" ? "Apps and sessions from" : "Sessions from",
+    "Conversation sources",
+    sources,
+    toggleSource,
+  );
 }
 
 function NodeSelectorMenu({

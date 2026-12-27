@@ -8,7 +8,13 @@ import {
   type LocalStorageCodec,
 } from "@design-system/ui";
 
-import { baseInitial, type KnowledgeBaseDto, type KnowledgeLevel } from "../../lib/knowledge";
+import {
+  baseInitial,
+  scopedBaseKey,
+  type KnowledgeBaseDto,
+  type KnowledgeLevel,
+} from "../../lib/knowledge";
+import { sourceName } from "../../lib/app-chat-sources";
 import { ScopeIcon } from "./ScopeIcon";
 
 interface SidebarExpandedState {
@@ -40,19 +46,21 @@ const sidebarExpandedCodec: LocalStorageCodec<SidebarExpandedState> = {
 };
 
 export function KnowledgeSidebar({
+  multiSource = false,
   isHome,
   isSimilarity,
   isGlobalSearch,
   mobileVisible,
   totalNotes,
   grouped,
-  activeBaseId,
+  activeBaseKey,
   labelForBase,
   onGoHome,
   onOpenSimilarity,
   onOpenBase,
   onNewBase,
 }: {
+  multiSource?: boolean;
   isHome: boolean;
   isSimilarity: boolean;
   isGlobalSearch: boolean;
@@ -63,11 +71,11 @@ export function KnowledgeSidebar({
     project: readonly KnowledgeBaseDto[];
     global: readonly KnowledgeBaseDto[];
   };
-  activeBaseId: string | null;
+  activeBaseKey: string | null;
   labelForBase: (base: KnowledgeBaseDto | null | undefined, fallbackId?: string) => string;
   onGoHome: () => void;
   onOpenSimilarity: () => void;
-  onOpenBase: (baseId: string) => void;
+  onOpenBase: (base: KnowledgeBaseDto) => void;
   onNewBase: (level?: KnowledgeLevel) => void;
 }) {
   const [expanded, setExpanded] = useLocalStorageState<SidebarExpandedState>(
@@ -96,8 +104,8 @@ export function KnowledgeSidebar({
       !isHome &&
       !isSimilarity &&
       !isGlobalSearch &&
-      activeBaseId !== null &&
-      items.some((base) => base.id === activeBaseId);
+      activeBaseKey !== null &&
+      items.some((base) => scopedBaseKey(base.node, base.id) === activeBaseKey);
 
     return (
       <div
@@ -148,19 +156,23 @@ export function KnowledgeSidebar({
             ) : (
               items.map((base) => {
                 const display = labelForBase(base);
+                const key = scopedBaseKey(base.node, base.id);
                 const isActive =
-                  !isHome && !isSimilarity && !isGlobalSearch && activeBaseId === base.id;
+                  !isHome && !isSimilarity && !isGlobalSearch && activeBaseKey === key;
+                const machineTitle = multiSource ? ` · ${sourceName(base.node)}` : "";
                 return (
                   <button
-                    key={base.id}
+                    key={key}
                     type="button"
                     data-slot="knowledge-base-item"
                     data-base-id={base.id}
+                    data-source={base.node ?? ""}
                     data-active={isActive ? "true" : undefined}
-                    onClick={() => onOpenBase(base.id)}
-                    title={`${display} (${base.id})`}
+                    onClick={() => onOpenBase(base)}
+                    title={`${display} (${base.id}${machineTitle})`}
                     className={cn(
-                      "focus-visible:ring-ring flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] transition-colors outline-none focus-visible:ring-2",
+                      "focus-visible:ring-ring flex w-full items-center gap-2 rounded-md px-2 text-left text-[13px] transition-colors outline-none focus-visible:ring-2",
+                      multiSource ? "min-h-10 py-1.5" : "h-9",
                       isActive
                         ? "bg-muted text-foreground font-medium"
                         : "text-foreground/90 hover:bg-muted/50 bg-transparent",
@@ -174,7 +186,17 @@ export function KnowledgeSidebar({
                     >
                       {baseInitial(display)}
                     </span>
-                    <span className="min-w-0 flex-1 truncate">{display}</span>
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className="truncate leading-tight">{display}</span>
+                      {multiSource && (
+                        <span
+                          data-slot="knowledge-base-source"
+                          className="text-muted-foreground truncate text-[11px] leading-tight font-normal"
+                        >
+                          {sourceName(base.node)}
+                        </span>
+                      )}
+                    </span>
                     <span className="text-muted-foreground shrink-0 font-mono text-[11px]">
                       {base.notes}
                     </span>

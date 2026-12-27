@@ -6,6 +6,8 @@ export type TaskUiStatus = "open" | "blocked" | "done" | "archived";
 
 export interface TaskRow {
   id: string;
+  /** Fleet node petname when loaded from a paired machine; `undefined` means this machine. */
+  source?: string;
   title: string;
   /**
    * Null when the task has none. Undefined, like `input` and `result`, on a row whose list left them
@@ -114,6 +116,8 @@ export interface TaskDetailState {
 }
 
 export interface EnrichedTask {
+  /** Globally unique key across machines (`taskKey(row.source, row.id)`). */
+  key: string;
   row: TaskRow;
   uiStatus: TaskUiStatus;
   subsTotal: number;

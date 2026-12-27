@@ -10,6 +10,11 @@ import {
   type UpdateTaskInput,
 } from "./types";
 
+/** Globally unique key for a task across machines; equals `id` for this machine. */
+export function taskKey(source: string | undefined, id: string): string {
+  return source ? `${source}\0${id}` : id;
+}
+
 export function buildTaskIndex(
   tasks: readonly TaskRow[],
   chatCounts: Record<string, number> = {},
@@ -17,12 +22,13 @@ export function buildTaskIndex(
 ): TaskIndex {
   const byId = new Map<string, TaskRow>();
   for (const task of tasks) {
-    byId.set(task.id, task);
+    byId.set(taskKey(task.source, task.id), task);
   }
 
   const childrenByParent = new Map<string | null, TaskRow[]>();
   for (const task of tasks) {
-    const parentKey = task.parent && byId.has(task.parent) ? task.parent : null;
+    const candidate = task.parent ? taskKey(task.source, task.parent) : null;
+    const parentKey = candidate && byId.has(candidate) ? candidate : null;
     const list = childrenByParent.get(parentKey);
     if (list) list.push(task);
     else childrenByParent.set(parentKey, [task]);
@@ -30,7 +36,8 @@ export function buildTaskIndex(
 
   const enrichedById = new Map<string, EnrichedTask>();
   for (const task of tasks) {
-    const kids = childrenByParent.get(task.id) ?? [];
+    const key = taskKey(task.source, task.id);
+    const kids = childrenByParent.get(key) ?? [];
     const subsTotal = kids.length;
     let subsDone = 0;
     let subsOpen = 0;
@@ -40,7 +47,8 @@ export function buildTaskIndex(
       else if (childStatus === "open" || childStatus === "blocked") subsOpen += 1;
     }
     const uiStatus = uiStatusOf(task);
-    enrichedById.set(task.id, {
+    enrichedById.set(key, {
+      key,
       row: task,
       uiStatus,
       subsTotal,
@@ -49,28 +57,28 @@ export function buildTaskIndex(
       subsPct: subsTotal > 0 ? Math.round((subsDone / subsTotal) * 100) : 0,
       subsLabel: subsTotal > 0 ? `${subsDone}/${subsTotal}` : "",
       hasSubs: subsTotal > 0,
-      chats: chatCounts[task.id] ?? 0,
-      runningAgents: [...(runningAgents[task.id] ?? [])],
+      chats: chatCounts[key] ?? 0,
+      runningAgents: [...(runningAgents[key] ?? [])],
     });
   }
 
   return { byId, enrichedById, childrenByParent };
 }
 
-/** Breadcrumb path from top-level ancestor down to `focusId`, guarded against cycles. */
+/** Breadcrumb path from top-level ancestor down to `focusKey`, guarded against cycles. */
 export function focusBreadcrumbs(
-  focusId: string | null,
+  focusKey: string | null,
   byId: ReadonlyMap<string, TaskRow>,
 ): TaskRow[] {
   const path: TaskRow[] = [];
   const seen = new Set<string>();
-  let cursor = focusId;
+  let cursor = focusKey;
   while (cursor && !seen.has(cursor)) {
     seen.add(cursor);
     const task = byId.get(cursor);
     if (!task) break;
     path.unshift(task);
-    cursor = task.parent ?? null;
+    cursor = task.parent ? taskKey(task.source, task.parent) : null;
   }
   return path;
 }

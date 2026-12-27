@@ -10,7 +10,7 @@ import { MemoryRouter } from "react-router-dom";
 import { appApiBase } from "../lib/app-api";
 import { resetRemoteGraphqlCache } from "../lib/graphql-client";
 import type { KnowledgeReembedResponse } from "../lib/knowledge";
-import { setKnowledgeSource } from "../lib/knowledge-source";
+import { setKnowledgeSource, setKnowledgeSources } from "../lib/knowledge-source";
 import { Knowledge } from "./Knowledge";
 
 type Listener = (event: object) => void;
@@ -373,6 +373,7 @@ test("notes that a re-embed embedded before it failed are shown as embedded", as
 });
 
 test("notes that a paired machine embeds after it was out of time are shown as embedded", async (context) => {
+  setKnowledgeSource("studio");
   const page = await openKnowledge(context, "/knowledge?q=deploy&node=studio");
   await page.reembed("Embed base");
   await page.refuse(504, "studio did not answer in time");
@@ -453,4 +454,15 @@ test("a note that is being saved cannot be left, and a failed save keeps what wa
 
   await page.click("Open");
   assert.equal(page.dialog(), "", "a similar note can be opened again");
+});
+
+test("multi-machine knowledge merges bases and global search results across selected machines", async (context) => {
+  setKnowledgeSources({ local: true, nodes: ["studio"] });
+  const page = await openKnowledge(context, "/knowledge?q=deploy");
+  await page.poll();
+
+  // Search merges results from both This machine and studio (2 notes per machine = 4 hits).
+  assert.deepEqual(page.notEmbedded(), ["deploy", "deploy", "restore", "restore"]);
+  assert.match(page.text(), /This machine/);
+  assert.match(page.text(), /studio/);
 });

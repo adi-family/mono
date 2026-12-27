@@ -1,5 +1,5 @@
 import { useEffect, useMemo } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQueries, useQuery } from "@tanstack/react-query";
 
 import { TaskByIdDocument } from "../../graphql/generated/graphql";
 import { useLiveGraphql } from "../../lib/live-ws";
@@ -8,7 +8,9 @@ import {
   loadTaskBodies,
   mapWholeTask,
   taskBodiesKey,
+  taskKey,
   wholeTaskKey,
+  type TaskBodies,
   type TaskRow,
   type WholeTaskRow,
 } from "../../lib/tasks";
@@ -41,7 +43,12 @@ export function useWholeTask(source: string | undefined, listed: TaskRow | undef
   const whole = listed && isWhole(listed) ? listed : read;
   // A task opened again starts with what was read last time. An edit made from that would put back
   // what has changed since, so it waits until the read has caught up with the list.
-  const editable = whole && listed && whole.updated_at >= listed.updated_at ? whole : null;
+  const editable =
+    whole && listed && whole.updated_at >= listed.updated_at
+      ? source
+        ? { ...whole, source }
+        : whole
+      : null;
 
   return {
     /** What the list lacks of the task, or null until it is read. */
@@ -55,25 +62,67 @@ export function useWholeTask(source: string | undefined, listed: TaskRow | undef
 }
 
 /**
- * Reads the details of all tasks if those in `rows` lack them, to look for `sought` in. They are at
- * most a minute old when a search begins, and do not follow the tasks while it lasts.
+ * Reads the details of all tasks across `sources` if those in `rows` lack them, to look for
+ * `sought` in. They are at most a minute old when a search begins, and do not follow the tasks
+ * while it lasts.
  */
 export function useTaskBodies(
-  source: string | undefined,
+  sourceOrSources: string | undefined | readonly (string | undefined)[],
   rows: readonly TaskRow[],
   sought: string,
 ) {
-  const wanted = sought.trim() !== "" && rows.some((row) => !isWhole(row));
-  const query = useQuery({
-    queryKey: taskBodiesKey(source),
-    queryFn: loadTaskBodies(source),
-    enabled: wanted,
-    staleTime: 60_000,
-    retry: false,
+  const sources = useMemo(
+    () => (Array.isArray(sourceOrSources) ? sourceOrSources : [sourceOrSources]),
+    [sourceOrSources],
+  );
+  const searching = sought.trim() !== "";
+  const queries = useQueries({
+    queries: sources.map((source) => ({
+      queryKey: taskBodiesKey(source),
+      queryFn: loadTaskBodies(source),
+      enabled: searching && rows.some((row) => row.source === source && !isWhole(row)),
+      staleTime: 60_000,
+      retry: false,
+    })),
   });
+
   // A search typed over another one does not enable the query anew, which would read them again.
   useEffect(() => {
-    if (wanted && query.isStale) void query.refetch({ cancelRefetch: false });
+    if (!searching) return;
+    queries.forEach((query, index) => {
+      const source = sources[index];
+      if (query.isStale && rows.some((row) => row.source === source && !isWhole(row))) {
+        void query.refetch({ cancelRefetch: false });
+      }
+    });
   }, [sought]);
-  return query;
+
+  const data = useMemo<TaskBodies | undefined>(() => {
+    let merged: TaskBodies | undefined;
+    queries.forEach((query, index) => {
+      if (!query.data) return;
+      const source = sources[index];
+      if (!merged) merged = {};
+      for (const [id, body] of Object.entries(query.data)) {
+        merged[taskKey(source, id)] = body;
+      }
+    });
+    return merged;
+  }, [queries, sources]);
+
+  const firstError = queries.find((query) => query.isError)?.error ?? null;
+
+  return {
+    data,
+    isFetching: queries.some((query) => query.isFetching),
+    isError: firstError !== null,
+    error:
+      firstError instanceof Error ? firstError : firstError ? new Error(String(firstError)) : null,
+    refetch: () =>
+      Promise.all(
+        queries
+          .filter((query) => query.isError || query.isStale)
+          .map((query) => query.refetch({ cancelRefetch: false })),
+      ),
+  };
 }

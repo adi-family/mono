@@ -16,10 +16,12 @@ import {
 
 import { Button, cn } from "@design-system/ui";
 
+import { sourceName } from "../../lib/app-chat-sources";
 import {
   baseSubtitle,
   formatKnowledgeAge,
   noteExcerpt,
+  scopedBaseKey,
   type KnowledgeBaseDto,
   type KnowledgeNoteDto,
 } from "../../lib/knowledge";
@@ -34,6 +36,7 @@ export interface VisibleKnowledgeEntry {
 }
 
 export function KnowledgeNotesPane({
+  multiSource = false,
   mobileVisible,
   isGlobalSearch,
   trimmedGlobal,
@@ -42,7 +45,7 @@ export function KnowledgeNotesPane({
   globalResultBaseCount,
   globalSearchSemantic,
   activeBase,
-  baseById,
+  baseByKey,
   baseQuery,
   trimmedBaseQuery,
   searchMode,
@@ -68,6 +71,7 @@ export function KnowledgeNotesPane({
   onPickNote,
   onLoadMore,
 }: {
+  multiSource?: boolean;
   mobileVisible: boolean;
   isGlobalSearch: boolean;
   trimmedGlobal: string;
@@ -76,7 +80,7 @@ export function KnowledgeNotesPane({
   globalResultBaseCount: number;
   globalSearchSemantic: boolean | undefined;
   activeBase: KnowledgeBaseDto | null;
-  baseById: ReadonlyMap<string, KnowledgeBaseDto>;
+  baseByKey: ReadonlyMap<string, KnowledgeBaseDto>;
   baseQuery: string;
   trimmedBaseQuery: string;
   searchMode: SearchMode;
@@ -95,7 +99,7 @@ export function KnowledgeNotesPane({
   onChangeSearchMode: (mode: SearchMode) => void;
   onReembed: (base: KnowledgeBaseDto) => void;
   onOpenBaseSimilarity: (base: KnowledgeBaseDto) => void;
-  onNewNote: (baseId: string) => void;
+  onNewNote: (base: KnowledgeBaseDto) => void;
   onCopyBaseRef?: (base: KnowledgeBaseDto) => void;
   onCopyBaseId: (baseId: string) => void;
   onDeleteBase: (base: KnowledgeBaseDto) => void;
@@ -107,7 +111,7 @@ export function KnowledgeNotesPane({
 
   useEffect(() => {
     setBaseMenuOpen(false);
-  }, [activeBase?.id]);
+  }, [activeBase?.node, activeBase?.id]);
 
   useEffect(() => {
     if (!baseMenuOpen) return;
@@ -222,6 +226,7 @@ export function KnowledgeNotesPane({
               <h1 className="truncate text-base font-semibold">{labelForBase(activeBase)}</h1>
               <span className="text-muted-foreground truncate text-xs">
                 {baseSubtitle(activeBase)}
+                {multiSource ? ` · ${sourceName(activeBase.node)}` : ""}
               </span>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
@@ -247,7 +252,7 @@ export function KnowledgeNotesPane({
                 size="sm"
                 data-slot="knowledge-new-note"
                 className="h-8 gap-1.5 px-2.5 text-xs"
-                onClick={() => onNewNote(activeBase.id)}
+                onClick={() => onNewNote(activeBase)}
               >
                 <Plus aria-hidden="true" strokeWidth={2} className="size-3.5" />
                 New note
@@ -434,7 +439,7 @@ export function KnowledgeNotesPane({
             {visibleEntries.map(({ key, note, score }) => {
               const isSelected = selectedEntryKey === key;
               const excerpt = noteExcerpt(note.body, 160);
-              const hitBase = baseById.get(note.base);
+              const hitBase = baseByKey.get(scopedBaseKey(note.node, note.base));
               const updatedAge = formatKnowledgeAge(note.updated_at || note.created_at);
               return (
                 <button
@@ -443,6 +448,7 @@ export function KnowledgeNotesPane({
                   role="listitem"
                   data-slot="knowledge-note-row"
                   data-note-id={note.id}
+                  data-source={note.node ?? ""}
                   data-selected={isSelected ? "true" : undefined}
                   onClick={() => onPickNote(key)}
                   className={cn(
@@ -470,6 +476,19 @@ export function KnowledgeNotesPane({
                             className="size-3 shrink-0"
                           />
                           <span className="truncate">{labelForBase(hitBase, note.base)}</span>
+                        </span>
+                      )}
+                      {isGlobalSearch && multiSource && (
+                        <span
+                          data-slot="knowledge-note-source"
+                          className="inline-flex min-w-0 items-center gap-1"
+                        >
+                          <Network
+                            aria-hidden="true"
+                            strokeWidth={1.5}
+                            className="size-3 shrink-0"
+                          />
+                          <span className="truncate">{sourceName(note.node)}</span>
                         </span>
                       )}
                       {score !== undefined && (

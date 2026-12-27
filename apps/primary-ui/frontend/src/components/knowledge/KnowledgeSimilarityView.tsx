@@ -4,7 +4,8 @@ import { ArrowLeft, GitCompareArrows, Network } from "lucide-react";
 
 import { cn } from "@design-system/ui";
 
-import type { KnowledgeBaseDto, KnowledgeNoteDto } from "../../lib/knowledge";
+import { sourceKey, sourceName } from "../../lib/app-chat-sources";
+import { scopedBaseKey, type KnowledgeBaseDto, type KnowledgeNoteDto } from "../../lib/knowledge";
 import {
   knowledgeSimilarityMapKey,
   knowledgeSimilarPairsKey,
@@ -31,9 +32,10 @@ const THRESHOLD_PRESETS = [
 
 export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
   source,
+  sourceList,
   mobileVisible = true,
   bases,
-  baseById,
+  baseByIdBySource,
   activeBase,
   scope,
   tab,
@@ -41,6 +43,7 @@ export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
   colorBy,
   labelForBase,
   onBackToBases,
+  onChangeSource,
   onChangeScope,
   onSelectScopedBase,
   onChangeTab,
@@ -51,9 +54,10 @@ export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
   onDeleteNote,
 }: {
   source?: string;
+  sourceList: readonly (string | undefined)[];
   mobileVisible?: boolean;
   bases: readonly KnowledgeBaseDto[];
-  baseById: ReadonlyMap<string, KnowledgeBaseDto>;
+  baseByIdBySource: ReadonlyMap<string, ReadonlyMap<string, KnowledgeBaseDto>>;
   activeBase: KnowledgeBaseDto | null;
   scope: SimilarityScope;
   tab: SimilarityTab;
@@ -61,28 +65,37 @@ export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
   colorBy: SimilarityMapColorBy;
   labelForBase: (base: KnowledgeBaseDto | null | undefined, fallbackId?: string) => string;
   onBackToBases: () => void;
+  onChangeSource: (next: string | undefined) => void;
   onChangeScope: (next: SimilarityScope) => void;
-  onSelectScopedBase: (baseId: string) => void;
+  onSelectScopedBase: (baseKey: string) => void;
   onChangeTab: (next: SimilarityTab) => void;
   onChangeThreshold: (next: number) => void;
   onChangeColorBy: (next: SimilarityMapColorBy) => void;
-  onOpenNote: (baseId: string, noteId: string) => void;
+  onOpenNote: (source: string | undefined, baseId: string, noteId: string) => void;
   onEditNote: (note: KnowledgeNoteDto) => void;
   onDeleteNote: (note: KnowledgeNoteDto) => void;
 }) {
   const debouncedThreshold = useDebouncedValue(threshold, 160);
-  const scopedBaseId = activeBase?.id ?? bases[0]?.id ?? null;
+  const multiSource = sourceList.length > 1;
+  const scopedBase = activeBase ?? bases[0] ?? null;
+  const scopedBaseId = scopedBase?.id ?? null;
+  const scopedBaseKeyValue = scopedBase ? scopedBaseKey(scopedBase.node, scopedBase.id) : "";
+  const effectiveSource = scope === "base" && scopedBase ? scopedBase.node : source;
+  const baseById = useMemo(
+    () => baseByIdBySource.get(sourceKey(effectiveSource)) ?? new Map<string, KnowledgeBaseDto>(),
+    [baseByIdBySource, effectiveSource],
+  );
   const targetBases = useMemo(
     () => (scope === "base" && scopedBaseId ? [scopedBaseId] : []),
     [scope, scopedBaseId],
   );
 
-  const pairsViewId = `${source ?? ""}|${targetBases.join(",")}|${debouncedThreshold.toFixed(2)}`;
+  const pairsViewId = `${effectiveSource ?? ""}|${targetBases.join(",")}|${debouncedThreshold.toFixed(2)}`;
   const savedPairs = useMemo(() => similarPairsListStore.read(pairsViewId), [pairsViewId]);
 
   const pairsQuery = useQuery({
-    queryKey: knowledgeSimilarPairsKey(source, targetBases, debouncedThreshold),
-    queryFn: loadSimilarKnowledgePairs(source, {
+    queryKey: knowledgeSimilarPairsKey(effectiveSource, targetBases, debouncedThreshold),
+    queryFn: loadSimilarKnowledgePairs(effectiveSource, {
       bases: targetBases,
       minScore: debouncedThreshold,
       limit: 80,
@@ -105,12 +118,12 @@ export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
     retry: false,
   });
 
-  const mapViewId = `${source ?? ""}|${targetBases.join(",")}|${debouncedThreshold.toFixed(2)}`;
+  const mapViewId = `${effectiveSource ?? ""}|${targetBases.join(",")}|${debouncedThreshold.toFixed(2)}`;
   const savedMap = useMemo(() => readSavedSimilarityMap(mapViewId), [mapViewId]);
 
   const mapQuery = useQuery({
-    queryKey: knowledgeSimilarityMapKey(source, targetBases, debouncedThreshold),
-    queryFn: loadKnowledgeSimilarityMap(source, {
+    queryKey: knowledgeSimilarityMapKey(effectiveSource, targetBases, debouncedThreshold),
+    queryFn: loadKnowledgeSimilarityMap(effectiveSource, {
       bases: targetBases,
       minScore: debouncedThreshold,
       maxPoints: 300,
@@ -121,6 +134,9 @@ export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
     initialDataUpdatedAt: () => savedMap?.savedAt,
     retry: false,
   });
+
+  const tagNote = (note: KnowledgeNoteDto): KnowledgeNoteDto =>
+    effectiveSource ? { ...note, node: effectiveSource } : note;
 
   const activeModel = tab === "pairs" ? pairsQuery.data?.model : mapQuery.data?.model;
   const pairsScanned =
@@ -218,18 +234,37 @@ export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
               baseDisabled={!scopedBaseId}
               baseLabel={scopedBaseId ? "Single base" : "No bases"}
             />
+            {scope === "all" && multiSource && (
+              <select
+                aria-label="Select machine for similarity"
+                data-slot="knowledge-similarity-source"
+                value={sourceKey(effectiveSource)}
+                onChange={(event) => onChangeSource(event.target.value || undefined)}
+                className="border-input bg-background text-foreground h-8 max-w-44 rounded-md border px-2 text-xs outline-none"
+              >
+                {sourceList.map((candidate) => (
+                  <option key={sourceKey(candidate)} value={sourceKey(candidate)}>
+                    {sourceName(candidate)}
+                  </option>
+                ))}
+              </select>
+            )}
             {scope === "base" && bases.length > 0 && (
               <select
                 aria-label="Select knowledge base for similarity"
-                value={scopedBaseId ?? ""}
+                value={scopedBaseKeyValue}
                 onChange={(event) => onSelectScopedBase(event.target.value)}
                 className="border-input bg-background text-foreground h-8 max-w-56 rounded-md border px-2 text-xs outline-none"
               >
-                {bases.map((base) => (
-                  <option key={base.id} value={base.id}>
-                    {labelForBase(base)} ({base.embedded})
-                  </option>
-                ))}
+                {bases.map((base) => {
+                  const key = scopedBaseKey(base.node, base.id);
+                  return (
+                    <option key={key} value={key}>
+                      {labelForBase(base)}
+                      {multiSource ? ` · ${sourceName(base.node)}` : ""} ({base.embedded})
+                    </option>
+                  );
+                })}
               </select>
             )}
           </div>
@@ -275,7 +310,7 @@ export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
       {/* Active tab body */}
       {tab === "pairs" ? (
         <KnowledgeSimilarityPairsView
-          source={source}
+          source={effectiveSource}
           pairs={pairsQuery.data?.pairs ?? []}
           isPending={pairsQuery.isPending}
           isFetching={pairsQuery.isFetching}
@@ -289,9 +324,9 @@ export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
           onLowerThreshold={() =>
             onChangeThreshold(Math.max(MIN_SIMILARITY_THRESHOLD, +(threshold - 0.1).toFixed(2)))
           }
-          onOpenNote={onOpenNote}
-          onEditNote={onEditNote}
-          onDeleteNote={onDeleteNote}
+          onOpenNote={(baseId, noteId) => onOpenNote(effectiveSource, baseId, noteId)}
+          onEditNote={(note) => onEditNote(tagNote(note))}
+          onDeleteNote={(note) => onDeleteNote(tagNote(note))}
         />
       ) : (
         <KnowledgeSimilarityMapView
@@ -308,8 +343,8 @@ export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
           labelForBase={labelForBase}
           onRetry={() => void mapQuery.refetch()}
           onChangeColorBy={onChangeColorBy}
-          onOpenNote={onOpenNote}
-          onEditNote={onEditNote}
+          onOpenNote={(baseId, noteId) => onOpenNote(effectiveSource, baseId, noteId)}
+          onEditNote={(note) => onEditNote(tagNote(note))}
         />
       )}
     </section>

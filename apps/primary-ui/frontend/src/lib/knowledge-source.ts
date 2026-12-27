@@ -1,12 +1,21 @@
-import { createMachineChoice } from "./machine-choice";
+import { selectedSources } from "./app-chat-sources";
+import { createMachineSources } from "./machine-sources";
 
 /**
- * Whose knowledge bases are open. A knowledge store lives on one machine, so this is a single
- * choice: a paired node's petname, or `undefined` for this machine. Kept apart from tasks,
- * settings, and marketplace so browsing one does not silently retarget another.
+ * Whose knowledge bases are open. Like chats, knowledge bases and notes can be browsed and
+ * searched across multiple machines at once. Kept apart from chat, tasks, settings, and
+ * marketplace so browsing one does not silently retarget another.
  */
-const choice = createMachineChoice("adi-knowledge-source");
+const sources = createMachineSources("adi-knowledge-sources", "adi-knowledge-source");
 
-export const readKnowledgeSource = choice.read;
-export const setKnowledgeSource = choice.set;
-export const useKnowledgeSource = choice.use;
+export const readKnowledgeSources = sources.read;
+export const setKnowledgeSources = sources.set;
+export const toggleKnowledgeSource = sources.toggle;
+export const includeKnowledgeSource = sources.include;
+export const useKnowledgeSources = sources.use;
+
+/** Single-machine helper kept for link handlers and tests. */
+export const setKnowledgeSource = sources.selectOnly;
+export function readKnowledgeSource(): string | undefined {
+  return selectedSources(sources.read())[0];
+}

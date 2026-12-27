@@ -1,5 +1,5 @@
 import type { SettingsProject } from "../settings-api";
-import { parseAssignees, projectSubtreeIds } from "./tree";
+import { parseAssignees, projectSubtreeIds, taskKey } from "./tree";
 import {
   NO_PROJECT_VALUE,
   UNASSIGNED_VALUE,
@@ -100,7 +100,7 @@ export function hasActiveExtraFilters(filters: TaskFilterState): boolean {
  * can be older than the task, so they stay apart from the rows, which are shown and edited.
  */
 export function searchableDetails(row: TaskRow, bodies?: TaskBodies): string {
-  return (row.details === undefined ? bodies?.[row.id] : row.details) ?? "";
+  return (row.details === undefined ? bodies?.[taskKey(row.source, row.id)] : row.details) ?? "";
 }
 
 export function filterTasks(
@@ -125,7 +125,7 @@ export function filterTasks(
 
   const scoped: EnrichedTask[] = [];
   for (const row of rawScope) {
-    const item = index.enrichedById.get(row.id);
+    const item = index.enrichedById.get(taskKey(row.source, row.id));
     if (!item) continue;
 
     if (!focusId && filters.project !== "all") {
@@ -171,7 +171,7 @@ export function filterTasks(
 
     if (search) {
       const haystack =
-        `${row.id} ${row.title} ${row.project ?? ""} ${row.tag ?? ""} ${row.assignee ?? ""} ${searchableDetails(row, bodies)}`.toLowerCase();
+        `${row.id} ${row.title} ${row.project ?? ""} ${row.tag ?? ""} ${row.assignee ?? ""} ${row.source ?? ""} ${searchableDetails(row, bodies)}`.toLowerCase();
       if (!haystack.includes(search)) continue;
     }
 

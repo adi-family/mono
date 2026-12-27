@@ -13,6 +13,7 @@ import {
   List,
   ListChecks,
   ListTree,
+  Network,
   Pencil,
   Tag,
   Terminal,
@@ -23,6 +24,7 @@ import {
 import { Button, cn } from "@design-system/ui";
 
 import { smartPasteAdiTextIntoTextarea } from "../../lib/adi-refs";
+import { sourceKey, sourceName } from "../../lib/app-chat-sources";
 import {
   changedTaskFields,
   formatAssignees,
@@ -109,6 +111,8 @@ function applyMarkdownFormat(
 
 export function TaskFormDialog({
   source,
+  availableSources,
+  onSourceChange,
   mode,
   task,
   defaultParent,
@@ -122,6 +126,9 @@ export function TaskFormDialog({
   onClose,
 }: {
   source?: string;
+  /** When creating a top-level task with multiple machines selected, lets the user pick which machine owns it. */
+  availableSources?: readonly (string | undefined)[];
+  onSourceChange?: (source?: string) => void;
   mode: "create" | "edit";
   /**
    * The task to edit, as it was when the dialog opened: what a save is compared with. A row of a
@@ -392,7 +399,37 @@ export function TaskFormDialog({
             )}
           </div>
 
-          {/* Section 1: Project & Parent classification row (separated like Jira) */}
+          {/* Section 1: Machine (when creating across multiple machines), Project & Parent */}
+          {mode === "create" &&
+            availableSources &&
+            availableSources.length > 1 &&
+            onSourceChange &&
+            !defaultParent && (
+              <label className="block space-y-1.5">
+                <span className={labelTitleClass}>
+                  <Network aria-hidden="true" className="text-muted-foreground size-3.5" />
+                  Machine
+                </span>
+                <select
+                  aria-label="Machine"
+                  data-slot="task-form-source"
+                  className={jiraFieldClass}
+                  value={sourceKey(source)}
+                  onChange={(event) => {
+                    const next = event.target.value || undefined;
+                    onSourceChange(next);
+                    setValue("project", "");
+                    setValue("parent", "");
+                  }}
+                >
+                  {availableSources.map((candidate) => (
+                    <option key={sourceKey(candidate)} value={sourceKey(candidate)}>
+                      {sourceName(candidate)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
           <div className="border-border/80 grid gap-4 border-b pb-5 sm:grid-cols-2">
             {mode === "create" ? (
               <label className="block space-y-1.5">

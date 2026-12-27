@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { useForm } from "react-hook-form";
 import { Button } from "@design-system/ui";
 
+import { sourceKey, sourceName } from "../../lib/app-chat-sources";
 import {
   buildBaseAddress,
   isValidSegment,
@@ -21,6 +22,9 @@ interface BaseFormValues {
 }
 
 export function BaseFormDialog({
+  source,
+  availableSources,
+  onSourceChange,
   defaultLevel = "global",
   projects,
   agents,
@@ -30,6 +34,9 @@ export function BaseFormDialog({
   onCreate,
   onClose,
 }: {
+  source?: string;
+  availableSources?: readonly (string | undefined)[];
+  onSourceChange?: (source?: string) => void;
   defaultLevel?: KnowledgeLevel;
   projects: readonly SettingsProject[];
   agents: readonly KnowledgeAgentOption[];
@@ -109,6 +116,28 @@ export function BaseFormDialog({
       <p className="text-muted-foreground mb-4 font-mono text-xs">{previewAddress}</p>
 
       <form onSubmit={onSubmit} className="space-y-4">
+        {availableSources && availableSources.length > 1 && onSourceChange && (
+          <label className="block space-y-1.5 text-xs">
+            <span className="text-muted-foreground font-medium">Machine</span>
+            <select
+              aria-label="Machine"
+              data-slot="knowledge-base-source"
+              className={inputClass}
+              value={sourceKey(source)}
+              onChange={(event) => {
+                const next = event.target.value || undefined;
+                onSourceChange(next);
+                if (level !== "global") setValue("owner", "");
+              }}
+            >
+              {availableSources.map((candidate) => (
+                <option key={sourceKey(candidate)} value={sourceKey(candidate)}>
+                  {sourceName(candidate)}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <div className="grid gap-3 sm:grid-cols-2">
           <label className="block space-y-1.5 text-xs">
             <span className="text-muted-foreground font-medium">Scope</span>

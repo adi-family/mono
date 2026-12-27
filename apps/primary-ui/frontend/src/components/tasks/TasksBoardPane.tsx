@@ -5,6 +5,7 @@ import { TaskBoardView } from "./TaskBoardView";
 import { TaskFocusBreadcrumb } from "./TaskFocusBreadcrumb";
 
 export function TasksBoardPane({
+  multiSource = false,
   activeFocusId,
   crumbs,
   tasks,
@@ -23,6 +24,7 @@ export function TasksBoardPane({
   onMoveStatus,
   onNewTask,
 }: {
+  multiSource?: boolean;
   activeFocusId: string | null;
   crumbs: TaskRow[];
   tasks: EnrichedTask[];
@@ -60,6 +62,7 @@ export function TasksBoardPane({
       )}
 
       <TaskBoardView
+        multiSource={multiSource}
         tasks={tasks}
         selectedStatuses={selectedStatuses}
         archivedCount={archivedCount}

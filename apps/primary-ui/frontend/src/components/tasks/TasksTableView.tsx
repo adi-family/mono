@@ -1,7 +1,8 @@
-import { ArrowDown, ArrowUp, Folder, ListTree, MessageSquare, User } from "lucide-react";
+import { ArrowDown, ArrowUp, Folder, ListTree, MessageSquare, Network, User } from "lucide-react";
 
 import { Button, cn } from "@design-system/ui";
 
+import { sourceName } from "../../lib/app-chat-sources";
 import {
   formatFullTimestamp,
   formatRelativeAge,
@@ -17,6 +18,7 @@ import { TaskStatusIcon } from "./TaskStatusIcon";
 
 export function TasksTableView({
   machine,
+  multiSource = false,
   hasAnyTasks,
   searchPending,
   filters,
@@ -40,6 +42,7 @@ export function TasksTableView({
   onNewTask,
 }: {
   machine: string;
+  multiSource?: boolean;
   hasAnyTasks: boolean;
   searchPending: boolean;
   filters: TaskFilterState;
@@ -119,19 +122,20 @@ export function TasksTableView({
         <>
           <div role="list" aria-label="Tasks">
             {visibleTasks.map((item) => {
-              const isSelected = selectedId === item.row.id;
+              const isSelected = selectedId === item.key;
               const projLabel = projectLabelOf(item.row.project);
               const updatedAge = formatRelativeAge(item.row.updated_at || item.row.created_at);
               return (
                 <button
-                  key={item.row.id}
+                  key={item.key}
                   type="button"
                   role="listitem"
                   data-slot="task-row"
                   data-task-id={item.row.id}
+                  data-source={item.row.source ?? ""}
                   data-selected={isSelected ? "true" : undefined}
-                  onClick={() => onSelectTask(item.row.id)}
-                  onDoubleClick={() => onFocusTask(item.row.id)}
+                  onClick={() => onSelectTask(item.key)}
+                  onDoubleClick={() => onFocusTask(item.key)}
                   className={cn(
                     "border-border focus-visible:ring-ring relative grid w-full grid-cols-[minmax(0,1fr)_88px_56px_64px] items-center gap-4 border-b px-5 py-3.5 text-left text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset lg:px-7",
                     isSelected
@@ -154,6 +158,19 @@ export function TasksTableView({
                       </span>
                       <span className="text-muted-foreground flex items-center gap-2 font-mono text-[11px]">
                         <span className="shrink-0 tracking-tight">{item.row.id}</span>
+                        {multiSource && (
+                          <span
+                            data-slot="task-row-source"
+                            className="inline-flex min-w-0 items-center gap-1 font-sans"
+                          >
+                            <Network
+                              aria-hidden="true"
+                              strokeWidth={1.5}
+                              className="size-3 shrink-0"
+                            />
+                            <span className="truncate">{sourceName(item.row.source)}</span>
+                          </span>
+                        )}
                         {projLabel && (
                           <span className="inline-flex min-w-0 items-center gap-1 font-sans">
                             <Folder

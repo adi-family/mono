@@ -22,6 +22,8 @@ export type KnowledgeLevel = "global" | "project" | "agent";
 
 export interface KnowledgeBaseDto {
   id: string;
+  /** Fleet node petname when loaded from a paired machine; `undefined` means this machine. */
+  node?: string;
   level: KnowledgeLevel | string;
   owner?: string | null;
   name: string;
@@ -49,6 +51,8 @@ export interface KnowledgeState {
 
 export interface KnowledgeNoteDto {
   id: string;
+  /** Fleet node petname when loaded from a paired machine; `undefined` means this machine. */
+  node?: string;
   base: string;
   title: string;
   body: string;
@@ -137,6 +141,24 @@ export const knowledgeProjectsKey = (source?: string) =>
   ["knowledge-projects", source ?? ""] as const;
 
 export const knowledgeAgentsKey = (source?: string) => ["knowledge-agents", source ?? ""] as const;
+
+/** Globally unique key for a knowledge base across machines; equals `baseId` for this machine. */
+export function scopedBaseKey(node: string | undefined, baseId: string): string {
+  return node ? `${node}\0${baseId}` : baseId;
+}
+
+/** Globally unique key for a knowledge note across machines; equals `baseId\0noteId` for this machine. */
+export function scopedNoteKey(node: string | undefined, baseId: string, noteId: string): string {
+  return node ? `${node}\0${baseId}\0${noteId}` : `${baseId}\0${noteId}`;
+}
+
+export function parseScopedNoteKey(key: string): { node?: string; baseId: string; noteId: string } {
+  const parts = key.split("\0");
+  if (parts.length >= 3) {
+    return { node: parts[0] || undefined, baseId: parts[1], noteId: parts.slice(2).join("\0") };
+  }
+  return { baseId: parts[0] ?? "", noteId: parts[1] ?? "" };
+}
 
 export async function knowledgeRequest<T>(
   source: string | undefined,
@@ -591,7 +613,11 @@ export function groupKnowledgeBases(
   const byDisplay = (a: KnowledgeBaseDto, b: KnowledgeBaseDto) => {
     const labelA = baseDisplayName(a, projectNames).toLowerCase();
     const labelB = baseDisplayName(b, projectNames).toLowerCase();
-    return labelA.localeCompare(labelB) || a.id.localeCompare(b.id);
+    return (
+      labelA.localeCompare(labelB) ||
+      a.id.localeCompare(b.id) ||
+      (a.node ?? "").localeCompare(b.node ?? "")
+    );
   };
 
   agent.sort(byDisplay);

@@ -13,6 +13,7 @@ import {
   Folder,
   ListTree,
   MoreHorizontal,
+  Network,
   Pencil,
   Plus,
   RotateCcw,
@@ -28,6 +29,7 @@ import { ChatMarkdown } from "../ChatMarkdown";
 import { copyAdiRef, formatAdiRef } from "../../lib/adi-refs";
 import { copyText } from "../../lib/copy-text";
 import { newChatHref } from "../../lib/app-chat-model";
+import { sourceName } from "../../lib/app-chat-sources";
 import {
   formatFullTimestamp,
   formatRelativeAge,
@@ -129,6 +131,7 @@ function ResultCompletionForm({
 
 export function TaskDetailPane({
   task,
+  multiSource = false,
   subtasks,
   projectLabel,
   detail,
@@ -150,6 +153,7 @@ export function TaskDetailPane({
   onDelete,
 }: {
   task: EnrichedTask;
+  multiSource?: boolean;
   subtasks: EnrichedTask[];
   projectLabel: string | null;
   detail: TaskDetailState | undefined;
@@ -465,6 +469,12 @@ export function TaskDetailPane({
         </h2>
 
         <div className="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[13px]">
+          {multiSource && (
+            <span data-slot="task-detail-source" className="inline-flex items-center gap-1.5">
+              <Network aria-hidden="true" strokeWidth={1.5} className="size-3.5" />
+              {sourceName(source)}
+            </span>
+          )}
           {projectLabel && (
             <span className="inline-flex items-center gap-1.5">
               <Folder aria-hidden="true" strokeWidth={1.75} className="size-3.5" />

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQueries, useQuery } from "@tanstack/react-query";
 import { useNavigate, useParams } from "react-router-dom";
 
 import { TasksBoardPane } from "../components/tasks/TasksBoardPane";
@@ -9,16 +9,18 @@ import {
   TasksErrorState,
   TasksLoadingState,
   TasksSearchErrorBar,
+  TasksSourceErrorBar,
 } from "../components/tasks/TasksStateViews";
 import { TasksTableView } from "../components/tasks/TasksTableView";
 import { TasksToolbar } from "../components/tasks/TasksToolbar";
 import { useTaskActions } from "../components/tasks/useTaskActions";
 import { useTaskBodies } from "../components/tasks/useTaskBody";
 import { TaskDetailDocument, TasksWorkspaceDocument } from "../graphql/generated/graphql";
-import { sourceName } from "../lib/app-chat-sources";
-import { useLinkedMachine } from "../lib/linked-machine";
-import { useLiveGraphql } from "../lib/live-ws";
-import { useTasksSource } from "../lib/tasks-source";
+import { hasSource, sourceKey, sourceName } from "../lib/app-chat-sources";
+import { useLinkedMachineSources } from "../lib/linked-machine";
+import { useLiveGraphql, useLiveGraphqlMany } from "../lib/live-ws";
+import type { SettingsProject } from "../lib/settings-api";
+import { useTasksSources } from "../lib/tasks-source";
 import {
   buildTaskIndex,
   collectDistinctValues,
@@ -36,12 +38,14 @@ import {
   mapTasksWorkspace,
   saveTaskViewMode,
   taskDetailKey,
+  taskKey,
   tasksWorkspaceKey,
   toggleStatusFilter,
   toggleTaskSort,
   UNASSIGNED_VALUE,
   type EnrichedTask,
   type OptionalTaskFilterKey,
+  type ProjectOption,
   type TaskFilterState,
   type TaskRow,
   type TaskSort,
@@ -52,15 +56,17 @@ import {
 const PAGE_SIZE = 100;
 
 export function Tasks() {
-  const source = useLinkedMachine(useTasksSource);
-  // Another machine has its own task tree: start afresh when switching machines.
-  return <TasksWorkspace key={source ?? ""} source={source} />;
-}
-
-function TasksWorkspace({ source }: { source?: string }) {
+  const { sources, sourceList, linkedSource } = useLinkedMachineSources(useTasksSources);
   const { taskId: routeTaskId } = useParams();
   const navigate = useNavigate();
-  const machine = source ? sourceName(source) : "this machine";
+
+  const multiSource = sourceList.length > 1;
+  const machineLabel =
+    sourceList.length === 1
+      ? sourceList[0]
+        ? sourceName(sourceList[0])
+        : "this machine"
+      : `${sourceList.length} machines`;
 
   const [viewMode, setViewMode] = useState<TaskViewMode>(loadTaskViewMode);
   const [filters, setFilters] = useState<TaskFilterState>(() =>
@@ -69,59 +75,141 @@ function TasksWorkspace({ source }: { source?: string }) {
   const [visibleOptionalFilters, setVisibleOptionalFilters] = useState<OptionalTaskFilterKey[]>([]);
   const [autoOpenFilter, setAutoOpenFilter] = useState<OptionalTaskFilterKey | null>(null);
   const [sort, setSort] = useState<TaskSort>(defaultTaskSort);
-  const [focusId, setFocusId] = useState<string | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(routeTaskId ?? null);
+  const [focusKey, setFocusKey] = useState<string | null>(null);
+  const [selectedKey, setSelectedKey] = useState<string | null>(() =>
+    routeTaskId ? taskKey(linkedSource, routeTaskId) : null,
+  );
   const [mobileDetailOpen, setMobileDetailOpen] = useState(Boolean(routeTaskId));
   const [boardDetailOpen, setBoardDetailOpen] = useState(Boolean(routeTaskId));
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
 
   const [formDialog, setFormDialog] = useState<TaskFormDialogState>(null);
-  const [giveUpTaskId, setGiveUpTaskId] = useState<string | null>(null);
-  const [deleteTaskId, setDeleteTaskId] = useState<string | null>(null);
+  const [giveUpTaskKey, setGiveUpTaskKey] = useState<string | null>(null);
+  const [deleteTaskKey, setDeleteTaskKey] = useState<string | null>(null);
 
   useEffect(() => {
     document.title = "Tasks — ADI";
   }, []);
 
   useEffect(() => {
-    if (routeTaskId && routeTaskId !== selectedId) {
-      setSelectedId(routeTaskId);
+    if (routeTaskId) {
+      const targetKey = taskKey(linkedSource, routeTaskId);
+      setSelectedKey(targetKey);
       setMobileDetailOpen(true);
       setBoardDetailOpen(true);
     }
-  }, [routeTaskId]);
+  }, [routeTaskId, linkedSource]);
+
+  // If the user removes the machine named by `?node=` in the address, drop the stale route.
+  useEffect(() => {
+    if (linkedSource && !hasSource(sources, linkedSource)) {
+      navigate("/tasks", { replace: true });
+    }
+  }, [linkedSource, sources, navigate]);
 
   useEffect(() => {
     if (viewMode !== "board" || !boardDetailOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !formDialog && !giveUpTaskId && !deleteTaskId) {
+      if (event.key === "Escape" && !formDialog && !giveUpTaskKey && !deleteTaskKey) {
         setBoardDetailOpen(false);
       }
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [viewMode, boardDetailOpen, formDialog, giveUpTaskId, deleteTaskId]);
+  }, [viewMode, boardDetailOpen, formDialog, giveUpTaskKey, deleteTaskKey]);
 
-  const liveWorkspace = useLiveGraphql({
-    source,
-    document: TasksWorkspaceDocument,
-    queryKey: tasksWorkspaceKey(source),
-    transform: mapTasksWorkspace,
+  const liveWorkspaces = useLiveGraphqlMany(
+    TasksWorkspaceDocument,
+    sourceList.map((source) => ({
+      source,
+      queryKey: tasksWorkspaceKey(source),
+      transform: mapTasksWorkspace,
+    })),
+  );
+
+  const workspaceQueries = useQueries({
+    queries: sourceList.map((source, position) => ({
+      queryKey: tasksWorkspaceKey(source),
+      queryFn: loadTasksWorkspace(source),
+      refetchInterval: liveWorkspaces[position] ? false : source ? 15000 : 5000,
+      retry: false,
+    })),
   });
 
-  const tasksQuery = useQuery({
-    queryKey: tasksWorkspaceKey(source),
-    queryFn: loadTasksWorkspace(source),
-    refetchInterval: liveWorkspace ? false : source ? 15000 : 5000,
-    retry: false,
-  });
+  const actions = useTaskActions();
 
-  const actions = useTaskActions(source);
+  const {
+    rawTasks,
+    rawTasksBySource,
+    chatCounts,
+    runningAgents,
+    projects,
+    projectOptionsBySource,
+  } = useMemo(() => {
+    const mergedTasks: TaskRow[] = [];
+    const bySource = new Map<string, TaskRow[]>();
+    const counts: Record<string, number> = {};
+    const running: Record<string, string[]> = {};
+    const mergedProjects: SettingsProject[] = [];
+    const seenProjects = new Set<string>();
+    const projOptionsMap = new Map<string, ProjectOption[]>();
 
-  const rawTasks = tasksQuery.data?.tasks ?? [];
-  const chatCounts = tasksQuery.data?.counts ?? {};
-  const runningAgents = tasksQuery.data?.runningAgents ?? {};
-  const projects = tasksQuery.data?.projects ?? [];
+    workspaceQueries.forEach((query, position) => {
+      const source = sourceList[position];
+      const sKey = sourceKey(source);
+      const data = query.data;
+      const sourceTasks: TaskRow[] = (data?.tasks ?? []).map((task) =>
+        source ? { ...task, source } : task,
+      );
+      bySource.set(sKey, sourceTasks);
+      mergedTasks.push(...sourceTasks);
+
+      if (data) {
+        for (const [id, count] of Object.entries(data.counts)) {
+          counts[taskKey(source, id)] = count;
+        }
+        for (const [id, agents] of Object.entries(data.runningAgents)) {
+          running[taskKey(source, id)] = agents;
+        }
+        for (const project of data.projects) {
+          if (!seenProjects.has(project.id)) {
+            seenProjects.add(project.id);
+            mergedProjects.push(project);
+          }
+        }
+        projOptionsMap.set(sKey, collectProjectOptions(sourceTasks, data.projects));
+      } else {
+        projOptionsMap.set(sKey, collectProjectOptions([], []));
+      }
+    });
+
+    return {
+      rawTasks: mergedTasks,
+      rawTasksBySource: bySource,
+      chatCounts: counts,
+      runningAgents: running,
+      projects: mergedProjects,
+      projectOptionsBySource: projOptionsMap,
+    };
+  }, [workspaceQueries, sourceList]);
+
+  const anyData = workspaceQueries.some((q) => q.data !== undefined);
+  const allPending = !anyData && workspaceQueries.every((q) => q.isPending);
+  const allErrored = !anyData && workspaceQueries.every((q) => q.isError);
+  const sourceFailures = useMemo(
+    () =>
+      workspaceQueries.flatMap((q, position) => {
+        if (!q.isError || q.data !== undefined) return [];
+        const source = sourceList[position];
+        return [
+          {
+            machine: source ? sourceName(source) : "this machine",
+            message: q.error instanceof Error ? q.error.message : "The request failed.",
+          },
+        ];
+      }),
+    [workspaceQueries, sourceList],
+  );
 
   const projectOptions = useMemo(
     () => collectProjectOptions(rawTasks, projects),
@@ -142,53 +230,66 @@ function TasksWorkspace({ source }: { source?: string }) {
     [rawTasks, chatCounts, runningAgents],
   );
 
-  // Drop focus if the focused task was deleted or belongs to a different machine.
-  const activeFocusId = focusId && index.byId.has(focusId) ? focusId : null;
+  // Drop focus if the focused task was deleted or belongs to a machine that was removed.
+  const activeFocusKey = focusKey && index.byId.has(focusKey) ? focusKey : null;
+  const activeFocusTask = activeFocusKey ? index.byId.get(activeFocusKey) : undefined;
   const crumbs = useMemo(
-    () => focusBreadcrumbs(activeFocusId, index.byId),
-    [activeFocusId, index.byId],
+    () => focusBreadcrumbs(activeFocusKey, index.byId),
+    [activeFocusKey, index.byId],
   );
 
   const searching = filters.search.trim().length > 0;
-  const bodiesQuery = useTaskBodies(source, rawTasks, filters.search);
+  const bodiesQuery = useTaskBodies(sourceList, rawTasks, filters.search);
   const searchPending = searching && bodiesQuery.isFetching;
 
   const filtered = useMemo(
-    () => filterTasks(index, activeFocusId, filters, undefined, sort, projects, bodiesQuery.data),
-    [index, activeFocusId, filters, sort, projects, bodiesQuery.data],
+    () => filterTasks(index, activeFocusKey, filters, undefined, sort, projects, bodiesQuery.data),
+    [index, activeFocusKey, filters, sort, projects, bodiesQuery.data],
   );
 
   // Reset pagination slice when the list scope, filters, or sort order change.
   useEffect(() => {
     setVisibleLimit(PAGE_SIZE);
-  }, [activeFocusId, filters, sort]);
+  }, [activeFocusKey, filters, sort]);
 
   const selected = useMemo(() => {
-    if (selectedId && index.enrichedById.has(selectedId)) {
-      return index.enrichedById.get(selectedId)!;
+    if (selectedKey && index.enrichedById.has(selectedKey)) {
+      return index.enrichedById.get(selectedKey)!;
     }
-    return filtered.tasks[0] ?? (rawTasks[0] ? index.enrichedById.get(rawTasks[0].id) : undefined);
-  }, [selectedId, index.enrichedById, filtered.tasks, rawTasks]);
+    // If a route task ID had no `?node=` param while only a remote machine is selected, match by id.
+    if (routeTaskId && !linkedSource) {
+      for (const item of index.enrichedById.values()) {
+        if (item.row.id === routeTaskId) return item;
+      }
+    }
+    return (
+      filtered.tasks[0] ??
+      (rawTasks[0]
+        ? index.enrichedById.get(taskKey(rawTasks[0].source, rawTasks[0].id))
+        : undefined)
+    );
+  }, [selectedKey, index.enrichedById, routeTaskId, linkedSource, filtered.tasks, rawTasks]);
 
   const selectedTaskId = selected?.row.id ?? null;
+  const selectedSource = selected?.row.source;
   const detailVars = useMemo(
     () => (selectedTaskId ? { id: selectedTaskId } : undefined),
     [selectedTaskId],
   );
   const liveDetail = useLiveGraphql({
     enabled: Boolean(selectedTaskId),
-    source,
+    source: selectedSource,
     document: TaskDetailDocument,
     variables: detailVars,
-    queryKey: taskDetailKey(source, selectedTaskId),
+    queryKey: taskDetailKey(selectedSource, selectedTaskId),
     transform: mapTaskDetail,
   });
 
   const detailQuery = useQuery({
-    queryKey: taskDetailKey(source, selectedTaskId),
-    queryFn: ({ signal }) => loadTaskDetail(source, selectedTaskId!)({ signal }),
+    queryKey: taskDetailKey(selectedSource, selectedTaskId),
+    queryFn: ({ signal }) => loadTaskDetail(selectedSource, selectedTaskId!)({ signal }),
     enabled: Boolean(selectedTaskId),
-    refetchInterval: liveDetail ? false : source ? 20000 : 10000,
+    refetchInterval: liveDetail ? false : selectedSource ? 20000 : 10000,
     retry: false,
   });
 
@@ -207,17 +308,17 @@ function TasksWorkspace({ source }: { source?: string }) {
 
   const selectedSubtasks = useMemo(() => {
     if (!selected) return [];
-    const kids = index.childrenByParent.get(selected.row.id) ?? [];
+    const kids = index.childrenByParent.get(selected.key) ?? [];
     return kids
-      .map((child) => index.enrichedById.get(child.id))
+      .map((child) => index.enrichedById.get(taskKey(child.source, child.id)))
       .filter((item): item is NonNullable<typeof item> => Boolean(item));
   }, [selected, index]);
 
-  function selectTask(id: string, openMobile = true) {
-    setSelectedId(id);
+  function selectTask(key: string, openMobile = true) {
+    setSelectedKey(key);
     if (openMobile) setMobileDetailOpen(true);
     setBoardDetailOpen(true);
-    if (routeTaskId) navigate("/tasks", { replace: true });
+    if (routeTaskId || linkedSource) navigate("/tasks", { replace: true });
   }
 
   function switchViewMode(next: TaskViewMode) {
@@ -235,33 +336,34 @@ function TasksWorkspace({ source }: { source?: string }) {
   function handleMoveTaskStatus(task: EnrichedTask, targetStatus: TaskUiStatus) {
     if (targetStatus === "done") {
       if (task.row.output_schema != null) {
-        selectTask(task.row.id);
+        selectTask(task.key);
         return;
       }
-      void actions.complete(task.row.id);
+      void actions.complete(task.row.source, task.row.id);
     } else if (targetStatus === "open") {
-      void actions.reopen(task.row.id);
+      void actions.reopen(task.row.source, task.row.id);
     } else if (targetStatus === "archived") {
-      void actions.archive(task.row.id, false);
+      void actions.archive(task.row.source, task.row.id, false);
     }
   }
 
-  function focusTask(id: string) {
-    const kids = index.childrenByParent.get(id) ?? [];
+  function focusTask(key: string) {
+    const kids = index.childrenByParent.get(key) ?? [];
     if (kids.length === 0) return;
-    setFocusId(id);
-    setSelectedId(kids[0].id);
+    setFocusKey(key);
+    setSelectedKey(taskKey(kids[0].source, kids[0].id));
   }
 
   function selectFocusCrumb(crumb: TaskRow) {
-    setFocusId(crumb.id);
-    const kids = index.childrenByParent.get(crumb.id) ?? [];
-    setSelectedId((kids[0] ?? crumb).id);
+    const key = taskKey(crumb.source, crumb.id);
+    setFocusKey(key);
+    const kids = index.childrenByParent.get(key) ?? [];
+    setSelectedKey(kids[0] ? taskKey(kids[0].source, kids[0].id) : key);
   }
 
   function exitFocus() {
-    setFocusId(null);
-    if (crumbs[0]) setSelectedId(crumbs[0].id);
+    setFocusKey(null);
+    if (crumbs[0]) setSelectedKey(taskKey(crumbs[0].source, crumbs[0].id));
   }
 
   function updateFilter<K extends keyof TaskFilterState>(key: K, value: TaskFilterState[K]) {
@@ -287,15 +389,19 @@ function TasksWorkspace({ source }: { source?: string }) {
 
   function openNewTaskDialog() {
     actions.clearError();
+    const defaultSource = activeFocusTask
+      ? activeFocusTask.source
+      : selected && hasSource(sources, selected.row.source)
+        ? selected.row.source
+        : sourceList[0];
     setFormDialog({
       mode: "create",
-      defaultParent: activeFocusId,
+      source: defaultSource,
+      defaultParent: activeFocusTask?.id ?? null,
       defaultProject:
         filters.project !== "all" && filters.project !== "__none__"
           ? filters.project
-          : activeFocusId
-            ? index.byId.get(activeFocusId)?.project
-            : null,
+          : (activeFocusTask?.project ?? null),
     });
   }
 
@@ -313,8 +419,8 @@ function TasksWorkspace({ source }: { source?: string }) {
         visibleOptionalFilters.length > 0
       : hasActiveExtraFilters(filters) || visibleOptionalFilters.length > 0;
 
-  const listHeading = activeFocusId
-    ? `Subtasks of ${activeFocusId}`
+  const listHeading = activeFocusTask
+    ? `Subtasks of ${activeFocusTask.id}`
     : filtered.searchingAllLevels
       ? "Matching tasks"
       : "Task";
@@ -322,6 +428,12 @@ function TasksWorkspace({ source }: { source?: string }) {
   const visibleTasks = filtered.tasks.slice(0, visibleLimit);
   const remainingCount = filtered.tasks.length - visibleTasks.length;
   const projectLabelOf = (id?: string | null) => (id ? (projectPathById.get(id) ?? id) : null);
+
+  function retryFailedWorkspaces() {
+    for (const q of workspaceQueries) {
+      if (q.isError) void q.refetch();
+    }
+  }
 
   return (
     <main
@@ -342,7 +454,7 @@ function TasksWorkspace({ source }: { source?: string }) {
         searchPending={searchPending}
         onProjectChange={(project) => {
           setFilters((current) => ({ ...current, project }));
-          setFocusId(null);
+          setFocusKey(null);
         }}
         onToggleStatus={(status) =>
           setFilters((current) => ({
@@ -362,28 +474,33 @@ function TasksWorkspace({ source }: { source?: string }) {
         onNewTask={openNewTaskDialog}
       />
 
-      {searching && bodiesQuery.isError && (
+      {anyData && sourceFailures.length > 0 && (
+        <TasksSourceErrorBar failures={sourceFailures} onRetry={retryFailedWorkspaces} />
+      )}
+
+      {searching && bodiesQuery.isError && bodiesQuery.error && (
         <TasksSearchErrorBar error={bodiesQuery.error} onRetry={() => void bodiesQuery.refetch()} />
       )}
 
-      {tasksQuery.isPending && !tasksQuery.data ? (
-        <TasksLoadingState machine={machine} />
-      ) : tasksQuery.isError && !tasksQuery.data ? (
+      {allPending ? (
+        <TasksLoadingState machine={machineLabel} />
+      ) : allErrored ? (
         <TasksErrorState
-          machine={machine}
-          error={tasksQuery.error}
-          onRetry={() => void tasksQuery.refetch()}
+          machine={machineLabel}
+          error={workspaceQueries[0]?.error}
+          onRetry={retryFailedWorkspaces}
         />
       ) : (
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {viewMode === "board" ? (
             <TasksBoardPane
-              activeFocusId={activeFocusId}
+              multiSource={multiSource}
+              activeFocusId={activeFocusKey}
               crumbs={crumbs}
               tasks={filtered.tasks}
               selectedStatuses={filters.statuses}
               archivedCount={filtered.counts.archived}
-              selectedId={selected?.row.id ?? null}
+              selectedId={selected?.key ?? null}
               detailOpen={boardDetailOpen}
               mobileDetailOpen={mobileDetailOpen}
               hasSelected={Boolean(selected)}
@@ -391,48 +508,50 @@ function TasksWorkspace({ source }: { source?: string }) {
               projectLabelOf={projectLabelOf}
               onSelectCrumb={selectFocusCrumb}
               onExitFocus={exitFocus}
-              onSelectTask={(id) => selectTask(id)}
-              onFocusTask={(id) => focusTask(id)}
+              onSelectTask={(key) => selectTask(key)}
+              onFocusTask={(key) => focusTask(key)}
               onMoveStatus={handleMoveTaskStatus}
               onNewTask={openNewTaskDialog}
             />
           ) : (
             <TasksTableView
-              machine={machine}
+              machine={machineLabel}
+              multiSource={multiSource}
               hasAnyTasks={rawTasks.length > 0}
               searchPending={searchPending}
               filters={filters}
-              activeFocusId={activeFocusId}
+              activeFocusId={activeFocusKey}
               crumbs={crumbs}
               listHeading={listHeading}
               sort={sort}
               visibleTasks={visibleTasks}
               remainingCount={remainingCount}
-              selectedId={selected?.row.id ?? null}
+              selectedId={selected?.key ?? null}
               mobileHidden={Boolean(mobileDetailOpen && selected)}
               projectLabelOf={projectLabelOf}
               onSelectCrumb={selectFocusCrumb}
               onExitFocus={exitFocus}
               onToggleSort={(column) => setSort((current) => toggleTaskSort(current, column))}
-              onSelectTask={(id) => selectTask(id)}
-              onFocusTask={(id) => focusTask(id)}
+              onSelectTask={(key) => selectTask(key)}
+              onFocusTask={(key) => focusTask(key)}
               onShowMore={() => setVisibleLimit((prev) => prev + PAGE_SIZE)}
               onResetFilters={resetAllFilters}
               onShowAllStatuses={() => setFilters((current) => ({ ...current, statuses: [] }))}
-              onNewTask={() => setFormDialog({ mode: "create", defaultParent: activeFocusId })}
+              onNewTask={openNewTaskDialog}
             />
           )}
 
           {(viewMode === "list" || (boardDetailOpen && selected)) && (
             <TasksDetailColumn
               viewMode={viewMode}
+              multiSource={multiSource}
               mobileDetailOpen={mobileDetailOpen}
               selected={selected}
               subtasks={selectedSubtasks}
               projectLabel={selected ? projectLabelOf(selected.row.project) : null}
               detail={detailQuery.data}
               detailLoading={detailQuery.isPending}
-              source={source}
+              source={selectedSource}
               busy={actions.busy}
               actionError={actions.error}
               onBackToList={() => {
@@ -440,23 +559,25 @@ function TasksWorkspace({ source }: { source?: string }) {
                 setBoardDetailOpen(false);
               }}
               onClose={viewMode === "board" ? () => setBoardDetailOpen(false) : undefined}
-              onFocus={() => selected && focusTask(selected.row.id)}
+              onFocus={() => selected && focusTask(selected.key)}
               onSelectParent={(parentId) => {
-                const parent = index.byId.get(parentId);
+                const parentKey = taskKey(selectedSource, parentId);
+                const parent = index.byId.get(parentKey);
                 if (!parent) return;
-                setFocusId(parent.parent ?? null);
-                selectTask(parent.id);
+                setFocusKey(parent.parent ? taskKey(parent.source, parent.parent) : null);
+                selectTask(parentKey);
               }}
               onOpenSubtask={(subtaskId) => {
                 if (!selected) return;
-                setFocusId(selected.row.id);
-                selectTask(subtaskId);
+                setFocusKey(selected.key);
+                selectTask(taskKey(selected.row.source, subtaskId));
               }}
               onAddSubtask={() => {
                 if (!selected) return;
                 actions.clearError();
                 setFormDialog({
                   mode: "create",
+                  source: selected.row.source,
                   defaultParent: selected.row.id,
                   defaultProject: selected.row.project ?? null,
                 });
@@ -465,18 +586,22 @@ function TasksWorkspace({ source }: { source?: string }) {
                 actions.clearError();
                 setFormDialog({ mode: "edit", task });
               }}
-              onComplete={async (id, result) => Boolean(await actions.complete(id, result))}
-              onReopen={async (id) => Boolean(await actions.reopen(id))}
-              onArchive={async (id, cascade) => Boolean(await actions.archive(id, cascade))}
+              onComplete={async (id, result) =>
+                Boolean(await actions.complete(selectedSource, id, result))
+              }
+              onReopen={async (id) => Boolean(await actions.reopen(selectedSource, id))}
+              onArchive={async (id, cascade) =>
+                Boolean(await actions.archive(selectedSource, id, cascade))
+              }
               onGiveUp={() => {
                 if (!selected) return;
                 actions.clearError();
-                setGiveUpTaskId(selected.row.id);
+                setGiveUpTaskKey(selected.key);
               }}
               onDelete={() => {
                 if (!selected) return;
                 actions.clearError();
-                setDeleteTaskId(selected.row.id);
+                setDeleteTaskKey(selected.key);
               }}
             />
           )}
@@ -484,35 +609,46 @@ function TasksWorkspace({ source }: { source?: string }) {
       )}
 
       <TasksDialogs
-        source={source}
+        availableSources={sourceList}
         formDialog={formDialog}
-        givingUpTask={giveUpTaskId ? index.byId.get(giveUpTaskId) : undefined}
-        deletingTask={deleteTaskId ? index.byId.get(deleteTaskId) : undefined}
-        projectOptions={projectOptions}
-        rawTasks={rawTasks}
+        givingUpTask={giveUpTaskKey ? index.byId.get(giveUpTaskKey) : undefined}
+        deletingTask={deleteTaskKey ? index.byId.get(deleteTaskKey) : undefined}
+        projectOptionsBySource={projectOptionsBySource}
+        rawTasksBySource={rawTasksBySource}
         busy={actions.busy}
         error={actions.error}
         onClearError={actions.clearError}
+        onChangeFormSource={(nextSource) =>
+          setFormDialog((current) =>
+            current?.mode === "create" ? { ...current, source: nextSource } : current,
+          )
+        }
         onCloseForm={() => setFormDialog(null)}
-        onCreate={async (input) => {
-          const beforeIds = new Set(rawTasks.map((t) => t.id));
-          const state = await actions.create(input);
+        onCreate={async (targetSource, input) => {
+          const existing = rawTasksBySource.get(sourceKey(targetSource)) ?? [];
+          const beforeIds = new Set(existing.map((t) => t.id));
+          const state = await actions.create(targetSource, input);
           if (!state) return false;
           const created = state.tasks.find((t) => !beforeIds.has(t.id));
-          if (created) setSelectedId(created.id);
+          if (created) setSelectedKey(taskKey(targetSource, created.id));
           return true;
         }}
-        onUpdate={async (input) => Boolean(await actions.update(input))}
-        onGiveUp={async (taskId, reason) => Boolean(await actions.giveUp(taskId, reason))}
-        onCloseGiveUp={() => setGiveUpTaskId(null)}
+        onUpdate={async (targetSource, input) => Boolean(await actions.update(targetSource, input))}
+        onGiveUp={async (targetSource, taskId, reason) =>
+          Boolean(await actions.giveUp(targetSource, taskId, reason))
+        }
+        onCloseGiveUp={() => setGiveUpTaskKey(null)}
         onConfirmDelete={async (task) => {
-          const ok = await actions.remove(task.id);
+          const ok = await actions.remove(task.source, task.id);
           if (!ok) return;
-          setDeleteTaskId(null);
-          if (selectedId === task.id) setSelectedId(null);
-          if (focusId === task.id) setFocusId(task.parent ?? null);
+          const removedKey = taskKey(task.source, task.id);
+          setDeleteTaskKey(null);
+          if (selectedKey === removedKey) setSelectedKey(null);
+          if (focusKey === removedKey) {
+            setFocusKey(task.parent ? taskKey(task.source, task.parent) : null);
+          }
         }}
-        onCloseDelete={() => setDeleteTaskId(null)}
+        onCloseDelete={() => setDeleteTaskKey(null)}
       />
     </main>
   );

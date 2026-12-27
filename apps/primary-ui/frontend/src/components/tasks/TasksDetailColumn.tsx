@@ -5,6 +5,7 @@ import { TaskDetailPane } from "./TaskDetailPane";
 
 export function TasksDetailColumn({
   viewMode,
+  multiSource = false,
   mobileDetailOpen,
   selected,
   subtasks,
@@ -28,6 +29,7 @@ export function TasksDetailColumn({
   onDelete,
 }: {
   viewMode: TaskViewMode;
+  multiSource?: boolean;
   mobileDetailOpen: boolean;
   selected: EnrichedTask | undefined;
   subtasks: EnrichedTask[];
@@ -65,6 +67,7 @@ export function TasksDetailColumn({
       {selected ? (
         <TaskDetailPane
           task={selected}
+          multiSource={multiSource}
           subtasks={subtasks}
           projectLabel={projectLabel}
           detail={detail}

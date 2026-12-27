@@ -9,7 +9,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
-import { setTasksSource } from "../../lib/tasks-source";
+import { setTasksSource, setTasksSources } from "../../lib/tasks-source";
 import { Tasks } from "../../pages/Tasks";
 
 const schema = buildSchema(
@@ -554,4 +554,98 @@ test("board cards show a working indicator when an agent is running on the task"
     .findAll((n) => n.attributes["data-slot"] === "task-card-running-agent")
     .map((n) => n.textContent);
   assert.deepEqual(extraAgents3, ["adi-dev", "reviewer"]);
+});
+
+test("multi-machine tasks merge stores, disambiguate identical IDs, and route actions per machine", async (context) => {
+  const localServer = new FakeServer([
+    {
+      id: "T-1",
+      title: "Local task one",
+      details: "Local harbour instructions",
+      updatedAt: 1_700_000_200,
+    },
+  ]);
+  const studioServer = new FakeServer([
+    {
+      id: "T-1",
+      title: "Studio task one",
+      details: "Studio lighthouse instructions",
+      updatedAt: 1_700_000_100,
+    },
+    {
+      id: "T-2",
+      title: "Studio task two",
+      details: "Second studio task",
+      updatedAt: 1_700_000_050,
+    },
+  ]);
+
+  const combinedServer = new FakeServer([]);
+  let asked = 0;
+  const multiFetch = async (url: string, init?: RequestInit) => {
+    asked += 1;
+    if (url.includes("/node/studio/")) return studioServer.fetch(url, init);
+    return localServer.fetch(url, init);
+  };
+  const settleBoth = async () => {
+    for (let quiet = 0, prev = asked; quiet < 4; quiet += 1) {
+      await act(async () => new Promise((resolve) => setTimeout(resolve)));
+      if (prev !== asked) quiet = 0;
+      prev = asked;
+    }
+  };
+  Object.defineProperty(combinedServer, "fetch", { value: multiFetch });
+  Object.defineProperty(combinedServer, "settle", { value: settleBoth });
+
+  setTasksSources({ local: true, nodes: ["studio"] });
+  const page = await openTasks(context, combinedServer, "/tasks");
+
+  // Both machines' T-1 rows are shown without colliding, along with studio's T-2.
+  assert.deepEqual(page.listed(), ["T-1", "T-1", "T-2"]);
+  assert.match(page.text(), /Local task one/);
+  assert.match(page.text(), /Studio task one/);
+  assert.match(page.text(), /This machine/);
+  assert.match(page.text(), /studio/);
+
+  // Searching details spans both machines.
+  await page.search("lighthouse");
+  assert.deepEqual(page.listed(), ["T-1"]);
+  assert.match(page.detail(), /Studio lighthouse instructions/);
+
+  // Completing the studio task sends the mutation to studio, never local.
+  await page.click("More actions");
+  await page.click("Mark done");
+  assert.equal(studioServer.asksFor("CompleteTask"), 1);
+  assert.equal(localServer.asksFor("CompleteTask"), 0);
+});
+
+test("multi-machine tasks stay usable when one selected machine is offline", async (context) => {
+  const localServer = new FakeServer([
+    { id: "T-1", title: "Local healthy task", details: "Still works" },
+  ]);
+  const combinedServer = new FakeServer([]);
+  let asked = 0;
+  const multiFetch = async (url: string, init?: RequestInit) => {
+    asked += 1;
+    if (url.includes("/node/studio/")) {
+      return Response.json({ error: "studio is unreachable" }, { status: 502 });
+    }
+    return localServer.fetch(url, init);
+  };
+  const settleBoth = async () => {
+    for (let quiet = 0, prev = asked; quiet < 4; quiet += 1) {
+      await act(async () => new Promise((resolve) => setTimeout(resolve)));
+      if (prev !== asked) quiet = 0;
+      prev = asked;
+    }
+  };
+  Object.defineProperty(combinedServer, "fetch", { value: multiFetch });
+  Object.defineProperty(combinedServer, "settle", { value: settleBoth });
+
+  setTasksSources({ local: true, nodes: ["studio"] });
+  const page = await openTasks(context, combinedServer, "/tasks");
+
+  assert.deepEqual(page.listed(), ["T-1"]);
+  assert.match(page.text(), /Local healthy task/);
+  assert.match(page.text(), /Couldn’t load tasks from studio/);
 });

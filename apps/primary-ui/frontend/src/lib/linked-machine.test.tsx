@@ -16,9 +16,9 @@ import {
 import { NodeSelector } from "../components/NodeSelector";
 import { ChatSelectionProvider } from "./app-chat-selection";
 import { setFilesSource, useFilesSource } from "./files-source";
-import { setKnowledgeSource, useKnowledgeSource } from "./knowledge-source";
-import { useLinkedMachine } from "./linked-machine";
-import { readTasksSource, setTasksSource, useTasksSource } from "./tasks-source";
+import { setKnowledgeSource, useKnowledgeSources } from "./knowledge-source";
+import { useLinkedMachine, useLinkedMachineSources } from "./linked-machine";
+import { readTasksSources, setTasksSource, useTasksSources } from "./tasks-source";
 
 /** As much of a DOM node as React draws the picker with and a test clicks. */
 class FakeNode {
@@ -73,8 +73,8 @@ class FakeNode {
   }
 }
 
-/** Follows a link from a chat to a page that draws only the picker of its topbar. */
-async function openPage(
+/** Follows a link from a chat to a single-machine page that draws only the picker of its topbar. */
+async function openSinglePage(
   context: TestContext,
   link: string,
   useChoice: Parameters<typeof useLinkedMachine>[0],
@@ -151,55 +151,138 @@ async function openPage(
   return { page, picker };
 }
 
-for (const { link, next, useChoice } of [
-  {
-    link: "/files?path=notes.md&node=studio#L3",
-    next: "/files?path=notes.md#L3",
-    useChoice: useFilesSource,
-  },
-  {
-    link: "/knowledge?base=team&node=studio",
-    next: "/knowledge?base=team",
-    useChoice: useKnowledgeSource,
-  },
-  { link: "/tasks/T-1?node=studio", next: "/tasks/T-1", useChoice: useTasksSource },
-])
-  test(`a machine picked on a page opened from a link replaces the link's: ${link}`, async (context) => {
-    const { page, picker } = await openPage(context, link, useChoice);
-    assert.equal(page.source, "studio");
-    assert.equal(picker.label(), "studio");
+/** Follows a link from a chat to a multi-machine page that draws only the picker of its topbar. */
+async function openMultiPage(
+  context: TestContext,
+  link: string,
+  useSources: Parameters<typeof useLinkedMachineSources>[0],
+) {
+  const page = {} as {
+    sourceList: (string | undefined)[];
+    address: string;
+    navigate: NavigateFunction;
+  };
+  const document = {
+    nodeType: 9,
+    body: undefined as FakeNode | undefined,
+    addEventListener() {},
+    removeEventListener() {},
+    createElement: (tag: string) => new FakeNode(document, tag),
+    createElementNS: (_namespace: string, tag: string) => new FakeNode(document, tag),
+    createTextNode: (text: string) => new FakeNode(document, "", text),
+  };
+  const topbar = new FakeNode(document, "div");
+  const menu = (document.body = new FakeNode(document, "body"));
+  const globals: Record<string, unknown> = {
+    IS_REACT_ACT_ENVIRONMENT: true,
+    document,
+    window: {
+      innerWidth: 1280,
+      innerHeight: 800,
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+      HTMLIFrameElement: class {},
+    },
+    fetch: () => new Promise(() => {}),
+  };
+  const originals = Object.keys(globals).map(
+    (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
+  );
+  Object.assign(globalThis, globals);
 
-    await picker.pick("This machine");
-    assert.equal(page.address, next);
-    assert.equal(page.source, undefined);
-    assert.equal(picker.label(), "This machine");
-
-    // Going back leads to the chat, not to the link's machine again.
-    await act(async () => page.navigate(-1));
-    assert.equal(page.address, "/chats/run-1");
+  function Page() {
+    const address = useLocation();
+    page.sourceList = useLinkedMachineSources(useSources).sourceList;
+    page.address = createPath(address);
+    page.navigate = useNavigate();
+    return <NodeSelector pathname={address.pathname} />;
+  }
+  const root = createRoot(topbar as unknown as Element);
+  context.after(async () => {
+    await act(async () => root.unmount());
+    for (const forget of [setFilesSource, setKnowledgeSource, setTasksSource]) forget();
+    for (const [name, original] of originals) {
+      if (original) Object.defineProperty(globalThis, name, original);
+      else Reflect.deleteProperty(globalThis, name);
+    }
   });
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter initialEntries={["/chats/run-1", link]}>
+          <ChatSelectionProvider>
+            <Page />
+          </ChatSelectionProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    ),
+  );
+  const picker = {
+    label: () => topbar.buttons[0].textContent,
+    async toggle(machine: string) {
+      if (menu.buttons.length === 0) await act(async () => topbar.buttons[0].click());
+      const item = menu.buttons.find((button) => button.textContent === machine);
+      assert.ok(item, `the picker offers ${machine}`);
+      await act(async () => item.click());
+    },
+  };
+  return { page, picker };
+}
+
+test("a machine picked on a single-machine page opened from a link replaces the link's: /files", async (context) => {
+  const { page, picker } = await openSinglePage(
+    context,
+    "/files?path=notes.md&node=studio#L3",
+    useFilesSource,
+  );
+  assert.equal(page.source, "studio");
+  assert.equal(picker.label(), "studio");
+
+  await picker.pick("This machine");
+  assert.equal(page.address, "/files?path=notes.md#L3");
+  assert.equal(page.source, undefined);
+  assert.equal(picker.label(), "This machine");
+
+  // Going back leads to the chat, not to the link's machine again.
+  await act(async () => page.navigate(-1));
+  assert.equal(page.address, "/chats/run-1");
+});
 
 test("the picker leaves a chat's address alone, which says whose conversation is open", async (context) => {
   const link = "/chats/run-2?node=studio";
-  const { page, picker } = await openPage(context, link, useTasksSource);
+  const { page, picker } = await openSinglePage(context, link, useFilesSource);
   assert.equal(picker.label(), "2 machines");
   await picker.pick("This machine");
   assert.equal(picker.label(), "studio");
   assert.equal(page.address, link);
 });
 
-test("a link's machine stays the page's choice until a pick or another link", async (context) => {
-  const { page, picker } = await openPage(context, "/tasks/T-1?node=studio", useTasksSource);
-  await act(async () => page.navigate("/tasks"));
-  assert.equal(page.source, "studio");
+for (const { link, useSources } of [
+  { link: "/knowledge?base=team&node=studio", useSources: useKnowledgeSources },
+  { link: "/tasks/T-1?node=studio", useSources: useTasksSources },
+])
+  test(`a multi-machine page includes the link's machine and lets machines toggle like chats: ${link}`, async (context) => {
+    const { page, picker } = await openMultiPage(context, link, useSources);
+    assert.deepEqual(page.sourceList, [undefined, "studio"]);
+    assert.equal(picker.label(), "2 machines");
 
-  await picker.pick("This machine");
-  assert.equal(page.source, undefined);
+    // Unchecking "This machine" leaves studio selected and keeps the link's address.
+    await picker.toggle("This machine");
+    assert.deepEqual(page.sourceList, ["studio"]);
+    assert.equal(picker.label(), "studio");
+    assert.equal(page.address, link);
 
-  await act(async () => page.navigate("/tasks/T-2?node=studio"));
-  assert.equal(page.source, "studio");
-  assert.equal(readTasksSource(), "studio");
-});
+    // Re-checking "This machine" selects both machines again while the menu stays open.
+    await picker.toggle("This machine");
+    assert.deepEqual(page.sourceList, [undefined, "studio"]);
+    assert.equal(picker.label(), "2 machines");
+
+    // Unchecking "studio" removes it without the address re-adding it.
+    await picker.toggle("studio");
+    assert.deepEqual(page.sourceList, [undefined]);
+    assert.equal(picker.label(), "This machine");
+  });
 
 /** Clicks a link to a task of `source`. Whether an address opens then, and where, is up to the test. */
 function clickTaskLink(href: string, source?: string, keys: { metaKey?: boolean } = {}) {
@@ -207,27 +290,27 @@ function clickTaskLink(href: string, source?: string, keys: { metaKey?: boolean 
   setTasksSource.linkHandlers(source).onClick(click as MouseEvent<HTMLAnchorElement>);
 }
 
-test("a reference opened in another tab leaves a linked page on its machine", async (context) => {
-  const { page, picker } = await openPage(context, "/tasks/T-1?node=studio", useTasksSource);
+test("a reference opened in another tab leaves a multi-machine page's selection untouched", async (context) => {
+  const { page, picker } = await openMultiPage(context, "/tasks/T-1?node=studio", useTasksSources);
+  await picker.toggle("This machine");
+  assert.deepEqual(page.sourceList, ["studio"]);
+
   await act(async () => clickTaskLink("/tasks/T-9?node=server", "server", { metaKey: true }));
-  assert.equal(page.source, "studio");
+  assert.deepEqual(page.sourceList, ["studio"]);
   assert.equal(picker.label(), "studio");
   await act(async () => page.navigate("/tasks"));
-  assert.equal(page.source, "studio");
+  assert.deepEqual(page.sourceList, ["studio"]);
 });
 
-for (const { named, href, shown } of [
-  { named: "server", href: "/tasks/T-9?node=server", shown: "server" },
-  // It stands in a text of the page's machine, so that one is meant.
-  { named: undefined, href: "/tasks/T-9", shown: "studio" },
-])
-  test(`a click on a reference that names ${named ?? "no machine"} leads a linked page to ${shown}`, async (context) => {
-    const { page, picker } = await openPage(context, "/tasks/T-1?node=studio", useTasksSource);
-    await act(async () => {
-      clickTaskLink(href, named);
-      page.navigate(href);
-    });
-    assert.equal(page.address, href);
-    assert.equal(page.source, shown);
-    assert.equal(picker.label(), shown);
+test("clicking a task reference in the same tab adds its machine to the selection", async (context) => {
+  const { page, picker } = await openMultiPage(context, "/tasks/T-1?node=studio", useTasksSources);
+  await picker.toggle("This machine");
+  assert.deepEqual(readTasksSources(), { local: false, nodes: ["studio"] });
+
+  await act(async () => {
+    clickTaskLink("/tasks/T-9?node=server", "server");
+    page.navigate("/tasks/T-9?node=server");
   });
+  assert.deepEqual(page.sourceList, ["server", "studio"]);
+  assert.equal(picker.label(), "2 machines");
+});

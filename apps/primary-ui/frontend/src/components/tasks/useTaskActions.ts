@@ -19,18 +19,21 @@ import {
   type WholeTaskRow,
 } from "../../lib/tasks";
 
-export function useTaskActions(source?: string) {
+export function useTaskActions() {
   const cache = useQueryClient();
-  const key = tasksWorkspaceKey(source);
   const pending = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function runAction(action: () => Promise<TasksState>): Promise<TasksState | null> {
+  async function runAction(
+    source: string | undefined,
+    action: () => Promise<TasksState>,
+  ): Promise<TasksState | null> {
     if (pending.current) return null;
     pending.current = true;
     setBusy(true);
     setError(null);
+    const key = tasksWorkspaceKey(source);
     try {
       const next = await action();
       await cache.cancelQueries({ queryKey: key });
@@ -52,15 +55,15 @@ export function useTaskActions(source?: string) {
     }
   }
 
-  async function create(input: NewTaskInput) {
-    const next = await runAction(() => createTask(source, input));
+  async function create(source: string | undefined, input: NewTaskInput) {
+    const next = await runAction(source, () => createTask(source, input));
     if (next && input.details) void cache.invalidateQueries({ queryKey: taskBodiesKey(source) });
     return next;
   }
 
-  async function update(input: UpdateTaskInput) {
+  async function update(source: string | undefined, input: UpdateTaskInput) {
     const { id, details } = input;
-    const next = await runAction(() => updateTask(source, input));
+    const next = await runAction(source, () => updateTask(source, input));
     if (next && details !== undefined) {
       // The list in the answer lacks them, so the pane would show the old ones until its next read.
       cache.setQueryData<WholeTaskRow | null>(
@@ -78,10 +81,15 @@ export function useTaskActions(source?: string) {
     clearError: () => setError(null),
     create,
     update,
-    complete: (id: string, result?: unknown) => runAction(() => completeTask(source, id, result)),
-    reopen: (id: string) => runAction(() => reopenTask(source, id)),
-    archive: (id: string, cascade = false) => runAction(() => archiveTask(source, id, cascade)),
-    giveUp: (id: string, reason: string) => runAction(() => giveUpTask(source, id, reason)),
-    remove: (id: string) => runAction(() => deleteTask(source, id)),
+    complete: (source: string | undefined, id: string, result?: unknown) =>
+      runAction(source, () => completeTask(source, id, result)),
+    reopen: (source: string | undefined, id: string) =>
+      runAction(source, () => reopenTask(source, id)),
+    archive: (source: string | undefined, id: string, cascade = false) =>
+      runAction(source, () => archiveTask(source, id, cascade)),
+    giveUp: (source: string | undefined, id: string, reason: string) =>
+      runAction(source, () => giveUpTask(source, id, reason)),
+    remove: (source: string | undefined, id: string) =>
+      runAction(source, () => deleteTask(source, id)),
   };
 }

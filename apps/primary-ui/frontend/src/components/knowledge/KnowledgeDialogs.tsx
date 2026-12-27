@@ -1,4 +1,5 @@
 import { ConfirmDialog } from "../settings/ConfirmDialog";
+import { sourceKey } from "../../lib/app-chat-sources";
 import type {
   EditKnowledgeNoteInput,
   KnowledgeAgentOption,
@@ -15,18 +16,24 @@ import { BaseFormDialog } from "./BaseFormDialog";
 import { NoteFormDialog } from "./NoteFormDialog";
 
 export type NoteDialogState =
-  { mode: "create"; baseId: string } | { mode: "edit"; note: KnowledgeNoteDto } | null;
+  | { mode: "create"; source?: string; baseId: string }
+  | { mode: "edit"; note: KnowledgeNoteDto }
+  | null;
+
+export type BaseDialogState = { level: KnowledgeLevel; source?: string } | null;
+
+const emptyBaseMap: ReadonlyMap<string, KnowledgeBaseDto> = new Map();
 
 export function KnowledgeDialogs({
-  source,
+  availableSources,
   noteDialog,
-  baseDialogLevel,
+  baseDialog,
   deleteBaseTarget,
   deleteNoteTarget,
-  baseById,
-  projects,
-  agents,
-  providers,
+  baseByIdBySource,
+  projectsBySource,
+  agentsBySource,
+  providersBySource,
   similarityScope,
   busy,
   error,
@@ -36,6 +43,7 @@ export function KnowledgeDialogs({
   onCreateNote,
   onEditNote,
   onCloseNoteDialog,
+  onChangeBaseDialogSource,
   onCreateBase,
   onCloseBaseDialog,
   onConfirmDeleteBase,
@@ -43,65 +51,77 @@ export function KnowledgeDialogs({
   onConfirmDeleteNote,
   onCloseDeleteNote,
 }: {
-  source?: string;
+  availableSources: readonly (string | undefined)[];
   noteDialog: NoteDialogState;
-  baseDialogLevel: KnowledgeLevel | null;
+  baseDialog: BaseDialogState;
   deleteBaseTarget: KnowledgeBaseDto | null;
   deleteNoteTarget: KnowledgeNoteDto | null;
-  baseById: ReadonlyMap<string, KnowledgeBaseDto>;
-  projects: readonly SettingsProject[];
-  agents: readonly KnowledgeAgentOption[];
-  providers: readonly KnowledgeProviderDto[];
+  baseByIdBySource: ReadonlyMap<string, ReadonlyMap<string, KnowledgeBaseDto>>;
+  projectsBySource: ReadonlyMap<string, readonly SettingsProject[]>;
+  agentsBySource: ReadonlyMap<string, readonly KnowledgeAgentOption[]>;
+  providersBySource: ReadonlyMap<string, readonly KnowledgeProviderDto[]>;
   similarityScope: SimilarityScope;
   busy: boolean;
   error: string | null;
   labelForBase: (base: KnowledgeBaseDto | null | undefined, fallbackId?: string) => string;
   onChangeSimilarityScope: (next: SimilarityScope) => void;
-  onOpenExistingNote: (baseId: string, noteId: string) => void;
-  onCreateNote: (input: NewKnowledgeNoteInput) => Promise<boolean>;
-  onEditNote: (input: EditKnowledgeNoteInput) => Promise<boolean>;
+  onOpenExistingNote: (source: string | undefined, baseId: string, noteId: string) => void;
+  onCreateNote: (source: string | undefined, input: NewKnowledgeNoteInput) => Promise<boolean>;
+  onEditNote: (source: string | undefined, input: EditKnowledgeNoteInput) => Promise<boolean>;
   onCloseNoteDialog: () => void;
-  onCreateBase: (input: NewKnowledgeBaseInput) => Promise<boolean>;
+  onChangeBaseDialogSource: (source?: string) => void;
+  onCreateBase: (source: string | undefined, input: NewKnowledgeBaseInput) => Promise<boolean>;
   onCloseBaseDialog: () => void;
   onConfirmDeleteBase: (base: KnowledgeBaseDto) => Promise<void>;
   onCloseDeleteBase: () => void;
   onConfirmDeleteNote: (note: KnowledgeNoteDto) => Promise<void>;
   onCloseDeleteNote: () => void;
 }) {
+  const noteSource = noteDialog?.mode === "edit" ? noteDialog.note.node : noteDialog?.source;
+  const noteBaseById = baseByIdBySource.get(sourceKey(noteSource)) ?? emptyBaseMap;
+
+  const baseSource = baseDialog?.source;
+  const baseSourceKey = sourceKey(baseSource);
+
   return (
     <>
       {noteDialog && (
         <NoteFormDialog
-          source={source}
+          source={noteSource}
           mode={noteDialog.mode}
           baseId={noteDialog.mode === "create" ? noteDialog.baseId : noteDialog.note.base}
           baseLabel={labelForBase(
-            baseById.get(noteDialog.mode === "create" ? noteDialog.baseId : noteDialog.note.base),
+            noteBaseById.get(
+              noteDialog.mode === "create" ? noteDialog.baseId : noteDialog.note.base,
+            ),
             noteDialog.mode === "create" ? noteDialog.baseId : noteDialog.note.base,
           )}
-          baseById={baseById}
+          baseById={noteBaseById}
           labelForBase={labelForBase}
           similarityScope={similarityScope}
           onChangeSimilarityScope={onChangeSimilarityScope}
-          onOpenExistingNote={onOpenExistingNote}
+          onOpenExistingNote={(baseId, noteId) => onOpenExistingNote(noteSource, baseId, noteId)}
           note={noteDialog.mode === "edit" ? noteDialog.note : undefined}
           busy={busy}
           error={error}
-          onCreate={onCreateNote}
-          onEdit={onEditNote}
+          onCreate={(input) => onCreateNote(noteSource, input)}
+          onEdit={(input) => onEditNote(noteSource, input)}
           onClose={onCloseNoteDialog}
         />
       )}
 
-      {baseDialogLevel && (
+      {baseDialog && (
         <BaseFormDialog
-          defaultLevel={baseDialogLevel}
-          projects={projects}
-          agents={agents}
-          providers={providers}
+          source={baseSource}
+          availableSources={availableSources}
+          onSourceChange={onChangeBaseDialogSource}
+          defaultLevel={baseDialog.level}
+          projects={projectsBySource.get(baseSourceKey) ?? []}
+          agents={agentsBySource.get(baseSourceKey) ?? []}
+          providers={providersBySource.get(baseSourceKey) ?? []}
           busy={busy}
           error={error}
-          onCreate={onCreateBase}
+          onCreate={(input) => onCreateBase(baseSource, input)}
           onClose={onCloseBaseDialog}
         />
       )}

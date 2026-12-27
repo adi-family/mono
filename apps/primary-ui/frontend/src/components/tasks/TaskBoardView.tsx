@@ -1,7 +1,8 @@
 import { useMemo, useState, type DragEvent } from "react";
-import { Bot, Folder, ListTree, MessageSquare, Plus, Tag, User } from "lucide-react";
+import { Bot, Folder, ListTree, MessageSquare, Network, Plus, Tag, User } from "lucide-react";
 import { Button, cn } from "@design-system/ui";
 
+import { sourceName } from "../../lib/app-chat-sources";
 import {
   boardColumnsFor,
   canDropTaskInStatus,
@@ -18,6 +19,7 @@ import { TaskStatusIcon } from "./TaskStatusIcon";
 const COLUMN_PAGE_SIZE = 50;
 
 export function TaskBoardView({
+  multiSource = false,
   tasks,
   selectedStatuses,
   archivedCount,
@@ -30,6 +32,7 @@ export function TaskBoardView({
   onMoveStatus,
   onNewTask,
 }: {
+  multiSource?: boolean;
   tasks: readonly EnrichedTask[];
   selectedStatuses: readonly TaskUiStatus[];
   archivedCount: number;
@@ -54,8 +57,8 @@ export function TaskBoardView({
 
   function handleDragStart(event: DragEvent<HTMLButtonElement>, item: EnrichedTask) {
     event.dataTransfer.effectAllowed = "move";
-    event.dataTransfer.setData("text/plain", item.row.id);
-    setDragging({ id: item.row.id, status: item.uiStatus });
+    event.dataTransfer.setData("text/plain", item.key);
+    setDragging({ id: item.key, status: item.uiStatus });
   }
 
   function handleDragEnd() {
@@ -77,11 +80,11 @@ export function TaskBoardView({
 
   function handleColumnDrop(event: DragEvent<HTMLDivElement>, column: TaskUiStatus) {
     event.preventDefault();
-    const droppedId = dragging?.id ?? event.dataTransfer.getData("text/plain");
+    const droppedKey = dragging?.id ?? event.dataTransfer.getData("text/plain");
     setDragging(null);
     setDragOverColumn(null);
-    if (!droppedId || busy) return;
-    const item = tasks.find((t) => t.row.id === droppedId);
+    if (!droppedKey || busy) return;
+    const item = tasks.find((t) => t.key === droppedKey);
     if (!item || !canDropTaskInStatus(item.uiStatus, column)) return;
     onMoveStatus(item, column);
   }
@@ -157,8 +160,8 @@ export function TaskBoardView({
               {visible.length > 0 ? (
                 <>
                   {visible.map((item) => {
-                    const isSelected = detailOpen && selectedId === item.row.id;
-                    const isDraggingCard = dragging?.id === item.row.id;
+                    const isSelected = detailOpen && selectedId === item.key;
+                    const isDraggingCard = dragging?.id === item.key;
                     const projLabel = projectLabelOf(item.row.project);
                     const updatedAge = formatRelativeAge(
                       item.row.updated_at || item.row.created_at,
@@ -177,6 +180,7 @@ export function TaskBoardView({
                           ? `${item.runningAgents.join(", ")} are working on this task`
                           : "";
                     const hasMeta = Boolean(
+                      multiSource ||
                       projLabel ||
                       item.row.assignee ||
                       extraRunningAgents.length > 0 ||
@@ -186,18 +190,19 @@ export function TaskBoardView({
 
                     return (
                       <button
-                        key={item.row.id}
+                        key={item.key}
                         type="button"
                         role="listitem"
                         draggable={!busy}
                         data-slot="task-card"
                         data-task-id={item.row.id}
+                        data-source={item.row.source ?? ""}
                         data-selected={isSelected ? "true" : undefined}
                         data-running={isRunning ? "true" : undefined}
                         onDragStart={(event) => handleDragStart(event, item)}
                         onDragEnd={handleDragEnd}
-                        onClick={() => onSelectTask(item.row.id)}
-                        onDoubleClick={() => onFocusTask(item.row.id)}
+                        onClick={() => onSelectTask(item.key)}
+                        onDoubleClick={() => onFocusTask(item.key)}
                         className={cn(
                           "bg-background border-border focus-visible:ring-ring flex w-full cursor-pointer flex-col gap-2 rounded-lg border p-3 text-left shadow-2xs outline-none transition-all focus-visible:ring-2",
                           isSelected
@@ -251,6 +256,19 @@ export function TaskBoardView({
 
                         {hasMeta && (
                           <div className="text-muted-foreground flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px]">
+                            {multiSource && (
+                              <span
+                                data-slot="task-card-source"
+                                className="inline-flex max-w-full items-center gap-1"
+                              >
+                                <Network
+                                  aria-hidden="true"
+                                  strokeWidth={1.5}
+                                  className="size-3 shrink-0"
+                                />
+                                <span className="truncate">{sourceName(item.row.source)}</span>
+                              </span>
+                            )}
                             {projLabel && (
                               <span className="inline-flex max-w-full items-center gap-1">
                                 <Folder

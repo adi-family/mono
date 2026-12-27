@@ -8,10 +8,11 @@ import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 
 import { readFilesSource, setFilesSource } from "../../lib/files-source";
-import { readKnowledgeSource, setKnowledgeSource } from "../../lib/knowledge-source";
+import { readKnowledgeSources, setKnowledgeSource } from "../../lib/knowledge-source";
 import { createMachineChoice } from "../../lib/machine-choice";
+import { createMachineSources } from "../../lib/machine-sources";
 import type { WholeTaskRow } from "../../lib/tasks";
-import { readTasksSource, setTasksSource } from "../../lib/tasks-source";
+import { readTasksSource, readTasksSources, setTasksSource } from "../../lib/tasks-source";
 import { TasksDialogs, type TaskFormDialogState } from "./TasksDialogs";
 
 const task: WholeTaskRow = {
@@ -144,7 +145,9 @@ async function openDialog(
   /** What the page asked the server for, in order, without the fields that JSON leaves out. */
   const sent: { create?: object; update?: object }[] = [];
   function Page() {
-    const [formDialog, setFormDialog] = useState(opened);
+    const [formDialog, setFormDialog] = useState<TaskFormDialogState>(() =>
+      opened && opened.mode === "create" ? { ...opened, source } : opened,
+    );
     const [error, setError] = useState<string | null>(null);
     const answer = (request: (typeof sent)[number]) => {
       sent.push(JSON.parse(JSON.stringify(request)));
@@ -153,18 +156,21 @@ async function openDialog(
     };
     return (
       <TasksDialogs
-        source={source}
+        availableSources={[source]}
         formDialog={formDialog}
         givingUpTask={undefined}
         deletingTask={undefined}
-        projectOptions={[]}
-        rawTasks={[]}
+        projectOptionsBySource={new Map()}
+        rawTasksBySource={new Map()}
         busy={busy}
         error={error}
         onClearError={() => setError(null)}
+        onChangeFormSource={(nextSource) =>
+          setFormDialog((cur) => (cur?.mode === "create" ? { ...cur, source: nextSource } : cur))
+        }
         onCloseForm={() => setFormDialog(null)}
-        onCreate={(create) => answer({ create })}
-        onUpdate={(update) => answer({ update })}
+        onCreate={(_targetSource, create) => answer({ create })}
+        onUpdate={(_targetSource, update) => answer({ update })}
         onGiveUp={async () => false}
         onCloseGiveUp={() => {}}
         onConfirmDelete={async () => {}}
@@ -295,8 +301,8 @@ for (const { source, href } of [
     assert.equal(readTasksSource(), source);
   });
 
-/** The machine on which a page starts in a new tab at `address`. */
-function startOfNewTab(storageKey: string, address?: string) {
+/** The machine on which a single-machine page starts in a new tab at `address`. */
+function startOfNewTabChoice(storageKey: string, address?: string) {
   const { window } = globalThis;
   const { localStorage } = window;
   const newWindow = { localStorage, sessionStorage: storage(), location: { href: address } };
@@ -308,11 +314,18 @@ function startOfNewTab(storageKey: string, address?: string) {
   }
 }
 
-const choices = {
-  tasks: { read: readTasksSource, choose: setTasksSource },
-  knowledge: { read: readKnowledgeSource, choose: setKnowledgeSource },
-  files: { read: readFilesSource, choose: setFilesSource },
-};
+/** The machines on which a multi-machine page starts in a new tab at `address`. */
+function startOfNewTabSources(storageKey: string, address?: string) {
+  const { window } = globalThis;
+  const { localStorage } = window;
+  const newWindow = { localStorage, sessionStorage: storage(), location: { href: address } };
+  Object.assign(globalThis, { window: newWindow });
+  try {
+    return createMachineSources(storageKey).read();
+  } finally {
+    Object.assign(globalThis, { window });
+  }
+}
 
 for (const { text, page } of [
   { text: "After [[adi:task:T-9]]", page: "tasks" },
@@ -323,8 +336,6 @@ for (const { text, page } of [
   { text: "After [the agent](/files?path=agents/coder.toml)", page: "files" },
 ] as const)
   test(`a reference opened in another tab names its machine only there: ${text}`, async (context) => {
-    const { read, choose } = choices[page];
-    const storageKey = `adi-${page}-source`;
     const dialog = await openDialog(context, { mode: "create" });
     await dialog.fill("details", text);
     await dialog.click("Preview");
@@ -337,11 +348,37 @@ for (const { text, page } of [
       { type: "auxclick", button: 1 },
     ]) {
       window.localStorage.clear();
-      // This machine's text, in a tab that has been on the same page of another machine.
-      choose("studio");
-      await link.fire(type, fields);
-      assert.equal(read(), "studio");
-      assert.equal(startOfNewTab(storageKey, link.href), undefined);
-      assert.equal(startOfNewTab(storageKey), "studio");
+      if (page === "files") {
+        // This machine's text, in a tab that has been on the same page of another machine.
+        setFilesSource("studio");
+        await link.fire(type, fields);
+        assert.equal(readFilesSource(), "studio");
+        assert.equal(startOfNewTabChoice("adi-files-source", link.href), undefined);
+        assert.equal(startOfNewTabChoice("adi-files-source"), "studio");
+      } else if (page === "tasks") {
+        setTasksSource("studio");
+        await link.fire(type, fields);
+        assert.deepEqual(readTasksSources(), { local: false, nodes: ["studio"] });
+        assert.deepEqual(startOfNewTabSources("adi-tasks-sources", link.href), {
+          local: true,
+          nodes: ["studio"],
+        });
+        assert.deepEqual(startOfNewTabSources("adi-tasks-sources"), {
+          local: false,
+          nodes: ["studio"],
+        });
+      } else {
+        setKnowledgeSource("studio");
+        await link.fire(type, fields);
+        assert.deepEqual(readKnowledgeSources(), { local: false, nodes: ["studio"] });
+        assert.deepEqual(startOfNewTabSources("adi-knowledge-sources", link.href), {
+          local: true,
+          nodes: ["studio"],
+        });
+        assert.deepEqual(startOfNewTabSources("adi-knowledge-sources"), {
+          local: false,
+          nodes: ["studio"],
+        });
+      }
     }
   });
