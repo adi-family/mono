@@ -113,21 +113,39 @@ struct ChatFolder: Codable, Equatable, Hashable, Identifiable, Sendable {
     }
 }
 
-// MARK: - Tasks API
+// MARK: - Tasks API (GraphQL)
 
 extension NodeAPI {
-    func tasks() async throws -> [TaskDTO] {
-        let reply: TasksReply = try await get("/api/tasks")
-        return reply.tasks
+    private static let taskListFields = """
+        id title status effective project cwd parent tag assignee
+        childrenTotal childrenOpen createdAt updatedAt giveUpReason workflowRun
+        """
+
+    /// Fetch the task tree (without heavy markdown bodies) and linked conversation counts in one query.
+    func tasksWorkspace() async throws -> TasksWorkspaceDTO {
+        let query = """
+            query TasksWorkspace {
+              tasks { \(Self.taskListFields) }
+              taskConversations { taskId count runningAgents }
+            }
+            """
+        return try await graphql(query)
     }
 
-    func taskConversations() async throws -> TaskConversationsDTO {
-        try await get("/api/tasks/conversations")
-    }
-
-    func taskDetail(id: String) async throws -> TaskDetailDTO {
-        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? id
-        return try await get("/api/tasks/detail?id=\(encoded)")
+    /// Fetch one task (including its full markdown `details`) alongside its linked chats, activity, and comments.
+    func taskWithDetail(id: String) async throws -> TaskWithDetailDTO {
+        let query = """
+            query TaskWithDetail($id: String!) {
+              task(id: $id) { \(Self.taskListFields) details }
+              taskDetail(id: $id) {
+                id
+                conversations { agent runId title preview turnCount lastActivity running }
+                activity { kind what at relatedTaskId agent runId }
+                comments { id taskId author body createdAt }
+              }
+            }
+            """
+        return try await graphql(query, variables: ["id": id])
     }
 
     func createTask(
@@ -137,42 +155,89 @@ extension NodeAPI {
         tag: String? = nil,
         parent: String? = nil,
         assignee: String? = nil
-    ) async throws -> TaskDTO {
-        var body: [String: Any] = ["title": title]
-        if let details, !details.isEmpty { body["details"] = details }
-        if let project, !project.isEmpty { body["project"] = project }
-        if let tag, !tag.isEmpty { body["tag"] = tag }
-        if let parent, !parent.isEmpty { body["parent"] = parent }
-        if let assignee, !assignee.isEmpty { body["assignee"] = assignee }
-        return try await post("/api/tasks/create", body)
+    ) async throws {
+        var input: [String: Any] = ["title": title]
+        if let details, !details.isEmpty { input["details"] = details }
+        if let project, !project.isEmpty { input["project"] = project }
+        if let tag, !tag.isEmpty { input["tag"] = tag }
+        if let parent, !parent.isEmpty { input["parent"] = parent }
+        if let assignee, !assignee.isEmpty { input["assignee"] = assignee }
+        let query = """
+            mutation CreateTask($input: CreateTaskInput!) {
+              createTask(input: $input) { id }
+            }
+            """
+        let _: Ignored = try await graphql(query, variables: ["input": input])
     }
 
     func completeTask(id: String) async throws {
-        let _: Ignored = try await post("/api/tasks/complete", ["id": id])
+        let query = """
+            mutation CompleteTask($id: String!) {
+              completeTask(id: $id) { id }
+            }
+            """
+        let _: Ignored = try await graphql(query, variables: ["id": id])
     }
 
     func reopenTask(id: String) async throws {
-        let _: Ignored = try await post("/api/tasks/reopen", ["id": id])
+        let query = """
+            mutation ReopenTask($id: String!) {
+              reopenTask(id: $id) { id }
+            }
+            """
+        let _: Ignored = try await graphql(query, variables: ["id": id])
     }
 
     func archiveTask(id: String, cascade: Bool = false) async throws {
-        let _: Ignored = try await post("/api/tasks/archive", ["id": id, "cascade": cascade])
+        let query = """
+            mutation ArchiveTask($id: String!, $cascade: Boolean) {
+              archiveTask(id: $id, cascade: $cascade) { id }
+            }
+            """
+        let _: Ignored = try await graphql(query, variables: ["id": id, "cascade": cascade])
     }
 
     func addTaskComment(id: String, body: String) async throws {
-        let _: Ignored = try await post("/api/tasks/comments/add", ["id": id, "body": body])
+        let query = """
+            mutation AddTaskComment($id: String!, $body: String!) {
+              addTaskComment(id: $id, body: $body) { id }
+            }
+            """
+        let _: Ignored = try await graphql(query, variables: ["id": id, "body": body])
     }
 }
 
-private struct TasksReply: Decodable {
+struct TasksWorkspaceDTO: Decodable, Sendable {
     let tasks: [TaskDTO]
+    let taskConversations: [TaskConversationCountDTO]
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         tasks = c.value(.tasks, or: [])
+        taskConversations = c.value(.taskConversations, or: [])
     }
 
-    enum CodingKeys: String, CodingKey { case tasks }
+    enum CodingKeys: String, CodingKey { case tasks, taskConversations }
+}
+
+struct TaskConversationCountDTO: Decodable, Equatable, Sendable {
+    let taskID: String
+    let count: Int
+    let runningAgents: [String]
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        taskID = c.value(.taskId, or: "")
+        count = c.value(.count, or: 0)
+        runningAgents = c.value(.runningAgents, or: [])
+    }
+
+    enum CodingKeys: String, CodingKey { case taskId, count, runningAgents }
+}
+
+struct TaskWithDetailDTO: Decodable, Sendable {
+    let task: TaskDTO?
+    let taskDetail: TaskDetailDTO
 }
 
 struct TaskDTO: Decodable, Equatable, Hashable, Identifiable, Sendable {
@@ -207,36 +272,18 @@ struct TaskDTO: Decodable, Equatable, Hashable, Identifiable, Sendable {
         parent = c.optional(.parent)
         tag = c.optional(.tag)
         assignee = c.optional(.assignee)
-        childrenTotal = c.value(.children_total, or: 0)
-        childrenOpen = c.value(.children_open, or: 0)
-        createdAt = c.value(.created_at, or: 0)
-        updatedAt = c.value(.updated_at, or: 0)
-        giveUpReason = c.optional(.give_up_reason)
-        workflowRun = c.optional(.workflow_run)
+        childrenTotal = c.value(.childrenTotal, or: 0)
+        childrenOpen = c.value(.childrenOpen, or: 0)
+        createdAt = c.value(.createdAt, or: 0)
+        updatedAt = c.value(.updatedAt, or: 0)
+        giveUpReason = c.optional(.giveUpReason)
+        workflowRun = c.optional(.workflowRun)
     }
 
     enum CodingKeys: String, CodingKey {
         case id, title, details, status, effective, project, cwd, parent, tag, assignee,
-             children_total, children_open, created_at, updated_at, give_up_reason, workflow_run
+             childrenTotal, childrenOpen, createdAt, updatedAt, giveUpReason, workflowRun
     }
-}
-
-struct TaskConversationsDTO: Decodable, Equatable, Sendable {
-    let counts: [String: Int]
-    let runningAgents: [String: [String]]
-
-    init(counts: [String: Int] = [:], runningAgents: [String: [String]] = [:]) {
-        self.counts = counts
-        self.runningAgents = runningAgents
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        counts = c.value(.counts, or: [:])
-        runningAgents = c.value(.running_agents, or: [:])
-    }
-
-    enum CodingKeys: String, CodingKey { case counts, running_agents }
 }
 
 struct TaskDetailDTO: Decodable, Equatable, Sendable {
@@ -271,16 +318,16 @@ struct TaskConversationDTO: Decodable, Equatable, Hashable, Identifiable, Sendab
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         agent = c.value(.agent, or: "")
-        runID = c.value(.run_id, or: "")
+        runID = c.value(.runId, or: "")
         title = c.value(.title, or: "")
         preview = c.value(.preview, or: "")
-        turnCount = c.value(.turn_count, or: 0)
-        lastActivity = c.value(.last_activity, or: 0)
+        turnCount = c.value(.turnCount, or: 0)
+        lastActivity = c.value(.lastActivity, or: 0)
         running = c.value(.running, or: false)
     }
 
     enum CodingKeys: String, CodingKey {
-        case agent, run_id, title, preview, turn_count, last_activity, running
+        case agent, runId, title, preview, turnCount, lastActivity, running
     }
 }
 
@@ -299,13 +346,13 @@ struct TaskActivityDTO: Decodable, Equatable, Identifiable, Sendable {
         kind = c.value(.kind, or: "")
         what = c.value(.what, or: "")
         at = c.value(.at, or: 0)
-        relatedTaskID = c.optional(.related_task_id)
+        relatedTaskID = c.optional(.relatedTaskId)
         agent = c.optional(.agent)
-        runID = c.optional(.run_id)
+        runID = c.optional(.runId)
     }
 
     enum CodingKeys: String, CodingKey {
-        case kind, what, at, related_task_id, agent, run_id
+        case kind, what, at, relatedTaskId, agent, runId
     }
 }
 
@@ -319,30 +366,63 @@ struct TaskCommentDTO: Decodable, Equatable, Identifiable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = c.value(.id, or: UUID().uuidString)
-        taskID = c.value(.task_id, or: "")
+        taskID = c.value(.taskId, or: "")
         author = c.optional(.author)
         body = c.value(.body, or: "")
-        createdAt = c.value(.created_at, or: 0)
+        createdAt = c.value(.createdAt, or: 0)
     }
 
-    enum CodingKeys: String, CodingKey { case id, task_id, author, body, created_at }
+    enum CodingKeys: String, CodingKey { case id, taskId, author, body, createdAt }
 }
 
-// MARK: - Knowledge API
+// MARK: - Knowledge API (GraphQL)
 
 extension NodeAPI {
+    private static let knowledgeNoteFields =
+        "id base title body tags source embedded chunks createdAt updatedAt"
+
     func knowledgeBases() async throws -> KnowledgeStateDTO {
-        try await get("/api/knowledge")
+        struct DataReply: Decodable { let knowledge: KnowledgeStateDTO }
+        let query = """
+            query Knowledge {
+              knowledge {
+                model
+                bases {
+                  id level owner name provider description memory notes embedded stale error createdAt updatedAt
+                }
+              }
+            }
+            """
+        let reply: DataReply = try await graphql(query)
+        return reply.knowledge
     }
 
     func knowledgeNotes(base: String, limit: Int = 200) async throws -> [KnowledgeNoteDTO] {
-        let reply: KnowledgeNotesReply = try await post(
-            "/api/knowledge/notes", ["base": base, "limit": limit])
-        return reply.notes
+        struct DataReply: Decodable { let knowledgeNotes: KnowledgeNotesReply }
+        let query = """
+            query KnowledgeNotes($base: String!, $limit: Int) {
+              knowledgeNotes(base: $base, limit: $limit) {
+                base
+                notes { \(Self.knowledgeNoteFields) }
+              }
+            }
+            """
+        let reply: DataReply = try await graphql(query, variables: ["base": base, "limit": limit])
+        return reply.knowledgeNotes.notes
     }
 
     func knowledgeNote(base: String, id: String) async throws -> KnowledgeNoteDTO {
-        try await post("/api/knowledge/note/get", ["base": base, "id": id])
+        struct DataReply: Decodable { let knowledgeNote: KnowledgeNoteDTO? }
+        let query = """
+            query KnowledgeNote($base: String!, $id: String!) {
+              knowledgeNote(base: $base, id: $id) { \(Self.knowledgeNoteFields) }
+            }
+            """
+        let reply: DataReply = try await graphql(query, variables: ["base": base, "id": id])
+        guard let note = reply.knowledgeNote else {
+            throw Failure(message: "Note \(id) was not found in \(base)")
+        }
+        return note
     }
 
     func searchKnowledge(
@@ -351,9 +431,19 @@ extension NodeAPI {
         text: Bool = false,
         limit: Int = 40
     ) async throws -> KnowledgeSearchDTO {
-        var body: [String: Any] = ["query": query, "text": text, "limit": limit]
-        if !bases.isEmpty { body["bases"] = bases }
-        return try await post("/api/knowledge/search", body)
+        struct DataReply: Decodable { let searchKnowledge: KnowledgeSearchDTO }
+        var input: [String: Any] = ["query": query, "text": text, "limit": limit]
+        if !bases.isEmpty { input["bases"] = bases }
+        let gql = """
+            query SearchKnowledge($input: SearchKnowledgeInput!) {
+              searchKnowledge(input: $input) {
+                query semantic
+                hits { id base title body tags source score chunk updatedAt }
+              }
+            }
+            """
+        let reply: DataReply = try await graphql(gql, variables: ["input": input])
+        return reply.searchKnowledge
     }
 
     func addKnowledgeNote(
@@ -363,10 +453,18 @@ extension NodeAPI {
         tags: [String] = [],
         source: String? = nil
     ) async throws -> KnowledgeNoteDTO {
-        var payload: [String: Any] = ["base": base, "title": title, "body": body, "tags": tags]
-        if let source, !source.isEmpty { payload["source"] = source }
-        let reply: KnowledgeSavedReply = try await post("/api/knowledge/note/add", payload)
-        return reply.note
+        struct DataReply: Decodable { let addKnowledgeNote: KnowledgeSavedReply }
+        var input: [String: Any] = ["base": base, "title": title, "body": body, "tags": tags]
+        if let source, !source.isEmpty { input["source"] = source }
+        let query = """
+            mutation AddKnowledgeNote($input: AddKnowledgeNoteInput!) {
+              addKnowledgeNote(input: $input) {
+                note { \(Self.knowledgeNoteFields) }
+              }
+            }
+            """
+        let reply: DataReply = try await graphql(query, variables: ["input": input])
+        return reply.addKnowledgeNote.note
     }
 
     func editKnowledgeNote(
@@ -376,14 +474,28 @@ extension NodeAPI {
         body: String,
         tags: [String]
     ) async throws -> KnowledgeNoteDTO {
-        let reply: KnowledgeSavedReply = try await post(
-            "/api/knowledge/note/edit",
-            ["base": base, "id": id, "title": title, "body": body, "tags": tags])
-        return reply.note
+        struct DataReply: Decodable { let editKnowledgeNote: KnowledgeSavedReply }
+        let query = """
+            mutation EditKnowledgeNote($input: EditKnowledgeNoteInput!) {
+              editKnowledgeNote(input: $input) {
+                note { \(Self.knowledgeNoteFields) }
+              }
+            }
+            """
+        let reply: DataReply = try await graphql(
+            query,
+            variables: ["input": ["base": base, "id": id, "title": title, "body": body, "tags": tags]]
+        )
+        return reply.editKnowledgeNote.note
     }
 
     func removeKnowledgeNote(base: String, id: String) async throws {
-        let _: Ignored = try await post("/api/knowledge/note/remove", ["base": base, "id": id])
+        let query = """
+            mutation RemoveKnowledgeNote($base: String!, $id: String!) {
+              removeKnowledgeNote(base: $base, id: $id) { base }
+            }
+            """
+        let _: Ignored = try await graphql(query, variables: ["base": base, "id": id])
     }
 }
 
@@ -428,13 +540,13 @@ struct KnowledgeBaseDTO: Decodable, Equatable, Hashable, Identifiable, Sendable 
         embedded = c.value(.embedded, or: 0)
         stale = c.value(.stale, or: 0)
         error = c.optional(.error)
-        createdAt = c.value(.created_at, or: 0)
-        updatedAt = c.value(.updated_at, or: 0)
+        createdAt = c.value(.createdAt, or: 0)
+        updatedAt = c.value(.updatedAt, or: 0)
     }
 
     enum CodingKeys: String, CodingKey {
         case id, level, owner, name, provider, description, memory,
-             notes, embedded, stale, error, created_at, updated_at
+             notes, embedded, stale, error, createdAt, updatedAt
     }
 }
 
@@ -475,12 +587,12 @@ struct KnowledgeNoteDTO: Decodable, Equatable, Hashable, Identifiable, Sendable 
         source = c.optional(.source)
         embedded = c.value(.embedded, or: false)
         chunks = c.value(.chunks, or: 0)
-        createdAt = c.value(.created_at, or: 0)
-        updatedAt = c.value(.updated_at, or: 0)
+        createdAt = c.value(.createdAt, or: 0)
+        updatedAt = c.value(.updatedAt, or: 0)
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, base, title, body, tags, source, embedded, chunks, created_at, updated_at
+        case id, base, title, body, tags, source, embedded, chunks, createdAt, updatedAt
     }
 }
 
@@ -505,11 +617,11 @@ struct KnowledgeHitDTO: Decodable, Equatable, Hashable, Identifiable, Sendable {
         source = c.optional(.source)
         score = c.value(.score, or: 0)
         chunk = c.value(.chunk, or: 0)
-        updatedAt = c.value(.updated_at, or: 0)
+        updatedAt = c.value(.updatedAt, or: 0)
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, base, title, body, tags, source, score, chunk, updated_at
+        case id, base, title, body, tags, source, score, chunk, updatedAt
     }
 }
 

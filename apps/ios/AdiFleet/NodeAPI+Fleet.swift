@@ -4,7 +4,14 @@ import Foundation
 
 extension NodeAPI {
     func health() async throws -> NodeHealthDTO {
-        try await get("/api/health")
+        struct DataReply: Decodable { let health: NodeHealthDTO }
+        let query = """
+            query Health {
+              health { ok service version uptimeSecs }
+            }
+            """
+        let reply: DataReply = try await graphql(query)
+        return reply.health
     }
 
     func systemStatus() async throws -> SystemStatusDTO {
@@ -48,7 +55,7 @@ struct NodeHealthDTO: Decodable, Equatable, Sendable {
         ok = c.value(.ok, or: true)
         service = c.value(.service, or: "adi-app")
         version = c.value(.version, or: "")
-        uptimeSecs = c.value(.uptime_secs, or: 0)
+        uptimeSecs = c.value(.uptimeSecs, or: 0)
     }
 
     var uptimeText: String? {
@@ -63,7 +70,7 @@ struct NodeHealthDTO: Decodable, Equatable, Sendable {
         return remHours > 0 ? "up \(days)d \(remHours)h" : "up \(days)d"
     }
 
-    enum CodingKeys: String, CodingKey { case ok, service, version, uptime_secs }
+    enum CodingKeys: String, CodingKey { case ok, service, version, uptimeSecs }
 }
 
 struct AclMeDTO: Decodable, Equatable, Sendable {

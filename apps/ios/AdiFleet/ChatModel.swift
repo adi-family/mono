@@ -305,19 +305,21 @@ final class ChatStore {
 
     func refresh(_ node: String) async {
         do {
-            let all = try await NodeAPI(node: node).chats()
+            let threads = try await NodeAPI(node: node).chats()
             var chats: [Chat] = []
-            for agent in all.agents {
-                for run in agent.runs {
-                    let active = run.lastActivity > 0 ? run.lastActivity : run.startedAt
-                    chats.append(Chat(
-                        node: node, agent: agent.name, runID: run.runID,
-                        title: Self.title(run),
-                        lastActivity: Date(timeIntervalSince1970: Double(active) / 1000),
-                        running: run.running, pinned: run.starred, asking: run.asking,
-                        awaits: run.awaits, launchedBy: run.launchedBy,
-                        project: agentProjects["\(node)/\(agent.name)"]))
+            chats.reserveCapacity(threads.count)
+            for thread in threads {
+                let active = thread.lastActivity > 0 ? thread.lastActivity : thread.startedAt
+                if let project = thread.agentProject, !project.isEmpty {
+                    agentProjects["\(node)/\(thread.agentName)"] = project
                 }
+                chats.append(Chat(
+                    node: node, agent: thread.agentName, runID: thread.runID,
+                    title: Self.title(thread),
+                    lastActivity: Date(timeIntervalSince1970: Double(active) / 1000),
+                    running: thread.running, pinned: thread.starred, asking: thread.asking,
+                    awaits: thread.awaits, launchedBy: thread.launchedBy,
+                    project: thread.agentProject ?? agentProjects["\(node)/\(thread.agentName)"]))
             }
             byNode[node] = chats
             failures[node] = nil
@@ -341,12 +343,12 @@ final class ChatStore {
     }
 
     /// What a chat is called: its title, else how it opened — with `[[adi:...]]` tokens cleaned.
-    private static func title(_ run: RunInfo) -> String {
-        if let raw = run.title?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+    private static func title(_ thread: ActiveThreadDTO) -> String {
+        if let raw = thread.title?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
             let cleaned = AdiRef.cleanPlainText(raw).trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleaned.isEmpty { return cleaned }
         }
-        let opening = AdiRef.cleanPlainText(run.message).trimmingCharacters(in: .whitespacesAndNewlines)
+        let opening = AdiRef.cleanPlainText(thread.message).trimmingCharacters(in: .whitespacesAndNewlines)
         return opening.isEmpty ? "Untitled chat" : String(opening.prefix(120))
     }
 

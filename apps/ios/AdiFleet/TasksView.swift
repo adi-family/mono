@@ -60,13 +60,16 @@ final class TaskStore {
 
     func refresh(_ node: String) async {
         do {
-            let api = NodeAPI(node: node)
-            async let fetchedTasks = api.tasks()
-            async let fetchedConvs = try? api.taskConversations()
-            let (rows, convs) = try await (fetchedTasks, fetchedConvs)
-            let counts = convs?.counts ?? [:]
-            let running = convs?.runningAgents ?? [:]
-            byNode[node] = rows.map { row in
+            let workspace = try await NodeAPI(node: node).tasksWorkspace()
+            var counts: [String: Int] = [:]
+            var running: [String: [String]] = [:]
+            for conv in workspace.taskConversations {
+                counts[conv.taskID] = conv.count
+                if !conv.runningAgents.isEmpty {
+                    running[conv.taskID] = conv.runningAgents
+                }
+            }
+            byNode[node] = workspace.tasks.map { row in
                 TaskItem(
                     node: node,
                     row: row,
@@ -173,7 +176,7 @@ struct TasksView: View {
                 NewTaskSheet(nodes: model.nodes, projects: store.projects) { node, title, details, project, tag, assignee in
                     Task {
                         if let err = await store.mutate(node: node, { api in
-                            _ = try await api.createTask(
+                            try await api.createTask(
                                 title: title, details: details, project: project, tag: tag, assignee: assignee)
                         }) {
                             failure = err
@@ -523,13 +526,27 @@ struct TaskDetailView: View {
     let store: TaskStore
     let navigate: (AdiDestination) -> Void
 
+    @State private var fullTask: TaskDTO?
     @State private var detail: TaskDetailDTO?
     @State private var loading = true
     @State private var commentText = ""
     @State private var sendingComment = false
     @State private var failure: String?
 
-    private var item: TaskItem? { store.find(node: route.node, id: route.taskID) }
+    private var item: TaskItem? {
+        if let cached = store.find(node: route.node, id: route.taskID) {
+            if let fullTask {
+                return TaskItem(
+                    node: cached.node,
+                    row: fullTask,
+                    chatsCount: cached.chatsCount,
+                    runningAgents: cached.runningAgents
+                )
+            }
+            return cached
+        }
+        return fullTask.map { TaskItem(node: route.node, row: $0, chatsCount: 0, runningAgents: []) }
+    }
 
     var body: some View {
         ScrollView {
@@ -609,11 +626,11 @@ struct TaskDetailView: View {
     private func load() async {
         loading = true
         defer { loading = false }
-        if item == nil {
-            await store.refresh(route.node)
-        }
         do {
-            detail = try await NodeAPI(node: route.node).taskDetail(id: route.taskID)
+            let loaded = try await NodeAPI(node: route.node).taskWithDetail(id: route.taskID)
+            fullTask = loaded.task
+            detail = loaded.taskDetail
+            failure = nil
         } catch {
             failure = error.localizedDescription
         }
@@ -662,6 +679,7 @@ struct TaskDetailView: View {
                 Button("Mark done") {
                     Task {
                         failure = await store.mutate(node: route.node) { try await $0.completeTask(id: route.taskID) }
+                        if failure == nil { await load() }
                     }
                 }
                 .buttonStyle(.adi(.strong, .small))
@@ -669,6 +687,7 @@ struct TaskDetailView: View {
                 Button("Reopen") {
                     Task {
                         failure = await store.mutate(node: route.node) { try await $0.reopenTask(id: route.taskID) }
+                        if failure == nil { await load() }
                     }
                 }
                 .buttonStyle(.adi(.normal, .small))
@@ -677,6 +696,7 @@ struct TaskDetailView: View {
                 Button("Archive") {
                     Task {
                         failure = await store.mutate(node: route.node) { try await $0.archiveTask(id: route.taskID) }
+                        if failure == nil { await load() }
                     }
                 }
                 .buttonStyle(.adi(.quiet, .small))

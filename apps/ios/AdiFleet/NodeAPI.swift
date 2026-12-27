@@ -25,6 +25,34 @@ struct NodeAPI: Sendable {
         try await send(path, body: try JSONSerialization.data(withJSONObject: body))
     }
 
+    /// Execute a GraphQL query or mutation against `/api/graphql`.
+    func graphql<T: Decodable>(
+        _ query: String,
+        variables: [String: Any] = [:],
+        as type: T.Type = T.self
+    ) async throws -> T {
+        var payload: [String: Any] = ["query": query]
+        if !variables.isEmpty { payload["variables"] = variables }
+        let envelope: GraphQLResponse<T> = try await post("/api/graphql", payload)
+        if let errors = envelope.errors, !errors.isEmpty {
+            let text = errors.map(\.message).joined(separator: "; ")
+            throw Failure(message: text.isEmpty ? "\(node) rejected the GraphQL request" : text)
+        }
+        guard let data = envelope.data else {
+            throw Failure(message: "\(node) returned an empty GraphQL response")
+        }
+        return data
+    }
+
+    private struct GraphQLResponse<T: Decodable>: Decodable {
+        let data: T?
+        let errors: [GraphQLError]?
+    }
+
+    private struct GraphQLError: Decodable {
+        let message: String
+    }
+
     /// The address of a page on this node's panel, for handing to a web view.
     func port() async throws -> UInt16 {
         try await Mesh.shared.open(node: node, service: "app")
@@ -205,85 +233,197 @@ struct DevPanel {
 }
 #endif
 
-// MARK: - Chat calls
+// MARK: - Chat calls (GraphQL)
 
 extension NodeAPI {
     /// How many turns one read asks for. Earlier ones are fetched by asking for more.
     static let page = 20
 
-    /// Every non-hidden conversation started by this user, newest activity first once flattened.
-    func chats() async throws -> AllRuns {
-        try await get("/api/agents/runs/all?hidden=false&limit=100&filter=me")
+    private static let conversationFields = """
+        id running cwd pendingQuestion awaits totalMessages
+        messages { role text seq at pending queued images steps metrics }
+        """
+
+    /// Every non-hidden conversation started by this user, newest activity first once sorted.
+    func chats() async throws -> [ActiveThreadDTO] {
+        struct DataReply: Decodable { let activeThreads: [ActiveThreadDTO] }
+        let query = """
+            query ActiveThreads($hidden: Boolean, $filter: String, $minCount: Int, $limit: Int) {
+              activeThreads(hidden: $hidden, filter: $filter, minCount: $minCount, limit: $limit) {
+                id
+                agent { name project }
+                title
+                message
+                startedAt
+                lastActivity
+                running
+                starred
+                launchedBy
+                pendingQuestion
+                awaits
+              }
+            }
+            """
+        let reply: DataReply = try await graphql(
+            query,
+            variables: ["hidden": false, "filter": "me", "minCount": 100, "limit": 100]
+        )
+        return reply.activeThreads
     }
 
-    /// The node's agents, with the star its operator gave each — what a new chat is picked from.
+    /// The node's agents — what a new chat is picked from.
     func agents() async throws -> [AgentInfo] {
-        let reply: Agents = try await get("/api/agents")
+        struct DataReply: Decodable { let agents: [AgentInfo] }
+        let query = """
+            query ChatAgents {
+              agents { name project starred runnable caps }
+            }
+            """
+        let reply: DataReply = try await graphql(query)
         return reply.agents
     }
 
     func peek(agent: String, run: String, limit: Int) async throws -> Peek {
-        try await post("/api/agents/run/peek", view(agent, run, limit))
+        struct DataReply: Decodable { let conversation: Peek }
+        let query = """
+            query Conversation($input: ConversationViewInput!) {
+              conversation(input: $input) { \(Self.conversationFields) }
+            }
+            """
+        let reply: DataReply = try await graphql(query, variables: ["input": viewInput(agent, run, limit)])
+        return reply.conversation
     }
 
     /// Start a conversation. The run id comes back empty for an agent that only runs in a terminal.
     func start(agent: String, message: String) async throws -> Started {
-        try await post("/api/agents/run", ["name": agent, "message": message, "launched_by": "human"])
+        struct DataReply: Decodable { let startConversation: Started }
+        let query = """
+            mutation StartConversation($input: StartConversationInput!) {
+              startConversation(input: $input) { agent runId }
+            }
+            """
+        let reply: DataReply = try await graphql(
+            query,
+            variables: ["input": ["agent": agent, "message": message, "launchedBy": "human"]]
+        )
+        return reply.startConversation
     }
 
     func reply(agent: String, run: String, message: String, limit: Int) async throws -> Peek {
-        var body = view(agent, run, limit)
-        body["message"] = message
-        body["mode"] = "regular"
-        return try await post("/api/agents/run/reply", body)
+        struct DataReply: Decodable { let sendMessage: Peek }
+        var input = viewInput(agent, run, limit)
+        input["message"] = message
+        input["mode"] = "regular"
+        let query = """
+            mutation SendMessage($input: SendMessageInput!) {
+              sendMessage(input: $input) { \(Self.conversationFields) }
+            }
+            """
+        let reply: DataReply = try await graphql(query, variables: ["input": input])
+        return reply.sendMessage
     }
 
     /// Answer the agent's pending question: one reply string per question it asked.
     func answer(agent: String, run: String, ask: String, replies: [String], limit: Int) async throws -> Peek {
-        var body = view(agent, run, limit)
-        body["ask"] = ask
-        body["replies"] = replies
-        return try await post("/api/agents/run/answer", body)
+        struct DataReply: Decodable { let answerQuestion: Peek }
+        let query = """
+            mutation AnswerQuestion($agent: String!, $runId: String!, $ask: String!, $replies: [String!]!, $limit: Int, $fold: Boolean) {
+              answerQuestion(agent: $agent, runId: $runId, ask: $ask, replies: $replies, limit: $limit, fold: $fold) {
+                \(Self.conversationFields)
+              }
+            }
+            """
+        let reply: DataReply = try await graphql(
+            query,
+            variables: [
+                "agent": agent, "runId": run, "ask": ask,
+                "replies": replies, "limit": limit, "fold": true,
+            ]
+        )
+        return reply.answerQuestion
     }
 
     func unqueue(agent: String, run: String, index: Int, limit: Int) async throws -> Peek {
-        var body = view(agent, run, limit)
-        body["index"] = index
-        return try await post("/api/agents/run/unqueue", body)
+        struct DataReply: Decodable { let cancelQueuedMessage: Peek }
+        let query = """
+            mutation CancelQueuedMessage($agent: String!, $runId: String!, $index: Int!, $limit: Int, $fold: Boolean) {
+              cancelQueuedMessage(agent: $agent, runId: $runId, index: $index, limit: $limit, fold: $fold) {
+                \(Self.conversationFields)
+              }
+            }
+            """
+        let reply: DataReply = try await graphql(
+            query,
+            variables: ["agent": agent, "runId": run, "index": index, "limit": limit, "fold": true]
+        )
+        return reply.cancelQueuedMessage
     }
 
     /// The tool calls a folded `calls` step stands for.
     func steps(agent: String, run: String, turn: Int, from: Int, to: Int) async throws -> [Step] {
-        let reply: Steps = try await post(
-            "/api/agents/run/steps",
-            ["name": agent, "run_id": run, "turn": turn, "from": from, "to": to])
-        return reply.steps
+        struct DataReply: Decodable { let messageSteps: Steps }
+        let query = """
+            query MessageSteps($agent: String!, $runId: String!, $turn: Int!, $from: Int!, $to: Int!) {
+              messageSteps(agent: $agent, runId: $runId, turn: $turn, from: $from, to: $to)
+            }
+            """
+        let reply: DataReply = try await graphql(
+            query,
+            variables: ["agent": agent, "runId": run, "turn": turn, "from": from, "to": to]
+        )
+        return reply.messageSteps.steps
     }
 
     func stop(agent: String, run: String) async throws {
-        let _: Ignored = try await post("/api/agents/run/stop", ["name": agent, "run_id": run])
+        let query = """
+            mutation StopConversation($agent: String!, $runId: String!) {
+              stopConversation(agent: $agent, runId: $runId)
+            }
+            """
+        let _: Ignored = try await graphql(query, variables: ["agent": agent, "runId": run])
     }
 
     func rename(agent: String, run: String, title: String) async throws {
-        let _: Ignored = try await post(
-            "/api/agents/run/rename", ["name": agent, "run_id": run, "title": title])
+        let query = """
+            mutation RenameConversation($agent: String!, $runId: String!, $title: String!) {
+              renameConversation(agent: $agent, runId: $runId, title: $title)
+            }
+            """
+        let _: Ignored = try await graphql(
+            query, variables: ["agent": agent, "runId": run, "title": title])
     }
 
     func hide(agent: String, run: String) async throws {
-        let _: Ignored = try await post(
-            "/api/agents/run/hide", ["name": agent, "run_id": run, "hidden": true])
+        let query = """
+            mutation HideConversation($agent: String!, $runId: String!, $hidden: Boolean!) {
+              hideConversation(agent: $agent, runId: $runId, hidden: $hidden)
+            }
+            """
+        let _: Ignored = try await graphql(
+            query, variables: ["agent": agent, "runId": run, "hidden": true])
     }
 
     func star(agent: String, run: String, starred: Bool) async throws {
-        let _: Ignored = try await post(
-            "/api/agents/run/star", ["name": agent, "run_id": run, "starred": starred])
+        let query = """
+            mutation StarConversation($agent: String!, $runId: String!, $starred: Boolean!) {
+              starConversation(agent: $agent, runId: $runId, starred: $starred)
+            }
+            """
+        let _: Ignored = try await graphql(
+            query, variables: ["agent": agent, "runId": run, "starred": starred])
     }
 
     /// Drop one pending await of a conversation, returning the awaits still active on it.
     func ignoreAwait(agent: String, run: String, id: String) async throws -> [AgentAwait] {
-        let reply: AgentAwaitsReply = try await post(
-            "/api/agents/await/ignore", ["name": agent, "run_id": run, "id": id])
-        return reply.awaits
+        struct DataReply: Decodable { let ignoreAwait: AgentAwaitsReply }
+        let query = """
+            mutation IgnoreAwait($agent: String!, $runId: String!, $id: String!) {
+              ignoreAwait(agent: $agent, runId: $runId, id: $id)
+            }
+            """
+        let reply: DataReply = try await graphql(
+            query, variables: ["agent": agent, "runId": run, "id": id])
+        return reply.ignoreAwait.awaits
     }
 
     func approveAdiReport(agent: String, run: String, id: String) async throws {
@@ -298,8 +438,8 @@ extension NodeAPI {
 
     /// `fold` collapses each run of tool calls into one `calls` step, which is what a phone wants
     /// to draw anyway and keeps a poll small.
-    private func view(_ agent: String, _ run: String, _ limit: Int) -> [String: Any] {
-        ["name": agent, "run_id": run, "limit": limit, "fold": true]
+    private func viewInput(_ agent: String, _ run: String, _ limit: Int) -> [String: Any] {
+        ["agent": agent, "runId": run, "limit": limit, "fold": true]
     }
 }
 
@@ -319,17 +459,6 @@ extension KeyedDecodingContainer {
 }
 
 struct Ignored: Decodable {}
-
-private struct Agents: Decodable {
-    let agents: [AgentInfo]
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        agents = c.value(.agents, or: [])
-    }
-
-    enum CodingKeys: String, CodingKey { case agents }
-}
 
 struct AgentInfo: Decodable {
     let name: String
@@ -356,35 +485,11 @@ struct AgentInfo: Decodable {
     enum CodingKeys: String, CodingKey { case name, project, starred, runnable, caps }
 }
 
-struct AllRuns: Decodable {
-    let agents: [AgentRuns]
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        agents = c.value(.agents, or: [])
-    }
-
-    enum CodingKeys: String, CodingKey { case agents }
-}
-
-struct AgentRuns: Decodable {
-    let name: String
-    /// True for an agent that lives in a terminal rather than in a transcript.
-    let interactive: Bool
-    let runs: [RunInfo]
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        name = try c.decode(String.self, forKey: .name)
-        interactive = c.value(.interactive, or: false)
-        runs = c.value(.runs, or: [])
-    }
-
-    enum CodingKeys: String, CodingKey { case name, interactive, runs }
-}
-
-struct RunInfo: Decodable {
+/// One row from the `activeThreads` GraphQL query.
+struct ActiveThreadDTO: Decodable {
     let runID: String
+    let agentName: String
+    let agentProject: String?
     /// Unix milliseconds.
     let startedAt: UInt64
     let lastActivity: UInt64
@@ -396,26 +501,32 @@ struct RunInfo: Decodable {
     let launchedBy: String?
     /// Active awaits registered by this run (timers, events, sub-agent runs, auth, reports).
     let awaits: [AgentAwait]
-    /// It has left itself a wake — a timer, an event — and is waiting on the world for it.
-    var awaiting: Bool { !awaits.isEmpty }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        awaits = c.value(.awaits, or: [])
-        runID = try c.decode(String.self, forKey: .run_id)
-        startedAt = c.value(.started_at, or: 0)
-        lastActivity = c.value(.last_activity, or: 0)
+        runID = try c.decode(String.self, forKey: .id)
+        let agent = try c.decode(AgentRef.self, forKey: .agent)
+        agentName = agent.name
+        agentProject = agent.project
+        startedAt = c.value(.startedAt, or: 0)
+        lastActivity = c.value(.lastActivity, or: 0)
         message = c.value(.message, or: "")
         title = c.optional(.title)
         running = c.value(.running, or: false)
         starred = c.value(.starred, or: false)
-        asking = (c.optional(.pending_question) as Ask?) != nil
-        launchedBy = c.optional(.launched_by)
+        asking = (c.optional(.pendingQuestion) as Ask?) != nil
+        launchedBy = c.optional(.launchedBy)
+        awaits = c.value(.awaits, or: [])
+    }
+
+    private struct AgentRef: Decodable {
+        let name: String
+        let project: String?
     }
 
     enum CodingKeys: String, CodingKey {
-        case run_id, started_at, last_activity, message, title, running, starred,
-             pending_question, awaits, launched_by
+        case id, agent, startedAt, lastActivity, message, title, running, starred,
+             pendingQuestion, awaits, launchedBy
     }
 }
 
@@ -424,13 +535,13 @@ struct Started: Decodable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        runID = c.value(.run_id, or: "")
+        runID = c.value(.runId, or: "")
     }
 
-    enum CodingKeys: String, CodingKey { case run_id }
+    enum CodingKeys: String, CodingKey { case runId }
 }
 
-/// One read of a conversation.
+/// One read of a conversation from GraphQL (`conversation` / `sendMessage` / `answerQuestion` / `cancelQueuedMessage`).
 struct Peek: Decodable {
     let running: Bool
     let ask: Ask?
@@ -442,15 +553,16 @@ struct Peek: Decodable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         running = c.value(.running, or: false)
-        ask = c.optional(.pending_question)
+        ask = c.optional(.pendingQuestion)
         awaits = c.value(.awaits, or: [])
-        cwd = c.optional(.cwd)
-        turns = c.value(.turns, or: [])
-        totalTurns = c.value(.total_turns, or: 0)
+        let rawCwd: String? = c.optional(.cwd)
+        cwd = rawCwd.flatMap { $0.isEmpty ? nil : $0 }
+        turns = c.value(.messages, or: [])
+        totalTurns = c.value(.totalMessages, or: 0)
     }
 
     enum CodingKeys: String, CodingKey {
-        case running, pending_question, awaits, cwd, turns, total_turns
+        case running, pendingQuestion, awaits, cwd, messages, totalMessages
     }
 }
 
