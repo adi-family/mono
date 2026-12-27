@@ -585,7 +585,7 @@ private struct AgentSidebarRow: View {
 
     var body: some View {
         HStack(spacing: 11) {
-            AgentAvatarBadge(node: agent.node, avatarUrl: agent.avatarUrl)
+            AgentAvatarBadge(node: agent.node, avatar: agent.avatar, avatarUrl: agent.avatarUrl)
             VStack(alignment: .leading, spacing: 2) {
                 Text(agent.name)
                     .font(ADI.sans(15, (stats.asking > 0 || isRunning) ? .semibold : .medium))
@@ -633,12 +633,22 @@ private struct AgentSidebarRow: View {
     }
 }
 
-/// Cached in-memory avatar loader for uploaded `/api/agents/avatar/...` images over the mesh.
+/// Cached in-memory avatar loader for both bundled preset avatars (`preset:<id>`)
+/// and uploaded `/api/agents/avatar/<file>` images fetched over the mesh.
 @MainActor
 private final class AgentAvatarCache {
     static let shared = AgentAvatarCache()
     private var images: [String: PlatformImage] = [:]
-    private var failed: Set<String> = []
+
+    func preset(named id: String) -> PlatformImage? {
+        let key = "preset::\(id)"
+        if let hit = images[key] { return hit }
+        let url = Bundle.main.url(forResource: id, withExtension: "webp", subdirectory: "agent-avatars")
+            ?? Bundle.main.url(forResource: id, withExtension: "webp")
+        guard let url, let img = PlatformImage(contentsOfFile: url.path) else { return nil }
+        images[key] = img
+        return img
+    }
 
     func cached(node: String, path: String) -> PlatformImage? {
         images["\(node)::\(path)"]
@@ -647,13 +657,9 @@ private final class AgentAvatarCache {
     func load(node: String, path: String) async -> PlatformImage? {
         let key = "\(node)::\(path)"
         if let hit = images[key] { return hit }
-        if failed.contains(key) { return nil }
         guard let data = try? await NodeAPI(node: node).fetchData(path),
               let img = PlatformImage(data: data)
-        else {
-            failed.insert(key)
-            return nil
-        }
+        else { return nil }
         images[key] = img
         return img
     }
@@ -667,39 +673,73 @@ private typealias PlatformImage = NSImage
 
 private struct AgentAvatarBadge: View {
     let node: String
+    let avatar: String?
     let avatarUrl: String?
-    @State private var image: PlatformImage?
+    @State private var remoteImage: PlatformImage?
+
+    private var presetImage: PlatformImage? {
+        guard let raw = avatar?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.hasPrefix("preset:")
+        else { return nil }
+        let id = String(raw.dropFirst("preset:".count))
+        guard !id.isEmpty else { return nil }
+        return AgentAvatarCache.shared.preset(named: id)
+    }
+
+    private var uploadPath: String? {
+        if let url = avatarUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty {
+            return url
+        }
+        if let raw = avatar?.trimmingCharacters(in: .whitespacesAndNewlines),
+           raw.hasPrefix("upload:")
+        {
+            let file = String(raw.dropFirst("upload:".count))
+            guard !file.isEmpty, !file.contains("/"), !file.contains("..") else { return nil }
+            let encoded = file.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? file
+            return "/api/agents/avatar/\(encoded)"
+        }
+        return nil
+    }
+
+    private var resolvedImage: PlatformImage? {
+        presetImage ?? remoteImage
+    }
 
     var body: some View {
         Group {
-            if let image {
+            if let image = resolvedImage {
                 #if os(iOS)
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
+                    .background(Color.white)
                 #else
                 Image(nsImage: image)
                     .resizable()
                     .scaledToFill()
+                    .background(Color.white)
                 #endif
             } else {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 8)
+                    Circle()
                         .fill(ADI.bgRaise)
                     LucideIcon(icon: .bot, size: .md)
-                        .foregroundStyle(ADI.ink2)
+                        .foregroundStyle(Color(hex: 0x38BDF8))
                 }
             }
         }
-        .frame(width: 32, height: 32)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(ADI.line, lineWidth: 1))
-        .task(id: avatarUrl) {
-            guard let avatarUrl, !avatarUrl.isEmpty else { return }
-            if let hit = AgentAvatarCache.shared.cached(node: node, path: avatarUrl) {
-                image = hit
+        .frame(width: 34, height: 34)
+        .clipShape(Circle())
+        .overlay(Circle().stroke(ADI.line, lineWidth: 1))
+        .task(id: "\(node)::\(uploadPath ?? "")") {
+            guard presetImage == nil, let path = uploadPath else {
+                remoteImage = nil
+                return
+            }
+            if let hit = AgentAvatarCache.shared.cached(node: node, path: path) {
+                remoteImage = hit
             } else {
-                image = await AgentAvatarCache.shared.load(node: node, path: avatarUrl)
+                remoteImage = await AgentAvatarCache.shared.load(node: node, path: path)
             }
         }
     }
@@ -846,8 +886,7 @@ struct NewChatView: View {
             pick(agent)
         } label: {
             HStack(spacing: 10) {
-                LucideIcon(icon: .bot)
-                    .foregroundStyle(ADI.ink2)
+                AgentAvatarBadge(node: agent.node, avatar: agent.avatar, avatarUrl: agent.avatarUrl)
                 Text(agent.name)
                     .font(ADI.sans(15))
                     .foregroundStyle(ADI.ink)

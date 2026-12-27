@@ -288,7 +288,7 @@ extension NodeAPI {
         struct DataReply: Decodable { let agents: [AgentInfo] }
         let query = """
             query ChatAgents {
-              agents { name project starred runnable running avatarUrl caps }
+              agents { name project starred runnable running avatar avatarUrl caps }
             }
             """
         let reply: DataReply = try await graphql(query)
@@ -479,6 +479,7 @@ struct AgentInfo: Decodable {
     /// False for one that cannot be launched as it stands — no backend it can run on.
     let runnable: Bool
     let running: Bool
+    let avatar: String?
     let avatarUrl: String?
     /// True for an agent that lives in a terminal rather than in a transcript.
     let interactive: Bool
@@ -490,6 +491,8 @@ struct AgentInfo: Decodable {
         starred = c.value(.starred, or: false)
         runnable = c.value(.runnable, or: true)
         running = c.value(.running, or: false)
+        let rawPreset: String? = c.optional(.avatar)
+        avatar = rawPreset.flatMap { $0.isEmpty ? nil : $0 }
         let rawAvatar: String? = c.optional(.avatarUrl)
         avatarUrl = rawAvatar.flatMap { $0.isEmpty ? nil : $0 }
         interactive = (c.optional(.caps) as Caps?)?.interactive ?? false
@@ -499,7 +502,7 @@ struct AgentInfo: Decodable {
         let interactive: Bool?
     }
 
-    enum CodingKeys: String, CodingKey { case name, project, starred, runnable, running, avatarUrl, caps }
+    enum CodingKeys: String, CodingKey { case name, project, starred, runnable, running, avatar, avatarUrl, caps }
 }
 
 /// One row from the `activeThreads` GraphQL query.

@@ -31,6 +31,9 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: AdiFleet
+      - path: ../primary-ui/frontend/src/assets/agent-avatars
+        type: folder
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: family.adi.fleet
@@ -115,6 +118,9 @@ targets:
         excludes:
           - Info.plist
           - Assets.xcassets
+      - path: ../primary-ui/frontend/src/assets/agent-avatars
+        type: folder
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: family.adi.fleet.macos

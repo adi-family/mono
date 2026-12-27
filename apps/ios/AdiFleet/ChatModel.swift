@@ -51,6 +51,7 @@ struct ChatAgent: Identifiable, Hashable {
     let project: String?
     var starred: Bool = false
     var running: Bool = false
+    var avatar: String? = nil
     var avatarUrl: String? = nil
 
     var id: String { "\(node)/\(name)" }
@@ -173,6 +174,7 @@ final class ChatStore {
                                     project: $0.project,
                                     starred: $0.starred,
                                     running: $0.running,
+                                    avatar: $0.avatar,
                                     avatarUrl: $0.avatarUrl
                                 )
                             }
