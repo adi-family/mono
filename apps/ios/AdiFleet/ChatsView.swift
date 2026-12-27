@@ -101,6 +101,7 @@ struct ChatsView: View {
             .sheet(isPresented: $creatingFolder) {
                 ChatFolderEditorSheet(
                     existing: nil,
+                    store: store,
                     nodes: model.nodes
                 ) { folder in
                     Task { await store.saveFolder(folder, nodes: model.nodes) }
@@ -109,6 +110,7 @@ struct ChatsView: View {
             .sheet(item: $editingFolder) { folder in
                 ChatFolderEditorSheet(
                     existing: folder,
+                    store: store,
                     nodes: model.nodes,
                     onDelete: {
                         Task { await store.deleteFolder(folder.id, nodes: model.nodes) }
@@ -216,13 +218,13 @@ struct ChatsView: View {
                     hasAttention: store.chats.contains(where: \.asking)
                 )
                 ForEach(store.folders) { folder in
-                    let matching = store.chats.filter { store.matchesFolder(folder, chat: $0) }
+                    let matchingChats = store.chats.filter { store.matchesFolder(folder, chat: $0) }
                     folderPill(
                         id: folder.id,
                         icon: folder.lucideIcon,
                         name: folder.name,
-                        count: matching.count,
-                        hasAttention: matching.contains(where: \.asking)
+                        count: store.folderCount(folder),
+                        hasAttention: matchingChats.contains(where: \.asking)
                     )
                     .contextMenu {
                         Button("Edit folder…") { editingFolder = folder }
@@ -329,6 +331,16 @@ struct ChatsView: View {
                             try await $0.star(agent: chat.agent, run: chat.runID, starred: !chat.pinned)
                         }
                     }
+                    if !store.folders.isEmpty {
+                        Menu("Folders") {
+                            ForEach(store.folders) { folder in
+                                let included = store.matchesFolder(folder, chat: chat)
+                                Button(included ? "✓ \(folder.name)" : folder.name) {
+                                    Task { await store.toggleChat(chat, in: folder, nodes: model.nodes) }
+                                }
+                            }
+                        }
+                    }
                     Button("Copy ADI link") {
                         Platform.copy("[[adi:chat:\(chat.agent)/\(chat.runID)|\(chat.title)]]")
                     }
@@ -337,9 +349,104 @@ struct ChatsView: View {
                     }
                 }
             }
-            if shown.isEmpty, let folder = activeFolder {
+            ForEach(shownRooms) { entry in
+                NavigationLink(value: AdiDestination.app(AppRoute(
+                    node: entry.node, service: "app", path: "/chats"))
+                ) {
+                    HStack(spacing: 10) {
+                        LucideIcon(icon: .users)
+                            .foregroundStyle(ADI.ink2)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.displayTitle)
+                                .font(ADI.sans(15))
+                                .foregroundStyle(ADI.ink)
+                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                if !entry.room.participantLabels.isEmpty {
+                                    Text(entry.room.participantLabels.prefix(3).joined(separator: ", "))
+                                        .lineLimit(1)
+                                }
+                                if model.nodes.count > 1 {
+                                    Text(entry.node)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .font(ADI.TextStyle.label)
+                            .foregroundStyle(ADI.ink3)
+                        }
+                        Spacer(minLength: 6)
+                        Chip(text: "Room")
+                    }
+                    .padding(.vertical, 4)
+                }
+                .adiRow()
+            }
+            ForEach(shownUsers) { entry in
+                NavigationLink(value: AdiDestination.app(AppRoute(
+                    node: entry.node, service: "app", path: "/chats"))
+                ) {
+                    HStack(spacing: 10) {
+                        LucideIcon(icon: .user)
+                            .foregroundStyle(ADI.ink2)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.user.displayName)
+                                .font(ADI.sans(15))
+                                .foregroundStyle(ADI.ink)
+                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                Text("@\(entry.user.petname)")
+                                    .font(ADI.mono(11.5))
+                                if model.nodes.count > 1 {
+                                    Text(entry.node)
+                                }
+                            }
+                            .font(ADI.TextStyle.label)
+                            .foregroundStyle(ADI.ink3)
+                            .lineLimit(1)
+                        }
+                        Spacer(minLength: 6)
+                        if entry.user.active {
+                            StatusDot(color: ADI.ok)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .adiRow()
+            }
+            ForEach(shownIdleAgents) { agent in
+                NavigationLink(value: AdiDestination.chat(ChatRoute(
+                    node: agent.node, agent: agent.name, runID: nil, title: agent.name))
+                ) {
+                    HStack(spacing: 10) {
+                        LucideIcon(icon: .bot)
+                            .foregroundStyle(ADI.ink2)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(agent.name)
+                                .font(ADI.sans(15))
+                                .foregroundStyle(ADI.ink)
+                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                if let proj = agent.project, !proj.isEmpty {
+                                    Text(proj)
+                                }
+                                if model.nodes.count > 1 {
+                                    Text(agent.node)
+                                }
+                            }
+                            .font(ADI.TextStyle.label)
+                            .foregroundStyle(ADI.ink3)
+                            .lineLimit(1)
+                        }
+                        Spacer(minLength: 6)
+                        Chip(text: "Agent")
+                    }
+                    .padding(.vertical, 4)
+                }
+                .adiRow()
+            }
+            if shown.isEmpty, shownRooms.isEmpty, shownUsers.isEmpty, shownIdleAgents.isEmpty, let folder = activeFolder {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("No chats in “\(folder.name)”.")
+                    Text("No items in “\(folder.name)”.")
                         .font(ADI.TextStyle.small)
                         .foregroundStyle(ADI.ink2)
                     Button("Show all chats") { store.activeFolderID = nil }
@@ -351,7 +458,10 @@ struct ChatsView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .searchable(text: $query, prompt: "Search chats")
-        .refreshable { await store.refresh(model.nodes) }
+        .refreshable {
+            await store.refresh(model.nodes)
+            await store.refreshFolderCatalog(model.nodes)
+        }
     }
 
     private var activeFolder: ChatFolder? {
@@ -369,6 +479,41 @@ struct ChatsView: View {
         return rows.filter {
             $0.title.localizedCaseInsensitiveContains(needle)
                 || $0.agent.localizedCaseInsensitiveContains(needle)
+                || $0.node.localizedCaseInsensitiveContains(needle)
+        }
+    }
+
+    private var shownRooms: [ScopedCustomRoom] {
+        let base = activeFolder.map { store.matchingRooms(for: $0) } ?? store.rooms
+        let needle = query.trimmingCharacters(in: .whitespaces)
+        guard !needle.isEmpty else { return base }
+        return base.filter {
+            $0.displayTitle.localizedCaseInsensitiveContains(needle)
+                || $0.node.localizedCaseInsensitiveContains(needle)
+        }
+    }
+
+    private var shownUsers: [ScopedFleetUser] {
+        guard let folder = activeFolder else { return [] }
+        let base = store.matchingUsers(for: folder)
+        let needle = query.trimmingCharacters(in: .whitespaces)
+        guard !needle.isEmpty else { return base }
+        return base.filter {
+            $0.user.displayName.localizedCaseInsensitiveContains(needle)
+                || $0.user.petname.localizedCaseInsensitiveContains(needle)
+                || $0.node.localizedCaseInsensitiveContains(needle)
+        }
+    }
+
+    private var shownIdleAgents: [ChatAgent] {
+        guard let folder = activeFolder else { return [] }
+        let activeAgentIDs = Set(shown.map { "\($0.node)/\($0.agent)" })
+        let base = store.matchingAgents(for: folder).filter { !activeAgentIDs.contains($0.id) }
+        let needle = query.trimmingCharacters(in: .whitespaces)
+        guard !needle.isEmpty else { return base }
+        return base.filter {
+            $0.name.localizedCaseInsensitiveContains(needle)
+                || ($0.project ?? "").localizedCaseInsensitiveContains(needle)
                 || $0.node.localizedCaseInsensitiveContains(needle)
         }
     }
@@ -542,121 +687,96 @@ struct NewChatView: View {
     }
 }
 
-/// Create or edit a chat folder / dir filter.
+/// Create or edit a chat folder / dir filter — full parity with desktop `ChatFoldersDialog`.
 private struct ChatFolderEditorSheet: View {
     let existing: ChatFolder?
+    let store: ChatStore
     let nodes: [Node]
     var onDelete: (() -> Void)? = nil
     let onSave: (ChatFolder) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var name: String
-    @State private var icon: String
-    @State private var selectedNodes: Set<String>
-    @State private var projectText: String
+    @State private var draft: ChatFolder
+    @State private var itemSearch = ""
+    @State private var itemFilter: PickerKind = .all
+    @State private var loadingCatalog = false
 
-    private let iconOptions = ["folder", "bot", "briefcase", "code", "flame", "star", "server", "layers", "bookmark"]
+    private enum PickerKind: String, CaseIterable, Identifiable {
+        case all = "All"
+        case agents = "Agents"
+        case users = "People"
+        case rooms = "Rooms"
+        case chats = "Chats"
+        var id: String { rawValue }
+    }
 
     init(
         existing: ChatFolder?,
+        store: ChatStore,
         nodes: [Node],
         onDelete: (() -> Void)? = nil,
         onSave: @escaping (ChatFolder) -> Void
     ) {
         self.existing = existing
+        self.store = store
         self.nodes = nodes
         self.onDelete = onDelete
         self.onSave = onSave
-        _name = State(initialValue: existing?.name ?? "")
-        _icon = State(initialValue: existing?.icon ?? "folder")
-        _selectedNodes = State(initialValue: Set(existing?.include_sources ?? []))
-        _projectText = State(initialValue: (existing?.include_projects ?? []).joined(separator: ", "))
+        _draft = State(initialValue: existing ?? ChatFolder(id: "", name: "", icon: "folder"))
+    }
+
+    private var availableSources: [String] {
+        var set = Set(nodes.map(\.petname))
+        for src in draft.include_sources { set.insert(src) }
+        return set.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    private var availableProjects: [String] {
+        var set = Set(store.projects)
+        for proj in draft.include_projects { set.insert(proj) }
+        return set.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    private var allPickable: [ChatFolderCandidate] {
+        store.pickableFolderItems()
+    }
+
+    private var matchCount: Int {
+        allPickable.filter { draft.matches($0) }.count
+    }
+
+    private var filteredPickable: [ChatFolderCandidate] {
+        let needle = itemSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        return allPickable.filter { item in
+            switch itemFilter {
+            case .all: break
+            case .agents: guard item.type == .agents else { return false }
+            case .users: guard item.type == .users else { return false }
+            case .rooms: guard item.type == .rooms else { return false }
+            case .chats: guard item.type == .pinned || item.type == .threads else { return false }
+            }
+            guard !needle.isEmpty else { return true }
+            return item.label.localizedCaseInsensitiveContains(needle)
+                || item.subtitle.localizedCaseInsensitiveContains(needle)
+                || (item.project ?? "").localizedCaseInsensitiveContains(needle)
+                || item.source.localizedCaseInsensitiveContains(needle)
+        }
     }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Folder name")
-                            .font(ADI.TextStyle.label)
-                            .foregroundStyle(ADI.ink3)
-                        TextField("e.g. Work, Local, ADI", text: $name)
-                            .font(ADI.TextStyle.ui)
-                            .foregroundStyle(ADI.ink)
-                            .adiField()
+                    nameSection
+                    iconSection
+                    typesSection
+                    if availableSources.count > 1 || !draft.include_sources.isEmpty {
+                        machinesSection
                     }
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Icon")
-                            .font(ADI.TextStyle.label)
-                            .foregroundStyle(ADI.ink3)
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 40), spacing: 8)], spacing: 8) {
-                            ForEach(iconOptions, id: \.self) { key in
-                                let sample = ChatFolder(id: key, name: key, icon: key)
-                                Button {
-                                    icon = key
-                                } label: {
-                                    LucideIcon(icon: sample.lucideIcon)
-                                        .foregroundStyle(icon == key ? ADI.ink : ADI.ink3)
-                                        .frame(width: 38, height: 38)
-                                        .background(
-                                            icon == key ? ADI.bgActive : ADI.bgRaise,
-                                            in: RoundedRectangle(cornerRadius: ADI.Radius.md)
-                                        )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: ADI.Radius.md)
-                                                .stroke(icon == key ? ADI.lineStrong : ADI.line, lineWidth: 1)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
+                    if !availableProjects.isEmpty {
+                        projectsSection
                     }
-
-                    if !nodes.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Machines")
-                                .font(ADI.TextStyle.label)
-                                .foregroundStyle(ADI.ink3)
-                            ForEach(nodes) { node in
-                                let on = selectedNodes.contains(node.petname)
-                                Button {
-                                    if on { selectedNodes.remove(node.petname) }
-                                    else { selectedNodes.insert(node.petname) }
-                                } label: {
-                                    HStack(spacing: 10) {
-                                        LucideIcon(icon: on ? .check : .monitor, size: .sm)
-                                            .foregroundStyle(on ? ADI.ink : ADI.ink3)
-                                        Text(node.petname)
-                                            .font(ADI.TextStyle.ui)
-                                            .foregroundStyle(on ? ADI.ink : ADI.ink2)
-                                        Spacer()
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
-                                    .background(on ? ADI.bgActive : ADI.bgRaise, in: RoundedRectangle(cornerRadius: ADI.Radius.md))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: ADI.Radius.md)
-                                            .stroke(on ? ADI.lineStrong : ADI.line, lineWidth: 1)
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Projects (optional, comma-separated)")
-                            .font(ADI.TextStyle.label)
-                            .foregroundStyle(ADI.ink3)
-                        TextField("adi, nosh", text: $projectText)
-                            .font(ADI.TextStyle.mono)
-                            .foregroundStyle(ADI.code)
-                            .adiNoAutocap()
-                            .autocorrectionDisabled()
-                            .adiField()
-                    }
+                    includedItemsSection
 
                     if let onDelete {
                         Button("Delete folder", role: .destructive) {
@@ -664,7 +784,7 @@ private struct ChatFolderEditorSheet: View {
                             dismiss()
                         }
                         .buttonStyle(.adi(.danger, wide: true))
-                        .padding(.top, 8)
+                        .padding(.top, 4)
                     }
                 }
                 .padding(20)
@@ -678,31 +798,336 @@ private struct ChatFolderEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleanName = String(draft.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32))
                         guard !cleanName.isEmpty else { return }
                         let slug = cleanName.lowercased()
                             .map { $0.isLetter || $0.isNumber ? String($0) : "-" }
                             .joined()
                             .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-                        let folderID = existing?.id ?? (slug.isEmpty ? "folder-\(Int(Date().timeIntervalSince1970))" : slug)
-                        let projects = projectText
-                            .split(separator: ",")
-                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                            .filter { !$0.isEmpty }
-                        var folder = existing ?? ChatFolder(id: folderID, name: cleanName)
-                        folder.name = cleanName
-                        folder.icon = icon
-                        folder.include_sources = selectedNodes.sorted()
-                        folder.include_projects = projects
-                        onSave(folder)
+                        let folderID: String
+                        if let existingID = existing?.id, !existingID.isEmpty {
+                            folderID = existingID
+                        } else {
+                            let existingIDs = Set(store.folders.map(\.id))
+                            let base = (slug.isEmpty || slug == "all") ? "folder" : slug
+                            if !existingIDs.contains(base) {
+                                folderID = base
+                            } else {
+                                var suffix = 2
+                                while existingIDs.contains("\(base)-\(suffix)") { suffix += 1 }
+                                folderID = "\(base)-\(suffix)"
+                            }
+                        }
+                        var saved = draft
+                        saved.id = folderID
+                        saved.name = cleanName
+                        onSave(saved)
                         dismiss()
                     }
-                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+            }
+            .task {
+                loadingCatalog = true
+                await store.refreshFolderCatalog(nodes)
+                loadingCatalog = false
             }
         }
         #if os(macOS)
-        .frame(minWidth: 420, minHeight: 440)
+        .frame(minWidth: 480, minHeight: 580)
         #endif
+    }
+
+    private var nameSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Folder name")
+                .font(ADI.TextStyle.label)
+                .foregroundStyle(ADI.ink3)
+            TextField("e.g. Work, Ops, Agents", text: $draft.name)
+                .font(ADI.TextStyle.ui)
+                .foregroundStyle(ADI.ink)
+                .adiField()
+        }
+    }
+
+    private var iconSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Icon")
+                .font(ADI.TextStyle.label)
+                .foregroundStyle(ADI.ink3)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 40), spacing: 8)], spacing: 8) {
+                ForEach(ChatFolder.iconOptions, id: \.self) { key in
+                    let selected = (draft.icon ?? "folder") == key
+                    let sample = ChatFolder(id: key, name: key, icon: key)
+                    Button {
+                        draft.icon = key
+                    } label: {
+                        LucideIcon(icon: sample.lucideIcon)
+                            .foregroundStyle(selected ? ADI.ink : ADI.ink3)
+                            .frame(width: 38, height: 38)
+                            .background(
+                                selected ? ADI.bgActive : ADI.bgRaise,
+                                in: RoundedRectangle(cornerRadius: ADI.Radius.md)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: ADI.Radius.md)
+                                    .stroke(selected ? ADI.lineStrong : ADI.line, lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var typesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Include chat types")
+                .font(ADI.TextStyle.label)
+                .foregroundStyle(ADI.ink3)
+            WrapFlowLayout(spacing: 8) {
+                ForEach(ChatFolderItemType.allCases) { option in
+                    let active = draft.include_types.contains(option.rawValue)
+                    togglePill(label: option.label, icon: active ? .check : option.icon, active: active) {
+                        if active {
+                            draft.include_types.removeAll { $0 == option.rawValue }
+                        } else {
+                            draft.include_types.append(option.rawValue)
+                        }
+                    }
+                }
+            }
+            Text("Leave all types unselected to build a manually curated folder.")
+                .font(ADI.TextStyle.label)
+                .foregroundStyle(ADI.ink3)
+        }
+    }
+
+    private var machinesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Filter by machine")
+                .font(ADI.TextStyle.label)
+                .foregroundStyle(ADI.ink3)
+            WrapFlowLayout(spacing: 8) {
+                ForEach(availableSources, id: \.self) { src in
+                    let active = draft.include_sources.contains(src)
+                    togglePill(label: src, icon: active ? .check : .monitor, active: active) {
+                        if active {
+                            draft.include_sources.removeAll { $0 == src }
+                        } else {
+                            draft.include_sources.append(src)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var projectsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Filter by project")
+                .font(ADI.TextStyle.label)
+                .foregroundStyle(ADI.ink3)
+            WrapFlowLayout(spacing: 8) {
+                ForEach(availableProjects, id: \.self) { proj in
+                    let active = draft.include_projects.contains(proj)
+                    togglePill(label: proj, icon: active ? .check : nil, active: active) {
+                        if active {
+                            draft.include_projects.removeAll { $0 == proj }
+                        } else {
+                            draft.include_projects.append(proj)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var includedItemsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Included agents, people & chats")
+                    .font(ADI.TextStyle.label)
+                    .foregroundStyle(ADI.ink3)
+                Spacer()
+                if loadingCatalog {
+                    ProgressView().controlSize(.mini)
+                }
+                Text("\(matchCount) \(matchCount == 1 ? "match" : "matches")")
+                    .font(ADI.TextStyle.label.monospacedDigit())
+                    .foregroundStyle(ADI.ink3)
+            }
+
+            HStack(spacing: 8) {
+                LucideIcon(icon: .search, size: .sm)
+                    .foregroundStyle(ADI.ink3)
+                TextField("Filter agents, people, rooms, chats…", text: $itemSearch)
+                    .font(ADI.TextStyle.small)
+                    .foregroundStyle(ADI.ink)
+                    .adiNoAutocap()
+                    .autocorrectionDisabled()
+                if !itemSearch.isEmpty {
+                    Button { itemSearch = "" } label: {
+                        LucideIcon(icon: .x, size: .sm, label: "Clear")
+                            .foregroundStyle(ADI.ink3)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(ADI.bgRaise, in: RoundedRectangle(cornerRadius: ADI.Radius.md))
+            .overlay(RoundedRectangle(cornerRadius: ADI.Radius.md).stroke(ADI.line, lineWidth: 1))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(PickerKind.allCases) { kind in
+                        let selected = itemFilter == kind
+                        Button {
+                            itemFilter = kind
+                        } label: {
+                            Text(kind.rawValue)
+                                .font(ADI.sans(12, selected ? .medium : .regular))
+                                .foregroundStyle(selected ? ADI.ink : ADI.ink2)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(selected ? ADI.bgActive : ADI.chip, in: Capsule())
+                                .overlay(Capsule().stroke(selected ? ADI.lineStrong : Color.clear, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            VStack(spacing: 0) {
+                if filteredPickable.isEmpty {
+                    Text(loadingCatalog ? "Loading catalog…" : "No matching items.")
+                        .font(ADI.TextStyle.small)
+                        .foregroundStyle(ADI.ink3)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 18)
+                } else {
+                    ForEach(Array(filteredPickable.prefix(80).enumerated()), id: \.element.id) { idx, item in
+                        if idx > 0 { Hairline() }
+                        let included = draft.matches(item)
+                        let byRule = draft.matchesRules(item)
+                        let excluded = draft.exclude_items.contains(item.folderKey)
+                        Button {
+                            draft = draft.setting(item, included: !included)
+                        } label: {
+                            HStack(spacing: 10) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .fill(included ? ADI.accent : Color.clear)
+                                        .frame(width: 18, height: 18)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 4)
+                                                .stroke(included ? ADI.accent : ADI.lineStrong, lineWidth: 1)
+                                        )
+                                    if included {
+                                        LucideIcon(icon: .check, size: .sm)
+                                            .foregroundStyle(ADI.onAccent)
+                                    }
+                                }
+                                LucideIcon(icon: item.type.icon, size: .sm)
+                                    .foregroundStyle(ADI.ink3)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.label)
+                                        .font(ADI.sans(13.5, .medium))
+                                        .foregroundStyle(ADI.ink)
+                                        .lineLimit(1)
+                                    if !item.subtitle.isEmpty {
+                                        Text(item.subtitle)
+                                            .font(ADI.TextStyle.label)
+                                            .foregroundStyle(ADI.ink3)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer(minLength: 6)
+                                if excluded {
+                                    Chip(text: "Excluded")
+                                } else if byRule, included {
+                                    Chip(text: "By rule")
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if filteredPickable.count > 80 {
+                        Hairline()
+                        Text("Showing first 80 of \(filteredPickable.count) — search to narrow.")
+                            .font(ADI.TextStyle.label)
+                            .foregroundStyle(ADI.ink3)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                    }
+                }
+            }
+            .background(ADI.bgRaise, in: RoundedRectangle(cornerRadius: ADI.Radius.md))
+            .overlay(RoundedRectangle(cornerRadius: ADI.Radius.md).stroke(ADI.line, lineWidth: 1))
+        }
+    }
+
+    private func togglePill(label: String, icon: Lucide?, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let icon {
+                    LucideIcon(icon: icon, size: .sm)
+                        .foregroundStyle(active ? ADI.ink : ADI.ink3)
+                }
+                Text(label)
+                    .font(ADI.sans(12.5, active ? .medium : .regular))
+                    .foregroundStyle(active ? ADI.ink : ADI.ink2)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(active ? ADI.bgActive : ADI.bgRaise, in: Capsule())
+            .overlay(Capsule().stroke(active ? ADI.lineStrong : ADI.line, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Simple left-aligned wrapping flow layout for filter pills.
+private struct WrapFlowLayout: Layout {
+    var spacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: maxWidth.isFinite ? maxWidth : x, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX, x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
     }
 }

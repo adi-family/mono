@@ -53,6 +53,28 @@ struct ChatAgent: Identifiable, Hashable {
     var id: String { "\(node)/\(name)" }
 }
 
+/// One custom chat room scoped to its owning machine.
+struct ScopedCustomRoom: Identifiable, Hashable {
+    let node: String
+    let room: CustomChatSummaryDTO
+    var id: String { "\(node)/\(room.id)" }
+    var displayTitle: String {
+        let trimmed = room.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if !room.participantLabels.isEmpty {
+            return room.participantLabels.prefix(3).joined(separator: ", ")
+        }
+        return room.id
+    }
+}
+
+/// One paired fleet user scoped to the machine that knows them.
+struct ScopedFleetUser: Identifiable, Hashable {
+    let node: String
+    let user: FleetUserDTO
+    var id: String { "\(node)/\(user.petname)" }
+}
+
 /// Every conversation on every paired node, organized by chat folders (dirs).
 @MainActor
 @Observable
@@ -71,10 +93,22 @@ final class ChatStore {
     private(set) var chats: [Chat] = []
     /// Synced + locally saved chat folders (dirs).
     private(set) var folders: [ChatFolder] = ChatStore.loadLocalFolders()
+    /// Known projects across paired nodes (from GraphQL `projects` + agents).
+    private(set) var projects: [String] = []
+    /// Custom chat rooms across paired nodes (for folder membership & picking).
+    private(set) var rooms: [ScopedCustomRoom] = []
+    /// Paired fleet users across paired nodes (for folder membership & picking).
+    private(set) var users: [ScopedFleetUser] = []
     /// Raw server user configs per node (for saving folder edits back cleanly).
     private var serverConfigs: [String: UserConfigDTO] = [:]
+    /// Which node's config owns each folder ID so edits write back to the right machine.
+    private var folderOwners: [String: String] = [:]
     /// Cached project per `node/agent` so folder project rules match chats.
     private var agentProjects: [String: String] = [:]
+    private var projectsByNode: [String: [String]] = [:]
+    private var roomsByNode: [String: [ScopedCustomRoom]] = [:]
+    private var usersByNode: [String: [ScopedFleetUser]] = [:]
+    private var catalogLoaded = false
     /// Every active await across all chats and paired nodes.
     var allAwaits: [PendingAwait] {
         chats
@@ -155,6 +189,10 @@ final class ChatStore {
         }
         publish()
         Task { await refreshFolders(nodes) }
+        if !catalogLoaded, !nodes.isEmpty {
+            catalogLoaded = true
+            Task { await refreshFolderCatalog(nodes) }
+        }
     }
 
     /// Refresh chat folders (dirs) from each node's `/api/user/me/config`.
@@ -176,21 +214,152 @@ final class ChatStore {
         rebuildFolders(nodes: nodes)
     }
 
+    /// Refresh agents, projects, custom chat rooms, and paired fleet users for the folder editor.
+    func refreshFolderCatalog(_ nodes: [Node]) async {
+        let known = Set(nodes.map(\.petname))
+        projectsByNode = projectsByNode.filter { known.contains($0.key) }
+        roomsByNode = roomsByNode.filter { known.contains($0.key) }
+        usersByNode = usersByNode.filter { known.contains($0.key) }
+
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { @MainActor in await self.refreshAgents(nodes) }
+            for node in nodes {
+                let petname = node.petname
+                group.addTask { @MainActor in
+                    let api = NodeAPI(node: petname)
+                    async let projReq = try? api.projects()
+                    async let roomsReq = try? api.customChats()
+                    async let usersReq = try? api.fleetUsers()
+                    let (projs, loadedRooms, loadedUsers) = await (projReq, roomsReq, usersReq)
+                    if let projs {
+                        self.projectsByNode[petname] = projs.map(\.id).filter { !$0.isEmpty }
+                    }
+                    if let loadedRooms {
+                        self.roomsByNode[petname] = loadedRooms.map {
+                            ScopedCustomRoom(node: petname, room: $0)
+                        }
+                    }
+                    if let loadedUsers {
+                        self.usersByNode[petname] = loadedUsers.map {
+                            ScopedFleetUser(node: petname, user: $0)
+                        }
+                    }
+                }
+            }
+        }
+        rebuildCatalog()
+    }
+
+    private func rebuildCatalog() {
+        var projSet = Set(projectsByNode.values.joined())
+        for agent in agents {
+            if let p = agent.project?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
+                projSet.insert(p)
+            }
+        }
+        for chat in chats {
+            if let p = chat.project?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
+                projSet.insert(p)
+            }
+        }
+        projects = projSet.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        rooms = roomsByNode.values.joined().sorted {
+            $0.displayTitle.localizedStandardCompare($1.displayTitle) == .orderedAscending
+        }
+        users = usersByNode.values.joined().sorted {
+            $0.user.displayName.localizedStandardCompare($1.user.displayName) == .orderedAscending
+        }
+    }
+
+    /// Complete pickable catalog for the Chat Folders editor (agents, people, rooms, pinned & recent chats).
+    func pickableFolderItems() -> [ChatFolderCandidate] {
+        var out: [ChatFolderCandidate] = []
+        var seen: Set<String> = []
+
+        for agent in agents {
+            let key = "agent:\(agent.node):\(agent.name)"
+            guard seen.insert(key).inserted else { continue }
+            let subParts = [agent.project, agent.node].compactMap { $0 }.filter { !$0.isEmpty }
+            out.append(ChatFolderCandidate(
+                folderKey: key,
+                type: .agents,
+                agentFolderKey: nil,
+                source: agent.node,
+                project: agent.project,
+                label: agent.name,
+                subtitle: subParts.joined(separator: " · ")
+            ))
+        }
+
+        for entry in rooms {
+            let key = "custom:\(entry.node):\(entry.room.id)"
+            guard seen.insert(key).inserted else { continue }
+            let members = entry.room.participantLabels.prefix(3).joined(separator: ", ")
+            let sub = members.isEmpty ? entry.node : "\(members) · \(entry.node)"
+            out.append(ChatFolderCandidate(
+                folderKey: key,
+                type: .rooms,
+                agentFolderKey: nil,
+                source: entry.node,
+                project: nil,
+                label: entry.displayTitle,
+                subtitle: sub
+            ))
+        }
+
+        for entry in users {
+            let key = "user:\(entry.node):\(entry.user.petname)"
+            guard seen.insert(key).inserted else { continue }
+            out.append(ChatFolderCandidate(
+                folderKey: key,
+                type: .users,
+                agentFolderKey: nil,
+                source: entry.node,
+                project: nil,
+                label: entry.user.displayName,
+                subtitle: "@\(entry.user.petname) · \(entry.node)"
+            ))
+        }
+
+        for chat in chats {
+            let cand = folderCandidate(for: chat)
+            guard seen.insert(cand.folderKey).inserted else { continue }
+            out.append(cand)
+        }
+
+        return out
+    }
+
+    func folderCandidate(for chat: Chat) -> ChatFolderCandidate {
+        let type: ChatFolderItemType = chat.pinned ? .pinned : .threads
+        let prefix = chat.pinned ? "pinned" : "thread"
+        return ChatFolderCandidate(
+            folderKey: "\(prefix):\(chat.node):\(chat.agent):\(chat.runID)",
+            type: type,
+            agentFolderKey: "agent:\(chat.node):\(chat.agent)",
+            source: chat.node,
+            project: chat.project ?? agentProjects["\(chat.node)/\(chat.agent)"],
+            label: chat.title,
+            subtitle: "\(chat.agent) · \(chat.node)"
+        )
+    }
+
     private func rebuildFolders(nodes: [Node]) {
         var merged: [ChatFolder] = []
         var seen: Set<String> = []
+        var owners: [String: String] = [:]
         for node in nodes {
             guard let cfg = serverConfigs[node.petname] else { continue }
-            for var folder in cfg.chat_folders {
-                guard !folder.id.isEmpty, seen.insert(folder.id).inserted else { continue }
-                // A folder stored on `node` with `"local"` means `node` itself on a multi-node viewer.
-                folder.include_sources = folder.include_sources.map { $0 == "local" ? node.petname : $0 }
-                merged.append(folder)
+            for raw in cfg.chat_folders {
+                guard !raw.id.isEmpty, seen.insert(raw.id).inserted else { continue }
+                merged.append(raw.normalizedFromNode(node.petname))
+                owners[raw.id] = node.petname
             }
         }
         for local in Self.loadLocalFolders() where seen.insert(local.id).inserted {
             merged.append(local)
         }
+        folderOwners = owners
         folders = merged
         if let activeFolderID, !folders.contains(where: { $0.id == activeFolderID }) {
             self.activeFolderID = nil
@@ -205,17 +374,16 @@ final class ChatStore {
             local.append(folder)
         }
         Self.saveLocalFolders(local)
-        if let firstNode = nodes.first?.petname {
-            var cfg = serverConfigs[firstNode] ?? UserConfigDTO()
-            var wireFolder = folder
-            wireFolder.include_sources = wireFolder.include_sources.map { $0 == firstNode ? "local" : $0 }
+        if let targetNode = folderOwners[folder.id] ?? nodes.first?.petname {
+            var cfg = serverConfigs[targetNode] ?? UserConfigDTO()
+            let wireFolder = folder.serializedForNode(targetNode)
             if let idx = cfg.chat_folders.firstIndex(where: { $0.id == wireFolder.id }) {
                 cfg.chat_folders[idx] = wireFolder
             } else {
                 cfg.chat_folders.append(wireFolder)
             }
-            if let saved = try? await NodeAPI(node: firstNode).saveUserConfig(cfg) {
-                serverConfigs[firstNode] = saved
+            if let saved = try? await NodeAPI(node: targetNode).saveUserConfig(cfg) {
+                serverConfigs[targetNode] = saved
             }
         }
         rebuildFolders(nodes: nodes)
@@ -237,40 +405,74 @@ final class ChatStore {
         rebuildFolders(nodes: nodes)
     }
 
+    /// Toggle a single chat in/out of `folder` and persist.
+    func toggleChat(_ chat: Chat, in folder: ChatFolder, nodes: [Node]) async {
+        let cand = folderCandidate(for: chat)
+        let currentlyIn = folder.matches(cand)
+        let updated = folder.setting(cand, included: !currentlyIn)
+        await saveFolder(updated, nodes: nodes)
+    }
+
     /// Whether `chat` belongs in `folder`, mirroring `apps/primary-ui/frontend/src/lib/chat-folders.ts`.
     func matchesFolder(_ folder: ChatFolder, chat: Chat) -> Bool {
-        let agentKeys = ["agent:\(chat.agent)", "agent:\(chat.node):\(chat.agent)"]
-        let threadKeys = [
-            "thread:\(chat.node):\(chat.agent):\(chat.runID)",
-            "thread::\(chat.agent):\(chat.runID)",
-            "pinned:\(chat.node):\(chat.agent):\(chat.runID)",
-            "pinned::\(chat.agent):\(chat.runID)",
-        ]
-        for key in threadKeys where folder.exclude_items.contains(key) { return false }
-        for key in agentKeys where folder.exclude_items.contains(key) { return false }
-        for key in threadKeys where folder.include_items.contains(key) { return true }
-        for key in agentKeys where folder.include_items.contains(key) { return true }
+        folder.matches(folderCandidate(for: chat))
+    }
 
-        let hasType = !folder.include_types.isEmpty
-        let hasSource = !folder.include_sources.isEmpty
-        let hasProject = !folder.include_projects.isEmpty
-        guard hasType || hasSource || hasProject else { return false }
+    func matchingRooms(for folder: ChatFolder) -> [ScopedCustomRoom] {
+        rooms.filter { entry in
+            folder.matches(ChatFolderCandidate(
+                folderKey: "custom:\(entry.node):\(entry.room.id)",
+                type: .rooms,
+                agentFolderKey: nil,
+                source: entry.node,
+                project: nil,
+                label: entry.displayTitle,
+                subtitle: entry.node
+            ))
+        }
+    }
 
-        if hasType {
-            let allowsThreads = folder.include_types.contains("threads")
-                || folder.include_types.contains("agents")
-                || (chat.pinned && folder.include_types.contains("pinned"))
-            if !allowsThreads { return false }
+    func matchingUsers(for folder: ChatFolder) -> [ScopedFleetUser] {
+        let explicitlyTyped = folder.include_types.contains(ChatFolderItemType.users.rawValue)
+        return users.filter { entry in
+            let key = "user:\(entry.node):\(entry.user.petname)"
+            guard explicitlyTyped || folder.include_items.contains(key) else { return false }
+            return folder.matches(ChatFolderCandidate(
+                folderKey: key,
+                type: .users,
+                agentFolderKey: nil,
+                source: entry.node,
+                project: nil,
+                label: entry.user.displayName,
+                subtitle: entry.node
+            ))
         }
-        if hasSource {
-            if !folder.include_sources.contains(chat.node) { return false }
+    }
+
+    func matchingAgents(for folder: ChatFolder) -> [ChatAgent] {
+        let explicitlyTyped = folder.include_types.contains(ChatFolderItemType.agents.rawValue)
+        return agents.filter { agent in
+            let key = "agent:\(agent.node):\(agent.name)"
+            guard explicitlyTyped || folder.include_items.contains(key) else { return false }
+            return folder.matches(ChatFolderCandidate(
+                folderKey: key,
+                type: .agents,
+                agentFolderKey: nil,
+                source: agent.node,
+                project: agent.project,
+                label: agent.name,
+                subtitle: agent.node
+            ))
         }
-        if hasProject {
-            guard let project = chat.project ?? agentProjects["\(chat.node)/\(chat.agent)"],
-                  folder.include_projects.contains(project)
-            else { return false }
-        }
-        return true
+    }
+
+    /// Total count of items matched by `folder` (chats + rooms + people + idle matched agents).
+    func folderCount(_ folder: ChatFolder) -> Int {
+        let matchedChats = chats.filter { matchesFolder(folder, chat: $0) }
+        let activeAgentIDs = Set(matchedChats.map { "\($0.node)/\($0.agent)" })
+        let idleAgents = matchingAgents(for: folder).filter { !activeAgentIDs.contains($0.id) }
+        return matchedChats.count + matchingRooms(for: folder).count
+            + matchingUsers(for: folder).count + idleAgents.count
     }
 
     func findChat(node: String, runID: String) -> Chat? {

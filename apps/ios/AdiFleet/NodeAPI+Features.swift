@@ -12,6 +12,97 @@ extension NodeAPI {
         let dict = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
         return try await post("/api/user/me/config", dict)
     }
+
+    /// Registered projects on this node (GraphQL).
+    func projects() async throws -> [ProjectDTO] {
+        struct DataReply: Decodable { let projects: [ProjectDTO] }
+        let query = """
+            query Projects {
+              projects { id name archivedAt }
+            }
+            """
+        let reply: DataReply = try await graphql(query)
+        return reply.projects.filter { $0.archivedAt == nil }
+    }
+
+    /// Multi-agent and group custom chat rooms on this node.
+    func customChats() async throws -> [CustomChatSummaryDTO] {
+        struct Reply: Decodable { let rooms: [CustomChatSummaryDTO] }
+        let reply: Reply = try await get("/api/custom-chats")
+        return reply.rooms.filter { !$0.hidden }
+    }
+
+    /// Paired fleet peers / users known to this node (requires `fleet:read`).
+    func fleetUsers() async throws -> [FleetUserDTO] {
+        struct Reply: Decodable { let nodes: [FleetUserDTO] }
+        let reply: Reply = try await get("/api/fleet")
+        return reply.nodes
+    }
+}
+
+struct ProjectDTO: Decodable, Equatable, Hashable, Identifiable, Sendable {
+    let id: String
+    let name: String
+    let archivedAt: UInt64?
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.value(.id, or: "")
+        name = c.value(.name, or: id)
+        archivedAt = c.optional(.archivedAt)
+    }
+
+    enum CodingKeys: String, CodingKey { case id, name, archivedAt }
+}
+
+struct CustomChatSummaryDTO: Decodable, Equatable, Hashable, Identifiable, Sendable {
+    let id: String
+    let title: String
+    let participantLabels: [String]
+    let hidden: Bool
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.value(.id, or: "")
+        title = c.value(.title, or: "")
+        let participants: [Participant] = c.value(.participants, or: [])
+        participantLabels = participants.map(\.label).filter { !$0.isEmpty }
+        hidden = c.value(.hidden, or: false)
+    }
+
+    private struct Participant: Decodable {
+        let label: String
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            label = c.value(.label, or: c.value(.id, or: ""))
+        }
+        enum CodingKeys: String, CodingKey { case id, label }
+    }
+
+    enum CodingKeys: String, CodingKey { case id, title, participants, hidden }
+}
+
+struct FleetUserDTO: Decodable, Equatable, Hashable, Identifiable, Sendable {
+    let petname: String
+    let nickname: String
+    let active: Bool
+    let role: String
+
+    var id: String { petname }
+    var displayName: String {
+        let trimmed = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? petname : trimmed
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        petname = c.value(.petname, or: "")
+        nickname = c.value(.nickname, or: petname)
+        active = c.value(.active, or: false)
+        role = c.value(.role, or: "member")
+    }
+
+    enum CodingKeys: String, CodingKey { case petname, nickname, active, role }
 }
 
 struct UserConfigDTO: Codable, Equatable, Sendable {
@@ -110,6 +201,182 @@ struct ChatFolder: Codable, Equatable, Hashable, Identifiable, Sendable {
         case "bookmark": .bookmark
         default: .folder
         }
+    }
+
+    /// All 10 icon keys supported by desktop (`CHAT_FOLDER_ICON_KEYS`).
+    static let iconOptions = [
+        "folder", "bot", "users", "briefcase", "code", "flame", "star", "server", "layers", "bookmark",
+    ]
+}
+
+/// The five chat item types supported by desktop chat folders (`CHAT_FOLDER_TYPE_OPTIONS`).
+enum ChatFolderItemType: String, CaseIterable, Identifiable, Sendable {
+    case agents
+    case rooms
+    case users
+    case pinned
+    case threads
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .agents: "Agents"
+        case .rooms: "Custom chats"
+        case .users: "People"
+        case .pinned: "Pinned chats"
+        case .threads: "Recent threads"
+        }
+    }
+
+    var icon: Lucide {
+        switch self {
+        case .agents: .bot
+        case .rooms: .users
+        case .users: .user
+        case .pinned: .pin
+        case .threads: .messageSquare
+        }
+    }
+}
+
+/// One candidate item evaluated against a `ChatFolder` (mirrors `ChatFolderMatchCandidate`).
+struct ChatFolderCandidate: Identifiable, Hashable, Sendable {
+    /// Canonical key in multi-node space:
+    /// `agent:<node>:<name>`, `custom:<node>:<id>`, `user:<node>:<petname>`,
+    /// `pinned:<node>:<agent>:<runID>`, or `thread:<node>:<agent>:<runID>`.
+    let folderKey: String
+    let type: ChatFolderItemType
+    let agentFolderKey: String?
+    let source: String
+    let project: String?
+    let label: String
+    let subtitle: String
+
+    var id: String { folderKey }
+}
+
+extension ChatFolder {
+    /// Whether `item` matches this folder's rule filters alone (`include_types`, `include_sources`, `include_projects`).
+    func matchesRules(_ item: ChatFolderCandidate) -> Bool {
+        let hasType = !include_types.isEmpty
+        let hasSource = !include_sources.isEmpty
+        let hasProject = !include_projects.isEmpty
+        guard hasType || hasSource || hasProject else { return false }
+
+        if hasType, !include_types.contains(item.type.rawValue) { return false }
+        if hasSource, !include_sources.contains(item.source) { return false }
+        if hasProject {
+            guard let project = item.project?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !project.isEmpty,
+                  include_projects.contains(project)
+            else { return false }
+        }
+        return true
+    }
+
+    /// Whether `item` belongs in this folder after exclusions, manual includes, and rules.
+    /// Mirrors `matchesChatFolder` in `apps/primary-ui/frontend/src/lib/chat-folders.ts`.
+    func matches(_ item: ChatFolderCandidate) -> Bool {
+        if exclude_items.contains(item.folderKey) { return false }
+        if include_items.contains(item.folderKey) { return true }
+        if let agentKey = item.agentFolderKey {
+            if exclude_items.contains(agentKey) { return false }
+            if include_items.contains(agentKey) { return true }
+        }
+        if matchesRules(item) { return true }
+        if let agentKey = item.agentFolderKey, item.type == .threads {
+            let asAgent = ChatFolderCandidate(
+                folderKey: agentKey,
+                type: .agents,
+                agentFolderKey: nil,
+                source: item.source,
+                project: item.project,
+                label: item.label,
+                subtitle: item.subtitle
+            )
+            if matchesRules(asAgent) { return true }
+        }
+        return false
+    }
+
+    /// Toggle `item` in/out of this folder while preserving rule-based membership semantics.
+    /// Mirrors `setItemInChatFolder` in `apps/primary-ui/frontend/src/lib/chat-folders.ts`.
+    func setting(_ item: ChatFolderCandidate, included: Bool) -> ChatFolder {
+        var copy = self
+        let key = item.folderKey
+        let byRule = matchesRules(item)
+        if included {
+            copy.exclude_items.removeAll { $0 == key }
+            if !byRule, !copy.include_items.contains(key) {
+                copy.include_items.append(key)
+            }
+        } else {
+            copy.include_items.removeAll { $0 == key }
+            if byRule, !copy.exclude_items.contains(key) {
+                copy.exclude_items.append(key)
+            }
+        }
+        return copy
+    }
+
+    /// Normalize a folder loaded from `ownerNode`'s `/api/user/me/config` into multi-node space.
+    func normalizedFromNode(_ ownerNode: String) -> ChatFolder {
+        var copy = self
+        copy.include_sources = include_sources.map { $0 == "local" ? ownerNode : $0 }
+        copy.include_items = include_items.map { Self.qualifyItemKey($0, ownerNode: ownerNode) }
+        copy.exclude_items = exclude_items.map { Self.qualifyItemKey($0, ownerNode: ownerNode) }
+        return copy
+    }
+
+    /// Convert a folder from multi-node space back into `ownerNode`'s native `/api/user/me/config` form.
+    func serializedForNode(_ ownerNode: String) -> ChatFolder {
+        var copy = self
+        copy.include_sources = include_sources.map { $0 == ownerNode ? "local" : $0 }
+        copy.include_items = include_items.map { Self.unqualifyItemKey($0, ownerNode: ownerNode) }
+        copy.exclude_items = exclude_items.map { Self.unqualifyItemKey($0, ownerNode: ownerNode) }
+        return copy
+    }
+
+    private static func qualifyItemKey(_ key: String, ownerNode: String) -> String {
+        if key.hasPrefix("agent:") {
+            let rest = String(key.dropFirst("agent:".count))
+            return rest.contains(":") ? key : "agent:\(ownerNode):\(rest)"
+        }
+        if key.hasPrefix("user:") {
+            let rest = String(key.dropFirst("user:".count))
+            return rest.contains(":") ? key : "user:\(ownerNode):\(rest)"
+        }
+        if key.hasPrefix("custom:") {
+            let rest = String(key.dropFirst("custom:".count))
+            return rest.contains(":") ? key : "custom:\(ownerNode):\(rest)"
+        }
+        if key.hasPrefix("pinned::") {
+            return "pinned:\(ownerNode):" + key.dropFirst("pinned::".count)
+        }
+        if key.hasPrefix("thread::") {
+            return "thread:\(ownerNode):" + key.dropFirst("thread::".count)
+        }
+        return key
+    }
+
+    private static func unqualifyItemKey(_ key: String, ownerNode: String) -> String {
+        if key.hasPrefix("agent:\(ownerNode):") {
+            return "agent:" + key.dropFirst("agent:\(ownerNode):".count)
+        }
+        if key.hasPrefix("user:\(ownerNode):") {
+            return "user:" + key.dropFirst("user:\(ownerNode):".count)
+        }
+        if key.hasPrefix("custom:\(ownerNode):") {
+            return "custom:" + key.dropFirst("custom:\(ownerNode):".count)
+        }
+        if key.hasPrefix("pinned:\(ownerNode):") {
+            return "pinned::" + key.dropFirst("pinned:\(ownerNode):".count)
+        }
+        if key.hasPrefix("thread:\(ownerNode):") {
+            return "thread::" + key.dropFirst("thread:\(ownerNode):".count)
+        }
+        return key
     }
 }
 
