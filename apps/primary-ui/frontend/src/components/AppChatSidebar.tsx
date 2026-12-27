@@ -1534,7 +1534,7 @@ export function AppChatSidebar() {
         <nav
           aria-label="Conversations"
           aria-busy={isLoading}
-          className="min-h-0 flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]"
+          className="chat-sidebar-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]"
         >
           {unifiedItems.map((item) => {
             if (item.kind === "room") {
