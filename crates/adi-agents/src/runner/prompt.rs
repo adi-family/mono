@@ -63,7 +63,7 @@ pub struct Section<'a> {
 /// order — and a reader splitting the prompt back up needs the order, not the individual strings.
 /// They are matched at the start of a line, so a prompt that merely *mentions* `# Your tools` in
 /// prose does not split there.
-const HEADINGS: [(&str, &str); 7] = [
+const HEADINGS: [(&str, &str); 8] = [
     ("where you are", "# Where you are"),
     ("what you know", "# What you know"),
     ("what you can launch", "# What you can launch"),
@@ -71,10 +71,29 @@ const HEADINGS: [(&str, &str); 7] = [
         "messages the platform stamps",
         "# Messages the platform stamps",
     ),
+    ("live progress status", LIVE_STATUS_HEADING),
     ("interactive ui snippets", UI_SNIPPETS_HEADING),
     ("what your code can call", CODE_HEADING),
     ("your tools", "# Your tools"),
 ];
+
+/// Heading for the live progress status guide appended to every run alongside platform markers.
+const LIVE_STATUS_HEADING: &str = "# Live progress status";
+
+const LIVE_STATUS_NOTE: &str = r#"# Live progress status
+
+When working on a multi-step task, report what you are doing right now with:
+
+```sh
+adi-mono sessions self status "<short phrase>"
+```
+
+This replaces the collapsed actions header (`N actions · …`) with your phrase in real time.
+
+- Use a short, plain phrase in the user's language (3–6 words, e.g. `"Checking auth middleware"`, `"Собираю adi-app"`).
+- Update it when starting a new meaningful phase of work, not on every small command.
+- Prefer chaining it with your next shell command (`adi-mono sessions self status "Running tests" && cargo test`) instead of spending a separate turn just to update status.
+- Pass `--clear` to revert the header to the default action count."#;
 
 /// Heading for the concise interactive UI snippet guide appended alongside platform markers.
 const UI_SNIPPETS_HEADING: &str = "# Interactive UI snippets";
@@ -198,7 +217,10 @@ pub(super) fn with_markers(spec: &RunSpec, existing: Option<String>) -> Option<S
         .as_deref()
         .is_some_and(|note| !note.trim().is_empty())
     {
-        behind(with_marker, Some(UI_SNIPPETS_NOTE))
+        behind(
+            behind(with_marker, Some(LIVE_STATUS_NOTE)),
+            Some(UI_SNIPPETS_NOTE),
+        )
     } else {
         with_marker
     }
@@ -498,13 +520,15 @@ mod tests {
     }
 
     #[test]
-    fn runs_with_platform_markers_receive_interactive_ui_snippet_instructions() {
+    fn runs_with_platform_markers_receive_live_status_and_interactive_ui_snippet_instructions() {
         let mut spec = spec();
         spec.system_prompt = Some("You help users.".into());
         spec.marker_note = Some(crate::marker::block());
         spec.tool_help = Some("# Your tools\n\nBash".into());
 
         let prompt = compose(&spec, None).expect("a prompt");
+        assert!(prompt.contains("# Live progress status"), "{prompt}");
+        assert!(prompt.contains("adi-mono sessions self status"), "{prompt}");
         assert!(prompt.contains("# Interactive UI snippets"), "{prompt}");
         assert!(prompt.contains("`adi-ui`"), "{prompt}");
         assert!(prompt.contains("`adi-snippet`"), "{prompt}");
@@ -516,6 +540,7 @@ mod tests {
             [
                 "instructions",
                 "messages the platform stamps",
+                "live progress status",
                 "interactive ui snippets",
                 "your tools"
             ],

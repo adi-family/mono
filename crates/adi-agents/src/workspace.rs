@@ -167,11 +167,7 @@ pub(crate) fn block(config: &Config, agent: &StoredAgent, workdir: &Path) -> Str
          conversation is `${CONV_ENV}` — so a script you write can find all three without being \
          told. You can name or rename this chat with `adi-mono sessions self rename \"<short title>\"` \
          (if the user set a custom name in the UI, their name stays visible while yours is still \
-         saved), and report what you are working on right now with \
-         `adi-mono sessions self status \"<short phrase>\"` (or `--clear`) so the collapsed actions \
-         header shows a human-readable phase instead of an action count — update it only on major \
-         phase changes, ideally chained with `&&` alongside your command. Every project on this \
-         machine sits under `${PROJECTS_DIR_ENV}` — start from that \
+         saved). Every project on this machine sits under `${PROJECTS_DIR_ENV}` — start from that \
          when you need one of them, rather than writing a long path to it out again on command \
          after command.",
         workdir.display(),
@@ -375,7 +371,6 @@ mod tests {
         assert!(block.contains(WORKDIR_ENV), "{block}");
         assert!(block.contains(PROJECTS_DIR_ENV), "{block}");
         assert!(block.contains("adi-mono sessions self rename"), "{block}");
-        assert!(block.contains("adi-mono sessions self status"), "{block}");
         assert!(block.contains("/files?path="), "{block}");
         assert!(block.contains("[[adi:kind:target|Label]]"), "{block}");
         assert!(block.contains("![[adi:kind:target|Label]]"), "{block}");
