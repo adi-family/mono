@@ -4,6 +4,7 @@ import type {
   ConversationsQuery,
 } from "../../graphql/generated/graphql";
 import { formatAdiRefsAsText } from "../adi-refs";
+import { stripMarkdown } from "../strip-markdown";
 import { appApiBase, IS_PRIMARY_APP } from "../app-api";
 import { foldEventRulesForRequest, readChatPreferences } from "../chat-preferences";
 import {
@@ -85,7 +86,7 @@ const savedMessageLength = 600;
 const derivedTitleLength = 120;
 
 function cleanConversationTitle(raw: string): string {
-  return formatAdiRefsAsText(raw).trim().replace(/\s+/g, " ");
+  return stripMarkdown(formatAdiRefsAsText(raw)).trim().replace(/\s+/g, " ");
 }
 
 function conversationTitleOf(

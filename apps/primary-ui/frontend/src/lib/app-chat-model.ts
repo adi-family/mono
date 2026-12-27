@@ -7,6 +7,7 @@ import {
 } from "@tanstack/react-query";
 
 import { formatAdiRefsAsText } from "./adi-refs";
+import { stripMarkdown } from "./strip-markdown";
 import type {
   Agent,
   AgentPeek,
@@ -82,10 +83,10 @@ export function newChatHref(agent: string, source?: string, draft?: string): str
   })}`;
 }
 
-/** Single-line display text with `[[adi:...]]` reference tokens expanded to readable labels. */
+/** Single-line display text with `[[adi:...]]` refs expanded and markdown markers stripped. */
 export function cleanTitleText(text: string | undefined): string {
   if (!text) return "";
-  return formatAdiRefsAsText(text).trim().replace(/\s+/g, " ");
+  return stripMarkdown(formatAdiRefsAsText(text)).trim().replace(/\s+/g, " ");
 }
 
 /** One line of text, short enough to stand in for a chat title. */

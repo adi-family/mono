@@ -164,6 +164,10 @@ test("previews collapse whitespace, clean adi refs, and stop at a title's length
     previewText("[[adi:app:test]]\n\nDrop this app please."),
     "test Drop this app please.",
   );
+  assert.equal(
+    previewText("## Fix **`backend-2`** in [docs](https://example.com)"),
+    "Fix backend-2 in docs",
+  );
 });
 
 test("a new chat's selection key is distinct per agent and machine", () => {

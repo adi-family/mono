@@ -350,6 +350,10 @@ describe("custom chat helpers", () => {
     assert.equal(initialsOf("teremec"), "TE");
     assert.equal(replyPreviewText("line 1\n\n  line 2"), "line 1 line 2");
     assert.equal(
+      replyPreviewText("Стартанул: **`backend-2`**, see [logs](https://example.com)"),
+      "Стартанул: backend-2, see logs",
+    );
+    assert.equal(
       replyPreviewText("[[adi:chat:ihor-base/1798101483397-0038@hetzner-nosh|GigaAM test]]"),
       "GigaAM test",
     );
@@ -601,7 +605,7 @@ describe("custom chat helpers", () => {
     // No messages yet in 1x1 -> empty subtitle (doesn't repeat partner's name).
     assert.equal(customChatRoomSubtitle(baseRoom, profiles, "igors-macbook-pro"), "");
 
-    // Group chat still prefixes sender name.
+    // Group chat still prefixes sender name and strips markdown formatting from message preview.
     assert.equal(
       customChatRoomSubtitle(
         {
@@ -616,14 +620,14 @@ describe("custom chat helpers", () => {
             sender_kind: "user",
             sender_id: "teremec",
             sender_label: "teremec",
-            text: "Ready?",
+            text: "Стартанул: **`backend-2`**, run `ok`",
             at: 4000,
           },
         },
         profiles,
         "igors-macbook-pro",
       ),
-      "Mr. Viacheslav: Ready?",
+      "Mr. Viacheslav: Стартанул: backend-2, run ok",
     );
   });
 
