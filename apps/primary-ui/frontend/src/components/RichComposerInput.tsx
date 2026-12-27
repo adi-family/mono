@@ -37,6 +37,14 @@ import {
   savedLocalApps,
 } from "../lib/home-apps";
 import { knowledgeKey, loadKnowledge } from "../lib/knowledge";
+import {
+  detectCompletedEmojiShortcode,
+  detectEmojiShortcodeTrigger,
+  loadRecentEmojis,
+  recordRecentEmoji,
+  suggestEmojisForShortcode,
+  type EmojiItem,
+} from "../lib/messenger-stickers";
 import { loadTasksWorkspace, tasksWorkspaceKey } from "../lib/tasks";
 import { ResourceIcon, type ResourceKind } from "./ResourceLabel";
 
@@ -645,6 +653,166 @@ function RefAutocompletePopover({
   );
 }
 
+interface ActiveEmojiTrigger {
+  node: Text;
+  startOffset: number;
+  endOffset: number;
+  query: string;
+  rect: { left: number; top: number; bottom: number };
+}
+
+function upgradeCompletedEmojiShortcodeBeforeCaret(root: HTMLElement): boolean {
+  const selection = window.getSelection();
+  if (!selection || !selection.isCollapsed || selection.rangeCount === 0) return false;
+  const range = selection.getRangeAt(0);
+  const { startContainer, startOffset } = range;
+  if (startContainer.nodeType !== 3 || !root.contains(startContainer)) return false;
+
+  const text = startContainer.nodeValue ?? "";
+  const completed = detectCompletedEmojiShortcode(text, startOffset);
+  if (!completed) return false;
+
+  const prefixText = text.slice(0, completed.start);
+  const suffixText = text.slice(completed.end);
+  const emoji = completed.item.emoji;
+  startContainer.nodeValue = `${prefixText}${emoji}${suffixText}`;
+
+  const nextRange = root.ownerDocument.createRange();
+  nextRange.setStart(startContainer, prefixText.length + emoji.length);
+  nextRange.collapse(true);
+  selection.removeAllRanges();
+  selection.addRange(nextRange);
+
+  recordRecentEmoji(emoji);
+  return true;
+}
+
+function detectActiveEmojiTrigger(root: HTMLElement): ActiveEmojiTrigger | null {
+  const selection = window.getSelection();
+  if (!selection || !selection.isCollapsed || selection.rangeCount === 0) return null;
+  const range = selection.getRangeAt(0);
+  const { startContainer, startOffset } = range;
+  if (startContainer.nodeType !== 3 || !root.contains(startContainer)) return null;
+
+  const text = startContainer.nodeValue ?? "";
+  const match = detectEmojiShortcodeTrigger(text, startOffset);
+  if (!match) return null;
+
+  const anchorRange = root.ownerDocument.createRange();
+  anchorRange.setStart(startContainer, match.start);
+  anchorRange.setEnd(startContainer, match.end);
+  const anchorRect = anchorRange.getBoundingClientRect();
+  const caretRect = range.getBoundingClientRect();
+  const fallbackRect = root.getBoundingClientRect();
+  const rect =
+    anchorRect.width > 0 || anchorRect.height > 0
+      ? { left: anchorRect.left, top: anchorRect.top, bottom: anchorRect.bottom }
+      : caretRect.width > 0 || caretRect.height > 0
+        ? { left: caretRect.left, top: caretRect.top, bottom: caretRect.bottom }
+        : { left: fallbackRect.left, top: fallbackRect.top, bottom: fallbackRect.bottom };
+
+  return {
+    node: startContainer as Text,
+    startOffset: match.start,
+    endOffset: match.end,
+    query: match.query,
+    rect,
+  };
+}
+
+function EmojiAutocompletePopover({
+  trigger,
+  candidates,
+  activeIndex,
+  onActiveIndexChange,
+  onPick,
+}: {
+  trigger: ActiveEmojiTrigger;
+  candidates: readonly EmojiItem[];
+  activeIndex: number;
+  onActiveIndexChange: (index: number) => void;
+  onPick: (item: EmojiItem) => void;
+}) {
+  const listRef = useRef<HTMLDivElement>(null);
+  const clamped = candidates.length > 0 ? Math.min(activeIndex, candidates.length - 1) : 0;
+
+  useEffect(() => {
+    listRef.current
+      ?.querySelector<HTMLElement>('[aria-selected="true"]')
+      ?.scrollIntoView?.({ block: "nearest" });
+  }, [clamped]);
+
+  if (candidates.length === 0) return null;
+
+  const menuWidth =
+    typeof window !== "undefined" ? Math.min(280, Math.max(200, window.innerWidth - 16)) : 280;
+  const left =
+    typeof window !== "undefined"
+      ? Math.max(8, Math.min(trigger.rect.left, window.innerWidth - menuWidth - 8))
+      : trigger.rect.left;
+  const openAbove = typeof window !== "undefined" && trigger.rect.top > 180;
+  const positionStyle: React.CSSProperties = openAbove
+    ? {
+        left,
+        bottom: Math.max(8, window.innerHeight - trigger.rect.top + 6),
+        width: menuWidth,
+        maxHeight: Math.min(248, Math.max(120, trigger.rect.top - 14)),
+      }
+    : {
+        left,
+        top: trigger.rect.bottom + 6,
+        width: menuWidth,
+        maxHeight: 248,
+      };
+
+  return createPortal(
+    <div
+      ref={listRef}
+      role="listbox"
+      aria-label="Emoji suggestions"
+      data-slot="emoji-autocomplete"
+      className="bg-popover text-popover-foreground border-border fixed z-50 overflow-y-auto rounded-lg border p-1 shadow-lg"
+      style={positionStyle}
+    >
+      <div className="text-muted-foreground flex items-center justify-between px-2 py-1 text-[11px] font-medium">
+        <span>Emoji</span>
+        <span className="font-mono text-[10px] opacity-75">Enter / Tab</span>
+      </div>
+      {candidates.map((item, index) => {
+        const active = index === clamped;
+        return (
+          <button
+            key={item.emoji}
+            type="button"
+            role="option"
+            aria-selected={active}
+            data-slot="emoji-autocomplete-option"
+            data-emoji-shortcode={item.shortcode}
+            onMouseDown={(event) => {
+              event.preventDefault();
+              onPick(item);
+            }}
+            onMouseEnter={() => onActiveIndexChange(index)}
+            className={cn(
+              "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
+              active ? "bg-accent text-accent-foreground" : "hover:bg-accent/60",
+            )}
+          >
+            <span aria-hidden="true" className="w-6 shrink-0 text-center text-lg leading-none">
+              {item.emoji}
+            </span>
+            <span className="min-w-0 flex-1 truncate font-medium">{item.name}</span>
+            <span className="text-muted-foreground shrink-0 font-mono text-[11px]">
+              :{item.shortcode}:
+            </span>
+          </button>
+        );
+      })}
+    </div>,
+    document.body,
+  );
+}
+
 export interface RichComposerInputProps {
   value: string;
   onChange: (value: string) => void;
@@ -689,6 +857,16 @@ export function RichComposerInput({
   const [refTrigger, setRefTrigger] = useState<ActiveRefTrigger | null>(null);
   const [refIndex, setRefIndex] = useState(0);
   const refCandidatesRef = useRef<RefPickerCandidate[]>([]);
+  const [emojiTrigger, setEmojiTrigger] = useState<ActiveEmojiTrigger | null>(null);
+  const [emojiIndex, setEmojiIndex] = useState(0);
+  const [recentEmojiVersion, setRecentEmojiVersion] = useState(0);
+  const dismissedEmojiKeyRef = useRef<string | null>(null);
+
+  const emojiCandidates = useMemo(() => {
+    if (!emojiTrigger) return [];
+    const recentEmojis = loadRecentEmojis();
+    return suggestEmojisForShortcode(emojiTrigger.query, { recentEmojis, limit: 10 });
+  }, [emojiTrigger, recentEmojiVersion]);
 
   const handleCandidatesChange = useCallback((candidates: RefPickerCandidate[]) => {
     refCandidatesRef.current = candidates;
@@ -704,6 +882,8 @@ export function RichComposerInput({
     el.replaceChildren(buildFragmentFromValue(el.ownerDocument, nextValue));
     el.dataset.empty = nextValue.length === 0 ? "true" : "false";
     lastSerializedRef.current = nextValue;
+    setRefTrigger(null);
+    setEmojiTrigger(null);
     if (wasFocused && nextValue.length > 0) {
       placeCaretAtEnd(el);
     }
@@ -720,13 +900,34 @@ export function RichComposerInput({
       if (onCaretChange) {
         onCaretChange(getSerializedCaretOffset(el));
       }
-      if (!queryClient) {
-        setRefTrigger(null);
+      const nextRef = queryClient ? detectActiveRefTrigger(el) : null;
+      setRefTrigger(nextRef);
+      setRefIndex(0);
+
+      if (nextRef) {
+        setEmojiTrigger(null);
+        dismissedEmojiKeyRef.current = null;
         return;
       }
-      const next = detectActiveRefTrigger(el);
-      setRefTrigger(next);
-      setRefIndex(0);
+
+      const nextEmoji = detectActiveEmojiTrigger(el);
+      if (!nextEmoji) {
+        dismissedEmojiKeyRef.current = null;
+        setEmojiTrigger(null);
+        return;
+      }
+      const nextKey = `${nextEmoji.startOffset}:${nextEmoji.query}`;
+      if (dismissedEmojiKeyRef.current === nextKey) {
+        setEmojiTrigger(null);
+        return;
+      }
+      dismissedEmojiKeyRef.current = null;
+      setEmojiTrigger((prev) => {
+        if (!prev || prev.startOffset !== nextEmoji.startOffset || prev.query !== nextEmoji.query) {
+          setEmojiIndex(0);
+        }
+        return nextEmoji;
+      });
     },
     [onCaretChange, queryClient],
   );
@@ -785,6 +986,40 @@ export function RichComposerInput({
       emitChange(el);
     },
     [emitChange, refTrigger],
+  );
+
+  const applyEmojiCandidate = useCallback(
+    (item: EmojiItem) => {
+      const el = editorRef.current;
+      const trigger = emojiTrigger;
+      if (!el || !trigger || !el.contains(trigger.node)) {
+        setEmojiTrigger(null);
+        return;
+      }
+      const text = trigger.node.nodeValue ?? "";
+      const prefixText = text.slice(0, trigger.startOffset);
+      const suffixText = text.slice(trigger.endOffset);
+      const needsTrailingSpace = !suffixText || !/^[\s.,!?;:)\]}]/.test(suffixText);
+      const insertion = needsTrailingSpace ? `${item.emoji} ` : item.emoji;
+
+      trigger.node.nodeValue = `${prefixText}${insertion}${suffixText}`;
+      const caretPos = prefixText.length + insertion.length;
+      const selection = window.getSelection();
+      const nextRange = el.ownerDocument.createRange();
+      nextRange.setStart(trigger.node, caretPos);
+      nextRange.collapse(true);
+      selection?.removeAllRanges();
+      selection?.addRange(nextRange);
+
+      recordRecentEmoji(item.emoji);
+      setRecentEmojiVersion((v) => v + 1);
+      dismissedEmojiKeyRef.current = null;
+      setEmojiTrigger(null);
+      setEmojiIndex(0);
+      el.focus({ preventScroll: true });
+      emitChange(el);
+    },
+    [emitChange, emojiTrigger],
   );
 
   const insertPlainOrRichText = useCallback(
@@ -855,12 +1090,18 @@ export function RichComposerInput({
           composingRef.current = false;
           const el = event.currentTarget;
           upgradeCompletedTokenBeforeCaret(el);
+          if (upgradeCompletedEmojiShortcodeBeforeCaret(el)) {
+            setRecentEmojiVersion((v) => v + 1);
+          }
           emitChange(el);
         }}
         onInput={(event) => {
           const el = event.currentTarget;
           if (!composingRef.current) {
             upgradeCompletedTokenBeforeCaret(el);
+            if (upgradeCompletedEmojiShortcodeBeforeCaret(el)) {
+              setRecentEmojiVersion((v) => v + 1);
+            }
           }
           emitChange(el);
         }}
@@ -876,6 +1117,7 @@ export function RichComposerInput({
         }}
         onBlur={() => {
           setRefTrigger(null);
+          setEmojiTrigger(null);
         }}
         onClick={(event) => {
           if (disabled) return;
@@ -1003,6 +1245,31 @@ export function RichComposerInput({
             }
           }
 
+          if (emojiTrigger && emojiCandidates.length > 0) {
+            if (event.key === "ArrowDown") {
+              event.preventDefault();
+              setEmojiIndex((idx) => (idx + 1) % emojiCandidates.length);
+              return;
+            }
+            if (event.key === "ArrowUp") {
+              event.preventDefault();
+              setEmojiIndex((idx) => (idx - 1 + emojiCandidates.length) % emojiCandidates.length);
+              return;
+            }
+            if (event.key === "Enter" || event.key === "Tab") {
+              event.preventDefault();
+              const chosen = emojiCandidates[Math.min(emojiIndex, emojiCandidates.length - 1)];
+              if (chosen) applyEmojiCandidate(chosen);
+              return;
+            }
+            if (event.key === "Escape") {
+              event.preventDefault();
+              dismissedEmojiKeyRef.current = `${emojiTrigger.startOffset}:${emojiTrigger.query}`;
+              setEmojiTrigger(null);
+              return;
+            }
+          }
+
           if (onKeyDownIntercept?.(event)) return;
 
           if (event.key === "Backspace" || event.key === "Delete") {
@@ -1055,6 +1322,15 @@ export function RichComposerInput({
           onActiveIndexChange={setRefIndex}
           onCandidatesChange={handleCandidatesChange}
           onPick={applyRefCandidate}
+        />
+      ) : null}
+      {!refTrigger && emojiTrigger && emojiCandidates.length > 0 ? (
+        <EmojiAutocompletePopover
+          trigger={emojiTrigger}
+          candidates={emojiCandidates}
+          activeIndex={emojiIndex}
+          onActiveIndexChange={setEmojiIndex}
+          onPick={applyEmojiCandidate}
         />
       ) : null}
     </>

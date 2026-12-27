@@ -3,6 +3,7 @@ import { PREDEFINED_AGENT_AVATARS } from "./agent-avatars";
 
 export interface EmojiItem {
   emoji: string;
+  shortcode: string;
   name: string;
   keywords: readonly string[];
   category: EmojiCategoryId;
@@ -25,237 +26,1167 @@ export const EMOJI_CATEGORIES: readonly EmojiCategory[] = [
 
 export const EMOJI_CATALOG: readonly EmojiItem[] = [
   // Smiles & faces
-  { emoji: "😀", name: "Grinning", keywords: ["smile", "happy", "grin"], category: "smiles" },
-  { emoji: "😄", name: "Smile", keywords: ["smile", "happy", "joy"], category: "smiles" },
-  { emoji: "😁", name: "Beaming", keywords: ["grin", "happy", "cheese"], category: "smiles" },
-  { emoji: "😂", name: "Joy", keywords: ["lol", "laugh", "haha", "tears"], category: "smiles" },
-  { emoji: "🤣", name: "ROFL", keywords: ["rofl", "lol", "laugh", "haha"], category: "smiles" },
-  { emoji: "😊", name: "Blush", keywords: ["smile", "warm", "blush"], category: "smiles" },
-  { emoji: "😉", name: "Wink", keywords: ["wink", "flirt"], category: "smiles" },
-  { emoji: "😍", name: "Heart Eyes", keywords: ["love", "heart", "wow"], category: "smiles" },
-  { emoji: "🥰", name: "Smiling Hearts", keywords: ["love", "cute", "hearts"], category: "smiles" },
-  { emoji: "😘", name: "Kiss", keywords: ["kiss", "love"], category: "smiles" },
-  { emoji: "😎", name: "Cool", keywords: ["cool", "sunglasses", "boss"], category: "smiles" },
-  { emoji: "🤩", name: "Star Struck", keywords: ["wow", "amazing", "star"], category: "smiles" },
-  { emoji: "🥳", name: "Party Face", keywords: ["party", "celebrate", "bday"], category: "smiles" },
-  { emoji: "😏", name: "Smirk", keywords: ["smirk", "sly"], category: "smiles" },
-  { emoji: "😌", name: "Relieved", keywords: ["chill", "calm", "phew"], category: "smiles" },
-  { emoji: "🙂", name: "Slight Smile", keywords: ["ok", "fine", "smile"], category: "smiles" },
-  { emoji: "🙃", name: "Upside Down", keywords: ["sarcasm", "silly", "fine"], category: "smiles" },
-  { emoji: "🫠", name: "Melting", keywords: ["melt", "awkward", "hot"], category: "smiles" },
-  { emoji: "🤔", name: "Thinking", keywords: ["think", "hmm", "wonder"], category: "smiles" },
-  { emoji: "🤨", name: "Raised Eyebrow", keywords: ["sus", "doubt", "hmm"], category: "smiles" },
-  { emoji: "🧐", name: "Monocle", keywords: ["inspect", "review", "hmm"], category: "smiles" },
-  { emoji: "😐", name: "Neutral", keywords: ["meh", "poker", "blank"], category: "smiles" },
-  { emoji: "😑", name: "Expressionless", keywords: ["done", "bruh", "blank"], category: "smiles" },
-  { emoji: "😶", name: "No Mouth", keywords: ["speechless", "quiet"], category: "smiles" },
-  { emoji: "🙄", name: "Eye Roll", keywords: ["eyeroll", "whatever", "ugh"], category: "smiles" },
-  { emoji: "😬", name: "Grimace", keywords: ["yikes", "awkward", "oof"], category: "smiles" },
-  { emoji: "😮", name: "Surprised", keywords: ["wow", "oh", "gasp"], category: "smiles" },
-  { emoji: "🤯", name: "Mind Blown", keywords: ["mindblown", "wow", "boom"], category: "smiles" },
-  { emoji: "😳", name: "Flushed", keywords: ["shy", "oops", "whoa"], category: "smiles" },
-  { emoji: "🥺", name: "Pleading", keywords: ["please", "pls", "puppy"], category: "smiles" },
-  { emoji: "🥹", name: "Holding Tears", keywords: ["aww", "touched", "proud"], category: "smiles" },
-  { emoji: "😅", name: "Sweat Smile", keywords: ["phew", "nervous", "haha"], category: "smiles" },
+  {
+    emoji: "😀",
+    shortcode: "grinning",
+    name: "Grinning",
+    keywords: ["smile", "happy", "grin"],
+    category: "smiles",
+  },
+  {
+    emoji: "😄",
+    shortcode: "smile",
+    name: "Smile",
+    keywords: ["smile", "happy", "joy", "grin"],
+    category: "smiles",
+  },
+  {
+    emoji: "😁",
+    shortcode: "grin",
+    name: "Beaming",
+    keywords: ["grin", "happy", "cheese", "beaming"],
+    category: "smiles",
+  },
+  {
+    emoji: "😂",
+    shortcode: "joy",
+    name: "Joy",
+    keywords: ["lol", "laugh", "haha", "tears", "lmao"],
+    category: "smiles",
+  },
+  {
+    emoji: "🤣",
+    shortcode: "rofl",
+    name: "ROFL",
+    keywords: ["rofl", "lol", "laugh", "haha", "lmao"],
+    category: "smiles",
+  },
+  {
+    emoji: "😊",
+    shortcode: "blush",
+    name: "Blush",
+    keywords: ["smile", "warm", "blush", "happy"],
+    category: "smiles",
+  },
+  {
+    emoji: "😇",
+    shortcode: "innocent",
+    name: "Innocent",
+    keywords: ["angel", "halo", "innocent", "blessed"],
+    category: "smiles",
+  },
+  {
+    emoji: "😉",
+    shortcode: "wink",
+    name: "Wink",
+    keywords: ["wink", "flirt"],
+    category: "smiles",
+  },
+  {
+    emoji: "😍",
+    shortcode: "heart_eyes",
+    name: "Heart Eyes",
+    keywords: ["love", "heart", "wow", "crush"],
+    category: "smiles",
+  },
+  {
+    emoji: "🥰",
+    shortcode: "smiling_face_with_hearts",
+    name: "Smiling Hearts",
+    keywords: ["love", "cute", "hearts", "adore"],
+    category: "smiles",
+  },
+  {
+    emoji: "😘",
+    shortcode: "kissing_heart",
+    name: "Kiss",
+    keywords: ["kiss", "love", "muah"],
+    category: "smiles",
+  },
+  {
+    emoji: "😋",
+    shortcode: "yum",
+    name: "Yum",
+    keywords: ["yum", "delicious", "tasty", "tongue"],
+    category: "smiles",
+  },
+  {
+    emoji: "😛",
+    shortcode: "stuck_out_tongue",
+    name: "Tongue",
+    keywords: ["tongue", "playful", "tease"],
+    category: "smiles",
+  },
+  {
+    emoji: "😜",
+    shortcode: "stuck_out_tongue_winking_eye",
+    name: "Winking Tongue",
+    keywords: ["tongue", "wink", "crazy", "jk"],
+    category: "smiles",
+  },
+  {
+    emoji: "🤪",
+    shortcode: "zany_face",
+    name: "Zany",
+    keywords: ["crazy", "goofy", "wild", "silly"],
+    category: "smiles",
+  },
+  {
+    emoji: "😎",
+    shortcode: "sunglasses",
+    name: "Cool",
+    keywords: ["cool", "sunglasses", "boss", "chill"],
+    category: "smiles",
+  },
+  {
+    emoji: "🤓",
+    shortcode: "nerd_face",
+    name: "Nerd",
+    keywords: ["nerd", "geek", "glasses", "smart"],
+    category: "smiles",
+  },
+  {
+    emoji: "🤩",
+    shortcode: "star_struck",
+    name: "Star Struck",
+    keywords: ["wow", "amazing", "star", "excited"],
+    category: "smiles",
+  },
+  {
+    emoji: "🥳",
+    shortcode: "partying_face",
+    name: "Party Face",
+    keywords: ["party", "celebrate", "bday", "birthday"],
+    category: "smiles",
+  },
+  {
+    emoji: "😏",
+    shortcode: "smirk",
+    name: "Smirk",
+    keywords: ["smirk", "sly", "smug"],
+    category: "smiles",
+  },
+  {
+    emoji: "😌",
+    shortcode: "relieved",
+    name: "Relieved",
+    keywords: ["chill", "calm", "phew", "peace"],
+    category: "smiles",
+  },
+  {
+    emoji: "🙂",
+    shortcode: "slightly_smiling_face",
+    name: "Slight Smile",
+    keywords: ["ok", "fine", "smile"],
+    category: "smiles",
+  },
+  {
+    emoji: "🙃",
+    shortcode: "upside_down_face",
+    name: "Upside Down",
+    keywords: ["sarcasm", "silly", "fine", "upside_down"],
+    category: "smiles",
+  },
+  {
+    emoji: "🫠",
+    shortcode: "melting_face",
+    name: "Melting",
+    keywords: ["melt", "awkward", "hot", "embarrassed"],
+    category: "smiles",
+  },
+  {
+    emoji: "🤗",
+    shortcode: "hugs",
+    name: "Hugging",
+    keywords: ["hug", "hugging", "warm", "welcome"],
+    category: "smiles",
+  },
+  {
+    emoji: "🤭",
+    shortcode: "hand_over_mouth",
+    name: "Giggle",
+    keywords: ["oops", "giggle", "whoops", "teehee"],
+    category: "smiles",
+  },
+  {
+    emoji: "🫣",
+    shortcode: "peeking_eye",
+    name: "Peeking",
+    keywords: ["peek", "shy", "nervous", "scared"],
+    category: "smiles",
+  },
+  {
+    emoji: "🤫",
+    shortcode: "shushing_face",
+    name: "Shushing",
+    keywords: ["shh", "quiet", "secret", "hush"],
+    category: "smiles",
+  },
+  {
+    emoji: "🤔",
+    shortcode: "thinking",
+    name: "Thinking",
+    keywords: ["think", "hmm", "wonder", "thinking_face"],
+    category: "smiles",
+  },
+  {
+    emoji: "🤨",
+    shortcode: "raised_eyebrow",
+    name: "Raised Eyebrow",
+    keywords: ["sus", "doubt", "hmm", "skeptical"],
+    category: "smiles",
+  },
+  {
+    emoji: "🧐",
+    shortcode: "monocle_face",
+    name: "Monocle",
+    keywords: ["inspect", "review", "hmm", "curious"],
+    category: "smiles",
+  },
+  {
+    emoji: "😐",
+    shortcode: "neutral_face",
+    name: "Neutral",
+    keywords: ["meh", "poker", "blank", "neutral"],
+    category: "smiles",
+  },
+  {
+    emoji: "😑",
+    shortcode: "expressionless",
+    name: "Expressionless",
+    keywords: ["done", "bruh", "blank", "deadpan"],
+    category: "smiles",
+  },
+  {
+    emoji: "😶",
+    shortcode: "no_mouth",
+    name: "No Mouth",
+    keywords: ["speechless", "quiet", "silent"],
+    category: "smiles",
+  },
+  {
+    emoji: "🙄",
+    shortcode: "roll_eyes",
+    name: "Eye Roll",
+    keywords: ["eyeroll", "whatever", "ugh", "annoyed"],
+    category: "smiles",
+  },
+  {
+    emoji: "😬",
+    shortcode: "grimacing",
+    name: "Grimace",
+    keywords: ["yikes", "awkward", "oof", "cringe"],
+    category: "smiles",
+  },
+  {
+    emoji: "😮",
+    shortcode: "open_mouth",
+    name: "Surprised",
+    keywords: ["wow", "oh", "gasp", "surprised"],
+    category: "smiles",
+  },
+  {
+    emoji: "🤯",
+    shortcode: "exploding_head",
+    name: "Mind Blown",
+    keywords: ["mindblown", "mind_blown", "wow", "boom"],
+    category: "smiles",
+  },
+  {
+    emoji: "😳",
+    shortcode: "flushed",
+    name: "Flushed",
+    keywords: ["shy", "oops", "whoa", "embarrassed"],
+    category: "smiles",
+  },
+  {
+    emoji: "🥺",
+    shortcode: "pleading_face",
+    name: "Pleading",
+    keywords: ["please", "pls", "puppy", "beg", "sad"],
+    category: "smiles",
+  },
+  {
+    emoji: "🥹",
+    shortcode: "holding_back_tears",
+    name: "Holding Tears",
+    keywords: ["aww", "touched", "proud", "tear", "cry"],
+    category: "smiles",
+  },
+  {
+    emoji: "😅",
+    shortcode: "sweat_smile",
+    name: "Sweat Smile",
+    keywords: ["phew", "nervous", "haha", "sweat"],
+    category: "smiles",
+  },
   {
     emoji: "😓",
+    shortcode: "sweat",
     name: "Downcast Sweat",
-    keywords: ["tired", "stress", "hard"],
+    keywords: ["tired", "stress", "hard", "sad"],
     category: "smiles",
   },
-  { emoji: "😢", name: "Cry", keywords: ["sad", "cry", "tear"], category: "smiles" },
+  {
+    emoji: "😔",
+    shortcode: "pensive",
+    name: "Pensive",
+    keywords: ["sad", "sorry", "down", "pensive"],
+    category: "smiles",
+  },
+  {
+    emoji: "😞",
+    shortcode: "disappointed",
+    name: "Disappointed",
+    keywords: ["sad", "upset", "sorry", "disappointed"],
+    category: "smiles",
+  },
+  {
+    emoji: "😕",
+    shortcode: "confused",
+    name: "Confused",
+    keywords: ["confused", "unsure", "huh", "puzzled"],
+    category: "smiles",
+  },
+  {
+    emoji: "🙁",
+    shortcode: "slightly_frowning_face",
+    name: "Slight Frown",
+    keywords: ["frown", "sad", "unhappy"],
+    category: "smiles",
+  },
+  {
+    emoji: "😫",
+    shortcode: "tired_face",
+    name: "Tired",
+    keywords: ["tired", "exhausted", "ugh", "whine"],
+    category: "smiles",
+  },
+  {
+    emoji: "😩",
+    shortcode: "weary",
+    name: "Weary",
+    keywords: ["weary", "tired", "exhausted", "sad"],
+    category: "smiles",
+  },
+  {
+    emoji: "😰",
+    shortcode: "cold_sweat",
+    name: "Anxious Sweat",
+    keywords: ["anxious", "nervous", "sweat", "worried"],
+    category: "smiles",
+  },
+  {
+    emoji: "😢",
+    shortcode: "cry",
+    name: "Cry",
+    keywords: ["sad", "cry", "tear", "crying"],
+    category: "smiles",
+  },
   {
     emoji: "😭",
+    shortcode: "sob",
     name: "Loudly Crying",
-    keywords: ["sob", "cry", "sad", "lol"],
+    keywords: ["sob", "cry", "crying", "sad", "tears", "lol"],
     category: "smiles",
   },
-  { emoji: "😤", name: "Huffing", keywords: ["triumph", "mad", "focus"], category: "smiles" },
-  { emoji: "😠", name: "Angry", keywords: ["angry", "mad"], category: "smiles" },
-  { emoji: "🤬", name: "Swearing", keywords: ["angry", "curse", "bug"], category: "smiles" },
-  { emoji: "😱", name: "Scream", keywords: ["shock", "omg", "panic"], category: "smiles" },
-  { emoji: "😴", name: "Sleeping", keywords: ["sleep", "zzz", "tired"], category: "smiles" },
-  { emoji: "🤒", name: "Sick", keywords: ["sick", "ill"], category: "smiles" },
-  { emoji: "🤮", name: "Vomiting", keywords: ["gross", "ew"], category: "smiles" },
-  { emoji: "🤡", name: "Clown", keywords: ["clown", "fool", "meme"], category: "smiles" },
-  { emoji: "💀", name: "Skull", keywords: ["dead", "rip", "lol"], category: "smiles" },
-  { emoji: "👻", name: "Ghost", keywords: ["ghost", "spooky"], category: "smiles" },
-  { emoji: "👽", name: "Alien", keywords: ["alien", "space"], category: "smiles" },
-  { emoji: "🤖", name: "Robot", keywords: ["bot", "ai", "agent"], category: "smiles" },
-  { emoji: "💩", name: "Poop", keywords: ["poop", "crap", "bug"], category: "smiles" },
+  {
+    emoji: "😿",
+    shortcode: "crying_cat_face",
+    name: "Crying Cat",
+    keywords: ["cry", "cat", "sad", "tear"],
+    category: "smiles",
+  },
+  {
+    emoji: "😤",
+    shortcode: "triumph",
+    name: "Huffing",
+    keywords: ["triumph", "mad", "focus", "steam"],
+    category: "smiles",
+  },
+  {
+    emoji: "😠",
+    shortcode: "angry",
+    name: "Angry",
+    keywords: ["angry", "mad", "annoyed"],
+    category: "smiles",
+  },
+  {
+    emoji: "🤬",
+    shortcode: "cursing_face",
+    name: "Swearing",
+    keywords: ["angry", "curse", "rage", "mad", "bug"],
+    category: "smiles",
+  },
+  {
+    emoji: "😈",
+    shortcode: "smiling_imp",
+    name: "Devil",
+    keywords: ["devil", "evil", "mischief", "horns"],
+    category: "smiles",
+  },
+  {
+    emoji: "😱",
+    shortcode: "scream",
+    name: "Scream",
+    keywords: ["shock", "omg", "panic", "scared"],
+    category: "smiles",
+  },
+  {
+    emoji: "🥵",
+    shortcode: "hot_face",
+    name: "Hot",
+    keywords: ["hot", "sweat", "heat"],
+    category: "smiles",
+  },
+  {
+    emoji: "🥶",
+    shortcode: "cold_face",
+    name: "Cold",
+    keywords: ["cold", "freezing", "ice", "freeze"],
+    category: "smiles",
+  },
+  {
+    emoji: "😵",
+    shortcode: "dizzy_face",
+    name: "Dizzy",
+    keywords: ["dizzy", "knocked_out", "whoa"],
+    category: "smiles",
+  },
+  {
+    emoji: "🥱",
+    shortcode: "yawning_face",
+    name: "Yawning",
+    keywords: ["yawn", "bored", "sleepy", "tired"],
+    category: "smiles",
+  },
+  {
+    emoji: "😴",
+    shortcode: "sleeping",
+    name: "Sleeping",
+    keywords: ["sleep", "zzz", "tired", "sleepy"],
+    category: "smiles",
+  },
+  {
+    emoji: "😷",
+    shortcode: "mask",
+    name: "Mask",
+    keywords: ["mask", "sick", "cold"],
+    category: "smiles",
+  },
+  {
+    emoji: "🤒",
+    shortcode: "face_with_thermometer",
+    name: "Sick",
+    keywords: ["sick", "ill", "fever"],
+    category: "smiles",
+  },
+  {
+    emoji: "🤮",
+    shortcode: "vomiting_face",
+    name: "Vomiting",
+    keywords: ["gross", "ew", "puke", "sick"],
+    category: "smiles",
+  },
+  {
+    emoji: "🤠",
+    shortcode: "cowboy_hat_face",
+    name: "Cowboy",
+    keywords: ["cowboy", "yeehaw", "howdy"],
+    category: "smiles",
+  },
+  {
+    emoji: "🤡",
+    shortcode: "clown_face",
+    name: "Clown",
+    keywords: ["clown", "fool", "meme"],
+    category: "smiles",
+  },
+  {
+    emoji: "💀",
+    shortcode: "skull",
+    name: "Skull",
+    keywords: ["dead", "rip", "lol", "skull"],
+    category: "smiles",
+  },
+  {
+    emoji: "👻",
+    shortcode: "ghost",
+    name: "Ghost",
+    keywords: ["ghost", "spooky", "boo"],
+    category: "smiles",
+  },
+  {
+    emoji: "👽",
+    shortcode: "alien",
+    name: "Alien",
+    keywords: ["alien", "space", "ufo"],
+    category: "smiles",
+  },
+  {
+    emoji: "🤖",
+    shortcode: "robot",
+    name: "Robot",
+    keywords: ["bot", "ai", "agent", "robot_face"],
+    category: "smiles",
+  },
+  {
+    emoji: "💩",
+    shortcode: "poop",
+    name: "Poop",
+    keywords: ["poop", "hankey", "crap", "bug"],
+    category: "smiles",
+  },
 
   // Gestures & People
   {
     emoji: "👍",
+    shortcode: "+1",
     name: "Thumbs Up",
-    keywords: ["yes", "ok", "good", "lgtm", "like"],
+    keywords: ["thumbsup", "thumbs_up", "yes", "ok", "good", "lgtm", "like"],
     category: "gestures",
   },
-  { emoji: "👎", name: "Thumbs Down", keywords: ["no", "bad", "dislike"], category: "gestures" },
-  { emoji: "👌", name: "OK Hand", keywords: ["ok", "nice", "perfect"], category: "gestures" },
-  { emoji: "✌️", name: "Peace", keywords: ["peace", "victory", "v"], category: "gestures" },
+  {
+    emoji: "👎",
+    shortcode: "-1",
+    name: "Thumbs Down",
+    keywords: ["thumbsdown", "thumbs_down", "no", "bad", "dislike"],
+    category: "gestures",
+  },
+  {
+    emoji: "👌",
+    shortcode: "ok_hand",
+    name: "OK Hand",
+    keywords: ["ok", "nice", "perfect"],
+    category: "gestures",
+  },
+  {
+    emoji: "✌️",
+    shortcode: "v",
+    name: "Peace",
+    keywords: ["peace", "victory", "v"],
+    category: "gestures",
+  },
   {
     emoji: "🤞",
+    shortcode: "crossed_fingers",
     name: "Crossed Fingers",
     keywords: ["luck", "hope", "fingers"],
     category: "gestures",
   },
-  { emoji: "🤙", name: "Call Me", keywords: ["call", "chill", "shaka"], category: "gestures" },
-  { emoji: "👋", name: "Wave", keywords: ["hi", "hello", "bye", "wave"], category: "gestures" },
+  {
+    emoji: "🤘",
+    shortcode: "metal",
+    name: "Rock On",
+    keywords: ["rock", "metal", "horns"],
+    category: "gestures",
+  },
+  {
+    emoji: "🤙",
+    shortcode: "call_me_hand",
+    name: "Call Me",
+    keywords: ["call", "chill", "shaka"],
+    category: "gestures",
+  },
+  {
+    emoji: "✋",
+    shortcode: "raised_hand",
+    name: "Raised Hand",
+    keywords: ["hand", "stop", "highfive"],
+    category: "gestures",
+  },
+  {
+    emoji: "👋",
+    shortcode: "wave",
+    name: "Wave",
+    keywords: ["hi", "hello", "bye", "wave"],
+    category: "gestures",
+  },
   {
     emoji: "👏",
+    shortcode: "clap",
     name: "Clap",
     keywords: ["clap", "bravo", "gg", "applause"],
     category: "gestures",
   },
   {
     emoji: "🙌",
+    shortcode: "raised_hands",
     name: "Raising Hands",
-    keywords: ["yay", "hooray", "celebrate"],
+    keywords: ["yay", "hooray", "celebrate", "praise"],
     category: "gestures",
   },
   {
     emoji: "🙏",
+    shortcode: "pray",
     name: "Folded Hands",
-    keywords: ["please", "thanks", "pray", "pls"],
+    keywords: ["please", "thanks", "pray", "pls", "sorry"],
     category: "gestures",
   },
-  { emoji: "🤝", name: "Handshake", keywords: ["deal", "agree", "team"], category: "gestures" },
-  { emoji: "💪", name: "Flexed Biceps", keywords: ["strong", "power", "go"], category: "gestures" },
+  {
+    emoji: "🤝",
+    shortcode: "handshake",
+    name: "Handshake",
+    keywords: ["deal", "agree", "team"],
+    category: "gestures",
+  },
+  {
+    emoji: "💪",
+    shortcode: "muscle",
+    name: "Flexed Biceps",
+    keywords: ["strong", "power", "go", "flex"],
+    category: "gestures",
+  },
   {
     emoji: "🫡",
+    shortcode: "saluting_face",
     name: "Salute",
     keywords: ["salute", "sir", "roger", "on it"],
     category: "gestures",
   },
-  { emoji: "🫶", name: "Heart Hands", keywords: ["love", "thanks", "heart"], category: "gestures" },
-  { emoji: "🤦", name: "Facepalm", keywords: ["facepalm", "doh", "oops"], category: "gestures" },
-  { emoji: "🤷", name: "Shrug", keywords: ["shrug", "idk", "dunno"], category: "gestures" },
+  {
+    emoji: "🫶",
+    shortcode: "heart_hands",
+    name: "Heart Hands",
+    keywords: ["love", "thanks", "heart", "appreciate"],
+    category: "gestures",
+  },
+  {
+    emoji: "🤦",
+    shortcode: "facepalm",
+    name: "Facepalm",
+    keywords: ["facepalm", "doh", "oops", "smh"],
+    category: "gestures",
+  },
+  {
+    emoji: "🤷",
+    shortcode: "shrug",
+    name: "Shrug",
+    keywords: ["shrug", "idk", "dunno"],
+    category: "gestures",
+  },
   {
     emoji: "👀",
+    shortcode: "eyes",
     name: "Eyes",
     keywords: ["eyes", "look", "watching", "review"],
     category: "gestures",
   },
-  { emoji: "🧠", name: "Brain", keywords: ["smart", "think", "idea"], category: "gestures" },
-  { emoji: "☝️", name: "Point Up", keywords: ["actually", "note", "up"], category: "gestures" },
-  { emoji: "👇", name: "Point Down", keywords: ["below", "down", "this"], category: "gestures" },
-  { emoji: "👉", name: "Point Right", keywords: ["right", "look", "here"], category: "gestures" },
-  { emoji: "🫶", name: "Heart Hands", keywords: ["appreciate", "love"], category: "gestures" },
   {
-    emoji: "🎉",
-    name: "Party Popper",
-    keywords: ["party", "tada", "congrats", "ship"],
+    emoji: "🧠",
+    shortcode: "brain",
+    name: "Brain",
+    keywords: ["smart", "think", "idea"],
     category: "gestures",
   },
-  { emoji: "🥂", name: "Cheers", keywords: ["cheers", "toast", "celebrate"], category: "gestures" },
+  {
+    emoji: "☝️",
+    shortcode: "point_up",
+    name: "Point Up",
+    keywords: ["actually", "note", "up"],
+    category: "gestures",
+  },
+  {
+    emoji: "👇",
+    shortcode: "point_down",
+    name: "Point Down",
+    keywords: ["below", "down", "this"],
+    category: "gestures",
+  },
+  {
+    emoji: "👉",
+    shortcode: "point_right",
+    name: "Point Right",
+    keywords: ["right", "look", "here"],
+    category: "gestures",
+  },
+  {
+    emoji: "🎉",
+    shortcode: "tada",
+    name: "Party Popper",
+    keywords: ["party", "tada", "congrats", "ship", "hooray"],
+    category: "gestures",
+  },
+  {
+    emoji: "🎊",
+    shortcode: "confetti_ball",
+    name: "Confetti Ball",
+    keywords: ["confetti", "party", "celebrate"],
+    category: "gestures",
+  },
+  {
+    emoji: "🥂",
+    shortcode: "clinking_glasses",
+    name: "Cheers",
+    keywords: ["cheers", "toast", "celebrate"],
+    category: "gestures",
+  },
 
   // Reactions & Symbols
-  { emoji: "❤️", name: "Red Heart", keywords: ["heart", "love", "like"], category: "reactions" },
+  {
+    emoji: "❤️",
+    shortcode: "heart",
+    name: "Red Heart",
+    keywords: ["heart", "red_heart", "love", "like"],
+    category: "reactions",
+  },
+  {
+    emoji: "❤️‍🔥",
+    shortcode: "heart_on_fire",
+    name: "Heart on Fire",
+    keywords: ["heart", "fire", "love", "passion"],
+    category: "reactions",
+  },
   {
     emoji: "🧡",
+    shortcode: "orange_heart",
     name: "Orange Heart",
     keywords: ["heart", "orange", "adi"],
     category: "reactions",
   },
-  { emoji: "💛", name: "Yellow Heart", keywords: ["heart", "yellow"], category: "reactions" },
-  { emoji: "💚", name: "Green Heart", keywords: ["heart", "green"], category: "reactions" },
-  { emoji: "💙", name: "Blue Heart", keywords: ["heart", "blue"], category: "reactions" },
-  { emoji: "💜", name: "Purple Heart", keywords: ["heart", "purple"], category: "reactions" },
-  { emoji: "🖤", name: "Black Heart", keywords: ["heart", "black"], category: "reactions" },
   {
-    emoji: "💔",
-    name: "Broken Heart",
-    keywords: ["sad", "broken", "heart"],
+    emoji: "💛",
+    shortcode: "yellow_heart",
+    name: "Yellow Heart",
+    keywords: ["heart", "yellow"],
     category: "reactions",
   },
-  { emoji: "🔥", name: "Fire", keywords: ["fire", "lit", "hot", "awesome"], category: "reactions" },
+  {
+    emoji: "💚",
+    shortcode: "green_heart",
+    name: "Green Heart",
+    keywords: ["heart", "green"],
+    category: "reactions",
+  },
+  {
+    emoji: "💙",
+    shortcode: "blue_heart",
+    name: "Blue Heart",
+    keywords: ["heart", "blue"],
+    category: "reactions",
+  },
+  {
+    emoji: "💜",
+    shortcode: "purple_heart",
+    name: "Purple Heart",
+    keywords: ["heart", "purple"],
+    category: "reactions",
+  },
+  {
+    emoji: "🖤",
+    shortcode: "black_heart",
+    name: "Black Heart",
+    keywords: ["heart", "black"],
+    category: "reactions",
+  },
+  {
+    emoji: "💔",
+    shortcode: "broken_heart",
+    name: "Broken Heart",
+    keywords: ["sad", "broken", "heart", "heartbreak"],
+    category: "reactions",
+  },
+  {
+    emoji: "🔥",
+    shortcode: "fire",
+    name: "Fire",
+    keywords: ["fire", "lit", "hot", "awesome", "flame"],
+    category: "reactions",
+  },
   {
     emoji: "✨",
+    shortcode: "sparkles",
     name: "Sparkles",
-    keywords: ["sparkles", "magic", "clean", "new"],
+    keywords: ["sparkles", "magic", "clean", "new", "shiny"],
     category: "reactions",
   },
   {
     emoji: "💯",
+    shortcode: "100",
     name: "100",
     keywords: ["100", "perfect", "agree", "facts"],
     category: "reactions",
   },
   {
     emoji: "⚡",
+    shortcode: "zap",
     name: "Zap",
-    keywords: ["fast", "lightning", "power", "speed"],
+    keywords: ["fast", "lightning", "power", "speed", "bolt"],
     category: "reactions",
   },
-  { emoji: "💥", name: "Boom", keywords: ["boom", "crash", "explosion"], category: "reactions" },
-  { emoji: "⭐", name: "Star", keywords: ["star", "favorite"], category: "reactions" },
-  { emoji: "🌟", name: "Glowing Star", keywords: ["star", "shine"], category: "reactions" },
+  {
+    emoji: "💥",
+    shortcode: "boom",
+    name: "Boom",
+    keywords: ["boom", "crash", "explosion", "collision"],
+    category: "reactions",
+  },
+  {
+    emoji: "⭐",
+    shortcode: "star",
+    name: "Star",
+    keywords: ["star", "favorite"],
+    category: "reactions",
+  },
+  {
+    emoji: "🌟",
+    shortcode: "star2",
+    name: "Glowing Star",
+    keywords: ["star", "shine", "glowing_star"],
+    category: "reactions",
+  },
   {
     emoji: "🏆",
+    shortcode: "trophy",
     name: "Trophy",
     keywords: ["win", "winner", "trophy", "gg"],
     category: "reactions",
   },
   {
     emoji: "🎯",
+    shortcode: "dart",
     name: "Bullseye",
-    keywords: ["target", "exact", "spot on"],
+    keywords: ["target", "bullseye", "exact", "spot on"],
     category: "reactions",
   },
   {
     emoji: "✅",
+    shortcode: "white_check_mark",
     name: "Check Mark",
-    keywords: ["done", "yes", "pass", "ok", "check"],
+    keywords: ["check", "done", "yes", "pass", "ok"],
     category: "reactions",
   },
   {
     emoji: "❌",
+    shortcode: "x",
     name: "Cross Mark",
-    keywords: ["no", "fail", "error", "stop"],
+    keywords: ["no", "fail", "error", "stop", "cross"],
     category: "reactions",
   },
-  { emoji: "⚠️", name: "Warning", keywords: ["warn", "alert", "careful"], category: "reactions" },
-  { emoji: "🚨", name: "Alert", keywords: ["incident", "urgent", "siren"], category: "reactions" },
-  { emoji: "❓", name: "Question", keywords: ["question", "what", "why"], category: "reactions" },
+  {
+    emoji: "⚠️",
+    shortcode: "warning",
+    name: "Warning",
+    keywords: ["warn", "alert", "careful"],
+    category: "reactions",
+  },
+  {
+    emoji: "🚨",
+    shortcode: "rotating_light",
+    name: "Alert",
+    keywords: ["incident", "urgent", "siren", "alert"],
+    category: "reactions",
+  },
+  {
+    emoji: "❓",
+    shortcode: "question",
+    name: "Question",
+    keywords: ["question", "what", "why"],
+    category: "reactions",
+  },
   {
     emoji: "❗",
+    shortcode: "exclamation",
     name: "Exclamation",
-    keywords: ["important", "wow", "alert"],
+    keywords: ["important", "wow", "alert", "bang"],
     category: "reactions",
   },
   {
     emoji: "💬",
+    shortcode: "speech_balloon",
     name: "Speech Bubble",
-    keywords: ["chat", "comment", "talk"],
+    keywords: ["chat", "comment", "talk", "bubble"],
+    category: "reactions",
+  },
+  {
+    emoji: "🚩",
+    shortcode: "triangular_flag",
+    name: "Red Flag",
+    keywords: ["flag", "red_flag", "warning"],
     category: "reactions",
   },
 
   // Dev & Fun
-  { emoji: "🚀", name: "Rocket", keywords: ["ship", "launch", "deploy", "fast"], category: "dev" },
-  { emoji: "💻", name: "Laptop", keywords: ["code", "dev", "work", "computer"], category: "dev" },
-  { emoji: "🐛", name: "Bug", keywords: ["bug", "issue", "fix"], category: "dev" },
-  { emoji: "🔧", name: "Wrench", keywords: ["fix", "tool", "config"], category: "dev" },
-  { emoji: "⚙️", name: "Gear", keywords: ["settings", "system", "build"], category: "dev" },
-  { emoji: "🧪", name: "Test Tube", keywords: ["test", "experiment", "qa"], category: "dev" },
-  { emoji: "📦", name: "Package", keywords: ["release", "build", "bundle"], category: "dev" },
-  { emoji: "🔒", name: "Lock", keywords: ["security", "auth", "private"], category: "dev" },
-  { emoji: "🔑", name: "Key", keywords: ["key", "secret", "token"], category: "dev" },
-  { emoji: "💡", name: "Light Bulb", keywords: ["idea", "tip", "aha"], category: "dev" },
-  { emoji: "📌", name: "Pushpin", keywords: ["pin", "note", "important"], category: "dev" },
-  { emoji: "📝", name: "Memo", keywords: ["note", "doc", "write", "edit"], category: "dev" },
-  { emoji: "📊", name: "Bar Chart", keywords: ["stats", "metrics", "data"], category: "dev" },
-  { emoji: "⏳", name: "Hourglass", keywords: ["wait", "loading", "soon"], category: "dev" },
-  { emoji: "☕", name: "Coffee", keywords: ["coffee", "morning", "gm", "break"], category: "dev" },
-  { emoji: "🍕", name: "Pizza", keywords: ["pizza", "food", "lunch"], category: "dev" },
-  { emoji: "🍺", name: "Beer", keywords: ["beer", "friday", "cheers"], category: "dev" },
-  { emoji: "🎵", name: "Music", keywords: ["music", "vibe", "song"], category: "dev" },
-  { emoji: "🎮", name: "Game", keywords: ["game", "play", "fun"], category: "dev" },
-  { emoji: "🐱", name: "Cat", keywords: ["cat", "kitty", "meow"], category: "dev" },
-  { emoji: "🐶", name: "Dog", keywords: ["dog", "puppy", "good boy"], category: "dev" },
-  { emoji: "🦉", name: "Owl", keywords: ["owl", "night", "wise"], category: "dev" },
-  { emoji: "🐉", name: "Dragon", keywords: ["dragon", "epic", "fire"], category: "dev" },
-  { emoji: "🐢", name: "Turtle", keywords: ["turtle", "slow", "chill"], category: "dev" },
+  {
+    emoji: "🚀",
+    shortcode: "rocket",
+    name: "Rocket",
+    keywords: ["ship", "launch", "deploy", "fast"],
+    category: "dev",
+  },
+  {
+    emoji: "💻",
+    shortcode: "computer",
+    name: "Laptop",
+    keywords: ["code", "dev", "work", "laptop"],
+    category: "dev",
+  },
+  {
+    emoji: "🐛",
+    shortcode: "bug",
+    name: "Bug",
+    keywords: ["bug", "issue", "fix"],
+    category: "dev",
+  },
+  {
+    emoji: "🔧",
+    shortcode: "wrench",
+    name: "Wrench",
+    keywords: ["fix", "tool", "config"],
+    category: "dev",
+  },
+  {
+    emoji: "⚙️",
+    shortcode: "gear",
+    name: "Gear",
+    keywords: ["settings", "system", "build"],
+    category: "dev",
+  },
+  {
+    emoji: "🧪",
+    shortcode: "test_tube",
+    name: "Test Tube",
+    keywords: ["test", "experiment", "qa"],
+    category: "dev",
+  },
+  {
+    emoji: "📦",
+    shortcode: "package",
+    name: "Package",
+    keywords: ["release", "build", "bundle", "box"],
+    category: "dev",
+  },
+  {
+    emoji: "🔒",
+    shortcode: "lock",
+    name: "Lock",
+    keywords: ["security", "auth", "private"],
+    category: "dev",
+  },
+  {
+    emoji: "🔑",
+    shortcode: "key",
+    name: "Key",
+    keywords: ["key", "secret", "token"],
+    category: "dev",
+  },
+  {
+    emoji: "💡",
+    shortcode: "bulb",
+    name: "Light Bulb",
+    keywords: ["idea", "tip", "aha", "lightbulb"],
+    category: "dev",
+  },
+  {
+    emoji: "📌",
+    shortcode: "pushpin",
+    name: "Pushpin",
+    keywords: ["pin", "note", "important"],
+    category: "dev",
+  },
+  {
+    emoji: "📝",
+    shortcode: "memo",
+    name: "Memo",
+    keywords: ["note", "doc", "write", "edit"],
+    category: "dev",
+  },
+  {
+    emoji: "📊",
+    shortcode: "bar_chart",
+    name: "Bar Chart",
+    keywords: ["stats", "metrics", "data", "chart"],
+    category: "dev",
+  },
+  {
+    emoji: "🔗",
+    shortcode: "link",
+    name: "Link",
+    keywords: ["link", "url", "chain"],
+    category: "dev",
+  },
+  {
+    emoji: "🔔",
+    shortcode: "bell",
+    name: "Bell",
+    keywords: ["bell", "notify", "notification", "ping"],
+    category: "dev",
+  },
+  {
+    emoji: "⏰",
+    shortcode: "alarm_clock",
+    name: "Alarm Clock",
+    keywords: ["clock", "time", "alarm", "deadline"],
+    category: "dev",
+  },
+  {
+    emoji: "⏳",
+    shortcode: "hourglass",
+    name: "Hourglass",
+    keywords: ["wait", "loading", "soon"],
+    category: "dev",
+  },
+  {
+    emoji: "🗑️",
+    shortcode: "wastebasket",
+    name: "Trash",
+    keywords: ["trash", "delete", "remove", "bin"],
+    category: "dev",
+  },
+  {
+    emoji: "💰",
+    shortcode: "moneybag",
+    name: "Money Bag",
+    keywords: ["money", "cash", "rich", "price"],
+    category: "dev",
+  },
+  {
+    emoji: "💎",
+    shortcode: "gem",
+    name: "Gem",
+    keywords: ["gem", "diamond", "rare", "precious"],
+    category: "dev",
+  },
+  {
+    emoji: "🎁",
+    shortcode: "gift",
+    name: "Gift",
+    keywords: ["gift", "present", "birthday"],
+    category: "dev",
+  },
+  {
+    emoji: "🎂",
+    shortcode: "birthday",
+    name: "Birthday Cake",
+    keywords: ["cake", "bday", "birthday", "party"],
+    category: "dev",
+  },
+  {
+    emoji: "☕",
+    shortcode: "coffee",
+    name: "Coffee",
+    keywords: ["coffee", "morning", "gm", "break"],
+    category: "dev",
+  },
+  {
+    emoji: "🍕",
+    shortcode: "pizza",
+    name: "Pizza",
+    keywords: ["pizza", "food", "lunch"],
+    category: "dev",
+  },
+  {
+    emoji: "🍔",
+    shortcode: "hamburger",
+    name: "Burger",
+    keywords: ["burger", "food", "lunch"],
+    category: "dev",
+  },
+  {
+    emoji: "🍺",
+    shortcode: "beer",
+    name: "Beer",
+    keywords: ["beer", "friday", "cheers"],
+    category: "dev",
+  },
+  {
+    emoji: "🍷",
+    shortcode: "wine_glass",
+    name: "Wine",
+    keywords: ["wine", "drink", "cheers"],
+    category: "dev",
+  },
+  {
+    emoji: "☀️",
+    shortcode: "sunny",
+    name: "Sun",
+    keywords: ["sun", "sunny", "day", "bright"],
+    category: "dev",
+  },
+  {
+    emoji: "🌙",
+    shortcode: "moon",
+    name: "Moon",
+    keywords: ["moon", "night", "sleep"],
+    category: "dev",
+  },
+  {
+    emoji: "🌈",
+    shortcode: "rainbow",
+    name: "Rainbow",
+    keywords: ["rainbow", "color", "pride"],
+    category: "dev",
+  },
+  {
+    emoji: "❄️",
+    shortcode: "snowflake",
+    name: "Snowflake",
+    keywords: ["snow", "cold", "winter", "freeze"],
+    category: "dev",
+  },
+  {
+    emoji: "🌹",
+    shortcode: "rose",
+    name: "Rose",
+    keywords: ["rose", "flower", "love"],
+    category: "dev",
+  },
+  {
+    emoji: "🍀",
+    shortcode: "four_leaf_clover",
+    name: "Clover",
+    keywords: ["clover", "luck", "lucky"],
+    category: "dev",
+  },
+  {
+    emoji: "🎵",
+    shortcode: "musical_note",
+    name: "Music",
+    keywords: ["music", "vibe", "song"],
+    category: "dev",
+  },
+  {
+    emoji: "🎮",
+    shortcode: "video_game",
+    name: "Game",
+    keywords: ["game", "play", "fun", "gaming"],
+    category: "dev",
+  },
+  {
+    emoji: "🐱",
+    shortcode: "cat",
+    name: "Cat",
+    keywords: ["cat", "kitty", "meow"],
+    category: "dev",
+  },
+  {
+    emoji: "🐶",
+    shortcode: "dog",
+    name: "Dog",
+    keywords: ["dog", "puppy", "good boy"],
+    category: "dev",
+  },
+  {
+    emoji: "🦉",
+    shortcode: "owl",
+    name: "Owl",
+    keywords: ["owl", "night", "wise"],
+    category: "dev",
+  },
+  {
+    emoji: "🐉",
+    shortcode: "dragon",
+    name: "Dragon",
+    keywords: ["dragon", "epic", "fire"],
+    category: "dev",
+  },
+  {
+    emoji: "🐢",
+    shortcode: "turtle",
+    name: "Turtle",
+    keywords: ["turtle", "slow", "chill"],
+    category: "dev",
+  },
 ];
 
 // Deduplicate catalog entries by emoji character so keys are always unique.
@@ -660,18 +1591,182 @@ export function formatMessengerPreview(text: string): string {
 
 /** Filter emojis by category or search query. */
 export function filterEmojis(query: string, category?: EmojiCategoryId): readonly EmojiItem[] {
-  const q = query.trim().toLowerCase();
+  const q = query
+    .trim()
+    .replace(/^:+|:+$/g, "")
+    .toLowerCase();
   if (!q) {
     return category
       ? UNIQUE_EMOJI_CATALOG.filter((item) => item.category === category)
       : UNIQUE_EMOJI_CATALOG;
   }
+  const normalized = q.replace(/-/g, "_");
   return UNIQUE_EMOJI_CATALOG.filter(
     (item) =>
       item.emoji === q ||
+      item.shortcode.includes(q) ||
+      item.shortcode.includes(normalized) ||
       item.name.toLowerCase().includes(q) ||
-      item.keywords.some((kw) => kw.includes(q)),
+      item.keywords.some((kw) => kw.includes(q) || kw.includes(normalized)),
   );
+}
+
+export interface EmojiShortcodeTrigger {
+  start: number;
+  end: number;
+  query: string;
+}
+
+// Requires at least 2 characters after `:` so single-character emoticons like `:D`, `:P`, `:O`, `:3`
+// never hijack Enter-to-send, while `:cr`, `:cry`, `:+1`, `:-1`, `:ok`, `:hi` trigger immediately.
+const ACTIVE_EMOJI_SHORTCODE_RE = /(?:^|[\s(\[{"'«„“‘]):([a-zA-Z0-9_+-]{2,32})$/;
+const COMPLETED_EMOJI_SHORTCODE_RE = /(?:^|[\s(\[{"'«„“‘]):([a-zA-Z0-9_+-]{2,32}):$/;
+const UNCLOSED_ADI_REF_RE = /!?\[\[[^\[\]\r\n]*$/;
+
+function normalizeShortcode(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  // Preserve `:+1` / `:-1` verbatim; normalize kebab-case like `heart-eyes` to `heart_eyes`.
+  if (trimmed === "+1" || trimmed === "-1") return trimmed;
+  return trimmed.replace(/-/g, "_");
+}
+
+const EXACT_SHORTCODE_MAP: ReadonlyMap<string, EmojiItem> = (() => {
+  const map = new Map<string, EmojiItem>();
+  for (const item of UNIQUE_EMOJI_CATALOG) {
+    map.set(normalizeShortcode(item.shortcode), item);
+  }
+  for (const item of UNIQUE_EMOJI_CATALOG) {
+    for (const kw of item.keywords) {
+      if (kw.includes(" ")) continue;
+      const key = normalizeShortcode(kw);
+      if (!map.has(key)) {
+        map.set(key, item);
+      }
+    }
+  }
+  return map;
+})();
+
+/**
+ * Detect an in-progress Telegram-style `:shortcode` query (e.g. `:cry`) immediately before the
+ * caret. Returns the exact character range of `:query` so callers can replace it cleanly.
+ */
+export function detectEmojiShortcodeTrigger(
+  text: string,
+  caretOffset = text.length,
+): EmojiShortcodeTrigger | null {
+  if (!text) return null;
+  const limit = Math.max(0, Math.min(caretOffset, text.length));
+  const before = text.slice(0, limit);
+  if (UNCLOSED_ADI_REF_RE.test(before)) return null;
+  const match = before.match(ACTIVE_EMOJI_SHORTCODE_RE);
+  if (!match || match.index === undefined) return null;
+  const colonOffset = match[0].startsWith(":") ? 0 : 1;
+  return {
+    start: match.index + colonOffset,
+    end: limit,
+    query: match[1] ?? "",
+  };
+}
+
+/** Resolve an exact shortcode (such as `cry`, `sob`, `+1`, `thumbsup`) to its emoji entry. */
+export function resolveExactEmojiShortcode(code: string): EmojiItem | undefined {
+  if (!code) return undefined;
+  return EXACT_SHORTCODE_MAP.get(normalizeShortcode(code));
+}
+
+/**
+ * Detect a freshly closed `:shortcode:` token (e.g. `:cry:`) immediately before the caret when it
+ * matches a known emoji shortcode.
+ */
+export function detectCompletedEmojiShortcode(
+  text: string,
+  caretOffset = text.length,
+): { start: number; end: number; item: EmojiItem } | null {
+  if (!text) return null;
+  const limit = Math.max(0, Math.min(caretOffset, text.length));
+  const before = text.slice(0, limit);
+  if (UNCLOSED_ADI_REF_RE.test(before)) return null;
+  const match = before.match(COMPLETED_EMOJI_SHORTCODE_RE);
+  if (!match || match.index === undefined) return null;
+  const item = resolveExactEmojiShortcode(match[1] ?? "");
+  if (!item) return null;
+  const colonOffset = match[0].startsWith(":") ? 0 : 1;
+  return {
+    start: match.index + colonOffset,
+    end: limit,
+    item,
+  };
+}
+
+function emojiMatchTier(item: EmojiItem, rawQuery: string, normalizedQuery: string): number {
+  const code = normalizeShortcode(item.shortcode);
+  if (code === normalizedQuery || item.shortcode === rawQuery) return 0;
+
+  const keywords = item.keywords.map((kw) => normalizeShortcode(kw));
+  if (keywords.some((kw) => kw === normalizedQuery)) return 1;
+
+  if (code.startsWith(normalizedQuery) || item.shortcode.startsWith(rawQuery)) return 2;
+
+  const nameLower = item.name.toLowerCase();
+  const nameWords = nameLower.split(/\s+/);
+  if (
+    keywords.some((kw) => kw.startsWith(normalizedQuery)) ||
+    nameWords.some((word) => word.startsWith(rawQuery))
+  ) {
+    return 3;
+  }
+
+  if (
+    code.includes(normalizedQuery) ||
+    nameLower.includes(rawQuery) ||
+    keywords.some((kw) => kw.includes(normalizedQuery))
+  ) {
+    return 4;
+  }
+
+  return -1;
+}
+
+/**
+ * Rank emoji suggestions for a `:shortcode` query (exact shortcode > exact keyword > shortcode
+ * prefix > keyword/name prefix > substring), preferring recently used emojis within the same tier.
+ */
+export function suggestEmojisForShortcode(
+  query: string,
+  options?: { recentEmojis?: readonly string[]; limit?: number },
+): EmojiItem[] {
+  const rawQuery = query.trim().toLowerCase();
+  if (rawQuery.length < 2) return [];
+  const normalizedQuery = normalizeShortcode(rawQuery);
+  const recentRank = new Map<string, number>();
+  (options?.recentEmojis ?? []).forEach((emoji, idx) => {
+    if (!recentRank.has(emoji)) recentRank.set(emoji, idx);
+  });
+  const limit = options?.limit ?? 10;
+
+  const scored: Array<{ item: EmojiItem; tier: number; recent: number; index: number }> = [];
+  UNIQUE_EMOJI_CATALOG.forEach((item, index) => {
+    const tier = emojiMatchTier(item, rawQuery, normalizedQuery);
+    if (tier < 0) return;
+    scored.push({
+      item,
+      tier,
+      recent: recentRank.get(item.emoji) ?? Number.MAX_SAFE_INTEGER,
+      index,
+    });
+  });
+
+  scored.sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    if (a.recent !== b.recent) return a.recent - b.recent;
+    if (a.item.shortcode.length !== b.item.shortcode.length) {
+      return a.item.shortcode.length - b.item.shortcode.length;
+    }
+    return a.index - b.index;
+  });
+
+  return scored.slice(0, limit).map((entry) => entry.item);
 }
 
 /** Filter stickers by pack or search query. */
