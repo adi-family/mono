@@ -337,18 +337,86 @@ struct PathData {
         return out
     }
 
+    /// Parse numbers for an SVG `A`/`a` arc command where the 4th and 5th parameters of each
+    /// 7-number tuple are single-digit boolean flags (`0` or `1`) that may be written with no
+    /// separator (`00-2.474`, `01.471`).
+    private static func arcNumbers(in text: String) -> [CGFloat] {
+        var out: [CGFloat] = []
+        let chars = Array(text)
+        var idx = 0
+
+        func skipSep() {
+            while idx < chars.count, chars[idx] == " " || chars[idx] == "," || chars[idx] == "\t" || chars[idx] == "\n" || chars[idx] == "\r" {
+                idx += 1
+            }
+        }
+
+        func readNumber() -> CGFloat? {
+            skipSep()
+            guard idx < chars.count else { return nil }
+            var buf = ""
+            var hasDot = false
+            var hasExp = false
+            if chars[idx] == "+" || chars[idx] == "-" {
+                buf.append(chars[idx]); idx += 1
+            }
+            while idx < chars.count {
+                let c = chars[idx]
+                if c >= "0" && c <= "9" {
+                    buf.append(c); idx += 1
+                } else if c == ".", !hasDot, !hasExp {
+                    hasDot = true; buf.append(c); idx += 1
+                } else if (c == "e" || c == "E"), !hasExp, !buf.isEmpty {
+                    hasExp = true; buf.append(c); idx += 1
+                    if idx < chars.count, chars[idx] == "+" || chars[idx] == "-" {
+                        buf.append(chars[idx]); idx += 1
+                    }
+                } else {
+                    break
+                }
+            }
+            return Double(buf).map { CGFloat($0) }
+        }
+
+        func readFlag() -> CGFloat? {
+            skipSep()
+            guard idx < chars.count, chars[idx] == "0" || chars[idx] == "1" else { return nil }
+            let val: CGFloat = chars[idx] == "1" ? 1 : 0
+            idx += 1
+            return val
+        }
+
+        while true {
+            guard let rx = readNumber(),
+                  let ry = readNumber(),
+                  let rot = readNumber(),
+                  let large = readFlag(),
+                  let sweep = readFlag(),
+                  let x = readNumber(),
+                  let y = readNumber()
+            else { break }
+            out.append(contentsOf: [rx, ry, rot, large, sweep, x, y])
+        }
+        return out
+    }
+
     func append(to path: inout Path) {
         var tokens: [Token] = []
         var run = ""
+        var activeCommand: Character = "M"
         func flushRun() {
             if !run.isEmpty {
-                tokens.append(contentsOf: Self.numbers(in: run).map(Token.number))
+                let parsed = (activeCommand == "A" || activeCommand == "a")
+                    ? Self.arcNumbers(in: run)
+                    : Self.numbers(in: run)
+                tokens.append(contentsOf: parsed.map(Token.number))
                 run = ""
             }
         }
         for ch in d {
             if ch.isLetter, ch != "e", ch != "E" {
                 flushRun()
+                activeCommand = ch
                 tokens.append(.command(ch))
             } else {
                 run.append(ch)
