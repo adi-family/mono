@@ -84,10 +84,10 @@ struct ServiceView: View {
         .background(ADI.bg)
         .ignoresSafeArea(edges: .bottom)
         // A page gets the whole screen under the bar; the tabs come back with the list.
-        .toolbar(.hidden, for: .tabBar)
+        .adiHideTabBar()
         .colorScheme(.dark)
         .navigationTitle("\(service) · \(node.petname)")
-        .navigationBarTitleDisplayMode(.inline)
+        .adiInlineTitle()
         // The bar stays, page or no page. It used to be hidden once the port was bound, to spend
         // the ~44pt on the dashboard instead — a dashboard is one origin with its own header
         //, so the second bar restated the row that had just been tapped.
@@ -147,7 +147,7 @@ struct ServiceView: View {
         }
         .alert("Sign in to \(node.petname)", isPresented: $challenge.asking) {
             TextField("Username", text: $challenge.username)
-                .textInputAutocapitalization(.never)
+                .adiNoAutocap()
                 .autocorrectionDisabled()
             SecureField("Password", text: $challenge.password)
             Button("Sign in") { challenge.submit(saveFor: node.petname) }
@@ -174,7 +174,7 @@ struct ServiceView: View {
         let paired = model.nodes.map(\.petname)
         switch NewTab(address, askedBy: page, of: service, on: node.petname, paired: paired) {
         case .app(let route): tab = route
-        case .away(let address): UIApplication.shared.open(address)
+        case .away(let address): Platform.openExternal(address)
         case nil: break
         }
     }
@@ -232,41 +232,26 @@ final class AuthChallenge {
 }
 
 /// The `WKWebView` itself.
+#if os(iOS)
 private struct WebView: UIViewRepresentable {
     let url: URL
-    /// Which node this is, for the Keychain. Passed down rather than derived from `url`, because
-    /// the URL is a loopback port and says nothing about whose service is behind it.
     let node: String
     let challenge: AuthChallenge
-    /// Called with the address when the page asks for one in a new tab.
     let opened: (URL?) -> Void
-    /// Called with the reason when the page itself could not be loaded.
     let failed: (String) -> Void
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(node: node, challenge: challenge, opened: opened, failed: failed)
+    func makeCoordinator() -> WebViewCoordinator {
+        WebViewCoordinator(node: node, challenge: challenge, opened: opened, failed: failed)
     }
 
     func makeUIView(context: Context) -> WKWebView {
-        // The default, persistent data store: the port a service is served on is stable across
-        // launches precisely so the page's own state survives with it (see `viewer::ports`), and a
-        // non-persistent store would throw that away on every launch.
         let view = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
         view.navigationDelegate = context.coordinator
         view.uiDelegate = context.coordinator
-        // The page surface under the page, in three places because a white flash can come from any
-        // of them: the view itself before the first paint, the scroll view when a page is
-        // rubber-banded past its own end, and the default opaque white a WKWebView starts with. A
-        // dashboard paints `--bg` itself; the one frame before it does is what is being removed.
         let ground = UIColor(ADI.bg)
         view.isOpaque = false
         view.backgroundColor = ground
         view.scrollView.backgroundColor = ground
-        // Off, and that is what makes hiding the navigation bar safe. Both this and the stack's
-        // interactive pop want the same left-edge swipe, and with no bar on screen the pop is the
-        // only way out — so the two cannot both have it. In-page history is the smaller loss: a
-        // dashboard is a single-origin app with its own controls, while being unable to leave it is
-        // a dead end.
         view.allowsBackForwardNavigationGestures = false
         view.load(URLRequest(url: url))
         return view
@@ -274,129 +259,164 @@ private struct WebView: UIViewRepresentable {
 
     func updateUIView(_ view: WKWebView, context: Context) {}
 
-    /// A dialog is not part of this view, so it would stay up after the page that asked is gone.
-    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+    static func dismantleUIView(_ view: WKWebView, coordinator: WebViewCoordinator) {
         coordinator.dialog?.dismiss(animated: false)
     }
+}
+#else
+import AppKit
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
-        private let node: String
-        private let challenge: AuthChallenge
-        private let opened: (URL?) -> Void
-        private let failed: (String) -> Void
-        /// What the page is asking the person right now.
-        fileprivate weak var dialog: UIAlertController?
+private struct WebView: NSViewRepresentable {
+    let url: URL
+    let node: String
+    let challenge: AuthChallenge
+    let opened: (URL?) -> Void
+    let failed: (String) -> Void
 
-        init(
-            node: String, challenge: AuthChallenge,
-            opened: @escaping (URL?) -> Void, failed: @escaping (String) -> Void
-        ) {
-            self.node = node
-            self.challenge = challenge
-            self.opened = opened
-            self.failed = failed
+    func makeCoordinator() -> WebViewCoordinator {
+        WebViewCoordinator(node: node, challenge: challenge, opened: opened, failed: failed)
+    }
+
+    func makeNSView(context: Context) -> WKWebView {
+        let view = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        view.navigationDelegate = context.coordinator
+        view.uiDelegate = context.coordinator
+        view.setValue(false, forKey: "drawsBackground")
+        view.allowsBackForwardNavigationGestures = true
+        view.load(URLRequest(url: url))
+        return view
+    }
+
+    func updateNSView(_ view: WKWebView, context: Context) {}
+}
+#endif
+
+private final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+    private let node: String
+    private let challenge: AuthChallenge
+    private let opened: (URL?) -> Void
+    private let failed: (String) -> Void
+    #if os(iOS)
+    /// What the page is asking the person right now.
+    fileprivate weak var dialog: UIAlertController?
+    #endif
+
+    init(
+        node: String, challenge: AuthChallenge,
+        opened: @escaping (URL?) -> Void, failed: @escaping (String) -> Void
+    ) {
+        self.node = node
+        self.challenge = challenge
+        self.opened = opened
+        self.failed = failed
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        guard (error as NSError).code != NSURLErrorCancelled else { return }
+        failed(error.localizedDescription)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodHTTPBasic else {
+            completionHandler(.performDefaultHandling, nil)
+            return
         }
-
-        /// The first load failing: nothing answered on the port, or the connection dropped before
-        /// a page came back. A failure *inside* a loaded page is the page's own business.
-        func webView(
-            _ webView: WKWebView,
-            didFailProvisionalNavigation navigation: WKNavigation!,
-            withError error: Error
-        ) {
-            // Cancelled is what a redirect or a second load looks like, not a failure.
-            guard (error as NSError).code != NSURLErrorCancelled else { return }
-            failed(error.localizedDescription)
-        }
-
-        func webView(
-            _ webView: WKWebView,
-            didReceive challenge: URLAuthenticationChallenge,
-            completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-        ) {
-            guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodHTTPBasic else {
-                completionHandler(.performDefaultHandling, nil)
-                return
-            }
-            // Keyed by petname, not by the realm the node sends: the realm is the node's own
-            // nickname, and §2 is explicit that what this device calls a node is its own business.
-            let node = self.node
-            let failures = challenge.previousFailureCount
-            Task { @MainActor in
-                self.challenge.answer(node: node, previousFailures: failures) { credential in
-                    if let credential {
-                        completionHandler(.useCredential, credential)
-                    } else {
-                        completionHandler(.cancelAuthenticationChallenge, nil)
-                    }
+        let node = self.node
+        let failures = challenge.previousFailureCount
+        Task { @MainActor in
+            self.challenge.answer(node: node, previousFailures: failures) { credential in
+                if let credential {
+                    completionHandler(.useCredential, credential)
+                } else {
+                    completionHandler(.cancelAuthenticationChallenge, nil)
                 }
             }
         }
+    }
 
-        // Without the four below WebKit answers for the person and tells nobody: `confirm` is false,
-        // `prompt` is null, `alert` shows nothing, and `window.open` and `target="_blank"` open
-        // nothing. The panel asks before it stops or restarts services, so those buttons would be
-        // dead.
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        opened(navigationAction.request.url)
+        return nil
+    }
 
-        func webView(
-            _ webView: WKWebView,
-            createWebViewWith configuration: WKWebViewConfiguration,
-            for navigationAction: WKNavigationAction,
-            windowFeatures: WKWindowFeatures
-        ) -> WKWebView? {
-            opened(navigationAction.request.url)
-            return nil
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        ask(message, for: webView, cancel: false) { _ in completionHandler() }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        ask(message, for: webView) { completionHandler($0 != nil) }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        ask(prompt, for: webView, suggesting: defaultText ?? "", answer: completionHandler)
+    }
+
+    private func ask(
+        _ question: String, for view: WKWebView, suggesting text: String? = nil, cancel: Bool = true,
+        answer: @escaping (String?) -> Void
+    ) {
+        let answer = Answer(answer)
+        #if os(iOS)
+        let dialog = UIAlertController(title: nil, message: question, preferredStyle: .alert)
+        if let text { dialog.addTextField { $0.text = text } }
+        if cancel { dialog.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in answer.give(nil) }) }
+        dialog.addAction(UIAlertAction(title: "OK", style: .default) { [weak dialog] _ in
+            answer.give(dialog?.textFields?.first?.text ?? "")
+        })
+        var top = view.window?.rootViewController
+        while let next = top?.presentedViewController { top = next }
+        top?.present(dialog, animated: true)
+        self.dialog = dialog
+        #else
+        let alert = NSAlert()
+        alert.messageText = question
+        alert.addButton(withTitle: "OK")
+        if cancel { alert.addButton(withTitle: "Cancel") }
+        let input: NSTextField?
+        if let text {
+            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+            field.stringValue = text
+            alert.accessoryView = field
+            input = field
+        } else {
+            input = nil
         }
-
-        func webView(
-            _ webView: WKWebView,
-            runJavaScriptAlertPanelWithMessage message: String,
-            initiatedByFrame frame: WKFrameInfo,
-            completionHandler: @escaping () -> Void
-        ) {
-            ask(message, for: webView, cancel: false) { _ in completionHandler() }
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            answer.give(input?.stringValue ?? "")
+        } else {
+            answer.give(nil)
         }
-
-        func webView(
-            _ webView: WKWebView,
-            runJavaScriptConfirmPanelWithMessage message: String,
-            initiatedByFrame frame: WKFrameInfo,
-            completionHandler: @escaping (Bool) -> Void
-        ) {
-            ask(message, for: webView) { completionHandler($0 != nil) }
-        }
-
-        func webView(
-            _ webView: WKWebView,
-            runJavaScriptTextInputPanelWithPrompt prompt: String,
-            defaultText: String?,
-            initiatedByFrame frame: WKFrameInfo,
-            completionHandler: @escaping (String?) -> Void
-        ) {
-            ask(prompt, for: webView, suggesting: defaultText ?? "", answer: completionHandler)
-        }
-
-        /// Put a page's question to the person. The answer is what they typed, an empty text where
-        /// there was nothing to type, or `nil` when they cancelled.
-        ///
-        /// A page that is not on the screen has nobody to ask. Its question counts as cancelled.
-        private func ask(
-            _ question: String, for view: WKWebView, suggesting text: String? = nil, cancel: Bool = true,
-            answer: @escaping (String?) -> Void
-        ) {
-            let answer = Answer(answer)
-            let dialog = UIAlertController(title: nil, message: question, preferredStyle: .alert)
-            if let text { dialog.addTextField { $0.text = text } }
-            if cancel { dialog.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in answer.give(nil) }) }
-            dialog.addAction(UIAlertAction(title: "OK", style: .default) { [weak dialog] _ in
-                answer.give(dialog?.textFields?.first?.text ?? "")
-            })
-            // Only the topmost view controller can present.
-            var top = view.window?.rootViewController
-            while let next = top?.presentedViewController { top = next }
-            top?.present(dialog, animated: true)
-            self.dialog = dialog
-        }
+        #endif
     }
 }
 

@@ -279,6 +279,23 @@ extension NodeAPI {
             "/api/agents/run/star", ["name": agent, "run_id": run, "starred": starred])
     }
 
+    /// Drop one pending await of a conversation, returning the awaits still active on it.
+    func ignoreAwait(agent: String, run: String, id: String) async throws -> [AgentAwait] {
+        let reply: AgentAwaitsReply = try await post(
+            "/api/agents/await/ignore", ["name": agent, "run_id": run, "id": id])
+        return reply.awaits
+    }
+
+    func approveAdiReport(agent: String, run: String, id: String) async throws {
+        let _: Ignored = try await post(
+            "/api/agents/adi-report/approve", ["name": agent, "run_id": run, "id": id])
+    }
+
+    func declineAdiReport(agent: String, run: String, id: String) async throws {
+        let _: Ignored = try await post(
+            "/api/agents/adi-report/decline", ["name": agent, "run_id": run, "id": id])
+    }
+
     /// `fold` collapses each run of tool calls into one `calls` step, which is what a phone wants
     /// to draw anyway and keeps a poll small.
     private func view(_ agent: String, _ run: String, _ limit: Int) -> [String: Any] {
@@ -291,7 +308,7 @@ extension NodeAPI {
 // Decoded leniently: the panel omits most fields when they are empty, and a client that insisted
 // on any of them would stop reading chats the day one is added or dropped.
 
-private extension KeyedDecodingContainer {
+extension KeyedDecodingContainer {
     func value<T: Decodable>(_ key: Key, or fallback: T) -> T {
         ((try? decodeIfPresent(T.self, forKey: key)) ?? nil) ?? fallback
     }
@@ -316,6 +333,7 @@ private struct Agents: Decodable {
 
 struct AgentInfo: Decodable {
     let name: String
+    let project: String?
     let starred: Bool
     /// False for one that cannot be launched as it stands — no backend it can run on.
     let runnable: Bool
@@ -325,6 +343,7 @@ struct AgentInfo: Decodable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = try c.decode(String.self, forKey: .name)
+        project = c.optional(.project)
         starred = c.value(.starred, or: false)
         runnable = c.value(.runnable, or: true)
         interactive = (c.optional(.caps) as Caps?)?.interactive ?? false
@@ -334,7 +353,7 @@ struct AgentInfo: Decodable {
         let interactive: Bool?
     }
 
-    enum CodingKeys: String, CodingKey { case name, starred, runnable, caps }
+    enum CodingKeys: String, CodingKey { case name, project, starred, runnable, caps }
 }
 
 struct AllRuns: Decodable {
@@ -374,12 +393,15 @@ struct RunInfo: Decodable {
     let running: Bool
     let starred: Bool
     let asking: Bool
+    let launchedBy: String?
+    /// Active awaits registered by this run (timers, events, sub-agent runs, auth, reports).
+    let awaits: [AgentAwait]
     /// It has left itself a wake — a timer, an event — and is waiting on the world for it.
-    let awaiting: Bool
+    var awaiting: Bool { !awaits.isEmpty }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        awaiting = !((c.optional(.awaits) as [Ignored]?) ?? []).isEmpty
+        awaits = c.value(.awaits, or: [])
         runID = try c.decode(String.self, forKey: .run_id)
         startedAt = c.value(.started_at, or: 0)
         lastActivity = c.value(.last_activity, or: 0)
@@ -388,10 +410,12 @@ struct RunInfo: Decodable {
         running = c.value(.running, or: false)
         starred = c.value(.starred, or: false)
         asking = (c.optional(.pending_question) as Ask?) != nil
+        launchedBy = c.optional(.launched_by)
     }
 
     enum CodingKeys: String, CodingKey {
-        case run_id, started_at, last_activity, message, title, running, starred, pending_question, awaits
+        case run_id, started_at, last_activity, message, title, running, starred,
+             pending_question, awaits, launched_by
     }
 }
 
@@ -410,6 +434,8 @@ struct Started: Decodable {
 struct Peek: Decodable {
     let running: Bool
     let ask: Ask?
+    let awaits: [AgentAwait]
+    let cwd: String?
     let turns: [Turn]
     let totalTurns: Int
 
@@ -417,11 +443,104 @@ struct Peek: Decodable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         running = c.value(.running, or: false)
         ask = c.optional(.pending_question)
+        awaits = c.value(.awaits, or: [])
+        cwd = c.optional(.cwd)
         turns = c.value(.turns, or: [])
         totalTurns = c.value(.total_turns, or: 0)
     }
 
-    enum CodingKeys: String, CodingKey { case running, pending_question, turns, total_turns }
+    enum CodingKeys: String, CodingKey {
+        case running, pending_question, awaits, cwd, turns, total_turns
+    }
+}
+
+/// One pending wake registered by an agent run (`adi_webapp_api::types::AgentAwait`).
+struct AgentAwait: Decodable, Equatable, Hashable, Identifiable, Sendable {
+    let id: String
+    let note: String
+    let summary: String
+    let events: [String]
+    let when: [String: String]
+    /// Next deadline as Unix seconds.
+    let at: UInt64?
+    /// Re-arm interval in seconds.
+    let every: UInt64?
+    /// Expiration as Unix seconds.
+    let expiresAt: UInt64?
+    /// Creation time as Unix seconds.
+    let createdAt: UInt64
+    let mcpAuth: McpAuth?
+    let adiReport: AdiReport?
+
+    struct McpAuth: Decodable, Equatable, Hashable, Sendable {
+        let server: String
+        let agent: String?
+        let serverName: String?
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            server = c.value(.server, or: "")
+            agent = c.optional(.agent)
+            serverName = c.optional(.server_name)
+        }
+
+        enum CodingKeys: String, CodingKey { case server, agent, server_name }
+    }
+
+    struct AdiReport: Decodable, Equatable, Hashable, Sendable {
+        let reportID: String
+        let kind: String
+        let title: String
+        let description: String
+        let severity: String?
+        let component: String?
+        let context: String?
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            reportID = c.value(.report_id, or: "")
+            kind = c.value(.kind, or: "feedback")
+            title = c.value(.title, or: "")
+            description = c.value(.description, or: "")
+            severity = c.optional(.severity)
+            component = c.optional(.component)
+            context = c.optional(.context)
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case report_id, kind, title, description, severity, component, context
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.value(.id, or: "")
+        note = c.value(.note, or: "")
+        summary = c.value(.summary, or: "")
+        events = c.value(.events, or: [])
+        when = c.value(.when, or: [:])
+        at = c.optional(.at)
+        every = c.optional(.every)
+        expiresAt = c.optional(.expires_at)
+        createdAt = c.value(.created_at, or: 0)
+        mcpAuth = c.optional(.mcp_auth)
+        adiReport = c.optional(.adi_report)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, note, summary, events, when, at, every, expires_at, created_at, mcp_auth, adi_report
+    }
+}
+
+private struct AgentAwaitsReply: Decodable {
+    let awaits: [AgentAwait]
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        awaits = c.value(.awaits, or: [])
+    }
+
+    enum CodingKeys: String, CodingKey { case awaits }
 }
 
 /// One message. There is no message id on the wire: `seq` is its stable index in the run.

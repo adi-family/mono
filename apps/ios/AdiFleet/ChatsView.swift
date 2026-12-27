@@ -16,6 +16,8 @@ struct ChatRoute: Hashable {
 struct ChatsView: View {
     let model: FleetModel
     let store: ChatStore
+    let tasks: TaskStore
+    let knowledge: KnowledgeStore
     /// The agent picker. Owned by the root, because the apps screen can ask for a new chat too.
     @Binding var starting: Bool
 
@@ -26,24 +28,33 @@ struct ChatsView: View {
     @State private var renaming: Chat?
     @State private var title = ""
     @State private var failure: String?
+    @State private var showingAwaits = false
+    @State private var editingFolder: ChatFolder?
+    @State private var creatingFolder = false
 
     var body: some View {
         NavigationStack(path: $path) {
-            Group {
-                if model.nodes.isEmpty {
-                    unpaired
-                } else if store.chats.isEmpty {
-                    quiet
-                } else {
-                    list
+            VStack(spacing: 0) {
+                if !model.nodes.isEmpty {
+                    folderBar
+                    Hairline()
                 }
+                Group {
+                    if model.nodes.isEmpty {
+                        unpaired
+                    } else if store.chats.isEmpty {
+                        quiet
+                    } else {
+                        list
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(ADI.bg)
             .navigationTitle("Chats")
-            .navigationBarTitleDisplayMode(.inline)
+            .adiInlineTitle()
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .adiLeading) {
                     Menu {
                         Picker("Show sessions", selection: Binding(
                             get: { store.filter },
@@ -54,6 +65,8 @@ struct ChatsView: View {
                         )) {
                             ForEach(ChatFilter.allCases) { Text($0.label).tag($0) }
                         }
+                        Divider()
+                        Button("New folder…") { creatingFolder = true }
                     } label: {
                         Label {
                             Text("Show sessions")
@@ -69,27 +82,70 @@ struct ChatsView: View {
                     .accessibilityIdentifier("filter")
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        starting = true
-                    } label: {
-                        Label {
-                            Text("New chat")
-                        } icon: {
-                            LucideIcon(icon: .plus)
+                    HStack(spacing: 12) {
+                        Button {
+                            showingAwaits = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                LucideIcon(icon: .clock, label: "Awaits")
+                                    .foregroundStyle(store.allAwaits.isEmpty ? ADI.ink3 : ADI.ink)
+                                if !store.allAwaits.isEmpty {
+                                    Text("\(store.allAwaits.count)")
+                                        .font(ADI.TextStyle.label.monospacedDigit())
+                                        .foregroundStyle(ADI.ink2)
+                                }
+                            }
                         }
+                        .disabled(model.nodes.isEmpty)
+                        .accessibilityIdentifier("awaits-button")
+
+                        Button {
+                            starting = true
+                        } label: {
+                            Label {
+                                Text("New chat")
+                            } icon: {
+                                LucideIcon(icon: .plus)
+                            }
+                        }
+                        .disabled(model.nodes.isEmpty)
                     }
-                    .disabled(model.nodes.isEmpty)
                 }
             }
-            .navigationDestination(for: ChatRoute.self) { route in
-                ChatView(route: route, model: model, store: store) { path.append($0) }
+            .adiDestinations(model: model, chats: store, tasks: tasks, knowledge: knowledge) {
+                path.append($0)
             }
-            .appDestination(model)
             .sheet(isPresented: $pairing) { PairView(model: model) }
             .sheet(isPresented: $starting) {
                 NewChatView(store: store, nodes: model.nodes) { agent in
                     starting = false
-                    path.append(ChatRoute(node: agent.node, agent: agent.name, runID: nil, title: agent.name))
+                    path.append(AdiDestination.chat(ChatRoute(
+                        node: agent.node, agent: agent.name, runID: nil, title: agent.name)))
+                }
+            }
+            .sheet(isPresented: $showingAwaits) {
+                AwaitsView(model: model, store: store, tasks: tasks, knowledge: knowledge)
+                    #if os(macOS)
+                    .frame(minWidth: 560, minHeight: 460)
+                    #endif
+            }
+            .sheet(isPresented: $creatingFolder) {
+                ChatFolderEditorSheet(
+                    existing: nil,
+                    nodes: model.nodes
+                ) { folder in
+                    Task { await store.saveFolder(folder, nodes: model.nodes) }
+                }
+            }
+            .sheet(item: $editingFolder) { folder in
+                ChatFolderEditorSheet(
+                    existing: folder,
+                    nodes: model.nodes,
+                    onDelete: {
+                        Task { await store.deleteFolder(folder.id, nodes: model.nodes) }
+                    }
+                ) { updated in
+                    Task { await store.saveFolder(updated, nodes: model.nodes) }
                 }
             }
             .alert("Rename chat", isPresented: .init(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
@@ -190,11 +246,128 @@ struct ChatsView: View {
         .padding(32)
     }
 
+    private var folderBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                folderPill(
+                    id: nil,
+                    icon: .layers,
+                    name: "All",
+                    count: store.chats.count,
+                    hasAttention: store.chats.contains(where: \.asking)
+                )
+                ForEach(store.folders) { folder in
+                    let matching = store.chats.filter { store.matchesFolder(folder, chat: $0) }
+                    folderPill(
+                        id: folder.id,
+                        icon: folder.lucideIcon,
+                        name: folder.name,
+                        count: matching.count,
+                        hasAttention: matching.contains(where: \.asking)
+                    )
+                    .contextMenu {
+                        Button("Edit folder…") { editingFolder = folder }
+                        Button("Delete folder", role: .destructive) {
+                            Task { await store.deleteFolder(folder.id, nodes: model.nodes) }
+                        }
+                    }
+                }
+                Button {
+                    creatingFolder = true
+                } label: {
+                    LucideIcon(icon: .plus, size: .sm, label: "New folder")
+                        .foregroundStyle(ADI.ink3)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(ADI.chip, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if store.filter == .me {
+                    Button {
+                        store.filter = .all
+                        Task { await store.refresh(model.nodes) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("Started by me")
+                            LucideIcon(icon: .x, size: .sm)
+                        }
+                        .font(ADI.TextStyle.label)
+                        .foregroundStyle(ADI.ink2)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(ADI.bgRaise, in: Capsule())
+                        .overlay(Capsule().stroke(ADI.line, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+        .background(ADI.bgSide)
+    }
+
+    private func folderPill(
+        id: String?,
+        icon: Lucide,
+        name: String,
+        count: Int,
+        hasAttention: Bool
+    ) -> some View {
+        let selected = store.activeFolderID == id
+        return Button {
+            store.activeFolderID = id
+        } label: {
+            HStack(spacing: 6) {
+                LucideIcon(icon: icon, size: .sm)
+                    .foregroundStyle(selected ? ADI.ink : ADI.ink3)
+                Text(name)
+                    .font(ADI.sans(12.5, selected ? .medium : .regular))
+                    .foregroundStyle(selected ? ADI.ink : ADI.ink2)
+                if hasAttention {
+                    StatusDot(color: ADI.warn)
+                } else if count > 0 {
+                    Text("\(count)")
+                        .font(ADI.TextStyle.label.monospacedDigit())
+                        .foregroundStyle(ADI.ink3)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(selected ? ADI.bgActive : ADI.chip, in: Capsule())
+            .overlay(Capsule().stroke(selected ? ADI.lineStrong : Color.clear, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
     private var list: some View {
         List {
+            if !store.allAwaits.isEmpty, query.trimmingCharacters(in: .whitespaces).isEmpty {
+                Button {
+                    showingAwaits = true
+                } label: {
+                    HStack(spacing: 8) {
+                        LucideIcon(icon: .clock, size: .sm)
+                            .foregroundStyle(ADI.ink2)
+                        Text(store.allAwaits.count == 1
+                            ? "1 active await"
+                            : "\(store.allAwaits.count) active awaits")
+                            .font(ADI.sans(13, .medium))
+                            .foregroundStyle(ADI.ink)
+                        Spacer(minLength: 8)
+                        LucideIcon(icon: .chevronRight, size: .sm)
+                            .foregroundStyle(ADI.ink3)
+                    }
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .adiRow()
+            }
             ForEach(shown) { chat in
-                NavigationLink(value: ChatRoute(
-                    node: chat.node, agent: chat.agent, runID: chat.runID, title: chat.title)
+                NavigationLink(value: AdiDestination.chat(ChatRoute(
+                    node: chat.node, agent: chat.agent, runID: chat.runID, title: chat.title))
                 ) {
                     ChatRow(chat: chat, showsNode: model.nodes.count > 1)
                 }
@@ -216,10 +389,23 @@ struct ChatsView: View {
                             try await $0.star(agent: chat.agent, run: chat.runID, starred: !chat.starred)
                         }
                     }
+                    Button("Copy ADI link") {
+                        Platform.copy("[[adi:chat:\(chat.agent)/\(chat.runID)|\(chat.title)]]")
+                    }
                     Button("Hide") {
                         act(on: chat) { try await $0.hide(agent: chat.agent, run: chat.runID) }
                     }
                 }
+            }
+            if shown.isEmpty, let folder = activeFolder {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("No chats in “\(folder.name)”.")
+                        .font(ADI.TextStyle.small)
+                        .foregroundStyle(ADI.ink2)
+                    Button("Show all chats") { store.activeFolderID = nil }
+                        .buttonStyle(.adi(.quiet, .small))
+                }
+                .adiRow()
             }
         }
         .listStyle(.plain)
@@ -228,10 +414,19 @@ struct ChatsView: View {
         .refreshable { await store.refresh(model.nodes) }
     }
 
+    private var activeFolder: ChatFolder? {
+        guard let id = store.activeFolderID else { return nil }
+        return store.folders.first { $0.id == id }
+    }
+
     private var shown: [Chat] {
+        var rows = store.chats
+        if let folder = activeFolder {
+            rows = rows.filter { store.matchesFolder(folder, chat: $0) }
+        }
         let needle = query.trimmingCharacters(in: .whitespaces)
-        guard !needle.isEmpty else { return store.chats }
-        return store.chats.filter {
+        guard !needle.isEmpty else { return rows }
+        return rows.filter {
             $0.title.localizedCaseInsensitiveContains(needle)
                 || $0.agent.localizedCaseInsensitiveContains(needle)
                 || $0.node.localizedCaseInsensitiveContains(needle)
@@ -346,7 +541,7 @@ struct NewChatView: View {
             }
             .background(ADI.bg)
             .navigationTitle("New chat")
-            .navigationBarTitleDisplayMode(.inline)
+            .adiInlineTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -357,6 +552,9 @@ struct NewChatView: View {
                 loading = false
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 420, minHeight: 460)
+        #endif
     }
 
     private var starred: [ChatAgent] {
@@ -488,5 +686,170 @@ struct NewChatView: View {
         }
         .buttonStyle(.plain)
         .adiRow()
+    }
+}
+
+/// Create or edit a chat folder / dir filter.
+private struct ChatFolderEditorSheet: View {
+    let existing: ChatFolder?
+    let nodes: [Node]
+    var onDelete: (() -> Void)? = nil
+    let onSave: (ChatFolder) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+    @State private var icon: String
+    @State private var selectedNodes: Set<String>
+    @State private var projectText: String
+
+    private let iconOptions = ["folder", "bot", "briefcase", "code", "flame", "star", "server", "layers", "bookmark"]
+
+    init(
+        existing: ChatFolder?,
+        nodes: [Node],
+        onDelete: (() -> Void)? = nil,
+        onSave: @escaping (ChatFolder) -> Void
+    ) {
+        self.existing = existing
+        self.nodes = nodes
+        self.onDelete = onDelete
+        self.onSave = onSave
+        _name = State(initialValue: existing?.name ?? "")
+        _icon = State(initialValue: existing?.icon ?? "folder")
+        _selectedNodes = State(initialValue: Set(existing?.include_sources ?? []))
+        _projectText = State(initialValue: (existing?.include_projects ?? []).joined(separator: ", "))
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Folder name")
+                            .font(ADI.TextStyle.label)
+                            .foregroundStyle(ADI.ink3)
+                        TextField("e.g. Work, Local, ADI", text: $name)
+                            .font(ADI.TextStyle.ui)
+                            .foregroundStyle(ADI.ink)
+                            .adiField()
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Icon")
+                            .font(ADI.TextStyle.label)
+                            .foregroundStyle(ADI.ink3)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 40), spacing: 8)], spacing: 8) {
+                            ForEach(iconOptions, id: \.self) { key in
+                                let sample = ChatFolder(id: key, name: key, icon: key)
+                                Button {
+                                    icon = key
+                                } label: {
+                                    LucideIcon(icon: sample.lucideIcon)
+                                        .foregroundStyle(icon == key ? ADI.ink : ADI.ink3)
+                                        .frame(width: 38, height: 38)
+                                        .background(
+                                            icon == key ? ADI.bgActive : ADI.bgRaise,
+                                            in: RoundedRectangle(cornerRadius: ADI.Radius.md)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: ADI.Radius.md)
+                                                .stroke(icon == key ? ADI.lineStrong : ADI.line, lineWidth: 1)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    if !nodes.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Machines")
+                                .font(ADI.TextStyle.label)
+                                .foregroundStyle(ADI.ink3)
+                            ForEach(nodes) { node in
+                                let on = selectedNodes.contains(node.petname)
+                                Button {
+                                    if on { selectedNodes.remove(node.petname) }
+                                    else { selectedNodes.insert(node.petname) }
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        LucideIcon(icon: on ? .check : .monitor, size: .sm)
+                                            .foregroundStyle(on ? ADI.ink : ADI.ink3)
+                                        Text(node.petname)
+                                            .font(ADI.TextStyle.ui)
+                                            .foregroundStyle(on ? ADI.ink : ADI.ink2)
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(on ? ADI.bgActive : ADI.bgRaise, in: RoundedRectangle(cornerRadius: ADI.Radius.md))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: ADI.Radius.md)
+                                            .stroke(on ? ADI.lineStrong : ADI.line, lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Projects (optional, comma-separated)")
+                            .font(ADI.TextStyle.label)
+                            .foregroundStyle(ADI.ink3)
+                        TextField("adi, nosh", text: $projectText)
+                            .font(ADI.TextStyle.mono)
+                            .foregroundStyle(ADI.code)
+                            .adiNoAutocap()
+                            .autocorrectionDisabled()
+                            .adiField()
+                    }
+
+                    if let onDelete {
+                        Button("Delete folder", role: .destructive) {
+                            onDelete()
+                            dismiss()
+                        }
+                        .buttonStyle(.adi(.danger, wide: true))
+                        .padding(.top, 8)
+                    }
+                }
+                .padding(20)
+            }
+            .background(ADI.bg)
+            .navigationTitle(existing == nil ? "New folder" : "Edit folder")
+            .adiInlineTitle()
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !cleanName.isEmpty else { return }
+                        let slug = cleanName.lowercased()
+                            .map { $0.isLetter || $0.isNumber ? String($0) : "-" }
+                            .joined()
+                            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+                        let folderID = existing?.id ?? (slug.isEmpty ? "folder-\(Int(Date().timeIntervalSince1970))" : slug)
+                        let projects = projectText
+                            .split(separator: ",")
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                        var folder = existing ?? ChatFolder(id: folderID, name: cleanName)
+                        folder.name = cleanName
+                        folder.icon = icon
+                        folder.include_sources = selectedNodes.sorted()
+                        folder.include_projects = projects
+                        onSave(folder)
+                        dismiss()
+                    }
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 420, minHeight: 440)
+        #endif
     }
 }

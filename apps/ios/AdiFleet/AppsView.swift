@@ -26,7 +26,7 @@ struct AppsView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(ADI.bg)
             .navigationTitle("Apps")
-            .navigationBarTitleDisplayMode(.inline)
+            .adiInlineTitle()
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button(action: newChat) {

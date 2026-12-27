@@ -117,7 +117,7 @@ struct EventLogView: View {
             }
             .background(ADI.bg)
             .navigationTitle("Event log")
-            .navigationBarTitleDisplayMode(.inline)
+            .adiInlineTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Clear") { log.clear() }

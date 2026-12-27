@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 
 /// Pairing, from the viewer's side.
 ///
@@ -43,13 +42,16 @@ struct PairView: View {
             }
             .background(ADI.bg)
             .navigationTitle("Pair a node")
-            .navigationBarTitleDisplayMode(.inline)
+            .adiInlineTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
                 }
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 480, minHeight: 420)
+        #endif
     }
 
     private static let refused = "refused"
@@ -176,7 +178,7 @@ struct PairView: View {
                     .frame(height: 140)
                     .adiField()
                     .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
+                    .adiNoAutocap()
                     .overlay(alignment: .topLeading) {
                         if typed.isEmpty {
                             Text("adi-invite:…")
