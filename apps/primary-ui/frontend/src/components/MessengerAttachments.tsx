@@ -12,6 +12,8 @@ import {
 } from "lucide-react";
 
 import { attachmentUrl, type AgentAttachment } from "../lib/app-chat";
+import { areGifsEnabledFor, useGifPreferences } from "../lib/gif-preferences";
+import { ChatGifPlayer } from "./ChatGifPlayer";
 
 const RENDERABLE_IMAGE_MIMES = new Set([
   "image/png",
@@ -260,22 +262,42 @@ export function MessengerAttachments({
   attachments?: readonly AgentAttachment[];
   source?: string;
 }) {
+  const [gifPrefs] = useGifPreferences();
+  const gifsEnabled = areGifsEnabledFor(gifPrefs, "messenger");
+
   if (!attachments || attachments.length === 0) return null;
 
-  const images = attachments.filter((item) => isRenderableAttachmentImage(item.media_type));
-  const files = attachments.filter((item) => !isRenderableAttachmentImage(item.media_type));
+  const isGifAttachment = (item: AgentAttachment) => normalizeMime(item.media_type) === "image/gif";
+  const images = attachments.filter(
+    (item) =>
+      isRenderableAttachmentImage(item.media_type) && (!isGifAttachment(item) || gifsEnabled),
+  );
+  const files = attachments.filter(
+    (item) =>
+      !isRenderableAttachmentImage(item.media_type) || (isGifAttachment(item) && !gifsEnabled),
+  );
 
   return (
     <div data-slot="messenger-attachments" className="mt-1.5 space-y-2">
       {images.length > 0 && (
         <div className="flex flex-wrap items-start gap-2">
-          {images.map((image) => (
-            <MessengerImageAttachment
-              key={image.id}
-              attachment={image}
-              href={attachmentUrl(image.id, source)}
-            />
-          ))}
+          {images.map((image) =>
+            isGifAttachment(image) && gifPrefs.styleAttachments ? (
+              <ChatGifPlayer
+                key={image.id}
+                url={attachmentUrl(image.id, source)}
+                title={image.name}
+                downloadName={image.name || "animation.gif"}
+                surface="messenger"
+              />
+            ) : (
+              <MessengerImageAttachment
+                key={image.id}
+                attachment={image}
+                href={attachmentUrl(image.id, source)}
+              />
+            ),
+          )}
         </div>
       )}
       {files.length > 0 && (

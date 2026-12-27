@@ -30,11 +30,14 @@ import {
   parseStoreFileHref,
   type FileViewMode,
 } from "../lib/files";
+import { isGifMarkdownImage, isGifUrl, parseGifAlt } from "../lib/chat-gifs";
+import { areGifsEnabledFor, useGifPreferences } from "../lib/gif-preferences";
 import { setFilesSource } from "../lib/files-source";
 import type { McpAppModelContext } from "../lib/mcp-apps";
 import { remarkAdiRefs } from "../lib/remark-adi-refs";
 import { remarkMentions } from "../lib/remark-mentions";
 import { parseFencedSnippetBlock, type ExtractedSnippet } from "../lib/ui-snippets";
+import { ChatGifPlayer } from "./ChatGifPlayer";
 import { InlineSnippetFrame, ToolSnippetFrame } from "./McpAppFrame";
 import { AdiRefChip, ResourceBlock } from "./ResourceBlock";
 import { ResourceLabel, splitResourcePath } from "./ResourceLabel";
@@ -46,6 +49,7 @@ type MarkdownHostContextValue = {
   source?: string;
   linkStoreFiles: boolean;
   allowSnippets: boolean;
+  gifSurface: "messenger" | "agent";
   mentions?: readonly ChatMentionTarget[];
   onMentionClick?: (handle: string) => void;
   onSendMessage?: (text: string) => void | Promise<void>;
@@ -55,6 +59,7 @@ type MarkdownHostContextValue = {
 const MarkdownHostContext = createContext<MarkdownHostContextValue>({
   linkStoreFiles: true,
   allowSnippets: false,
+  gifSurface: "agent",
 });
 
 function StoreFileChip({
@@ -432,7 +437,8 @@ function MarkdownLink({
   className,
   ...props
 }: ComponentProps<"a"> & ExtraProps) {
-  const { source, linkStoreFiles } = useContext(MarkdownHostContext);
+  const { source, linkStoreFiles, gifSurface } = useContext(MarkdownHostContext);
+  const [gifPrefs] = useGifPreferences();
   if (!href) return <span>{children}</span>;
   const storeLink = linkStoreFiles ? parseStoreFileHref(href) : null;
   if (storeLink) {
@@ -459,6 +465,21 @@ function MarkdownLink({
           {children}
         </AdiRefChip>
       </InsideLinkContext.Provider>
+    );
+  }
+  if (
+    gifPrefs.autoEmbedUrls &&
+    areGifsEnabledFor(gifPrefs, gifSurface) &&
+    typeof children === "string" &&
+    children.trim() === href.trim() &&
+    isGifUrl(href)
+  ) {
+    return (
+      <ChatGifPlayer
+        url={resolveMarkdownImageSrc(href, source)}
+        rawUrl={href}
+        surface={gifSurface}
+      />
     );
   }
   return (
@@ -516,7 +537,7 @@ export function resolveMarkdownImageSrc(rawSrc: string, source?: string): string
 }
 
 function MarkdownImage({ node: _node, src, alt, ...props }: ComponentProps<"img"> & ExtraProps) {
-  const { source } = useContext(MarkdownHostContext);
+  const { source, gifSurface } = useContext(MarkdownHostContext);
   const resolvedSrc = src ? resolveMarkdownImageSrc(src, source) : "";
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const [retryCount, setRetryCount] = useState(0);
@@ -527,6 +548,13 @@ function MarkdownImage({ node: _node, src, alt, ...props }: ComponentProps<"img"
   }, [resolvedSrc]);
 
   if (!resolvedSrc) return <span>{alt}</span>;
+
+  if (isGifMarkdownImage(src, alt)) {
+    const parsedAlt = parseGifAlt(alt);
+    return (
+      <ChatGifPlayer url={resolvedSrc} rawUrl={src} title={parsedAlt.title} surface={gifSurface} />
+    );
+  }
 
   if (failedSrc === resolvedSrc) {
     return (
@@ -618,6 +646,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
   source,
   linkStoreFiles = true,
   allowSnippets = false,
+  gifSurface = "agent",
   mentions,
   onMentionClick,
   onSendMessage,
@@ -630,6 +659,8 @@ export const ChatMarkdown = memo(function ChatMarkdown({
   linkStoreFiles?: boolean;
   /** Render fenced `adi-ui` / `adi-snippet` blocks as live sandboxed iframes. Opt-in for trusted assistant outputs only. */
   allowSnippets?: boolean;
+  /** Chat surface used to apply scoped GIF preferences (`messenger` or `agent`). Defaults to `agent`. */
+  gifSurface?: "messenger" | "agent";
   /** When provided, renders `@handle` and `@node:agent` tags as styled inline pills. */
   mentions?: readonly ChatMentionTarget[];
   /** Optional click handler for `@mention` pills (e.g. insert `@handle ` into the composer). */
@@ -645,6 +676,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
       source,
       linkStoreFiles,
       allowSnippets,
+      gifSurface,
       mentions,
       onMentionClick,
       onSendMessage,
@@ -654,6 +686,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
       source,
       linkStoreFiles,
       allowSnippets,
+      gifSurface,
       mentions,
       onMentionClick,
       onSendMessage,

@@ -13,6 +13,7 @@ import {
   Eye,
   EyeOff,
   HelpCircle,
+  ImagePlay,
   Link2,
   Loader2,
   MoreHorizontal,
@@ -38,11 +39,22 @@ import { PageLoader } from "../components/PageLoader";
 import { UserAvatar } from "../components/UserAvatar";
 import { CallButton } from "../components/call/CallButton";
 import { CallStage } from "../components/call/CallStage";
-import { ChatMarkdown, type ChatMentionTarget } from "../components/ChatMarkdown";
+import { ChatGifPlayer } from "../components/ChatGifPlayer";
+import {
+  ChatMarkdown,
+  resolveMarkdownImageSrc,
+  type ChatMentionTarget,
+} from "../components/ChatMarkdown";
 import { ChatMicrophone } from "../components/ChatMicrophone";
 import { MessengerAttachments } from "../components/MessengerAttachments";
 import { MessageReactionPicker } from "../components/MessageReactionPicker";
-import { MessengerMediaPicker, MessengerStickerView } from "../components/MessengerMediaPicker";
+import {
+  MessengerMediaPicker,
+  MessengerStickerView,
+  type MessengerMediaPickerTab,
+} from "../components/MessengerMediaPicker";
+import { gifMarkdown, parseStandaloneGifMessage, type GifItem } from "../lib/chat-gifs";
+import { areGifsEnabledFor, useGifPreferences, type GifSendBehavior } from "../lib/gif-preferences";
 import { renderRoomMessagesContext } from "../lib/voice-realtime";
 import { RichComposerInput, serializeRichComposer } from "../components/RichComposerInput";
 import { copyAdiRef } from "../lib/adi-refs";
@@ -187,6 +199,9 @@ export function CustomChat() {
   const [caretOffset, setCaretOffset] = useState(0);
   const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
   const [mediaPickerOpen, setMediaPickerOpen] = useState(false);
+  const [mediaPickerTab, setMediaPickerTab] = useState<MessengerMediaPickerTab>("emoji");
+  const [gifPrefs] = useGifPreferences();
+  const gifsEnabled = areGifsEnabledFor(gifPrefs, "messenger");
   const [draggingFiles, setDraggingFiles] = useState(false);
   const dragDepthRef = useRef(0);
   const [stopping, setStopping] = useState(false);
@@ -208,6 +223,7 @@ export function CustomChat() {
   openRoomRef.current = roomId;
   const composerRef = useRef<HTMLDivElement>(null);
   const mediaPickerTriggerRef = useRef<HTMLButtonElement>(null);
+  const gifPickerTriggerRef = useRef<HTMLButtonElement>(null);
   const actionsMenuRef = useRef<HTMLDivElement>(null);
   const actionsButtonRef = useRef<HTMLButtonElement>(null);
   const actionsMenuPanelRef = useRef<HTMLDivElement>(null);
@@ -797,6 +813,22 @@ export function CustomChat() {
 
   function handleSelectSticker(sticker: MessengerSticker) {
     void sendSticker(stickerToken(sticker.id)).catch(() => {});
+  }
+
+  function handleSelectGif(gif: GifItem, mode: GifSendBehavior) {
+    const markdown = gifMarkdown(gif);
+    if (mode === "send" && !editingMessage) {
+      void sendSticker(markdown).catch(() => {});
+      return;
+    }
+    setDraft((current) => {
+      const pos = Math.max(0, Math.min(caretOffset, current.length));
+      const needsLeadSpace = pos > 0 && !/\s$/.test(current.slice(0, pos));
+      const snippet = `${needsLeadSpace ? " " : ""}${markdown}`;
+      const next = `${current.slice(0, pos)}${snippet}${current.slice(pos)}`;
+      if (openRoomRef.current === roomId) setCaretOffset(pos + snippet.length);
+      return next;
+    });
   }
 
   const handleComposerSend = useCallback(
@@ -2017,7 +2049,12 @@ export function CustomChat() {
             const hasText = Boolean(msg.text.trim());
             const hasAttachments = Boolean(msg.attachments?.length);
             const sticker = !hasAttachments ? parseStickerMessage(msg.text) : null;
-            const emojiOnly = !sticker && !hasAttachments && isEmojiOnlyMessage(msg.text);
+            const standaloneGif =
+              !sticker && !hasAttachments
+                ? parseStandaloneGifMessage(msg.text, { autoEmbedUrls: gifPrefs.autoEmbedUrls })
+                : null;
+            const emojiOnly =
+              !sticker && !standaloneGif && !hasAttachments && isEmojiOnlyMessage(msg.text);
 
             return (
               <div key={msg.id}>
@@ -2164,6 +2201,17 @@ export function CustomChat() {
                     {/* Message body */}
                     {sticker ? (
                       <MessengerStickerView sticker={sticker} />
+                    ) : standaloneGif ? (
+                      <ChatGifPlayer
+                        url={resolveMarkdownImageSrc(
+                          standaloneGif.url,
+                          isOwnUser ? source : effectiveAgentSource,
+                        )}
+                        rawUrl={standaloneGif.url}
+                        title={standaloneGif.title}
+                        surface="messenger"
+                        standalone
+                      />
                     ) : emojiOnly ? (
                       <p
                         data-slot="messenger-jumboji"
@@ -2176,6 +2224,7 @@ export function CustomChat() {
                         <ChatMarkdown
                           source={isOwnUser ? source : effectiveAgentSource}
                           allowSnippets={isAgent}
+                          gifSurface="messenger"
                           mentions={markdownMentions}
                           onMentionClick={insertMentionHandle}
                           onSendMessage={isAgent ? handleSnippetSend : undefined}
@@ -2615,10 +2664,16 @@ export function CustomChat() {
         <div className="relative">
           <MessengerMediaPicker
             open={mediaPickerOpen}
+            initialTab={mediaPickerTab}
+            gifsEnabled={gifsEnabled}
             onClose={() => setMediaPickerOpen(false)}
             onSelectEmoji={handleInsertEmoji}
             onSelectSticker={handleSelectSticker}
-            triggerRef={mediaPickerTriggerRef}
+            onSelectGif={handleSelectGif}
+            triggerRef={
+              mediaPickerTab === "gifs" && gifsEnabled ? gifPickerTriggerRef : mediaPickerTriggerRef
+            }
+            source={source}
           />
           <ChatComposer
             key={`${source ?? ""}:${room.id}`}
@@ -2715,20 +2770,53 @@ export function CustomChat() {
             <Button
               ref={mediaPickerTriggerRef}
               type="button"
-              variant={mediaPickerOpen ? "secondary" : "ghost"}
+              variant={mediaPickerOpen && mediaPickerTab !== "gifs" ? "secondary" : "ghost"}
               size="icon"
               className="size-7 shrink-0"
-              aria-label="Emoji and stickers"
-              title="Emoji and stickers"
-              aria-expanded={mediaPickerOpen}
+              aria-label={gifsEnabled ? "Emoji, stickers, and GIFs" : "Emoji and stickers"}
+              title={gifsEnabled ? "Emoji, stickers, and GIFs" : "Emoji and stickers"}
+              aria-expanded={mediaPickerOpen && mediaPickerTab !== "gifs"}
               aria-haspopup="dialog"
               data-slot="messenger-media-trigger"
               disabled={sending}
               disabledReason="Sending message."
-              onClick={() => setMediaPickerOpen((open) => !open)}
+              onClick={() => {
+                if (mediaPickerOpen && mediaPickerTab !== "gifs") {
+                  setMediaPickerOpen(false);
+                } else {
+                  setMediaPickerTab("emoji");
+                  setMediaPickerOpen(true);
+                }
+              }}
             >
               <Smile aria-hidden="true" className="size-4" />
             </Button>
+            {gifsEnabled && (
+              <Button
+                ref={gifPickerTriggerRef}
+                type="button"
+                variant={mediaPickerOpen && mediaPickerTab === "gifs" ? "secondary" : "ghost"}
+                size="icon"
+                className="size-7 shrink-0"
+                aria-label="GIFs"
+                title="GIFs"
+                aria-expanded={mediaPickerOpen && mediaPickerTab === "gifs"}
+                aria-haspopup="dialog"
+                data-slot="messenger-gif-trigger"
+                disabled={sending}
+                disabledReason="Sending message."
+                onClick={() => {
+                  if (mediaPickerOpen && mediaPickerTab === "gifs") {
+                    setMediaPickerOpen(false);
+                  } else {
+                    setMediaPickerTab("gifs");
+                    setMediaPickerOpen(true);
+                  }
+                }}
+              >
+                <ImagePlay aria-hidden="true" strokeWidth={1.5} className="size-4" />
+              </Button>
+            )}
             <ChatMicrophone
               key={`${source ?? ""}:${room.id}`}
               onText={appendDraftText}

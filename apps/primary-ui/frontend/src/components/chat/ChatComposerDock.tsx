@@ -1,6 +1,12 @@
-import { useState, type RefObject } from "react";
-import { ArrowUpRight, Bot } from "lucide-react";
-import { ChatComposer, ChatQueue, ChatQueuedMessage, ChatWaitingStatus } from "@design-system/ui";
+import { useRef, useState, type RefObject } from "react";
+import { ArrowUpRight, Bot, ImagePlay } from "lucide-react";
+import {
+  Button,
+  ChatComposer,
+  ChatQueue,
+  ChatQueuedMessage,
+  ChatWaitingStatus,
+} from "@design-system/ui";
 
 import {
   queuedTurns,
@@ -11,8 +17,15 @@ import {
 } from "../../lib/app-chat";
 import { formatAwait } from "../../lib/app-chat-awaits";
 import type { DraftImage } from "../../lib/app-chat-composer";
+import { gifMarkdown, type GifItem } from "../../lib/chat-gifs";
+import {
+  areGifsEnabledFor,
+  useGifPreferences,
+  type GifSendBehavior,
+} from "../../lib/gif-preferences";
 import { AppChatAttachments } from "../AppChatTranscript";
 import { ChatMicrophone } from "../ChatMicrophone";
+import { GifPickerPopover } from "../GifPickerPanel";
 import { renderTurnsContext } from "../../lib/voice-realtime";
 import { RichComposerInput } from "../RichComposerInput";
 import { PendingAdiReport } from "./PendingAdiReport";
@@ -69,7 +82,20 @@ export function ChatComposerDock({
   isCancellingQueued,
 }: ChatComposerDockProps) {
   const [voiceBusy, setVoiceBusy] = useState(false);
+  const [gifPickerOpen, setGifPickerOpen] = useState(false);
+  const gifTriggerRef = useRef<HTMLButtonElement>(null);
+  const [gifPrefs] = useGifPreferences();
+  const gifsEnabled = areGifsEnabledFor(gifPrefs, "agent");
   const queued = snapshot ? queuedTurns(snapshot) : [];
+
+  function handleSelectGif(gif: GifItem, mode: GifSendBehavior) {
+    const markdown = gifMarkdown(gif);
+    if (mode === "send" && !disabledReason && !voiceBusy) {
+      void onVoiceCommit(markdown).catch(() => {});
+      return;
+    }
+    onAppendDraft(markdown);
+  }
 
   return (
     <div
@@ -158,45 +184,79 @@ export function ChatComposerDock({
           {imageError}
         </p>
       )}
-      <ChatComposer
-        key={selectionKey}
-        value={draft}
-        onValueChange={onDraftChange}
-        onSend={onSend}
-        attachments={images}
-        attachmentsBusy={images.some((image) => image.status === "uploading")}
-        onFilesSelect={onAddImages}
-        onAttachmentRemove={onRemoveImage}
-        disabled={Boolean(disabledReason) || voiceBusy}
-        disabledReason={
-          voiceBusy
-            ? "Finish dictation before sending your message."
-            : disabledReason || "The chat is unavailable."
-        }
-        placeholder={
-          !active
-            ? selected
-              ? `Start a new thread with ${selected.displayName ?? selected.name}…`
-              : "Start a new thread…"
-            : running
-              ? "Send a follow-up…"
-              : "Write a message…"
-        }
-        sendLabel={!active ? "Start thread" : running ? "Queue message" : "Send message"}
-        renderInput={(inputProps) => <RichComposerInput {...inputProps} />}
-      >
-        <ChatMicrophone
+      <div className="relative">
+        {gifsEnabled && (
+          <GifPickerPopover
+            open={gifPickerOpen}
+            onClose={() => setGifPickerOpen(false)}
+            onSelectGif={handleSelectGif}
+            triggerRef={gifTriggerRef}
+            source={activeSource}
+          />
+        )}
+        <ChatComposer
           key={selectionKey}
-          onText={onAppendDraft}
-          chat={{
-            agent: active?.agent ?? selected?.displayName ?? selected?.name,
-            context: () => renderTurnsContext(snapshot?.turns),
-            onCommit: onVoiceCommit,
-          }}
-          disabledReason={disabledReason}
-          onBusyChange={setVoiceBusy}
-        />
-      </ChatComposer>
+          value={draft}
+          onValueChange={onDraftChange}
+          onSend={onSend}
+          attachments={images}
+          attachmentsBusy={images.some((image) => image.status === "uploading")}
+          onFilesSelect={onAddImages}
+          onAttachmentRemove={onRemoveImage}
+          disabled={Boolean(disabledReason) || voiceBusy}
+          disabledReason={
+            voiceBusy
+              ? "Finish dictation before sending your message."
+              : disabledReason || "The chat is unavailable."
+          }
+          placeholder={
+            !active
+              ? selected
+                ? `Start a new thread with ${selected.displayName ?? selected.name}…`
+                : "Start a new thread…"
+              : running
+                ? "Send a follow-up…"
+                : "Write a message…"
+          }
+          sendLabel={!active ? "Start thread" : running ? "Queue message" : "Send message"}
+          renderInput={(inputProps) => <RichComposerInput {...inputProps} />}
+        >
+          {gifsEnabled && (
+            <Button
+              ref={gifTriggerRef}
+              type="button"
+              variant={gifPickerOpen ? "secondary" : "ghost"}
+              size="icon"
+              className="size-7 shrink-0"
+              aria-label="GIFs"
+              title="GIFs"
+              aria-expanded={gifPickerOpen}
+              aria-haspopup="dialog"
+              data-slot="agent-chat-gif-trigger"
+              disabled={Boolean(disabledReason) || voiceBusy}
+              disabledReason={
+                voiceBusy
+                  ? "Finish dictation before picking a GIF."
+                  : disabledReason || "The chat is unavailable."
+              }
+              onClick={() => setGifPickerOpen((open) => !open)}
+            >
+              <ImagePlay aria-hidden="true" strokeWidth={1.5} className="size-4" />
+            </Button>
+          )}
+          <ChatMicrophone
+            key={selectionKey}
+            onText={onAppendDraft}
+            chat={{
+              agent: active?.agent ?? selected?.displayName ?? selected?.name,
+              context: () => renderTurnsContext(snapshot?.turns),
+              onCommit: onVoiceCommit,
+            }}
+            disabledReason={disabledReason}
+            onBusyChange={setVoiceBusy}
+          />
+        </ChatComposer>
+      </div>
     </div>
   );
 }

@@ -27,7 +27,13 @@ import { Link } from "react-router-dom";
 import { Button, SettingsSection, Switch } from "@design-system/ui";
 
 import { chatQueryKeys } from "../../lib/app-chat-queries";
+import {
+  isDefaultGifPreferences,
+  resetGifPreferences,
+  useGifPreferences,
+} from "../../lib/gif-preferences";
 import { useTheme, type ThemePreference } from "../../lib/theme";
+import { GifSettingsSection } from "./GifSettingsSection";
 import {
   categoryDisplayMode,
   eventDisplayMode,
@@ -137,9 +143,13 @@ function categorySummary(counts: Record<EventDisplayMode, number>): string {
 
 export function PreferencesSettings() {
   const [prefs, setPrefs] = useChatPreferences();
+  const [gifPrefs] = useGifPreferences();
   const { preference: themePreference, setPreference: setThemePreference } = useTheme();
   const queryClient = useQueryClient();
-  const atDefaults = isDefaultChatPreferences(prefs) && themePreference === "system";
+  const atDefaults =
+    isDefaultChatPreferences(prefs) &&
+    isDefaultGifPreferences(gifPrefs) &&
+    themePreference === "system";
 
   function invalidateChat() {
     void queryClient.invalidateQueries({ queryKey: chatQueryKeys.all });
@@ -161,6 +171,7 @@ export function PreferencesSettings() {
 
   function handleReset() {
     resetChatPreferences();
+    resetGifPreferences();
     setThemePreference("system");
     invalidateChat();
   }
@@ -267,6 +278,8 @@ export function PreferencesSettings() {
             />
           </div>
         </div>
+
+        <GifSettingsSection />
 
         <div data-slot="preferences-compaction" className="space-y-4">
           <div>

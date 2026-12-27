@@ -3,6 +3,11 @@ import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 
+import {
+  DEFAULT_GIF_PREFERENCES,
+  resetGifPreferences,
+  writeGifPreferences,
+} from "../lib/gif-preferences";
 import { ChatMarkdown } from "./ChatMarkdown";
 
 function renderMarkdown(markdown: string, linkStoreFiles?: boolean) {
@@ -187,5 +192,106 @@ describe("ChatMarkdown image URL resolution", () => {
         'src="/api/app/node/hetzner-nosh/api/agents/avatar/0123456789abcdef.png"',
       ),
     );
+  });
+});
+
+function withMockStorage(fn: () => void) {
+  const map = new Map<string, string>();
+  const storage = {
+    get length() {
+      return map.size;
+    },
+    clear: () => map.clear(),
+    getItem: (key: string) => map.get(key) ?? null,
+    key: (index: number) => [...map.keys()][index] ?? null,
+    removeItem: (key: string) => {
+      map.delete(key);
+    },
+    setItem: (key: string, value: string) => {
+      map.set(key, value);
+    },
+  };
+  const previous = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = { localStorage: storage };
+  try {
+    resetGifPreferences();
+    fn();
+  } finally {
+    resetGifPreferences();
+    if (previous === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = previous;
+  }
+}
+
+describe("ChatMarkdown GIF rendering and disable controls", () => {
+  it("renders GIF markdown and bare .gif URLs with the GIF player when enabled", () => {
+    withMockStorage(() => {
+      const mdHtml = renderMarkdown("![gif:Ship it!](/assets/gifs/ship-it.webp)");
+      assert.ok(mdHtml.includes('data-slot="chat-gif-player"'));
+      assert.ok(mdHtml.includes('data-playing="true"'));
+      assert.ok(mdHtml.includes('src="/assets/gifs/ship-it.webp"'));
+      assert.ok(mdHtml.includes('data-slot="chat-gif-badge"'));
+
+      const bareHtml = renderMarkdown("https://example.com/party.gif");
+      assert.ok(bareHtml.includes('data-slot="chat-gif-player"'));
+      assert.ok(bareHtml.includes('src="https://example.com/party.gif"'));
+    });
+  });
+
+  it("suppresses GIF images completely when disabled or excluded by chat scope", () => {
+    withMockStorage(() => {
+      writeGifPreferences({ ...DEFAULT_GIF_PREFERENCES, enabled: false });
+      const disabledHtml = renderMarkdown("![gif:Ship it!](/assets/gifs/ship-it.webp)");
+      assert.ok(disabledHtml.includes('data-slot="chat-gif-disabled"'));
+      assert.ok(!disabledHtml.includes("<img"));
+      assert.ok(disabledHtml.includes("GIF: Ship it!"));
+
+      const bareDisabled = renderMarkdown("https://example.com/party.gif");
+      assert.ok(!bareDisabled.includes('data-slot="chat-gif-player"'));
+      assert.ok(!bareDisabled.includes("<img"));
+
+      writeGifPreferences({ ...DEFAULT_GIF_PREFERENCES, enabled: true, scope: "messenger" });
+      const agentHtml = renderToStaticMarkup(
+        <MemoryRouter>
+          <ChatMarkdown gifSurface="agent">
+            {"![gif:Ship it!](/assets/gifs/ship-it.webp)"}
+          </ChatMarkdown>
+        </MemoryRouter>,
+      );
+      assert.ok(agentHtml.includes('data-slot="chat-gif-disabled"'));
+      assert.ok(!agentHtml.includes("<img"));
+
+      const messengerHtml = renderToStaticMarkup(
+        <MemoryRouter>
+          <ChatMarkdown gifSurface="messenger">
+            {"![gif:Ship it!](/assets/gifs/ship-it.webp)"}
+          </ChatMarkdown>
+        </MemoryRouter>,
+      );
+      assert.ok(messengerHtml.includes('data-slot="chat-gif-player"'));
+      assert.ok(messengerHtml.includes("<img"));
+    });
+  });
+
+  it("honors click-to-play, custom size, and disabled auto-embed preferences", () => {
+    withMockStorage(() => {
+      writeGifPreferences({
+        ...DEFAULT_GIF_PREFERENCES,
+        autoplay: "click",
+        size: "custom",
+        customMaxHeight: 180,
+        autoEmbedUrls: false,
+      });
+
+      const clickHtml = renderMarkdown("![gif:Party](https://example.com/party.gif)");
+      assert.ok(clickHtml.includes('data-slot="chat-gif-player"'));
+      assert.ok(clickHtml.includes('data-playing="false"'));
+      assert.ok(clickHtml.includes('data-slot="chat-gif-paused-placeholder"'));
+      assert.ok(!clickHtml.includes("<img"));
+
+      const bareLinkHtml = renderMarkdown("https://example.com/party.gif");
+      assert.ok(!bareLinkHtml.includes('data-slot="chat-gif-player"'));
+      assert.ok(bareLinkHtml.includes('href="https://example.com/party.gif"'));
+    });
   });
 });

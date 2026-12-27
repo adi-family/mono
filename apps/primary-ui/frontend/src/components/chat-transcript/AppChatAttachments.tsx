@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 
 import { attachmentUrl, type AgentTurn } from "../../lib/app-chat";
+import { areGifsEnabledFor, useGifPreferences } from "../../lib/gif-preferences";
+import { ChatGifPlayer } from "../ChatGifPlayer";
 
 const IMAGE_MIME_TYPES = new Set([
   "image/png",
@@ -74,14 +76,39 @@ function AttachmentImage({ href, name }: { href: string; name: string }) {
 }
 
 export function AppChatAttachments({ turn, source }: { turn: AgentTurn; source?: string }) {
+  const [gifPrefs] = useGifPreferences();
+  const gifsEnabled = areGifsEnabledFor(gifPrefs, "agent");
+
   if (!turn.images.length) return null;
   return (
     <ul aria-label="Attachments" className="text-muted-foreground mt-2 space-y-1 text-xs">
       {turn.images.map((image) => {
         const href = attachmentUrl(image.id, source);
+        const isGif = (image.media_type ?? "").split(";")[0]?.trim().toLowerCase() === "image/gif";
         return (
           <li key={image.id} className="wrap-anywhere">
-            {isRenderableImageMime(image.media_type) ? (
+            {isGif ? (
+              !gifsEnabled ? (
+                <a
+                  href={href}
+                  target="_blank"
+                  rel="noreferrer"
+                  data-slot="chat-gif-attachment-disabled"
+                  className="focus-visible:ring-ring inline-block rounded-md underline underline-offset-2 outline-none focus-visible:ring-2"
+                >
+                  {image.name || "Attached GIF"}
+                </a>
+              ) : gifPrefs.styleAttachments ? (
+                <ChatGifPlayer
+                  url={href}
+                  title={image.name || "Attached GIF"}
+                  downloadName={image.name || "animation.gif"}
+                  surface="agent"
+                />
+              ) : (
+                <AttachmentImage href={href} name={image.name || "Attached GIF"} />
+              )
+            ) : isRenderableImageMime(image.media_type) ? (
               <AttachmentImage href={href} name={image.name || "Attached image"} />
             ) : (
               <a

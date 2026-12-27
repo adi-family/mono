@@ -99,7 +99,14 @@ export function stripMarkdown(text: string): string {
 
   // Images before links so linked images [![alt](img)](url) unwrap to alt.
   out = out
-    .replace(IMAGE_RE, "$1")
+    .replace(IMAGE_RE, (_full, alt: string) => {
+      const gifMatch = alt.trim().match(/^gif(?::\s*(.*))?$/i);
+      if (gifMatch) {
+        const title = (gifMatch[1] ?? "").trim();
+        return title ? `GIF · ${title}` : "GIF";
+      }
+      return alt;
+    })
     .replace(LINK_RE, "$1")
     .replace(AUTOLINK_URL_RE, "$1")
     .replace(AUTOLINK_MAILTO_RE, "$1");

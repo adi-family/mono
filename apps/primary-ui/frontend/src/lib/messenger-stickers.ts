@@ -1,3 +1,4 @@
+import { formatGifPreview } from "./chat-gifs";
 import { PREDEFINED_AGENT_AVATARS } from "./agent-avatars";
 
 export interface EmojiItem {
@@ -650,11 +651,11 @@ export function parseStickerMessage(text: string): MessengerSticker | null {
   return STICKER_BY_ID.get(match[1] ?? "") ?? null;
 }
 
-/** Format a message snippet for sidebar previews and reply quotes (expands sticker tokens). */
+/** Format a message snippet for sidebar previews and reply quotes (expands sticker and GIF tokens). */
 export function formatMessengerPreview(text: string): string {
   const sticker = parseStickerMessage(text);
   if (sticker) return `${sticker.emoji} ${sticker.label}`;
-  return text;
+  return formatGifPreview(text);
 }
 
 /** Filter emojis by category or search query. */
