@@ -123,14 +123,16 @@ const RECENT_RUNS_SELECT: &str = "\
            s.runner_state, s.outcome, i.runner, i.starred, i.launched_by, i.overrides, i.title, \
            NULL, 0, NULL, i.launching, i.agent_title";
 
-/// SQL-pushed launcher filter matching [`crate::launcher::is_human`] and
-/// [`crate::launcher::matches_human_caller`].
+/// SQL-pushed launcher filter matching [`crate::launcher::is_human`],
+/// [`crate::launcher::matches_human_caller`], and [`crate::launcher::matches_any_human_caller`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LauncherSqlFilter<'a> {
     /// Any human launch (`human`, `human:<user>`, `human@<machine>`, `human:<user>@<machine>`).
     Human,
     /// Launches owned by one human caller (username + optional originating machine/petname).
     HumanCaller(crate::launcher::HumanCaller<'a>),
+    /// Launches owned by any caller in a confirmed sibling group (`me + sibling devices`).
+    HumanCallers(&'a [crate::launcher::HumanCaller<'a>]),
 }
 
 /// Filter predicates pushed directly into SQL for cross-agent recent/active thread queries.
@@ -144,6 +146,61 @@ pub struct RecentRunsFilter<'a> {
     pub starred: Option<bool>,
     /// Optional launcher narrowing (`mine` / `me`).
     pub launcher: Option<LauncherSqlFilter<'a>>,
+}
+
+fn human_caller_sql_clause(
+    caller: crate::launcher::HumanCaller<'_>,
+    params: &mut Vec<rusqlite::types::Value>,
+) -> Option<String> {
+    let user = caller.user.map(str::trim).filter(|s| !s.is_empty());
+    let machine = caller.machine.map(str::trim).filter(|s| !s.is_empty());
+    if !caller.is_remote {
+        if let Some(m) = machine {
+            params.push(rusqlite::types::Value::Text(format!("human@{m}")));
+            let m_idx = params.len();
+            params.push(rusqlite::types::Value::Text(format!("human:@{m}")));
+            let cm_idx = params.len();
+            Some(format!(
+                "i.launched_by IN ('human', 'human:', ?{m_idx}, ?{cm_idx})"
+            ))
+        } else {
+            Some(
+                "(i.launched_by IN ('human', 'human:') \
+                 OR substr(i.launched_by, 1, 6) = 'human@' \
+                 OR substr(i.launched_by, 1, 7) = 'human:@')"
+                    .to_string(),
+            )
+        }
+    } else if let Some(u) = user {
+        if let Some(m) = machine {
+            params.push(rusqlite::types::Value::Text(format!("human:{u}")));
+            let legacy_idx = params.len();
+            params.push(rusqlite::types::Value::Text(format!("human:{u}@{m}")));
+            let exact_idx = params.len();
+            Some(format!("i.launched_by IN (?{legacy_idx}, ?{exact_idx})"))
+        } else {
+            let exact = format!("human:{u}");
+            let prefix = format!("human:{u}@");
+            let prefix_len = i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX);
+            params.push(rusqlite::types::Value::Text(exact));
+            let exact_idx = params.len();
+            params.push(rusqlite::types::Value::Integer(prefix_len));
+            let len_idx = params.len();
+            params.push(rusqlite::types::Value::Text(prefix));
+            let prefix_idx = params.len();
+            Some(format!(
+                "(i.launched_by = ?{exact_idx} OR substr(i.launched_by, 1, ?{len_idx}) = ?{prefix_idx})"
+            ))
+        }
+    } else if let Some(m) = machine {
+        params.push(rusqlite::types::Value::Text(format!("human@{m}")));
+        let m_idx = params.len();
+        params.push(rusqlite::types::Value::Text(format!("human:@{m}")));
+        let cm_idx = params.len();
+        Some(format!("i.launched_by IN (?{m_idx}, ?{cm_idx})"))
+    } else {
+        None
+    }
 }
 
 fn append_recent_runs_filter(
@@ -184,57 +241,26 @@ fn append_recent_runs_filter(
                 );
             }
             LauncherSqlFilter::HumanCaller(caller) => {
-                use std::fmt::Write as _;
-                let user = caller.user.map(str::trim).filter(|s| !s.is_empty());
-                let machine = caller.machine.map(str::trim).filter(|s| !s.is_empty());
-                if !caller.is_remote {
-                    if let Some(m) = machine {
-                        params.push(rusqlite::types::Value::Text(format!("human@{m}")));
-                        let m_idx = params.len();
-                        params.push(rusqlite::types::Value::Text(format!("human:@{m}")));
-                        let cm_idx = params.len();
-                        let _ = write!(
-                            sql,
-                            " AND i.launched_by IN ('human', 'human:', ?{m_idx}, ?{cm_idx})"
-                        );
-                    } else {
-                        sql.push_str(
-                            " AND (i.launched_by IN ('human', 'human:') \
-                             OR substr(i.launched_by, 1, 6) = 'human@' \
-                             OR substr(i.launched_by, 1, 7) = 'human:@')",
-                        );
-                    }
-                } else if let Some(u) = user {
-                    if let Some(m) = machine {
-                        params.push(rusqlite::types::Value::Text(format!("human:{u}")));
-                        let legacy_idx = params.len();
-                        params.push(rusqlite::types::Value::Text(format!("human:{u}@{m}")));
-                        let exact_idx = params.len();
-                        let _ = write!(sql, " AND i.launched_by IN (?{legacy_idx}, ?{exact_idx})");
-                    } else {
-                        let exact = format!("human:{u}");
-                        let prefix = format!("human:{u}@");
-                        let prefix_len = i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX);
-                        params.push(rusqlite::types::Value::Text(exact));
-                        let exact_idx = params.len();
-                        params.push(rusqlite::types::Value::Integer(prefix_len));
-                        let len_idx = params.len();
-                        params.push(rusqlite::types::Value::Text(prefix));
-                        let prefix_idx = params.len();
-                        let _ = write!(
-                            sql,
-                            " AND (i.launched_by = ?{exact_idx} OR substr(i.launched_by, 1, ?{len_idx}) = ?{prefix_idx})"
-                        );
-                    }
-                } else if let Some(m) = machine {
-                    params.push(rusqlite::types::Value::Text(format!("human@{m}")));
-                    let m_idx = params.len();
-                    params.push(rusqlite::types::Value::Text(format!("human:@{m}")));
-                    let cm_idx = params.len();
-                    let _ = write!(sql, " AND i.launched_by IN (?{m_idx}, ?{cm_idx})");
+                if let Some(clause) = human_caller_sql_clause(caller, params) {
+                    sql.push_str(" AND ");
+                    sql.push_str(&clause);
                 } else {
                     return false;
                 }
+            }
+            LauncherSqlFilter::HumanCallers(callers) => {
+                let mut clauses = Vec::new();
+                for caller in callers {
+                    if let Some(clause) = human_caller_sql_clause(*caller, params) {
+                        clauses.push(clause);
+                    }
+                }
+                if clauses.is_empty() {
+                    return false;
+                }
+                sql.push_str(" AND (");
+                sql.push_str(&clauses.join(" OR "));
+                sql.push(')');
             }
         }
     }
@@ -4652,6 +4678,35 @@ mod tests {
         assert_eq!(
             unnamed.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
             vec!["r-4a"]
+        );
+
+        let siblings = [
+            crate::launcher::HumanCaller {
+                is_remote: false,
+                user: None,
+                machine: None,
+            },
+            crate::launcher::HumanCaller {
+                is_remote: true,
+                user: Some("alice"),
+                machine: Some("mac"),
+            },
+        ];
+        let sibling_runs = store.list_older_for_runs(
+            9999,
+            None,
+            &RecentRunsFilter {
+                launcher: Some(LauncherSqlFilter::HumanCallers(&siblings)),
+                ..Default::default()
+            },
+            10,
+        );
+        assert_eq!(
+            sibling_runs
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r-5", "r-4b", "r-4a", "r-2"]
         );
 
         // Verify EXPLAIN QUERY PLAN uses `sessions_recent_activity` without a temp B-tree sort.

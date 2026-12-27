@@ -447,6 +447,73 @@ pub struct MeshListenRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetState {
     pub nodes: Vec<FleetNode>,
+    /// Confirmed sibling groups (`"local"` and/or paired petnames).
+    #[serde(default)]
+    pub siblings: Vec<Vec<String>>,
+    /// Pending sibling link requests awaiting target-machine confirmation.
+    #[serde(default)]
+    pub sibling_requests: Vec<SiblingRequestDto>,
+}
+
+/// Wire view of one pending sibling link request (`from` waiting for `to` to confirm).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingRequestDto {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+/// One candidate account on this server that can be linked as a sibling (`"local"` or a peer).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingCandidateDto {
+    pub id: String,
+    pub label: String,
+    pub is_local: bool,
+    pub active: bool,
+}
+
+/// Caller's sibling state (`GET /api/siblings` and the response of `/api/siblings/*` mutations).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingsMe {
+    pub self_id: String,
+    #[serde(default)]
+    pub local_nickname: String,
+    #[serde(default)]
+    pub siblings: Vec<String>,
+    #[serde(default)]
+    pub outgoing: Vec<SiblingRequestDto>,
+    #[serde(default)]
+    pub incoming: Vec<SiblingRequestDto>,
+    #[serde(default)]
+    pub candidates: Vec<SiblingCandidateDto>,
+    #[serde(default)]
+    pub groups: Vec<Vec<String>>,
+}
+
+/// Request body for `POST /api/siblings/request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingRequestInput {
+    pub target: String,
+}
+
+/// Request body for `POST /api/siblings/confirm`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingConfirmInput {
+    pub from: String,
+}
+
+/// Request body for `POST /api/siblings/cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingCancelInput {
+    pub other: String,
+}
+
+/// Request body for `POST /api/siblings/unlink`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingUnlinkInput {
+    #[serde(default)]
+    pub member: Option<String>,
 }
 
 /// The grant families an operator is offered, because they are the ones something enforces.
@@ -541,6 +608,9 @@ pub struct FleetNode {
     /// Comprehensive per-peer ACL policy layered over `role` (`preset`, `allow`, `deny`).
     #[serde(default, skip_serializing_if = "adi_acl::AclPolicy::is_empty")]
     pub acl: adi_acl::AclPolicy,
+    /// Confirmed sibling accounts grouped with this node (excluding this node itself).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub siblings: Vec<String>,
 }
 
 /// `"admin"`, for a `#[serde(default)]` that must agree with `adi_mesh::fleet::Role::default()`.
@@ -652,6 +722,15 @@ pub struct AclMe {
     /// Every catalog permission id → whether it is permitted globally or for at least one
     /// resource (`can_any(id)`).
     pub permissions_any: BTreeMap<String, bool>,
+    /// Caller's own sibling member id on this server (`"local"` or peer petname).
+    #[serde(default)]
+    pub self_id: String,
+    /// Confirmed sibling member ids grouped with the caller (always includes `self_id`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub siblings: Vec<String>,
+    /// Incoming sibling link requests awaiting this caller's confirmation.
+    #[serde(default)]
+    pub pending_sibling_requests: usize,
 }
 
 /// Where a pairing QR is meant to be pointed: the browser mesh client.

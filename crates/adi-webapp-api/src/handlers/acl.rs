@@ -58,6 +58,9 @@ pub fn acl_catalog() -> Response {
 /// permission maps so the UI can tailor controls accurately.
 #[must_use]
 pub fn acl_me(store: &Config, sender: Option<FleetSender<'_>>) -> Response {
+    let self_id = super::siblings::caller_member_id(sender);
+    let siblings = super::siblings::sibling_member_ids(store, sender);
+    let pending_sibling_requests = super::siblings::pending_incoming_sibling_count(store, sender);
     let Some(sender) = sender else {
         let acl = EffectiveAcl::local_superuser();
         return ok_json(&AclMe {
@@ -70,6 +73,9 @@ pub fn acl_me(store: &Config, sender: Option<FleetSender<'_>>) -> Response {
             policy: AclPolicy::default(),
             permissions: acl.effective_map(),
             permissions_any: acl.effective_any_map(),
+            self_id,
+            siblings,
+            pending_sibling_requests,
         });
     };
     let (policy, acl) = FleetRegistry::load_from(store)
@@ -90,5 +96,8 @@ pub fn acl_me(store: &Config, sender: Option<FleetSender<'_>>) -> Response {
         policy,
         permissions: acl.effective_map(),
         permissions_any: acl.effective_any_map(),
+        self_id,
+        siblings,
+        pending_sibling_requests,
     })
 }

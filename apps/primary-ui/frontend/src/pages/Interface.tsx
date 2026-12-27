@@ -8,6 +8,7 @@ import { ChatComposerDock } from "../components/chat/ChatComposerDock";
 import { ChatHeader } from "../components/chat/ChatHeader";
 import { ConversationToolsDrawer } from "../components/chat/ConversationToolsDrawer";
 import { NoStarredAgentsGuide } from "../components/chat/NoStarredAgentsGuide";
+import { aclMeKey, loadMyAcl } from "../lib/acl";
 import { loadTools, toolsKey } from "../lib/agents";
 import type { AgentTurn } from "../lib/app-chat";
 import { useChatComposer } from "../lib/app-chat-composer";
@@ -285,6 +286,14 @@ export function Interface() {
     initialDataUpdatedAt: () => savedUserProfile(conversation?.source)?.savedAt,
   });
 
+  const activeAclQuery = useQuery({
+    queryKey: aclMeKey(conversation?.source),
+    queryFn: loadMyAcl(conversation?.source),
+    enabled: Boolean(conversation),
+    staleTime: 60_000,
+    retry: false,
+  });
+
   const showNoStarredAgents =
     group === "agent" &&
     filter === "starred" &&
@@ -318,7 +327,11 @@ export function Interface() {
         selected={selected}
         activeAgent={activeAgent}
         starred={conversation?.starred === true}
-        startedByMe={isConversationStartedByMe(conversation, activeViewerProfileQuery.data?.id)}
+        startedByMe={isConversationStartedByMe(
+          conversation,
+          activeViewerProfileQuery.data?.id,
+          activeAclQuery.data?.siblings,
+        )}
         running={running}
         isStopping={isStopping}
         onRename={renameChat}

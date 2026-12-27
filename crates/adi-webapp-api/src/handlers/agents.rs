@@ -1648,14 +1648,14 @@ fn matches_run_filter_one(
     agent_name: &str,
     filter: Option<RunFilter>,
     starred: &std::collections::HashSet<&str>,
-    caller: adi_agents::launcher::HumanCaller<'_>,
+    callers: &[adi_agents::launcher::HumanCaller<'_>],
 ) -> bool {
     let Some(filter) = filter else {
         return true;
     };
     match filter {
         RunFilter::Mine => adi_agents::launcher::is_human(&r.launched_by),
-        RunFilter::Me => adi_agents::launcher::matches_human_caller(&r.launched_by, caller),
+        RunFilter::Me => adi_agents::launcher::matches_any_human_caller(&r.launched_by, callers),
         RunFilter::Starred => starred.contains(agent_name),
     }
 }
@@ -1704,8 +1704,9 @@ pub(crate) fn active_thread_runs_among(
 ) -> ActiveThreadRunsResult {
     let who = asking_user(sender);
     let asking_user_owned = who.map(ToString::to_string);
-    let machine = caller_machine(store.config(), sender);
-    let caller = human_caller(sender, machine.as_deref());
+    let owned_callers = super::siblings::sibling_human_callers(store.config(), sender);
+    let callers: Vec<adi_agents::launcher::HumanCaller<'_>> =
+        owned_callers.iter().map(|c| c.as_borrowed()).collect();
     // Read pending questions and awaits once right after `store.list()` (matching
     // `all_agent_runs_among` ordering).
     let waiting = Waiting::of(store);
@@ -1736,7 +1737,7 @@ pub(crate) fn active_thread_runs_among(
         .collect();
     let launcher_sql = match filter {
         Some(RunFilter::Mine) => Some(adi_agents::store::LauncherSqlFilter::Human),
-        Some(RunFilter::Me) => Some(adi_agents::store::LauncherSqlFilter::HumanCaller(caller)),
+        Some(RunFilter::Me) => Some(adi_agents::store::LauncherSqlFilter::HumanCallers(&callers)),
         Some(RunFilter::Starred) | None => None,
     };
 
@@ -1794,7 +1795,7 @@ pub(crate) fn active_thread_runs_among(
                             &agent_name,
                             filter,
                             &starred_agents,
-                            caller,
+                            &callers,
                         )
                     {
                         out.push((agent_name.clone(), wire));
@@ -2055,10 +2056,11 @@ pub(crate) fn all_agent_runs_among(
     // answer for the client to mirror `?filter=me` over `watch.runs`, which never asks the
     // server.
     let who = asking_user(sender);
-    let machine = caller_machine(store.config(), sender);
-    let caller = human_caller(sender, machine.as_deref());
+    let owned_callers = super::siblings::sibling_human_callers(store.config(), sender);
+    let callers: Vec<adi_agents::launcher::HumanCaller<'_>> =
+        owned_callers.iter().map(|c| c.as_borrowed()).collect();
     if let Some(filter) = filter {
-        runs = filter_by_run(runs, filter, &starred, caller);
+        runs = filter_by_run(runs, filter, &starred, &callers);
     }
     // Counted after the `hidden` and `filter` narrowings and before the `limit` cut, so the
     // rail's "N older", the Hidden band's count and a narrowed view's count each describe the
@@ -2325,18 +2327,6 @@ pub(crate) fn caller_machine(
     }
 }
 
-/// Build the canonical [`adi_agents::launcher::HumanCaller`] for `sender` and `machine`.
-pub(crate) fn human_caller<'a>(
-    sender: Option<FleetSender<'a>>,
-    machine: Option<&'a str>,
-) -> adi_agents::launcher::HumanCaller<'a> {
-    adi_agents::launcher::HumanCaller {
-        is_remote: sender.is_some(),
-        user: asking_user(sender),
-        machine,
-    }
-}
-
 /// Attribute a human launch with who asked ([`asking_user`]) and which machine originated it:
 /// - Local launch (`sender: None`) → `human@<local-node>` (preserving an explicit `@machine` or
 ///   `:user` if already set).
@@ -2411,13 +2401,15 @@ fn filter_by_run(
     mut agents: Vec<AgentRuns>,
     filter: RunFilter,
     starred: &std::collections::HashSet<&str>,
-    caller: adi_agents::launcher::HumanCaller<'_>,
+    callers: &[adi_agents::launcher::HumanCaller<'_>],
 ) -> Vec<AgentRuns> {
     for a in &mut agents {
         let agent_starred = starred.contains(a.name.as_str());
         a.runs.retain(|r| match filter {
             RunFilter::Mine => adi_agents::launcher::is_human(&r.launched_by),
-            RunFilter::Me => adi_agents::launcher::matches_human_caller(&r.launched_by, caller),
+            RunFilter::Me => {
+                adi_agents::launcher::matches_any_human_caller(&r.launched_by, callers)
+            }
             RunFilter::Starred => agent_starred,
         });
     }
@@ -6861,21 +6853,21 @@ mod tests {
             user: None,
             machine: None,
         };
-        let mine = filter_by_run(agents.clone(), RunFilter::Mine, &starred, local);
+        let mine = filter_by_run(agents.clone(), RunFilter::Mine, &starred, &[local]);
         assert_eq!(
             kept(&mine),
             ["solver-500"],
             "only what a person launched; a subagent run with a pending question stays out",
         );
 
-        let me = filter_by_run(agents.clone(), RunFilter::Me, &starred, local);
+        let me = filter_by_run(agents.clone(), RunFilter::Me, &starred, &[local]);
         assert_eq!(
             kept(&me),
             ["solver-500"],
             "only what the caller launched; a subagent run with a pending question stays out",
         );
 
-        let starred_only = filter_by_run(agents.clone(), RunFilter::Starred, &starred, local);
+        let starred_only = filter_by_run(agents.clone(), RunFilter::Starred, &starred, &[local]);
         assert_eq!(
             kept(&starred_only),
             ["looper-200", "looper-100"],
@@ -6886,7 +6878,13 @@ mod tests {
         let asking_subagent = &agents[0].runs[1];
         for filter in [RunFilter::Mine, RunFilter::Me, RunFilter::Starred] {
             assert!(
-                !matches_run_filter_one(asking_subagent, "solver", Some(filter), &starred, local),
+                !matches_run_filter_one(
+                    asking_subagent,
+                    "solver",
+                    Some(filter),
+                    &starred,
+                    &[local]
+                ),
                 "matches_run_filter_one must not let a pending question bypass {filter:?}",
             );
         }
@@ -6909,11 +6907,11 @@ mod tests {
             agents.clone(),
             RunFilter::Me,
             &no_star,
-            adi_agents::launcher::HumanCaller {
+            &[adi_agents::launcher::HumanCaller {
                 is_remote: true,
                 user: Some("igor"),
                 machine: Some("igors-mac"),
-            },
+            }],
         );
         assert_eq!(
             kept(&as_igor),
@@ -6925,11 +6923,11 @@ mod tests {
             agents,
             RunFilter::Me,
             &no_star,
-            adi_agents::launcher::HumanCaller {
+            &[adi_agents::launcher::HumanCaller {
                 is_remote: false,
                 user: None,
                 machine: None,
-            },
+            }],
         );
         assert_eq!(
             kept(&as_nobody),

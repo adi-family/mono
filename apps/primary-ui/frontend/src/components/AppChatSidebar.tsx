@@ -85,6 +85,7 @@ import {
   sameConversation,
   sourceKey,
 } from "../lib/app-chat-sources";
+import { aclMeKey, loadMyAcl } from "../lib/acl";
 import { isLaunchedByOtherHuman } from "../lib/notifications-api";
 import { conversationHref } from "../lib/app-chat-transcript";
 
@@ -314,6 +315,24 @@ export function AppChatSidebar() {
     });
     return map;
   }, [customChatSources, viewerProfileResults]);
+
+  const aclMeResults = useQueries({
+    queries: customChatSources.map((source) => ({
+      queryKey: aclMeKey(source),
+      queryFn: loadMyAcl(source),
+      staleTime: 60_000,
+      retry: false,
+    })),
+    combine: (results) => results.map(({ data }) => data?.siblings),
+  });
+  const viewerSiblingsBySource = useMemo(() => {
+    const map = new Map<string, string[]>();
+    customChatSources.forEach((source, index) => {
+      const siblings = aclMeResults[index];
+      if (siblings && siblings.length > 0) map.set(sourceKey(source), siblings);
+    });
+    return map;
+  }, [customChatSources, aclMeResults]);
 
   const agentsByKey = useMemo(
     () => new Map(newChatAgents.map((a) => [agentRunningKey(a.name, a.source), a])),
@@ -729,7 +748,9 @@ export function AppChatSidebar() {
         const olderRows = olderFolderThreadsBySource[sourceKey(spec.source)] ?? [];
         const rows = mergeThreadPages(headRows, olderRows);
         const agents = agentsBySource[spec.position] ?? [];
-        const viewerMachine = viewerIdBySource.get(sourceKey(spec.source));
+        const srcKey = sourceKey(spec.source);
+        const viewerMachine = viewerIdBySource.get(srcKey);
+        const viewerSiblings = viewerSiblingsBySource.get(srcKey);
         return rows
           .map((row): Conversation => {
             const owner = agents.find((agent) => agent.name === row.agent);
@@ -746,11 +767,11 @@ export function AppChatSidebar() {
           })
           .filter(
             (row) =>
-              matchesConversationFilter(row, filter, active, viewerMachine) ||
+              matchesConversationFilter(row, filter, active, viewerMachine, viewerSiblings) ||
               (activeFolderIncludedAgentKeys?.has(
                 JSON.stringify([sourceKey(row.source), row.agent]),
               ) &&
-                !isLaunchedByOtherHuman(row, viewerMachine)),
+                !isLaunchedByOtherHuman(row, viewerMachine, viewerSiblings)),
           );
       })
       .sort((a, b) => b.lastActivity - a.lastActivity);
@@ -765,6 +786,7 @@ export function AppChatSidebar() {
     sourceStates,
     agentsBySource,
     viewerIdBySource,
+    viewerSiblingsBySource,
     filter,
     active,
     activeFolderIncludedAgentKeys,

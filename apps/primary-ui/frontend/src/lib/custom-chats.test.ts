@@ -189,6 +189,18 @@ describe("custom chat helpers", () => {
       ),
       false,
     );
+    assert.equal(
+      isOwnCustomChatMessage(
+        { sender_kind: "user", sender_id: "local" },
+        {
+          viewerId: "iphone",
+          viewerSiblings: ["local", "iphone"],
+          source: "studio",
+          askingUser: "local-iphone",
+        },
+      ),
+      true,
+    );
   });
 
   it("preserves agent-mode interleaving when reordering custom and pinned chat subsets", () => {

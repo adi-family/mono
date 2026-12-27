@@ -787,36 +787,47 @@ fn snapshot(store: &Config) -> Result<FleetState, String> {
     let reached = activity::last_reached_all(&db);
     let dropped = DroppedSources::load(store);
     let now = adi_config::now_unix();
+    let siblings = registry.normalized_siblings();
+    let sibling_requests = registry
+        .sibling_requests
+        .iter()
+        .map(super::siblings::sibling_request_dto)
+        .collect();
+    let nodes = registry
+        .nodes
+        .iter()
+        .map(|(petname, record)| {
+            let last_seen = seen.get(&record.nickname).copied();
+            let active = last_seen.is_some_and(|seen| activity::is_active(seen, now));
+            let source = !dropped.holds(&record.key, record.paired_at);
+            let last_reached = reached.get(&record.key).copied();
+            let node_siblings = registry.other_siblings_of(petname);
+            FleetNode {
+                petname: petname.clone(),
+                key: record.key.clone(),
+                nickname: record.nickname.clone(),
+                paired_at: record.paired_at,
+                grants: record.grants.iter().map(ToString::to_string).collect(),
+                // The one thing said about the credential. Never `auth.digest`, never
+                // `auth.salt`.
+                has_password: record.auth.is_set(),
+                pending_nickname: record.pending_nickname.clone(),
+                last_seen,
+                active,
+                last_reached,
+                source,
+                agent_instructions: record.agent_instructions.clone(),
+                role: record.role.to_string(),
+                labels: record.labels.clone(),
+                acl: record.acl.clone(),
+                siblings: node_siblings,
+            }
+        })
+        .collect();
     Ok(FleetState {
-        nodes: registry
-            .nodes
-            .into_iter()
-            .map(|(petname, record)| {
-                let last_seen = seen.get(&record.nickname).copied();
-                let active = last_seen.is_some_and(|seen| activity::is_active(seen, now));
-                let source = !dropped.holds(&record.key, record.paired_at);
-                let last_reached = reached.get(&record.key).copied();
-                FleetNode {
-                    petname,
-                    key: record.key,
-                    nickname: record.nickname,
-                    paired_at: record.paired_at,
-                    grants: record.grants.iter().map(ToString::to_string).collect(),
-                    // The one thing said about the credential. Never `auth.digest`, never
-                    // `auth.salt`.
-                    has_password: record.auth.is_set(),
-                    pending_nickname: record.pending_nickname,
-                    last_seen,
-                    active,
-                    last_reached,
-                    source,
-                    agent_instructions: record.agent_instructions,
-                    role: record.role.to_string(),
-                    labels: record.labels,
-                    acl: record.acl,
-                }
-            })
-            .collect(),
+        nodes,
+        siblings,
+        sibling_requests,
     })
 }
 

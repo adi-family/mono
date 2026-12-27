@@ -283,11 +283,19 @@ pub fn http_route_requirement(
             | "/api/usage-events/forget",
         ) => RouteRequirement::require(perm::SETTINGS_MANAGE),
 
-        // User self-service config, profiles, chat read state & notifications
+        // User self-service config, profiles, chat read state, sibling links & notifications
         ("GET" | "PUT" | "POST", "/api/user/me/config" | "/api/user/profile")
         | ("POST", "/api/user/avatar")
-        | ("GET", "/api/chats/unread" | "/api/notifications")
-        | ("POST", "/api/chats/read" | "/api/chats/read-all")
+        | ("GET", "/api/chats/unread" | "/api/notifications" | "/api/siblings")
+        | (
+            "POST",
+            "/api/chats/read"
+            | "/api/chats/read-all"
+            | "/api/siblings/request"
+            | "/api/siblings/confirm"
+            | "/api/siblings/cancel"
+            | "/api/siblings/unlink",
+        )
         | (
             "PUT" | "POST",
             "/api/notifications/settings"

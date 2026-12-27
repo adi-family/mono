@@ -14,6 +14,29 @@ export const GRANT_PLACEHOLDER = "http:* — or http:app, http:nosh";
 
 export type FleetRole = "admin" | "member";
 
+export type SiblingRequest = {
+  from: string;
+  to: string;
+  created_at: number;
+};
+
+export type SiblingCandidate = {
+  id: string;
+  label: string;
+  is_local: boolean;
+  active: boolean;
+};
+
+export type SiblingsMe = {
+  self_id: string;
+  local_nickname: string;
+  siblings: string[];
+  outgoing: SiblingRequest[];
+  incoming: SiblingRequest[];
+  candidates: SiblingCandidate[];
+  groups: string[][];
+};
+
 export type FleetNode = {
   petname: string;
   key: string;
@@ -30,10 +53,13 @@ export type FleetNode = {
   role: string;
   labels?: Record<string, string>;
   acl?: AclPolicy;
+  siblings?: string[];
 };
 
 export type FleetState = {
   nodes: FleetNode[];
+  siblings?: string[][];
+  sibling_requests?: SiblingRequest[];
 };
 
 export type FleetInviteRequest = {
@@ -156,6 +182,13 @@ export const loadUsers =
   (source?: string) =>
   ({ signal }: { signal: AbortSignal }) =>
     settingsRequest<FleetState>(source, "/fleet", undefined, signal);
+
+export const siblingsKey = (source?: string) => ["siblings", source ?? ""] as const;
+
+export const loadSiblings =
+  (source?: string) =>
+  ({ signal }: { signal?: AbortSignal } = {}) =>
+    settingsRequest<SiblingsMe>(source, "/siblings", undefined, signal);
 
 export const loadUserInvites =
   (source?: string) =>

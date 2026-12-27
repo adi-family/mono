@@ -179,6 +179,48 @@ test("identifies conversations started by the current user including machine tag
     }),
     true,
   );
+
+  // Confirmed siblings count as me and are not flagged as other humans.
+  assert.equal(
+    isConversationStartedByMe(
+      { source: undefined, launchedBy: "human:local-iphone@node-2", askingUser: null },
+      "local",
+      ["local", "node-2"],
+    ),
+    true,
+  );
+  assert.equal(
+    isLaunchedByOtherHuman(
+      { source: undefined, launchedBy: "human:local-iphone@node-2", askingUser: null },
+      "local",
+      ["local", "node-2"],
+    ),
+    false,
+  );
+  assert.equal(
+    isConversationStartedByMe(
+      {
+        source: "igors-macbook-pro",
+        launchedBy: "human@igors-macbook-pro",
+        askingUser: "local-iphone",
+      },
+      "node-2",
+      ["local", "node-2"],
+    ),
+    true,
+  );
+  assert.equal(
+    isLaunchedByOtherHuman(
+      {
+        source: "igors-macbook-pro",
+        launchedBy: "human@igors-macbook-pro",
+        askingUser: "local-iphone",
+      },
+      "node-2",
+      ["local", "node-2"],
+    ),
+    false,
+  );
 });
 
 test("treats a run as finished only when no awaits, queue, questions, or waiting state remain", () => {

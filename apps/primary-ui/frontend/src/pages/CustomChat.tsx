@@ -1978,6 +1978,7 @@ export function CustomChat() {
             const isAgent = msg.sender_kind === "agent";
             const isOwnUser = isOwnCustomChatMessage(msg, {
               viewerId: effectiveViewerId,
+              viewerSiblings: view?.viewer_siblings,
               source,
               askingUser,
             });
@@ -2722,6 +2723,7 @@ export function CustomChat() {
                           !parseStickerMessage(msg.text) &&
                           isOwnCustomChatMessage(msg, {
                             viewerId: effectiveViewerId,
+                            viewerSiblings: view?.viewer_siblings,
                             source,
                             askingUser,
                           }),

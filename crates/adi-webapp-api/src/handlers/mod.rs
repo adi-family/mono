@@ -58,6 +58,8 @@ mod secrets;
 mod secrets_mine;
 mod services;
 mod shared_assets;
+/// Sibling account resolution and 2-machine confirmation endpoints (`/api/siblings*`).
+mod siblings;
 /// Auto-detected and manually configured installed software on this machine.
 mod software;
 mod system;
@@ -106,6 +108,7 @@ pub use secrets::*;
 pub use secrets_mine::*;
 pub use services::*;
 pub use shared_assets::*;
+pub use siblings::*;
 pub use software::*;
 pub use system::*;
 pub use tasks::*;

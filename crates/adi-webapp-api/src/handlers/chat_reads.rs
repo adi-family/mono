@@ -14,13 +14,16 @@ use adi_agents::store::SessionStore;
 use adi_config::Config;
 use serde::{Deserialize, Serialize};
 
-use super::agents::{FleetSender, caller_machine, human_caller};
+use super::agents::FleetSender;
 use super::custom_chats::{
     custom_chat_sender_allowed, list_custom_chat_rooms, load_custom_chat_room, valid_custom_chat_id,
 };
 use super::response::{FromBody, Response, error, ok_json};
+use super::siblings::{
+    caller_has_local_sibling, canonical_sibling_viewer_id, sibling_human_callers,
+    sibling_member_ids,
+};
 use super::user_config::{read_user_file, save_user_file};
-use super::user_profiles::user_profile_id_for_sender;
 use crate::types::{
     ChatUnreadState, CustomChatParticipantKind, CustomChatRoom, MarkAllChatsReadRequest,
     MarkChatReadRequest,
@@ -145,13 +148,25 @@ pub fn unread_messages_in_room(
     viewer_id: &str,
     state: &ChatReadState,
 ) -> usize {
+    unread_messages_in_room_for_ids(room, &[viewer_id.to_string()], state)
+}
+
+/// Compute unread messages in `room` for any confirmed sibling viewer id in `viewer_ids`.
+#[must_use]
+pub fn unread_messages_in_room_for_ids(
+    room: &CustomChatRoom,
+    viewer_ids: &[String],
+    state: &ChatReadState,
+) -> usize {
     if room.messages.is_empty() {
         return 0;
     }
 
     let is_own = |msg: &crate::types::CustomChatMessage| {
         msg.sender_kind == CustomChatParticipantKind::User
-            && msg.sender_id.eq_ignore_ascii_case(viewer_id)
+            && viewer_ids
+                .iter()
+                .any(|vid| msg.sender_id.eq_ignore_ascii_case(vid))
     };
 
     let own_idx = room.messages.iter().rposition(is_own);
@@ -213,7 +228,7 @@ pub fn record_custom_chat_read(
 fn compute_unread_state(
     store: &Agents,
     sender: Option<FleetSender<'_>>,
-    viewer_id: &str,
+    viewer_ids: &[String],
     state: &ChatReadState,
 ) -> Result<ChatUnreadState, String> {
     let config = store.config();
@@ -228,15 +243,17 @@ fn compute_unread_state(
         if room.hidden || !custom_chat_sender_allowed(config, &room, sender) {
             continue;
         }
-        let count = unread_messages_in_room(&room, viewer_id, state);
+        let count = unread_messages_in_room_for_ids(&room, viewer_ids, state);
         if count > 0 {
             rooms.insert(room.id, count);
         }
     }
 
     let acl = super::acl::resolve_caller_acl(config, sender);
-    let machine = caller_machine(config, sender);
-    let caller = human_caller(sender, machine.as_deref());
+    let owned_callers = sibling_human_callers(config, sender);
+    let callers: Vec<adi_agents::launcher::HumanCaller<'_>> =
+        owned_callers.iter().map(|c| c.as_borrowed()).collect();
+    let includes_local = caller_has_local_sibling(config, sender);
     let sessions = SessionStore::new(config.module("sessions").dir());
     let assistant_turns = sessions.assistant_turns_after(state.conversations_read_before);
 
@@ -248,12 +265,13 @@ fn compute_unread_state(
         if !acl.can(adi_acl::perm::AGENTS_READ, Some(&agent)) {
             continue;
         }
-        // Only count unread replies for sessions owned by the requesting viewer. Legacy
-        // unattributed sessions (`""`) remain visible to the local machine owner only.
+        // Only count unread replies for sessions owned by the requesting viewer or a confirmed
+        // sibling. Legacy unattributed sessions (`""`) belong to the local owner (and its
+        // confirmed siblings).
         let owned = if launched_by.is_empty() {
-            sender.is_none()
+            includes_local
         } else {
-            adi_agents::launcher::matches_human_caller(&launched_by, caller)
+            adi_agents::launcher::matches_any_human_caller(&launched_by, &callers)
         };
         if !owned {
             continue;
@@ -304,27 +322,30 @@ fn compute_unread_state(
 }
 
 /// `GET /api/chats/unread` — return per-viewer unread counts across custom chats and agent
-/// conversations.
+/// conversations (shared across confirmed sibling accounts).
 #[must_use]
 pub fn chats_unread(store: &Agents, sender: Option<FleetSender<'_>>) -> Response {
-    let viewer_id = user_profile_id_for_sender(sender);
-    let state = match load_chat_read_state(store.config(), &viewer_id) {
+    let config = store.config();
+    let viewer_id = canonical_sibling_viewer_id(config, sender);
+    let viewer_ids = sibling_member_ids(config, sender);
+    let state = match load_chat_read_state(config, &viewer_id) {
         Ok(state) => state,
         Err(e) => return error(500, &e),
     };
-    match compute_unread_state(store, sender, &viewer_id, &state) {
+    match compute_unread_state(store, sender, &viewer_ids, &state) {
         Ok(unread) => ok_json(&unread),
         Err(e) => error(500, &e),
     }
 }
 
 /// `POST /api/chats/read` — mark one custom chat room or one agent conversation read for the
-/// requesting viewer.
+/// requesting viewer (shared across confirmed sibling accounts).
 #[must_use]
 pub fn chats_mark_read(store: &Agents, body: &[u8], sender: Option<FleetSender<'_>>) -> Response {
     let req = require!(body, MarkChatReadRequest);
-    let viewer_id = user_profile_id_for_sender(sender);
     let config = store.config();
+    let viewer_id = canonical_sibling_viewer_id(config, sender);
+    let viewer_ids = sibling_member_ids(config, sender);
     let now = now_ms();
 
     if let Some(raw_room_id) = req
@@ -390,7 +411,7 @@ pub fn chats_mark_read(store: &Agents, body: &[u8], sender: Option<FleetSender<'
             state
         };
 
-        return match compute_unread_state(store, sender, &viewer_id, &state) {
+        return match compute_unread_state(store, sender, &viewer_ids, &state) {
             Ok(unread) => ok_json(&unread),
             Err(e) => error(500, &e),
         };
@@ -449,7 +470,7 @@ pub fn chats_mark_read(store: &Agents, body: &[u8], sender: Option<FleetSender<'
         state
     };
 
-    match compute_unread_state(store, sender, &viewer_id, &state) {
+    match compute_unread_state(store, sender, &viewer_ids, &state) {
         Ok(unread) => ok_json(&unread),
         Err(e) => error(500, &e),
     }
@@ -483,8 +504,9 @@ pub fn chats_mark_all_read(
         );
     }
 
-    let viewer_id = user_profile_id_for_sender(sender);
     let config = store.config();
+    let viewer_id = canonical_sibling_viewer_id(config, sender);
+    let viewer_ids = sibling_member_ids(config, sender);
     let now = now_ms();
 
     let state = {
@@ -553,7 +575,7 @@ pub fn chats_mark_all_read(
         state
     };
 
-    match compute_unread_state(store, sender, &viewer_id, &state) {
+    match compute_unread_state(store, sender, &viewer_ids, &state) {
         Ok(unread) => ok_json(&unread),
         Err(e) => error(500, &e),
     }

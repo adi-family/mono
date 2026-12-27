@@ -4,7 +4,7 @@
 
 > adi-family peer mesh over iroh: expose a machine's allow-listed local ports to authorized peers, and forward a local port to a peer's allowed port — peer-to-peer (QUIC + relay-assisted NAT traversal), no public IP required.
 
-36 structs · 12 enums · 1 type alias across 13 files.
+37 structs · 13 enums · 1 type alias across 13 files.
 
 ## Index
 
@@ -13,7 +13,7 @@
 - [`src/connections.rs`](#srcconnectionsrs) — `LeaseLength`, `Connection`, `SecretsSettings`, `Connections`
 - [`src/daemon.rs`](#srcdaemonrs) — `Daemon`
 - [`src/exchange.rs`](#srcexchangers) — `Body`, `Admitted`
-- [`src/fleet.rs`](#srcfleetrs) — `Scope`, `Grant`, `Target`, `Role`, `NodeRecord`, `NameProblem`, `Pairing`, `NicknameChange`, `FleetRegistry`
+- [`src/fleet.rs`](#srcfleetrs) — `SiblingRequest`, `SiblingLinkOutcome`, `Scope`, `Grant`, `Target`, `Role`, `NodeRecord`, `NameProblem`, `Pairing`, `NicknameChange`, `FleetRegistry`
 - [`src/gateway.rs`](#srcgatewayrs) — `Snapshot`, `Routes`, `Peer`, `Gateway`, `Verified`, `IrohDialer`, `WakeDetector`, `Pool`, `Slot`, `SlotState`, `HeadProblem`
 - [`src/join.rs`](#srcjoinrs) — `Invite`, `InviteSpec`, `PendingInvite`, `ClaimError`, `InviteBook`, `JoinRequest`, `Accepted`, `JoinReply`, `Joined`
 - [`src/lease_seal.rs`](#srclease_sealrs) — `SessionKey`, `Sealed`
@@ -198,6 +198,32 @@ pub struct Admitted {
 
 ## `src/fleet.rs`
 
+### struct `SiblingRequest`
+
+A pending request from `from` asking `to` to join the same sibling group.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingRequest {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub created_at: u64,
+}
+```
+
+### enum `SiblingLinkOutcome`
+
+Result of `FleetRegistry::request_sibling`.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiblingLinkOutcome {
+    Pending,
+    Confirmed,
+}
+```
+
 ### enum `Scope`
 
 A grant's subject: one specific name, or `*` for every name in that family.
@@ -335,9 +361,13 @@ The whole `fleet.toml`: every node this machine has paired with, keyed by petnam
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FleetRegistry {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub siblings: Vec<Vec<String>>,
     pub nodes: BTreeMap<String, NodeRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub users: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sibling_requests: Vec<SiblingRequest>,
 }
 ```
 

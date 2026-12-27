@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-214 structs · 65 enums · 9 type aliases across 75 files.
+215 structs · 65 enums · 9 type aliases across 75 files.
 
 ## Index
 
@@ -39,7 +39,7 @@
 - [`src/feedback.rs`](#srcfeedbackrs) — `AdiReportsPolicy`, `EffectiveAdiReports`, `AdiReport`, `SendOutcome`
 - [`src/goals.rs`](#srcgoalsrs) — `Nudged`
 - [`src/knowledge.rs`](#srcknowledgers) — `RunKnowledge`
-- [`src/launcher.rs`](#srclauncherrs) — `HumanCaller`
+- [`src/launcher.rs`](#srclauncherrs) — `HumanCaller`, `OwnedHumanCaller`
 - [`src/lease.rs`](#srcleasers) — `LeaseRef`, `LeaseCapability`, `Readiness`
 - [`src/lib.rs`](#srclibrs) — `TurnGuard`, `Started`, `Advanced`, `Agents`, `AgentsStatusSnapshot`, `Pending`, `TaskSessionSummary`, `TaskConversationSummary`, `SimBlock`, `SimResult`, `SimTurn`
 - [`src/limits.rs`](#srclimitsrs) — `RunLimits`, `SpawnPolicy`, `RunLoad`
@@ -2183,6 +2183,19 @@ pub struct HumanCaller<'a> {
 }
 ```
 
+### struct `OwnedHumanCaller`
+
+Owned counterpart of `HumanCaller` for building a caller's sibling set (`me + sibling devices`) once and passing borrowed slices into SQL or in-memory filters.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedHumanCaller {
+    pub is_remote: bool,
+    pub user: Option<String>,
+    pub machine: Option<String>,
+}
+```
+
 ---
 
 ## `src/lease.rs`
@@ -4231,13 +4244,14 @@ pub(crate) enum Opening<'a> {
 
 ### enum `LauncherSqlFilter`
 
-SQL-pushed launcher filter matching `crate::launcher::is_human` and `crate::launcher::matches_human_caller`.
+SQL-pushed launcher filter matching `crate::launcher::is_human`, `crate::launcher::matches_human_caller`, and `crate::launcher::matches_any_human_caller`.
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LauncherSqlFilter<'a> {
     Human,
     HumanCaller(crate::launcher::HumanCaller<'a>),
+    HumanCallers(&'a [crate::launcher::HumanCaller<'a>]),
 }
 ```
 

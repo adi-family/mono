@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import {
+  Check,
   ChevronDown,
   ChevronUp,
   KeyRound,
+  Link2,
   Plus,
   Shield,
   ShieldCheck,
@@ -31,12 +33,14 @@ export function UserCard({
   aclCatalog,
   actions,
   nowUnix,
+  siblingStatus,
   onRequestUnpair,
 }: {
   node: FleetNode;
   aclCatalog?: AclCatalog;
   actions: UserActions;
   nowUnix: number;
+  siblingStatus?: "confirmed" | "incoming" | "outgoing" | "none";
   onRequestUnpair: (node: FleetNode) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -123,6 +127,31 @@ export function UserCard({
                 No password
               </Badge>
             )}
+            {siblingStatus === "confirmed" && (
+              <Badge
+                data-slot="user-sibling-badge"
+                variant="success"
+                dot={false}
+                title="Confirmed sibling account — chats and activity are shared"
+              >
+                Sibling (me)
+              </Badge>
+            )}
+            {siblingStatus === "incoming" && (
+              <Badge variant="warning" dot={false}>
+                Wants sibling link
+              </Badge>
+            )}
+            {siblingStatus === "outgoing" && (
+              <Badge variant="outline" dot={false}>
+                Sibling pending
+              </Badge>
+            )}
+            {siblingStatus !== "confirmed" && (node.siblings?.length ?? 0) > 0 && (
+              <Badge variant="outline" dot={false} className="font-mono text-[11px]">
+                siblings: {node.siblings!.join(", ")}
+              </Badge>
+            )}
           </div>
 
           <div className="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
@@ -150,6 +179,32 @@ export function UserCard({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {siblingStatus === "incoming" && (
+            <Button
+              type="button"
+              size="sm"
+              disabled={actions.busy !== null}
+              disabledReason="Wait for the current fleet action to finish."
+              onClick={() => void actions.confirmSibling(node.petname)}
+            >
+              <Check className="size-3.5" aria-hidden="true" />
+              Confirm sibling
+            </Button>
+          )}
+          {siblingStatus === "none" && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={actions.busy !== null}
+              disabledReason="Wait for the current fleet action to finish."
+              title="Request to link this machine as your sibling account"
+              onClick={() => void actions.requestSibling(node.petname)}
+            >
+              <Link2 className="size-3.5" aria-hidden="true" />
+              Link as me
+            </Button>
+          )}
           <CopyButton value={node.key} label="Copy key" />
           <Button
             type="button"

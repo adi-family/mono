@@ -112,6 +112,35 @@ pub struct HumanCaller<'a> {
     pub machine: Option<&'a str>,
 }
 
+/// Owned counterpart of [`HumanCaller`] for building a caller's sibling set (`me + sibling
+/// devices`) once and passing borrowed slices into SQL or in-memory filters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedHumanCaller {
+    pub is_remote: bool,
+    pub user: Option<String>,
+    pub machine: Option<String>,
+}
+
+impl OwnedHumanCaller {
+    #[must_use]
+    pub fn as_borrowed(&self) -> HumanCaller<'_> {
+        HumanCaller {
+            is_remote: self.is_remote,
+            user: self.user.as_deref(),
+            machine: self.machine.as_deref(),
+        }
+    }
+}
+
+/// Whether `launched_by` matches any caller in `callers` (the requesting machine plus any
+/// confirmed sibling accounts).
+#[must_use]
+pub fn matches_any_human_caller(launched_by: &str, callers: &[HumanCaller<'_>]) -> bool {
+    callers
+        .iter()
+        .any(|caller| matches_human_caller(launched_by, *caller))
+}
+
 /// Whether `launched_by` is a human launch owned by `caller`.
 #[must_use]
 pub fn matches_human_caller(launched_by: &str, caller: HumanCaller<'_>) -> bool {

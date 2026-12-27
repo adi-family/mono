@@ -18,14 +18,15 @@ use adi_config::Config;
 use adi_events::Events;
 use serde::{Deserialize, Serialize};
 
-use super::agents::{FleetSender, agent_ask, caller_machine, human_caller, title_of};
+use super::agents::{FleetSender, agent_ask, title_of};
 use super::custom_chats::{
     CUSTOM_CHAT_SYSTEM_SENDER_ID, custom_chat_message_preview, custom_chat_sender_allowed,
-    custom_chat_viewer_id, extract_mentions, list_custom_chat_rooms,
+    extract_mentions, list_custom_chat_rooms,
 };
 use super::response::{Response, error, ok_json};
+use super::siblings::{sibling_human_callers, sibling_member_ids};
 use super::user_config::{read_user_file, save_user_file};
-use super::user_profiles::{load_user_profile, user_profile_id_for_sender};
+use super::user_profiles::load_user_profile;
 use crate::types::{
     CustomChatParticipantKind, NotificationAckRequest, NotificationItem, NotificationRule,
     NotificationSettings, NotificationsState,
@@ -174,19 +175,49 @@ fn session_title(record: &SessionRecord) -> String {
     ))
 }
 
-fn session_owned_by_caller(
+fn session_owned_by_callers(
     record: &SessionRecord,
-    caller: adi_agents::launcher::HumanCaller<'_>,
+    callers: &[adi_agents::launcher::HumanCaller<'_>],
 ) -> bool {
-    adi_agents::launcher::matches_human_caller(&record.launched_by, caller)
+    adi_agents::launcher::matches_any_human_caller(&record.launched_by, callers)
 }
 
 fn collect_caller_handles(config: &Config, sender: Option<FleetSender<'_>>) -> HashSet<String> {
     let mut handles = HashSet::new();
-    let viewer_id = custom_chat_viewer_id(sender);
-    let viewer_lower = viewer_id.trim().to_ascii_lowercase();
-    if !viewer_lower.is_empty() {
-        handles.insert(viewer_lower);
+    let sibling_ids = sibling_member_ids(config, sender);
+    let registry = adi_mesh::fleet::FleetRegistry::load_from(config).ok();
+    for id in &sibling_ids {
+        let lower = id.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            handles.insert(lower);
+        }
+        if id == adi_mesh::fleet::LOCAL_SIBLING_ID {
+            let local_nick = adi_mesh::node::nickname_in(config)
+                .trim()
+                .to_ascii_lowercase();
+            if !local_nick.is_empty() {
+                handles.insert(local_nick);
+            }
+        } else if let Some(record) = registry.as_ref().and_then(|r| r.get(id)) {
+            for candidate in [record.nickname.as_str(), record.auth.user.as_str()] {
+                let trimmed = candidate.trim().to_ascii_lowercase();
+                if !trimmed.is_empty() {
+                    handles.insert(trimmed);
+                }
+            }
+        }
+        if let Some(profile) = load_user_profile(config, id) {
+            if let Some(username) = profile.username.as_deref().map(str::trim)
+                && !username.is_empty()
+            {
+                handles.insert(username.to_ascii_lowercase());
+            }
+            if let Some(display) = profile.display_name.as_deref().map(str::trim)
+                && !display.is_empty()
+            {
+                handles.insert(display.to_ascii_lowercase());
+            }
+        }
     }
     if let Some(s) = sender {
         for candidate in [s.petname, s.nickname, s.user] {
@@ -194,19 +225,6 @@ fn collect_caller_handles(config: &Config, sender: Option<FleetSender<'_>>) -> H
             if !trimmed.is_empty() {
                 handles.insert(trimmed);
             }
-        }
-    }
-    let profile_id = user_profile_id_for_sender(sender);
-    if let Some(profile) = load_user_profile(config, &profile_id) {
-        if let Some(username) = profile.username.as_deref().map(str::trim)
-            && !username.is_empty()
-        {
-            handles.insert(username.to_ascii_lowercase());
-        }
-        if let Some(display) = profile.display_name.as_deref().map(str::trim)
-            && !display.is_empty()
-        {
-            handles.insert(display.to_ascii_lowercase());
         }
     }
     handles
@@ -241,8 +259,10 @@ fn collect_tagged_in_chats(
         Ok(rooms) => rooms,
         Err(_) => return,
     };
-    let viewer_id = custom_chat_viewer_id(sender);
-    let viewer_lower = viewer_id.to_ascii_lowercase();
+    let sibling_ids: HashSet<String> = sibling_member_ids(config, sender)
+        .into_iter()
+        .map(|id| id.to_ascii_lowercase())
+        .collect();
     let handles = collect_caller_handles(config, sender);
     let cutoff = now.saturating_sub(MAX_AGE_MS);
 
@@ -264,7 +284,7 @@ fn collect_tagged_in_chats(
                 continue;
             }
             if msg.sender_kind == CustomChatParticipantKind::User
-                && msg.sender_id.eq_ignore_ascii_case(&viewer_lower)
+                && sibling_ids.contains(&msg.sender_id.to_ascii_lowercase())
             {
                 continue;
             }
@@ -338,7 +358,7 @@ struct SessionLookup<'a> {
     active_awaits: HashSet<(String, String)>,
     pending_questions: HashSet<(String, String)>,
     open_goals: HashSet<(String, String)>,
-    caller: adi_agents::launcher::HumanCaller<'a>,
+    callers: &'a [adi_agents::launcher::HumanCaller<'a>],
     watched: &'a HashSet<String>,
     muted: &'a HashSet<String>,
     started_by_me_enabled: bool,
@@ -347,7 +367,7 @@ struct SessionLookup<'a> {
 impl<'a> SessionLookup<'a> {
     fn new(
         config: &Config,
-        caller: adi_agents::launcher::HumanCaller<'a>,
+        callers: &'a [adi_agents::launcher::HumanCaller<'a>],
         watched: &'a HashSet<String>,
         muted: &'a HashSet<String>,
         started_by_me_enabled: bool,
@@ -375,7 +395,7 @@ impl<'a> SessionLookup<'a> {
             active_awaits,
             pending_questions,
             open_goals,
-            caller,
+            callers,
             watched,
             muted,
             started_by_me_enabled,
@@ -416,9 +436,9 @@ impl<'a> SessionLookup<'a> {
         if !self.started_by_me_enabled {
             return false;
         }
-        let caller = self.caller;
+        let callers = self.callers;
         self.get(agent, run_id)
-            .is_some_and(|rec| session_owned_by_caller(rec, caller))
+            .is_some_and(|rec| session_owned_by_callers(rec, callers))
     }
 
     fn title(&mut self, agent: &str, run_id: &str) -> Option<String> {
@@ -441,11 +461,12 @@ fn collect_started_by_me(
     if !settings.started_by_me.enabled && watched.is_empty() {
         return;
     }
-    let machine = caller_machine(agents.config(), sender);
-    let caller = human_caller(sender, machine.as_deref());
+    let owned_callers = sibling_human_callers(agents.config(), sender);
+    let callers: Vec<adi_agents::launcher::HumanCaller<'_>> =
+        owned_callers.iter().map(|c| c.as_borrowed()).collect();
     let mut lookup = SessionLookup::new(
         agents.config(),
-        caller,
+        &callers,
         watched,
         muted,
         settings.started_by_me.enabled,

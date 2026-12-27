@@ -249,8 +249,48 @@ pub(crate) enum MeshCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Manage confirmed sibling accounts on this machine (2-machine confirmation).
+    Siblings {
+        #[command(subcommand)]
+        command: Option<SiblingsCommand>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Help written for a language model rather than for a person. Bare `llm` prints it too.
     Llm(crate::llm_help::LlmHelp),
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum SiblingsCommand {
+    /// List confirmed sibling groups and pending confirmation requests.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Request a sibling link from `local` to `<target>` (confirms immediately if `<target>` already requested `local`).
+    Request {
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Confirm an incoming sibling link request sent by `<from>` to `local`.
+    Confirm {
+        from: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel an outgoing request or decline an incoming request with `<other>`.
+    Cancel {
+        other: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove `local` (or `<member>`) from its confirmed sibling group.
+    Unlink {
+        member: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -379,6 +419,109 @@ pub(crate) fn run_mesh(command: MeshCommand) -> Result<(), String> {
         } => share(&server, names, lease, auto_unlock, no_auto_unlock, json),
         MeshCommand::Unlock { server, json } => unlock(&server, json),
         MeshCommand::Lock { server, json } => lock(&server, json),
+        MeshCommand::Siblings { command, json } => siblings_cmd(command, json),
+    }
+}
+
+fn siblings_cmd(command: Option<SiblingsCommand>, top_json: bool) -> Result<(), String> {
+    use adi_mesh::fleet::{LOCAL_SIBLING_ID, SiblingLinkOutcome};
+    let mut registry = FleetRegistry::load().map_err(|e| e.to_string())?;
+    match command {
+        None | Some(SiblingsCommand::List { .. }) => {
+            let as_json = top_json || matches!(command, Some(SiblingsCommand::List { json: true }));
+            print_siblings_state(&registry, as_json);
+            Ok(())
+        }
+        Some(SiblingsCommand::Request { target, json }) => {
+            let outcome = registry
+                .request_sibling(LOCAL_SIBLING_ID, &target)
+                .map_err(|e| e.to_string())?;
+            registry.save().map_err(|e| e.to_string())?;
+            if json || top_json {
+                print_siblings_state(&registry, true);
+            } else {
+                match outcome {
+                    SiblingLinkOutcome::Confirmed => {
+                        println!("Confirmed sibling link between local and {target}.");
+                    }
+                    SiblingLinkOutcome::Pending => {
+                        println!(
+                            "Requested sibling link with {target}. Confirm from {target} to activate."
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        Some(SiblingsCommand::Confirm { from, json }) => {
+            registry
+                .confirm_sibling(LOCAL_SIBLING_ID, &from)
+                .map_err(|e| e.to_string())?;
+            registry.save().map_err(|e| e.to_string())?;
+            if json || top_json {
+                print_siblings_state(&registry, true);
+            } else {
+                println!("Confirmed sibling link between local and {from}.");
+            }
+            Ok(())
+        }
+        Some(SiblingsCommand::Cancel { other, json }) => {
+            let removed = registry.cancel_sibling_request(LOCAL_SIBLING_ID, &other);
+            if removed {
+                registry.save().map_err(|e| e.to_string())?;
+            }
+            if json || top_json {
+                print_siblings_state(&registry, true);
+            } else if removed {
+                println!("Cancelled pending sibling request with {other}.");
+            } else {
+                println!("No pending sibling request with {other}.");
+            }
+            Ok(())
+        }
+        Some(SiblingsCommand::Unlink { member, json }) => {
+            let target = member.as_deref().unwrap_or(LOCAL_SIBLING_ID);
+            let removed = registry.unlink_sibling(target);
+            if removed {
+                registry.save().map_err(|e| e.to_string())?;
+            }
+            if json || top_json {
+                print_siblings_state(&registry, true);
+            } else if removed {
+                println!("Unlinked {target} from its sibling group.");
+            } else {
+                println!("{target} is not in a sibling group.");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn print_siblings_state(registry: &FleetRegistry, as_json: bool) {
+    let groups = registry.normalized_siblings();
+    if as_json {
+        print_json(&serde_json::json!({
+            "siblings": groups,
+            "sibling_requests": registry.sibling_requests,
+        }));
+        return;
+    }
+    if groups.is_empty() {
+        println!("No confirmed sibling groups.");
+    } else {
+        println!("Confirmed sibling groups:");
+        for group in &groups {
+            println!("  - {}", group.join(" <-> "));
+        }
+    }
+    if !registry.sibling_requests.is_empty() {
+        println!("Pending confirmation requests:");
+        for req in &registry.sibling_requests {
+            println!(
+                "  - {} -> {} (awaiting confirmation from {})",
+                req.from, req.to, req.to
+            );
+        }
     }
 }
 

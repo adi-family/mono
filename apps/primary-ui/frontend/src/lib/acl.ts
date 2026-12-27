@@ -48,6 +48,9 @@ export type AclMe = {
   policy: AclPolicy;
   permissions: Record<string, boolean>;
   permissions_any: Record<string, boolean>;
+  self_id?: string;
+  siblings?: string[];
+  pending_sibling_requests?: number;
 };
 
 export type RuleOverride = "inherit" | "allow" | "deny";

@@ -4,7 +4,7 @@
 
 > The adi platform CLI — a thin argv adapter over adi-core's command surface.
 
-11 structs · 37 enums across 27 files.
+11 structs · 38 enums across 27 files.
 
 ## Index
 
@@ -25,7 +25,7 @@
 - [`src/main.rs`](#srcmainrs) — `Cli`, `Command`
 - [`src/marketplace.rs`](#srcmarketplacers) — `MarketplaceCommand`
 - [`src/mcp.rs`](#srcmcprs) — `McpCommand`, `ExposeCommand`
-- [`src/mesh.rs`](#srcmeshrs) — `MeshCommand`, `AclCommand`
+- [`src/mesh.rs`](#srcmeshrs) — `MeshCommand`, `SiblingsCommand`, `AclCommand`
 - [`src/projects.rs`](#srcprojectsrs) — `ProjectsCommand`, `WorkspaceCommand`, `HookCommand`, `WorkspaceRow`, `HookRow`
 - [`src/qr.rs`](#srcqrrs) — `Rendered`
 - [`src/secrets.rs`](#srcsecretsrs) — `SecretsCommand`, `OauthCommand`, `OauthStart`, `LocalApp`
@@ -1717,7 +1717,45 @@ pub(crate) enum MeshCommand {
         #[arg(long)]
         json: bool,
     },
+    Siblings {
+        #[command(subcommand)]
+        command: Option<SiblingsCommand>,
+        #[arg(long)]
+        json: bool,
+    },
     Llm(crate::llm_help::LlmHelp),
+}
+```
+
+### enum `SiblingsCommand`
+
+```rust
+#[derive(Debug, Subcommand)]
+pub(crate) enum SiblingsCommand {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Request {
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Confirm {
+        from: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Cancel {
+        other: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Unlink {
+        member: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 ```
 

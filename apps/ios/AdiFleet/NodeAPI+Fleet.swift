@@ -30,6 +30,28 @@ extension NodeAPI {
         try await get("/api/acl/me")
     }
 
+    func siblingsMe() async throws -> SiblingsMeDTO {
+        try await get("/api/siblings")
+    }
+
+    func requestSibling(target: String) async throws -> SiblingsMeDTO {
+        try await post("/api/siblings/request", ["target": target])
+    }
+
+    func confirmSibling(from: String) async throws -> SiblingsMeDTO {
+        try await post("/api/siblings/confirm", ["from": from])
+    }
+
+    func cancelSibling(other: String) async throws -> SiblingsMeDTO {
+        try await post("/api/siblings/cancel", ["other": other])
+    }
+
+    func unlinkSibling(member: String? = nil) async throws -> SiblingsMeDTO {
+        var body: [String: Any] = [:]
+        if let member, !member.isEmpty { body["member"] = member }
+        return try await post("/api/siblings/unlink", body)
+    }
+
     func generatePairingCode(petname: String? = nil, role: String? = nil) async throws -> FleetInviteDTO {
         var body: [String: Any] = [:]
         if let petname, !petname.isEmpty { body["petname"] = petname }
@@ -78,6 +100,9 @@ struct AclMeDTO: Decodable, Equatable, Sendable {
     let role: String
     let isFullAdmin: Bool
     let permissions: [String: Bool]
+    let selfId: String
+    let siblings: [String]
+    let pendingSiblingRequests: Int
 
     func can(_ perm: String) -> Bool {
         isFullAdmin || permissions[perm] == true
@@ -96,9 +121,83 @@ struct AclMeDTO: Decodable, Equatable, Sendable {
         role = c.value(.role, or: "member")
         isFullAdmin = c.value(.is_full_admin, or: false)
         permissions = c.value(.permissions, or: [:])
+        selfId = c.value(.self_id, or: "")
+        siblings = c.value(.siblings, or: [])
+        pendingSiblingRequests = c.value(.pending_sibling_requests, or: 0)
     }
 
-    enum CodingKeys: String, CodingKey { case local, role, is_full_admin, permissions }
+    enum CodingKeys: String, CodingKey {
+        case local, role, is_full_admin, permissions, self_id, siblings, pending_sibling_requests
+    }
+}
+
+struct SiblingRequestDTO: Decodable, Equatable, Hashable, Identifiable, Sendable {
+    let from: String
+    let to: String
+    let createdAt: UInt64
+
+    var id: String { "\(from)->\(to)" }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        from = c.value(.from, or: "")
+        to = c.value(.to, or: "")
+        createdAt = c.value(.created_at, or: 0)
+    }
+
+    enum CodingKeys: String, CodingKey { case from, to, created_at }
+}
+
+struct SiblingCandidateDTO: Decodable, Equatable, Hashable, Identifiable, Sendable {
+    let id: String
+    let label: String
+    let isLocal: Bool
+    let active: Bool
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.value(.id, or: "")
+        label = c.value(.label, or: id)
+        isLocal = c.value(.is_local, or: false)
+        active = c.value(.active, or: false)
+    }
+
+    enum CodingKeys: String, CodingKey { case id, label, is_local, active }
+}
+
+struct SiblingsMeDTO: Decodable, Equatable, Sendable {
+    let selfId: String
+    let localNickname: String
+    let siblings: [String]
+    let outgoing: [SiblingRequestDTO]
+    let incoming: [SiblingRequestDTO]
+    let candidates: [SiblingCandidateDTO]
+    let groups: [[String]]
+
+    var isGrouped: Bool { siblings.count >= 2 }
+
+    func displayName(for memberId: String) -> String {
+        if memberId == "local" {
+            let trimmed = localNickname.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "This machine (local)" : "This machine (\(trimmed))"
+        }
+        return memberId
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        selfId = c.value(.self_id, or: "")
+        localNickname = c.value(.local_nickname, or: "")
+        siblings = c.value(.siblings, or: [])
+        outgoing = c.value(.outgoing, or: [])
+        incoming = c.value(.incoming, or: [])
+        candidates = c.value(.candidates, or: [])
+        groups = c.value(.groups, or: [])
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case self_id, local_nickname, siblings, outgoing, incoming, candidates, groups
+    }
 }
 
 struct SystemStatusDTO: Decodable, Equatable, Sendable {
@@ -188,6 +287,7 @@ struct NodeTelemetry: Equatable, Sendable {
     let system: SystemStatusDTO?
     let mesh: MeshStateDTO?
     let acl: AclMeDTO?
+    let siblings: SiblingsMeDTO?
     let failure: String?
 
     var online: Bool { health?.ok == true || system != nil || mesh != nil }
@@ -202,6 +302,9 @@ struct NodeTelemetry: Equatable, Sendable {
     var canManageMesh: Bool { acl?.canManageMesh == true }
     var canReadFiles: Bool { acl?.canReadFiles ?? false }
     var canCheckUpdates: Bool { acl?.canCheckUpdates == true }
+    var pendingSiblingRequests: Int {
+        siblings?.incoming.count ?? acl?.pendingSiblingRequests ?? 0
+    }
 }
 
 @MainActor
@@ -220,8 +323,9 @@ final class FleetTelemetryStore {
         }
     }
 
-    /// Probes `/api/health` and `/api/acl/me` (both open to every authenticated peer), then fetches
-    /// `/api/system` and `/api/mesh` only when the peer's ACL grants `system:read` / `mesh:read`.
+    /// Probes `/api/health`, `/api/acl/me`, and `/api/siblings` (all open to every authenticated
+    /// peer), then fetches `/api/system` and `/api/mesh` only when the peer's ACL grants
+    /// `system:read` / `mesh:read`.
     func refresh(_ node: String) async {
         loading.insert(node)
         defer { loading.remove(node) }
@@ -229,7 +333,8 @@ final class FleetTelemetryStore {
         do {
             async let healthReq = api.health()
             async let aclReq = try? api.aclMe()
-            let (health, acl) = try await (healthReq, aclReq)
+            async let siblingsReq = try? api.siblingsMe()
+            let (health, acl, siblings) = try await (healthReq, aclReq, siblingsReq)
 
             let sys: SystemStatusDTO? = (acl?.canReadSystem ?? false)
                 ? (try? await api.systemStatus())
@@ -243,6 +348,7 @@ final class FleetTelemetryStore {
                 system: sys,
                 mesh: mesh,
                 acl: acl,
+                siblings: siblings,
                 failure: nil
             )
             EventLog.shared.succeeded(node, "Fleet")
@@ -253,9 +359,23 @@ final class FleetTelemetryStore {
                 system: nil,
                 mesh: existing?.mesh,
                 acl: existing?.acl,
+                siblings: existing?.siblings,
                 failure: error.localizedDescription
             )
             EventLog.shared.failed(node, "Fleet", error.localizedDescription)
+        }
+    }
+
+    func setSiblings(_ siblings: SiblingsMeDTO, for node: String) {
+        if let existing = byNode[node] {
+            byNode[node] = NodeTelemetry(
+                health: existing.health,
+                system: existing.system,
+                mesh: existing.mesh,
+                acl: existing.acl,
+                siblings: siblings,
+                failure: existing.failure
+            )
         }
     }
 }

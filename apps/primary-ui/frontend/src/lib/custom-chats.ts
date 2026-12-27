@@ -105,6 +105,7 @@ export interface CustomChatRoomView {
   sync_errors?: string[];
   pending_questions?: CustomChatPendingQuestion[];
   viewer_id?: string;
+  viewer_siblings?: string[];
 }
 
 function savedListKey(source?: string): string {
@@ -352,6 +353,7 @@ export function isOwnCustomChatMessage(
   msg: Pick<CustomChatMessage, "sender_kind" | "sender_id">,
   context: {
     viewerId?: string | null;
+    viewerSiblings?: readonly string[] | null;
     source?: string;
     askingUser?: string | null;
   },
@@ -359,6 +361,9 @@ export function isOwnCustomChatMessage(
   if (msg.sender_kind !== "user") return false;
   const senderId = msg.sender_id.trim().toLowerCase();
   if (!senderId) return false;
+  if (context.viewerSiblings?.some((id) => id.trim().toLowerCase() === senderId)) {
+    return true;
+  }
   const viewerId = context.viewerId?.trim().toLowerCase();
   if (viewerId) return senderId === viewerId;
   if (!context.source && !context.askingUser) return senderId === "local";
@@ -597,6 +602,9 @@ export function roomViewFromWire(data: JsonObject): CustomChatRoomView {
         .filter((q): q is CustomChatPendingQuestion => q !== null)
     : [];
   const viewerId = optionalText(data.viewer_id);
+  const viewerSiblings = Array.isArray(data.viewer_siblings)
+    ? stringListOf(data.viewer_siblings)
+    : [];
   return {
     room: roomOf(data.room),
     running_agents: stringListOf(data.running_agents),
@@ -604,6 +612,7 @@ export function roomViewFromWire(data: JsonObject): CustomChatRoomView {
     ...(syncErrors.length > 0 ? { sync_errors: syncErrors } : {}),
     ...(pendingQuestions.length > 0 ? { pending_questions: pendingQuestions } : {}),
     ...(viewerId ? { viewer_id: viewerId } : {}),
+    ...(viewerSiblings.length > 0 ? { viewer_siblings: viewerSiblings } : {}),
   };
 }
 

@@ -61,6 +61,8 @@ pub struct CustomChatRoomViewEnvelope {
     pub pending_questions: Vec<CustomChatPendingQuestion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub viewer_siblings: Vec<String>,
 }
 
 fn room_lock() -> &'static Mutex<()> {
@@ -815,8 +817,16 @@ pub fn custom_chat_sender_allowed(
     if !acl.can(adi_acl::perm::CHATS_READ, Some(&room.id)) {
         return false;
     }
+    let siblings = super::siblings::sibling_member_ids(config, Some(sender));
+    if siblings
+        .iter()
+        .any(|s| s == adi_mesh::fleet::LOCAL_SIBLING_ID)
+    {
+        return true;
+    }
     room.participants.iter().any(|p| {
-        p.kind == CustomChatParticipantKind::User && p.id.eq_ignore_ascii_case(sender.petname)
+        p.kind == CustomChatParticipantKind::User
+            && siblings.iter().any(|sid| p.id.eq_ignore_ascii_case(sid))
     })
 }
 
@@ -992,6 +1002,7 @@ fn build_reply_ref(room: &CustomChatRoom, reply_to_id: Option<&str>) -> Option<C
 }
 
 /// Apply an in-place edit to a human message authored by `sender` inside `room`.
+/// Edit an existing human message in `room` authored by `sender` (or any confirmed sibling).
 ///
 /// Updates any `reply_to` quote previews in the room that reference the edited message.
 /// Returns `Ok(true)` if the message text changed, `Ok(false)` if unchanged, or `Err((status, msg))`.
@@ -1001,18 +1012,30 @@ pub fn apply_custom_chat_message_edit(
     message_id: &str,
     new_text: &str,
 ) -> Result<bool, (u16, String)> {
+    let viewer_id = custom_chat_viewer_id(sender);
+    apply_custom_chat_message_edit_for_ids(room, &[viewer_id], message_id, new_text)
+}
+
+/// Same as [`apply_custom_chat_message_edit`], allowing any sibling viewer id in `viewer_ids`.
+pub fn apply_custom_chat_message_edit_for_ids(
+    room: &mut CustomChatRoom,
+    viewer_ids: &[String],
+    message_id: &str,
+    new_text: &str,
+) -> Result<bool, (u16, String)> {
     let message_id = message_id.trim();
     if message_id.is_empty() {
         return Err((400, "message_id is required".to_string()));
     }
     let trimmed = new_text.trim();
-    let viewer_id = custom_chat_viewer_id(sender);
     let Some(idx) = room.messages.iter().position(|m| m.id == message_id) else {
         return Err((404, "message not found".to_string()));
     };
     let target = &room.messages[idx];
     if target.sender_kind != CustomChatParticipantKind::User
-        || !target.sender_id.eq_ignore_ascii_case(&viewer_id)
+        || !viewer_ids
+            .iter()
+            .any(|vid| target.sender_id.eq_ignore_ascii_case(vid))
     {
         return Err((403, "you can only edit your own messages".to_string()));
     }
@@ -1057,12 +1080,31 @@ fn valid_reaction_emoji(raw: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-/// Toggle an emoji reaction by `sender` on `message_id` inside `room`.
+/// Toggle an emoji reaction by `sender` (or any confirmed sibling) on `message_id` inside `room`.
 ///
 /// Returns `Ok(true)` when the message's reactions changed, or `Err((status, msg))`.
 pub fn apply_custom_chat_message_reaction(
     room: &mut CustomChatRoom,
     sender: Option<FleetSender<'_>>,
+    message_id: &str,
+    emoji: &str,
+) -> Result<bool, (u16, String)> {
+    let viewer_id = custom_chat_viewer_id(sender);
+    apply_custom_chat_message_reaction_for_ids(
+        room,
+        &viewer_id,
+        &[viewer_id.clone()],
+        message_id,
+        emoji,
+    )
+}
+
+/// Same as [`apply_custom_chat_message_reaction`], recognizing any confirmed sibling id in
+/// `viewer_ids` as the same reactor.
+pub fn apply_custom_chat_message_reaction_for_ids(
+    room: &mut CustomChatRoom,
+    viewer_id: &str,
+    viewer_ids: &[String],
     message_id: &str,
     emoji: &str,
 ) -> Result<bool, (u16, String)> {
@@ -1080,20 +1122,19 @@ pub fn apply_custom_chat_message_reaction(
         return Err((400, "cannot react to system notices".to_string()));
     }
 
-    let viewer_id = custom_chat_viewer_id(sender);
     let reactions = &mut room.messages[idx].reactions;
     if let Some(pos) = reactions.iter().position(|r| r.emoji == emoji) {
         if let Some(user_pos) = reactions[pos]
             .users
             .iter()
-            .position(|u| u.eq_ignore_ascii_case(&viewer_id))
+            .position(|u| viewer_ids.iter().any(|vid| u.eq_ignore_ascii_case(vid)))
         {
             reactions[pos].users.remove(user_pos);
             if reactions[pos].users.is_empty() {
                 reactions.remove(pos);
             }
         } else {
-            reactions[pos].users.push(viewer_id);
+            reactions[pos].users.push(viewer_id.to_string());
         }
     } else {
         if reactions.len() >= MAX_REACTIONS_PER_MESSAGE {
@@ -1104,7 +1145,7 @@ pub fn apply_custom_chat_message_reaction(
         }
         reactions.push(CustomChatReaction {
             emoji: emoji.to_string(),
-            users: vec![viewer_id],
+            users: vec![viewer_id.to_string()],
         });
     }
     Ok(true)
@@ -1656,10 +1697,20 @@ pub fn custom_chat_summary_for_viewer(
     viewer_id: &str,
     read_state: &super::chat_reads::ChatReadState,
 ) -> CustomChatSummary {
+    custom_chat_summary_for_viewer_ids(room, running_agents, &[viewer_id.to_string()], read_state)
+}
+
+#[must_use]
+pub fn custom_chat_summary_for_viewer_ids(
+    room: &CustomChatRoom,
+    running_agents: Vec<String>,
+    viewer_ids: &[String],
+    read_state: &super::chat_reads::ChatReadState,
+) -> CustomChatSummary {
     let unread_count = if room.hidden {
         0
     } else {
-        super::chat_reads::unread_messages_in_room(room, viewer_id, read_state)
+        super::chat_reads::unread_messages_in_room_for_ids(room, viewer_ids, read_state)
     };
     custom_chat_summary_with_unread(room, running_agents, unread_count)
 }
@@ -1721,6 +1772,7 @@ pub fn custom_chat_get(store: &Agents, id: &str) -> Response {
         sync_errors: Vec::new(),
         pending_questions,
         viewer_id: Some("local".to_string()),
+        viewer_siblings: super::siblings::sibling_member_ids(store.config(), None),
     })
 }
 
@@ -1849,10 +1901,12 @@ pub fn custom_chat_message(
     }
 
     let viewer_id = custom_chat_viewer_id(sender);
+    let canonical_id = super::siblings::canonical_sibling_viewer_id(store.config(), sender);
+    let viewer_siblings = super::siblings::sibling_member_ids(store.config(), sender);
     if let Some(last) = room.messages.last() {
         let _ = super::chat_reads::record_custom_chat_read(
             store.config(),
-            &viewer_id,
+            &canonical_id,
             &room.id,
             Some(last.id.clone()),
             last.at,
@@ -1868,6 +1922,7 @@ pub fn custom_chat_message(
         sync_errors: Vec::new(),
         pending_questions,
         viewer_id: Some(viewer_id),
+        viewer_siblings,
     })
 }
 
@@ -1895,8 +1950,13 @@ pub fn custom_chat_edit_message(
         return error(403, "you are not a participant in this custom chat");
     }
 
-    let edited = match apply_custom_chat_message_edit(&mut room, sender, &req.message_id, &req.text)
-    {
+    let viewer_siblings = super::siblings::sibling_member_ids(store.config(), sender);
+    let edited = match apply_custom_chat_message_edit_for_ids(
+        &mut room,
+        &viewer_siblings,
+        &req.message_id,
+        &req.text,
+    ) {
         Ok(edited) => edited,
         Err((status, msg)) => return error(status, &msg),
     };
@@ -1918,6 +1978,7 @@ pub fn custom_chat_edit_message(
         sync_errors: Vec::new(),
         pending_questions,
         viewer_id: Some(custom_chat_viewer_id(sender)),
+        viewer_siblings,
     })
 }
 
@@ -1945,11 +2006,18 @@ pub fn custom_chat_react_message(
         return error(403, "you are not a participant in this custom chat");
     }
 
-    let reacted =
-        match apply_custom_chat_message_reaction(&mut room, sender, &req.message_id, &req.emoji) {
-            Ok(reacted) => reacted,
-            Err((status, msg)) => return error(status, &msg),
-        };
+    let viewer_id = custom_chat_viewer_id(sender);
+    let viewer_siblings = super::siblings::sibling_member_ids(store.config(), sender);
+    let reacted = match apply_custom_chat_message_reaction_for_ids(
+        &mut room,
+        &viewer_id,
+        &viewer_siblings,
+        &req.message_id,
+        &req.emoji,
+    ) {
+        Ok(reacted) => reacted,
+        Err((status, msg)) => return error(status, &msg),
+    };
 
     let (synced, running_agents, pending_questions) =
         sync_local_room_agent_turns_detailed(store, &mut room);
@@ -1967,7 +2035,8 @@ pub fn custom_chat_react_message(
         dispatch_errors: Vec::new(),
         sync_errors: Vec::new(),
         pending_questions,
-        viewer_id: Some(custom_chat_viewer_id(sender)),
+        viewer_id: Some(viewer_id),
+        viewer_siblings,
     })
 }
 
@@ -2005,6 +2074,7 @@ pub fn custom_chat_update(store: &Agents, body: &[u8]) -> Response {
         sync_errors: Vec::new(),
         pending_questions,
         viewer_id: Some("local".to_string()),
+        viewer_siblings: super::siblings::sibling_member_ids(store.config(), None),
     })
 }
 

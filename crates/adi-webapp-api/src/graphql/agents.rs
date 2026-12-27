@@ -307,8 +307,9 @@ fn filter_runs<'a>(
 ) -> Vec<&'a AgentRunInfo> {
     let run_filter = filter.and_then(RunFilter::from_query);
     let sender = caller.map(super::GraphqlCaller::as_fleet_sender);
-    let machine = crate::handlers::caller_machine(config, sender);
-    let human_caller = crate::handlers::human_caller(sender, machine.as_deref());
+    let owned_callers = crate::handlers::sibling_human_callers(config, sender);
+    let callers: Vec<adi_agents::launcher::HumanCaller<'_>> =
+        owned_callers.iter().map(|c| c.as_borrowed()).collect();
     runs.iter()
         .filter(|r| match hidden {
             Some(false) => !r.hidden || r.pending_question.is_some(),
@@ -319,7 +320,7 @@ fn filter_runs<'a>(
             None => true,
             Some(RunFilter::Starred) => r.starred || agent_starred,
             Some(RunFilter::Me) => {
-                adi_agents::launcher::matches_human_caller(&r.launched_by, human_caller)
+                adi_agents::launcher::matches_any_human_caller(&r.launched_by, &callers)
             }
             Some(RunFilter::Mine) => adi_agents::launcher::is_human(&r.launched_by),
         })

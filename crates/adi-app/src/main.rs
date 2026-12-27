@@ -1509,6 +1509,19 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
             handlers::user_profile_save(agents.config(), &req.body, fleet_sender(req))
         }
         ("GET", "/api/user/profiles") => handlers::user_profiles_list(agents.config()),
+        ("GET", "/api/siblings") => handlers::siblings_me(projects.config(), fleet_sender(req)),
+        ("POST", "/api/siblings/request") => {
+            handlers::siblings_request(projects.config(), &req.body, fleet_sender(req))
+        }
+        ("POST", "/api/siblings/confirm") => {
+            handlers::siblings_confirm(projects.config(), &req.body, fleet_sender(req))
+        }
+        ("POST", "/api/siblings/cancel") => {
+            handlers::siblings_cancel(projects.config(), &req.body, fleet_sender(req))
+        }
+        ("POST", "/api/siblings/unlink") => {
+            handlers::siblings_unlink(projects.config(), &req.body, fleet_sender(req))
+        }
         ("POST", "/api/user/avatar") => handlers::upload_user_avatar(
             agents.config(),
             req.header("content-type").unwrap_or(""),

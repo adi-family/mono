@@ -858,9 +858,10 @@ pub(crate) async fn list_for(app: &Arc<App>, sender: Option<FleetSender<'_>>) ->
     };
 
     let now_ms = handlers::custom_chat_now_ms();
-    let viewer_id = handlers::custom_chat_viewer_id(sender);
+    let canonical_id = handlers::canonical_sibling_viewer_id(app.agents.config(), sender);
+    let viewer_siblings = handlers::sibling_member_ids(app.agents.config(), sender);
     let read_state =
-        handlers::load_chat_read_state(app.agents.config(), &viewer_id).unwrap_or_default();
+        handlers::load_chat_read_state(app.agents.config(), &canonical_id).unwrap_or_default();
     let mut summaries = Vec::with_capacity(rooms.len());
 
     for room in rooms {
@@ -929,10 +930,10 @@ pub(crate) async fn list_for(app: &Arc<App>, sender: Option<FleetSender<'_>>) ->
             ensure_background_room_watcher(Arc::clone(app), current.id.clone());
         }
 
-        summaries.push(handlers::custom_chat_summary_for_viewer(
+        summaries.push(handlers::custom_chat_summary_for_viewer_ids(
             &current,
             running_agents,
-            &viewer_id,
+            &viewer_siblings,
             &read_state,
         ));
     }
@@ -982,6 +983,7 @@ pub(crate) async fn get_for(app: &Arc<App>, id: &str, sender: Option<FleetSender
         sync_errors: sync.sync_errors,
         pending_questions: sync.pending_questions,
         viewer_id: Some(handlers::custom_chat_viewer_id(sender)),
+        viewer_siblings: handlers::sibling_member_ids(app.agents.config(), sender),
     })
 }
 
@@ -1071,10 +1073,12 @@ pub(crate) async fn message(
     }
 
     let viewer_id = handlers::custom_chat_viewer_id(sender);
+    let canonical_id = handlers::canonical_sibling_viewer_id(app.agents.config(), sender);
+    let viewer_siblings = handlers::sibling_member_ids(app.agents.config(), sender);
     if let Some(last) = room.messages.last() {
         let _ = handlers::record_custom_chat_read(
             app.agents.config(),
-            &viewer_id,
+            &canonical_id,
             &room.id,
             Some(last.id.clone()),
             last.at,
@@ -1094,6 +1098,7 @@ pub(crate) async fn message(
         sync_errors: sync.sync_errors,
         pending_questions: sync.pending_questions,
         viewer_id: Some(viewer_id),
+        viewer_siblings,
     })
 }
 
@@ -1126,9 +1131,10 @@ pub(crate) async fn edit_message(
     }
 
     let base = room.clone();
-    let edited = match handlers::apply_custom_chat_message_edit(
+    let viewer_siblings = handlers::sibling_member_ids(app.agents.config(), sender);
+    let edited = match handlers::apply_custom_chat_message_edit_for_ids(
         &mut room,
-        sender,
+        &viewer_siblings,
         &req.message_id,
         &req.text,
     ) {
@@ -1155,6 +1161,7 @@ pub(crate) async fn edit_message(
         sync_errors: sync.sync_errors,
         pending_questions: sync.pending_questions,
         viewer_id: Some(handlers::custom_chat_viewer_id(sender)),
+        viewer_siblings,
     })
 }
 
@@ -1187,9 +1194,12 @@ pub(crate) async fn react_message(
     }
 
     let base = room.clone();
-    let reacted = match handlers::apply_custom_chat_message_reaction(
+    let viewer_id = handlers::custom_chat_viewer_id(sender);
+    let viewer_siblings = handlers::sibling_member_ids(app.agents.config(), sender);
+    let reacted = match handlers::apply_custom_chat_message_reaction_for_ids(
         &mut room,
-        sender,
+        &viewer_id,
+        &viewer_siblings,
         &req.message_id,
         &req.emoji,
     ) {
@@ -1215,7 +1225,8 @@ pub(crate) async fn react_message(
         dispatch_errors: Vec::new(),
         sync_errors: sync.sync_errors,
         pending_questions: sync.pending_questions,
-        viewer_id: Some(handlers::custom_chat_viewer_id(sender)),
+        viewer_id: Some(viewer_id),
+        viewer_siblings,
     })
 }
 
@@ -1269,6 +1280,7 @@ pub(crate) async fn update(
         sync_errors: sync.sync_errors,
         pending_questions: sync.pending_questions,
         viewer_id: Some(handlers::custom_chat_viewer_id(sender)),
+        viewer_siblings: handlers::sibling_member_ids(app.agents.config(), sender),
     })
 }
 

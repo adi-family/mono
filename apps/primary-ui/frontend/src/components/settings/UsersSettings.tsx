@@ -32,12 +32,14 @@ import {
   indexReachByNode,
   loadFleetDashboards,
   loadFleetReach,
+  loadSiblings,
   loadUserInvites,
   loadUsers,
   nodeAppHost,
   nodeAppUrl,
   normalizeRole,
   reachDisplay,
+  siblingsKey,
   userInvitesKey,
   usersKey,
   type FleetJoined,
@@ -51,6 +53,7 @@ import { InviteCreator } from "./users/InviteCreator";
 import { MintedInviteCard, type MintedInvite } from "./users/MintedInviteCard";
 import { OpenInvitesList } from "./users/OpenInvitesList";
 import { PendingNicknameBanner } from "./users/PendingNicknameBanner";
+import { SiblingsPanel } from "./users/SiblingsPanel";
 import { UserCard } from "./users/UserCard";
 import { useUserActions } from "./users/useUserActions";
 
@@ -95,6 +98,12 @@ export function UsersSettings() {
     queryKey: aclCatalogKey(source),
     queryFn: loadAclCatalog(source),
     staleTime: 5 * 60_000,
+    retry: false,
+  });
+
+  const siblingsQuery = useQuery({
+    queryKey: siblingsKey(source),
+    queryFn: loadSiblings(source),
     retry: false,
   });
 
@@ -479,6 +488,8 @@ export function UsersSettings() {
               </div>
             )}
 
+            {siblingsQuery.data && <SiblingsPanel state={siblingsQuery.data} actions={actions} />}
+
             {nodes.length === 0 ? (
               <div
                 data-slot="users-empty"
@@ -550,18 +561,33 @@ export function UsersSettings() {
                   </div>
                 ) : (
                   <div data-slot="users-list" className="space-y-3">
-                    {visibleNodes.map((node) => (
-                      <UserCard
-                        key={node.petname}
-                        node={node}
-                        aclCatalog={aclCatalogQuery.data}
-                        actions={actions}
-                        nowUnix={nowUnix}
-                        onRequestUnpair={(target) =>
-                          setConfirmTarget({ kind: "unpair", node: target })
-                        }
-                      />
-                    ))}
+                    {visibleNodes.map((node) => {
+                      const sib = siblingsQuery.data;
+                      const siblingStatus:
+                        "confirmed" | "incoming" | "outgoing" | "none" | undefined =
+                        !sib || node.petname === sib.self_id
+                          ? undefined
+                          : sib.siblings.includes(node.petname)
+                            ? "confirmed"
+                            : sib.incoming.some((r) => r.from === node.petname)
+                              ? "incoming"
+                              : sib.outgoing.some((r) => r.to === node.petname)
+                                ? "outgoing"
+                                : "none";
+                      return (
+                        <UserCard
+                          key={node.petname}
+                          node={node}
+                          aclCatalog={aclCatalogQuery.data}
+                          actions={actions}
+                          nowUnix={nowUnix}
+                          siblingStatus={siblingStatus}
+                          onRequestUnpair={(target) =>
+                            setConfirmTarget({ kind: "unpair", node: target })
+                          }
+                        />
+                      );
+                    })}
                   </div>
                 )}
 

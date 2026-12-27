@@ -22,6 +22,7 @@ import { routeNode, sourceKey } from "./app-chat-sources";
 import { folderAgentItemKey, folderPinnedItemKey, folderThreadItemKey } from "./chat-folders";
 import type { CustomChatSummary } from "./custom-chats";
 import { liveHub } from "./live-ws";
+import { aclMeKey, loadMyAcl } from "./acl";
 import { isLaunchedByOtherHuman } from "./notifications-api";
 import { getUserProfile, savedUserProfile } from "./user-profiles";
 import {
@@ -438,6 +439,24 @@ export function ChatUnreadProvider({ children }: { children: ReactNode }) {
     return map;
   }, [activeSources, viewerProfileResults]);
 
+  const aclMeResults = useQueries({
+    queries: activeSources.map((source) => ({
+      queryKey: aclMeKey(source),
+      queryFn: loadMyAcl(source),
+      staleTime: 60_000,
+      retry: false,
+    })),
+    combine: (results) => results.map(({ data }) => data?.siblings),
+  });
+  const viewerSiblingsBySource = useMemo(() => {
+    const map = new Map<string, string[]>();
+    activeSources.forEach((source, index) => {
+      const siblings = aclMeResults[index];
+      if (siblings && siblings.length > 0) map.set(sourceKey(source), siblings);
+    });
+    return map;
+  }, [activeSources, aclMeResults]);
+
   const [conversationCacheRev, setConversationCacheRev] = useState(0);
   useEffect(() => {
     const cache = queryClient.getQueryCache();
@@ -464,7 +483,8 @@ export function ChatUnreadProvider({ children }: { children: ReactNode }) {
       for (const row of rows) {
         const srcKey = sourceKey(row.source);
         const viewerMachine = viewerMachineBySource.get(srcKey);
-        if (isLaunchedByOtherHuman(row, viewerMachine)) {
+        const viewerSiblings = viewerSiblingsBySource.get(srcKey);
+        if (isLaunchedByOtherHuman(row, viewerMachine, viewerSiblings)) {
           excluded.add(`${srcKey}\0${chatConversationUnreadKey(row.agent, row.runId)}`);
         }
       }
@@ -485,7 +505,7 @@ export function ChatUnreadProvider({ children }: { children: ReactNode }) {
       if (Array.isArray(data?.items)) inspect(data.items);
     }
     return excluded;
-  }, [conversationCacheRev, queryClient, viewerMachineBySource]);
+  }, [conversationCacheRev, queryClient, viewerMachineBySource, viewerSiblingsBySource]);
 
   const filteredStatesBySource = useMemo(() => {
     if (excludedUnreadKeys.size === 0) return statesBySource;

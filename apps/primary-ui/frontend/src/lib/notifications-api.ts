@@ -322,19 +322,39 @@ function normalizeViewerMachine(viewerMachine: string | null | undefined): strin
   return trimmed;
 }
 
+function matchesSiblingLauncher(
+  parsed: ReturnType<typeof parseHumanLauncher>,
+  viewerSiblings?: readonly string[] | null,
+): boolean {
+  if (!parsed.isHuman || !viewerSiblings || viewerSiblings.length === 0) return false;
+  const normalized = viewerSiblings.map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (normalized.length === 0) return false;
+  if (parsed.machine !== null && normalized.includes(parsed.machine.toLowerCase())) {
+    return true;
+  }
+  if (parsed.user === null && normalized.includes("local")) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Canonical "Started by me" check matching the backend's `?filter=me` and notifications feed.
  * When `viewerMachine` (the caller's fleet petname on a remote node, e.g. from `/api/user/profile`)
  * is provided and `launchedBy` carries `@<machine>`, both username and machine must match so peers
  * sharing a credential username (e.g. `adi@igors-macbook-pro` vs `adi@teremec`) stay separate.
+ * When `viewerSiblings` carries confirmed sibling member ids (`me + sibling deviceIds`), launches
+ * from any confirmed sibling also count as started by me.
  */
 export function isConversationStartedByMe(
   conversation: Pick<Conversation, "launchedBy" | "askingUser" | "source"> | null | undefined,
   viewerMachine?: string | null,
+  viewerSiblings?: readonly string[] | null,
 ): boolean {
   if (!conversation) return false;
   const parsed = parseHumanLauncher(conversation.launchedBy);
   if (!parsed.isHuman) return false;
+  if (matchesSiblingLauncher(parsed, viewerSiblings)) return true;
   const expectedUser = conversation.askingUser ?? null;
   if (parsed.user !== expectedUser) return false;
   const machine = normalizeViewerMachine(viewerMachine);
@@ -354,16 +374,18 @@ export function isConversationStartedByMe(
  * (for example `human:adi@teremec` when viewing a remote node as `igors-macbook-pro`, or
  * `human:slava@teremec` on the local machine).
  *
- * Returns `false` for the viewer's own launches, legacy unattributed runs (`""`), `automation`,
- * and `agent:*` runs.
+ * Returns `false` for the viewer's own launches (including confirmed siblings), legacy unattributed
+ * runs (`""`), `automation`, and `agent:*` runs.
  */
 export function isLaunchedByOtherHuman(
   conversation: Pick<Conversation, "launchedBy" | "askingUser" | "source"> | null | undefined,
   viewerMachine?: string | null,
+  viewerSiblings?: readonly string[] | null,
 ): boolean {
   if (!conversation) return false;
   const parsed = parseHumanLauncher(conversation.launchedBy);
   if (!parsed.isHuman) return false;
+  if (matchesSiblingLauncher(parsed, viewerSiblings)) return false;
 
   if (!conversation.source) {
     if (parsed.user !== null) return true;

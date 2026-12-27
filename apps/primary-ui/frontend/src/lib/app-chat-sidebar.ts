@@ -141,16 +141,17 @@ export function matchesConversationFilter(
   filter: ConversationFilter,
   active: ConversationRef | null,
   viewerMachine?: string | null,
+  viewerSiblings?: readonly string[] | null,
 ): boolean {
   if (sameConversation(conversation, active) || filter === "all") return true;
-  if (isLaunchedByOtherHuman(conversation, viewerMachine)) {
+  if (isLaunchedByOtherHuman(conversation, viewerMachine, viewerSiblings)) {
     return filter === "mine";
   }
   if (filter === "starred") return conversation.agentStarred === true;
   const parsed = parseHumanLauncher(conversation.launchedBy);
   if (!parsed.isHuman) return false;
   if (filter === "mine") return true;
-  return isConversationStartedByMe(conversation, viewerMachine);
+  return isConversationStartedByMe(conversation, viewerMachine, viewerSiblings);
 }
 
 function activity(conversation: Conversation): number {

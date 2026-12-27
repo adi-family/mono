@@ -71,6 +71,7 @@ struct ContentView: View {
                     NodeControlView(
                         node: node,
                         model: model,
+                        chats: chats,
                         telemetry: telemetry,
                         onOpenService: { service, subPath in
                             path.append(FleetRoute.service(
@@ -315,6 +316,9 @@ struct ContentView: View {
                     if node.petname == model.justPaired {
                         Chip(text: "new")
                     }
+                    if let pending = info?.pendingSiblingRequests, pending > 0 {
+                        Chip(text: pending == 1 ? "1 sibling confirm" : "\(pending) sibling confirms")
+                    }
                     Spacer(minLength: 8)
                     if isLoading {
                         ProgressView().controlSize(.mini)
@@ -342,6 +346,11 @@ struct ContentView: View {
                     Text("Now calls itself “\(pending)” (local name unchanged).")
                         .font(ADI.TextStyle.label)
                         .foregroundStyle(ADI.ink3)
+                } else if let sib = info?.siblings, sib.isGrouped {
+                    Text("Siblings: \(sib.siblings.map { sib.displayName(for: $0) }.joined(separator: " · "))")
+                        .font(ADI.TextStyle.label)
+                        .foregroundStyle(ADI.ink3)
+                        .lineLimit(1)
                 }
             }
             .padding(.vertical, 6)
@@ -376,6 +385,7 @@ struct ContentView: View {
 private struct NodeControlView: View {
     let node: Node
     let model: FleetModel
+    let chats: ChatStore
     let telemetry: FleetTelemetryStore
     let onOpenService: (String, String) -> Void
     let onOpenOtherService: () -> Void
@@ -477,7 +487,12 @@ private struct NodeControlView: View {
                 .adiRow()
             }
 
-            // 2. Mesh status (read-only while running; only Start if stopped & permitted)
+            // 2. Sibling accounts (2-machine confirmation)
+            if let sib = info?.siblings {
+                siblingsSection(sib)
+            }
+
+            // 3. Mesh status (read-only while running; only Start if stopped & permitted)
             if let mesh = info?.mesh {
                 Section {
                     HStack(spacing: 10) {
@@ -590,6 +605,158 @@ private struct NodeControlView: View {
             Button("OK", role: .cancel) { failure = nil }
         } message: {
             Text(failure ?? "")
+        }
+    }
+
+    @ViewBuilder
+    private func siblingsSection(_ sib: SiblingsMeDTO) -> some View {
+        let availableCandidates = sib.candidates.filter { candidate in
+            !sib.outgoing.contains(where: { $0.to == candidate.id })
+                && !sib.incoming.contains(where: { $0.from == candidate.id })
+        }
+        Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Text("You are \(sib.displayName(for: sib.selfId))")
+                        .font(ADI.sans(13.5, .medium))
+                        .foregroundStyle(ADI.ink)
+                    Spacer()
+                    if sib.isGrouped {
+                        Chip(text: "\(sib.siblings.count) linked")
+                    }
+                }
+                Text("Link machines that belong to you. Both machines must confirm; chats, awaits, rooms, and unread state then sync across siblings while config stays per machine.")
+                    .font(ADI.TextStyle.label)
+                    .foregroundStyle(ADI.ink3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.vertical, 4)
+            .adiRow()
+
+            ForEach(sib.incoming) { req in
+                HStack(spacing: 10) {
+                    StatusDot(color: ADI.warn)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(sib.displayName(for: req.from))
+                            .font(ADI.sans(14.5, .medium))
+                            .foregroundStyle(ADI.ink)
+                        Text("Wants to link as your sibling account")
+                            .font(ADI.TextStyle.label)
+                            .foregroundStyle(ADI.ink3)
+                    }
+                    Spacer(minLength: 6)
+                    Button("Decline") {
+                        runSiblingAction { try await NodeAPI(node: node.petname).cancelSibling(other: req.from) }
+                    }
+                    .buttonStyle(.adi(.quiet, .small))
+                    .disabled(busy)
+                    Button("Confirm") {
+                        runSiblingAction { try await NodeAPI(node: node.petname).confirmSibling(from: req.from) }
+                    }
+                    .buttonStyle(.adi(.strong, .small))
+                    .disabled(busy)
+                }
+                .padding(.vertical, 4)
+                .adiRow()
+            }
+
+            if sib.isGrouped {
+                ForEach(sib.siblings, id: \.self) { member in
+                    HStack(spacing: 10) {
+                        StatusDot(color: ADI.ok)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(sib.displayName(for: member))
+                                    .font(ADI.sans(14.5, .medium))
+                                    .foregroundStyle(ADI.ink)
+                                if member == sib.selfId {
+                                    Chip(text: "you")
+                                }
+                            }
+                            Text("Grouped as me")
+                                .font(ADI.TextStyle.label)
+                                .foregroundStyle(ADI.ink3)
+                        }
+                        Spacer(minLength: 6)
+                        Button("Unlink") {
+                            runSiblingAction { try await NodeAPI(node: node.petname).unlinkSibling(member: member) }
+                        }
+                        .buttonStyle(.adi(.quiet, .small))
+                        .disabled(busy)
+                    }
+                    .padding(.vertical, 4)
+                    .adiRow()
+                }
+            }
+
+            ForEach(sib.outgoing) { req in
+                HStack(spacing: 10) {
+                    StatusDot(color: ADI.ink3)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(sib.displayName(for: req.to))
+                            .font(ADI.sans(14.5, .medium))
+                            .foregroundStyle(ADI.ink)
+                        Text("Waiting for confirmation on \(req.to)")
+                            .font(ADI.TextStyle.label)
+                            .foregroundStyle(ADI.ink3)
+                    }
+                    Spacer(minLength: 6)
+                    Button("Cancel") {
+                        runSiblingAction { try await NodeAPI(node: node.petname).cancelSibling(other: req.to) }
+                    }
+                    .buttonStyle(.adi(.quiet, .small))
+                    .disabled(busy)
+                }
+                .padding(.vertical, 4)
+                .adiRow()
+            }
+
+            ForEach(availableCandidates) { candidate in
+                HStack(spacing: 10) {
+                    LucideIcon(icon: candidate.isLocal ? .monitor : .user, size: .sm)
+                        .foregroundStyle(ADI.ink3)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(sib.displayName(for: candidate.id))
+                            .font(ADI.sans(14.5, .regular))
+                            .foregroundStyle(ADI.ink)
+                        if !candidate.isLocal, candidate.label != candidate.id {
+                            Text(candidate.label)
+                                .font(ADI.TextStyle.label)
+                                .foregroundStyle(ADI.ink3)
+                        }
+                    }
+                    Spacer(minLength: 6)
+                    Button {
+                        runSiblingAction { try await NodeAPI(node: node.petname).requestSibling(target: candidate.id) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            LucideIcon(icon: .link, size: .sm)
+                            Text("Link")
+                        }
+                    }
+                    .buttonStyle(.adi(.normal, .small))
+                    .disabled(busy)
+                }
+                .padding(.vertical, 4)
+                .adiRow()
+            }
+        } header: {
+            sectionHeader("Sibling accounts")
+        }
+    }
+
+    private func runSiblingAction(_ work: @escaping () async throws -> SiblingsMeDTO) {
+        guard !busy else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let updated = try await work()
+                telemetry.setSiblings(updated, for: node.petname)
+                await chats.refresh(node.petname)
+            } catch {
+                failure = error.localizedDescription
+            }
         }
     }
 

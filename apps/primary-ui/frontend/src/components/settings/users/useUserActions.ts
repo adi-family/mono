@@ -1,12 +1,13 @@
 import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
-import type { AclPolicy } from "../../../lib/acl";
+import { aclMeKey, type AclPolicy } from "../../../lib/acl";
 import {
   buildInviteRequest,
   fleetDashboardsKey,
   fleetReachKey,
   settingsRequest,
+  siblingsKey,
   userInvitesKey,
   usersKey,
   type FleetDashboards,
@@ -19,6 +20,7 @@ import {
   type FleetState,
   type InviteDraft,
   type NodeServiceRef,
+  type SiblingsMe,
   type UnlockNode,
 } from "../../../lib/users";
 
@@ -32,6 +34,8 @@ export function useUserActions(source?: string) {
   const invitesKey = userInvitesKey(source);
   const reachKey = fleetReachKey(source);
   const dashboardsKey = fleetDashboardsKey(source);
+  const mySiblingsKey = siblingsKey(source);
+  const myAclKey = aclMeKey(source);
   const pending = useRef(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -217,6 +221,35 @@ export function useUserActions(source?: string) {
     );
   }
 
+  async function writeSiblings(
+    label: string,
+    path: string,
+    body: unknown,
+    message?: string,
+  ): Promise<SiblingsMe | null> {
+    if (pending.current) return null;
+    pending.current = true;
+    setBusy(label);
+    setError(null);
+    setNotice(null);
+    try {
+      const state = await settingsRequest<SiblingsMe>(source, path, body);
+      await cache.cancelQueries({ queryKey: mySiblingsKey });
+      cache.setQueryData(mySiblingsKey, state);
+      await cache.invalidateQueries({ queryKey: fleetKey });
+      await cache.invalidateQueries({ queryKey: myAclKey });
+      await cache.invalidateQueries({ queryKey: ["app-chat"] });
+      if (message) setNotice(message);
+      return state;
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "The sibling update failed. Try again.");
+      return null;
+    } finally {
+      pending.current = false;
+      setBusy(null);
+    }
+  }
+
   return {
     busy,
     error,
@@ -308,6 +341,34 @@ export function useUserActions(source?: string) {
         "/fleet/nickname/dismiss",
         { petname },
         `Dismissed nickname update for ${petname}.`,
+      ),
+    requestSibling: (target: string) =>
+      writeSiblings(
+        `sibling-request:${target}`,
+        "/siblings/request",
+        { target },
+        `Requested sibling link with ${target}. Confirm on ${target} to activate.`,
+      ),
+    confirmSibling: (from: string) =>
+      writeSiblings(
+        `sibling-confirm:${from}`,
+        "/siblings/confirm",
+        { from },
+        `Confirmed sibling link with ${from}. Chats and activity now sync across both machines.`,
+      ),
+    cancelSibling: (other: string) =>
+      writeSiblings(
+        `sibling-cancel:${other}`,
+        "/siblings/cancel",
+        { other },
+        `Removed pending sibling request with ${other}.`,
+      ),
+    unlinkSibling: (member?: string) =>
+      writeSiblings(
+        `sibling-unlink:${member ?? "self"}`,
+        "/siblings/unlink",
+        member ? { member } : {},
+        member ? `Unlinked ${member} from its sibling group.` : "Unlinked from sibling group.",
       ),
   };
 }

@@ -54,6 +54,33 @@ const MAX_LABEL: usize = 63;
 /// What a name is sanitized to when nothing usable survives (e.g. a nickname of `"***"`).
 const FALLBACK_NAME: &str = "node";
 
+/// Canonical member id representing this machine's local owner in sibling groups and requests.
+pub const LOCAL_SIBLING_ID: &str = "local";
+
+/// A pending request from `from` asking `to` to join the same sibling group.
+///
+/// Both machines must confirm before their chats and activity merge: `from` creates the request
+/// and `to` confirms it (or creates the reverse request, which confirms immediately).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingRequest {
+    /// Member id that initiated the link (`"local"` or a paired peer's petname).
+    pub from: String,
+    /// Target member id that must confirm (`"local"` or a paired peer's petname).
+    pub to: String,
+    /// Unix seconds when the request was created.
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+/// Result of [`FleetRegistry::request_sibling`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiblingLinkOutcome {
+    /// Waiting for the other machine to confirm.
+    Pending,
+    /// Both machines have confirmed (or were already siblings).
+    Confirmed,
+}
+
 // ---------------------------------------------------------------------------------------
 // B1 — names
 // ---------------------------------------------------------------------------------------
@@ -599,6 +626,13 @@ impl fmt::Display for NicknameChange {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FleetRegistry {
+    /// Confirmed sibling groups: disjoint sets of 2+ member ids (`"local"` or peer petnames)
+    /// that represent the same person across multiple machines.
+    ///
+    /// Declared before table fields (`nodes`, `users`) because TOML requires plain values/arrays
+    /// to precede tables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub siblings: Vec<Vec<String>>,
     /// Paired nodes by petname.
     pub nodes: BTreeMap<String, NodeRecord>,
     /// Username → user id (ADI-MONO-179). The only place a
@@ -607,6 +641,9 @@ pub struct FleetRegistry {
     /// the label, neither of which ever touches this map. See [`resolve_user`](Self::resolve_user).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub users: BTreeMap<String, String>,
+    /// Pending sibling link requests awaiting confirmation from the target machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sibling_requests: Vec<SiblingRequest>,
 }
 
 impl FleetRegistry {
@@ -911,6 +948,7 @@ impl FleetRegistry {
         record.nickname.clone_from(&declared);
         record.pending_nickname = None;
         self.nodes.insert(declared.clone(), record);
+        self.rename_sibling_member(petname, &declared);
         Ok(declared)
     }
 
@@ -952,12 +990,262 @@ impl FleetRegistry {
             bail!("no node is named {from:?} here");
         };
         self.nodes.insert(to.to_string(), record);
+        self.rename_sibling_member(from, to);
         Ok(())
     }
 
     /// Unpair a node, returning the record that was dropped.
     pub fn unpair(&mut self, petname: &str) -> Option<NodeRecord> {
-        self.nodes.remove(petname)
+        let removed = self.nodes.remove(petname);
+        if removed.is_some() {
+            self.remove_sibling_member(petname);
+        }
+        removed
+    }
+
+    // -- B9: sibling accounts -------------------------------------------------------------
+
+    /// Whether `member` names a valid sibling participant on this server (`"local"` or a paired
+    /// peer petname).
+    #[must_use]
+    pub fn has_sibling_member(&self, member: &str) -> bool {
+        member == LOCAL_SIBLING_ID || self.nodes.contains_key(member)
+    }
+
+    /// All confirmed members in `member`'s sibling group (including `member` itself), sorted with
+    /// `"local"` first and then lexicographically. Returns `[member]` when ungrouped.
+    #[must_use]
+    pub fn siblings_of(&self, member: &str) -> Vec<String> {
+        let member = member.trim();
+        if member.is_empty() {
+            return Vec::new();
+        }
+        for group in &self.siblings {
+            if group.iter().any(|m| m == member) {
+                let mut members: Vec<String> = group
+                    .iter()
+                    .filter(|m| m.as_str() == member || self.has_sibling_member(m))
+                    .cloned()
+                    .collect();
+                sort_sibling_members(&mut members);
+                members.dedup();
+                if !members.is_empty() {
+                    return members;
+                }
+            }
+        }
+        vec![member.to_string()]
+    }
+
+    /// Confirmed siblings of `member`, excluding `member` itself. Empty when ungrouped.
+    #[must_use]
+    pub fn other_siblings_of(&self, member: &str) -> Vec<String> {
+        let member = member.trim();
+        self.siblings_of(member)
+            .into_iter()
+            .filter(|m| m != member)
+            .collect()
+    }
+
+    /// Canonical representative id for `member`'s sibling group: `"local"` when the local owner is
+    /// in the group, else the first sorted member id.
+    #[must_use]
+    pub fn canonical_sibling_id(&self, member: &str) -> String {
+        self.siblings_of(member)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| member.trim().to_string())
+    }
+
+    /// All confirmed sibling groups, normalized to valid members only.
+    #[must_use]
+    pub fn normalized_siblings(&self) -> Vec<Vec<String>> {
+        let mut out = Vec::new();
+        for group in &self.siblings {
+            let mut members: Vec<String> = group
+                .iter()
+                .filter(|m| self.has_sibling_member(m))
+                .cloned()
+                .collect();
+            sort_sibling_members(&mut members);
+            members.dedup();
+            if members.len() >= 2 {
+                out.push(members);
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Request a sibling link from `from` to `to`.
+    ///
+    /// If `to` (or any already-confirmed sibling of `to`) has already requested `from` (or any
+    /// already-confirmed sibling of `from`), the link confirms immediately and both groups merge.
+    ///
+    /// # Errors
+    /// If either member is unknown or `from == to`.
+    pub fn request_sibling(&mut self, from: &str, to: &str) -> anyhow::Result<SiblingLinkOutcome> {
+        let from = from.trim();
+        let to = to.trim();
+        ensure!(
+            self.has_sibling_member(from),
+            "unknown sibling member {from:?}"
+        );
+        ensure!(self.has_sibling_member(to), "unknown sibling member {to:?}");
+        ensure!(from != to, "cannot link {from:?} with itself");
+
+        let from_group = self.siblings_of(from);
+        if from_group.iter().any(|m| m == to) {
+            return Ok(SiblingLinkOutcome::Confirmed);
+        }
+        let to_group = self.siblings_of(to);
+
+        // Mutual confirmation: if the other side already requested us, merge immediately.
+        let has_reverse = self.sibling_requests.iter().any(|req| {
+            to_group.iter().any(|m| m == &req.from) && from_group.iter().any(|m| m == &req.to)
+        });
+        if has_reverse {
+            self.merge_sibling_groups(from, to);
+            return Ok(SiblingLinkOutcome::Confirmed);
+        }
+
+        // Idempotent if the same directional request (between these groups) is already pending.
+        let already_pending = self.sibling_requests.iter().any(|req| {
+            from_group.iter().any(|m| m == &req.from) && to_group.iter().any(|m| m == &req.to)
+        });
+        if !already_pending {
+            self.sibling_requests.push(SiblingRequest {
+                from: from.to_string(),
+                to: to.to_string(),
+                created_at: adi_config::now_unix(),
+            });
+        }
+        Ok(SiblingLinkOutcome::Pending)
+    }
+
+    /// Confirm an incoming pending sibling request sent by `from` to `confirmer` (or any
+    /// already-confirmed sibling of `confirmer`).
+    ///
+    /// # Errors
+    /// If no matching pending request exists.
+    pub fn confirm_sibling(&mut self, confirmer: &str, from: &str) -> anyhow::Result<()> {
+        let confirmer = confirmer.trim();
+        let from = from.trim();
+        ensure!(
+            self.has_sibling_member(confirmer),
+            "unknown sibling member {confirmer:?}"
+        );
+        ensure!(
+            self.has_sibling_member(from),
+            "unknown sibling member {from:?}"
+        );
+        let confirmer_group = self.siblings_of(confirmer);
+        let from_group = self.siblings_of(from);
+        let matches = self.sibling_requests.iter().any(|req| {
+            from_group.iter().any(|m| m == &req.from)
+                && confirmer_group.iter().any(|m| m == &req.to)
+        });
+        ensure!(
+            matches,
+            "no pending sibling request from {from:?} to {confirmer:?}"
+        );
+        self.merge_sibling_groups(confirmer, from);
+        Ok(())
+    }
+
+    /// Cancel an outgoing pending request or decline an incoming pending request between `actor`
+    /// (or its siblings) and `other` (or its siblings). Returns `true` if any request was removed.
+    pub fn cancel_sibling_request(&mut self, actor: &str, other: &str) -> bool {
+        let actor = actor.trim();
+        let other = other.trim();
+        let actor_group = self.siblings_of(actor);
+        let other_group = self.siblings_of(other);
+        let before = self.sibling_requests.len();
+        self.sibling_requests.retain(|req| {
+            let forward = actor_group.iter().any(|m| m == &req.from)
+                && other_group.iter().any(|m| m == &req.to);
+            let reverse = other_group.iter().any(|m| m == &req.from)
+                && actor_group.iter().any(|m| m == &req.to);
+            !(forward || reverse)
+        });
+        self.sibling_requests.len() != before
+    }
+
+    /// Remove `member` from its confirmed sibling group. Dissolves the group if fewer than two
+    /// members remain. Returns `true` if `member` was in a group.
+    pub fn unlink_sibling(&mut self, member: &str) -> bool {
+        let member = member.trim();
+        let mut changed = false;
+        for group in &mut self.siblings {
+            let before = group.len();
+            group.retain(|m| m != member);
+            if group.len() != before {
+                changed = true;
+            }
+        }
+        if changed {
+            self.normalize_siblings();
+        }
+        changed
+    }
+
+    fn merge_sibling_groups(&mut self, a: &str, b: &str) {
+        let mut merged = self.siblings_of(a);
+        merged.extend(self.siblings_of(b));
+        sort_sibling_members(&mut merged);
+        merged.dedup();
+        self.siblings
+            .retain(|g| !g.iter().any(|m| merged.contains(m)));
+        if merged.len() >= 2 {
+            self.siblings.push(merged.clone());
+        }
+        // Drop any pending requests whose endpoints are now in the same sibling group.
+        self.sibling_requests
+            .retain(|req| !(merged.contains(&req.from) && merged.contains(&req.to)));
+        self.normalize_siblings();
+    }
+
+    fn rename_sibling_member(&mut self, from: &str, to: &str) {
+        for group in &mut self.siblings {
+            for member in group {
+                if member == from {
+                    *member = to.to_string();
+                }
+            }
+        }
+        for req in &mut self.sibling_requests {
+            if req.from == from {
+                req.from = to.to_string();
+            }
+            if req.to == from {
+                req.to = to.to_string();
+            }
+        }
+        self.normalize_siblings();
+    }
+
+    fn remove_sibling_member(&mut self, petname: &str) {
+        for group in &mut self.siblings {
+            group.retain(|m| m != petname);
+        }
+        self.sibling_requests
+            .retain(|req| req.from != petname && req.to != petname);
+        self.normalize_siblings();
+    }
+
+    fn normalize_siblings(&mut self) {
+        let valid_groups = self.normalized_siblings();
+        self.siblings = valid_groups;
+        let requests = std::mem::take(&mut self.sibling_requests);
+        self.sibling_requests = requests
+            .into_iter()
+            .filter(|req| {
+                req.from != req.to
+                    && self.has_sibling_member(&req.from)
+                    && self.has_sibling_member(&req.to)
+                    && !self.siblings_of(&req.from).contains(&req.to)
+            })
+            .collect();
     }
 
     // -- B8: users -------------------------------------------------------------------------
@@ -1028,6 +1316,17 @@ pub fn random_user_id() -> String {
         id.push(USER_ID_ALPHABET[usize::from(bits5(&bytes, i * 5))] as char);
     }
     id
+}
+
+/// Sort sibling members canonically: `"local"` first, then lexicographical petname order.
+fn sort_sibling_members(members: &mut [String]) {
+    members.sort_by(
+        |a, b| match (a == LOCAL_SIBLING_ID, b == LOCAL_SIBLING_ID) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => a.cmp(b),
+        },
+    );
 }
 
 /// 5 bits of `bytes`, starting at bit offset `offset` (bit 0 is the MSB of `bytes[0]`).
@@ -1914,5 +2213,101 @@ grants = ["ftp:*"]
             "so identical passwords store differently"
         );
         assert!(a.verify("igor", "hunter2") && b.verify("igor", "hunter2"));
+    }
+
+    // -- B9: sibling accounts ------------------------------------------------------------
+
+    #[test]
+    fn sibling_request_requires_two_machine_confirmation_and_merges_transitively() {
+        let mut reg = FleetRegistry::default();
+        let a = pair_ok(&mut reg, &some_key(), "macbook");
+        let b = pair_ok(&mut reg, &some_key(), "iphone");
+        let c = pair_ok(&mut reg, &some_key(), "ipad");
+
+        // Local requests iphone -> pending, not yet siblings.
+        assert_eq!(
+            reg.request_sibling(LOCAL_SIBLING_ID, &b).expect("request"),
+            SiblingLinkOutcome::Pending
+        );
+        assert_eq!(reg.siblings_of(LOCAL_SIBLING_ID), vec![LOCAL_SIBLING_ID]);
+        assert_eq!(reg.siblings_of(&b), vec![b.clone()]);
+        assert_eq!(reg.sibling_requests.len(), 1);
+
+        // Wrong target cannot confirm.
+        assert!(reg.confirm_sibling(&a, LOCAL_SIBLING_ID).is_err());
+
+        // Target confirms -> both see [local, iphone].
+        reg.confirm_sibling(&b, LOCAL_SIBLING_ID).expect("confirm");
+        assert_eq!(
+            reg.siblings_of(LOCAL_SIBLING_ID),
+            vec![LOCAL_SIBLING_ID.to_string(), b.clone()]
+        );
+        assert_eq!(
+            reg.siblings_of(&b),
+            vec![LOCAL_SIBLING_ID.to_string(), b.clone()]
+        );
+        assert!(reg.sibling_requests.is_empty());
+        assert_eq!(reg.canonical_sibling_id(&b), LOCAL_SIBLING_ID);
+
+        // Reverse request auto-confirms when adding a 3rd machine (macbook) to {local, iphone}.
+        assert_eq!(
+            reg.request_sibling(&a, &b).expect("req a->b"),
+            SiblingLinkOutcome::Pending
+        );
+        assert_eq!(
+            reg.request_sibling(LOCAL_SIBLING_ID, &a)
+                .expect("reverse req local->a"),
+            SiblingLinkOutcome::Confirmed
+        );
+        assert_eq!(
+            reg.siblings_of(&a),
+            vec![LOCAL_SIBLING_ID.to_string(), b.clone(), a.clone()]
+        );
+
+        // Unrelated machine c stays separate.
+        assert_eq!(reg.siblings_of(&c), vec![c.clone()]);
+
+        // Rename & unpair keep sibling groups consistent.
+        reg.rename(&b, "igors-iphone").expect("rename");
+        assert_eq!(
+            reg.siblings_of("igors-iphone"),
+            vec![
+                LOCAL_SIBLING_ID.to_string(),
+                "igors-iphone".to_string(),
+                a.clone()
+            ]
+        );
+        assert!(reg.unlink_sibling(&a));
+        assert_eq!(reg.siblings_of(&a), vec![a.clone()]);
+        assert_eq!(
+            reg.siblings_of(LOCAL_SIBLING_ID),
+            vec![LOCAL_SIBLING_ID.to_string(), "igors-iphone".to_string()]
+        );
+        reg.unpair("igors-iphone");
+        assert!(reg.siblings.is_empty());
+    }
+
+    #[test]
+    fn sibling_registry_round_trips_through_toml_file() {
+        let root = scratch("siblings-toml");
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Config::with_root(&root);
+        let mut reg = FleetRegistry::load_from(&store).expect("load");
+        let a = pair_ok(&mut reg, &some_key(), "macbook");
+        let b = pair_ok(&mut reg, &some_key(), "iphone");
+        reg.request_sibling(LOCAL_SIBLING_ID, &a).expect("req 1");
+        reg.confirm_sibling(&a, LOCAL_SIBLING_ID).expect("confirm");
+        reg.request_sibling(&a, &b).expect("req 2");
+        reg.save_to(&store).expect("save");
+
+        let loaded = FleetRegistry::load_from(&store).expect("reload");
+        assert_eq!(
+            loaded.siblings,
+            vec![vec![LOCAL_SIBLING_ID.to_string(), a.clone()]]
+        );
+        assert_eq!(loaded.sibling_requests.len(), 1);
+        assert_eq!(loaded.sibling_requests[0].from, a);
+        assert_eq!(loaded.sibling_requests[0].to, b);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
