@@ -398,6 +398,24 @@ pub(crate) fn run_knowledge(
             no_source,
             json,
         } => {
+            // Every field is optional, so clap accepts a call naming none of them — and without
+            // this, the dispatch below would hand `store.update` a patch that changes nothing and
+            // still print "Updated", which is a write command claiming to have written. Name a
+            // field, or this is just `get` with worse output.
+            if edit_names_nothing(
+                title.as_deref(),
+                body.as_deref(),
+                &tags,
+                no_tag,
+                source.as_deref(),
+                no_source,
+            ) {
+                return Err(
+                    "edit needs at least one of -t/--title, -b/--body, --tag, --no-tag, \
+                     --source, --no-source"
+                        .to_string(),
+                );
+            }
             let base_id = parse_base(&base)?;
             // `-` is the convention for "the body is on stdin"; anything else is the body, and
             // omitting `--body` entirely leaves the note's own text alone.
@@ -841,6 +859,24 @@ fn parse_settings(pairs: Vec<String>) -> Result<BTreeMap<String, String>, String
         .collect()
 }
 
+/// Whether an `edit` call named not one field to change — the hole that let it succeed as a
+/// no-op (ADI-56).
+fn edit_names_nothing(
+    title: Option<&str>,
+    body: Option<&str>,
+    tags: &[String],
+    no_tag: bool,
+    source: Option<&str>,
+    no_source: bool,
+) -> bool {
+    title.is_none()
+        && body.is_none()
+        && tags.is_empty()
+        && !no_tag
+        && source.is_none()
+        && !no_source
+}
+
 /// Accept both `--tag a --tag b` and `--tag a,b`.
 fn split_tags(tags: Vec<String>) -> Vec<String> {
     tags.iter()
@@ -1166,6 +1202,87 @@ mod tests {
             panic!("expected edit");
         };
         assert!(no_tag && no_source);
+    }
+
+    /// ADI-56: `-b` is the short form of `--body` on `edit`, exactly as it is on `add` — and every
+    /// other short form matches across the two as well.
+    #[test]
+    fn edit_takes_the_same_short_flags_as_add() {
+        let KnowledgeCommand::Edit { title, body, .. } = parse(&[
+            "edit",
+            "global/n",
+            "note",
+            "-t",
+            "New title",
+            "-b",
+            "New body",
+        ]) else {
+            panic!("expected edit");
+        };
+        assert_eq!(title.as_deref(), Some("New title"));
+        assert_eq!(body.as_deref(), Some("New body"));
+    }
+
+    /// ADI-56: a call naming no field at all parses (every field on `edit` is optional), but must
+    /// not be mistaken for an edit that actually changed something.
+    #[test]
+    fn edit_naming_no_field_is_recognized_as_empty() {
+        let KnowledgeCommand::Edit {
+            title,
+            body,
+            tags,
+            no_tag,
+            source,
+            no_source,
+            ..
+        } = parse(&["edit", "global/n", "note"])
+        else {
+            panic!("expected edit");
+        };
+        assert!(edit_names_nothing(
+            title.as_deref(),
+            body.as_deref(),
+            &tags,
+            no_tag,
+            source.as_deref(),
+            no_source
+        ));
+
+        // Each way of naming a field on its own takes it out of "nothing to do".
+        assert!(!edit_names_nothing(
+            Some("t"),
+            None,
+            &[],
+            false,
+            None,
+            false
+        ));
+        assert!(!edit_names_nothing(
+            None,
+            Some("b"),
+            &[],
+            false,
+            None,
+            false
+        ));
+        assert!(!edit_names_nothing(
+            None,
+            None,
+            &["x".to_string()],
+            false,
+            None,
+            false
+        ));
+        assert!(!edit_names_nothing(None, None, &[], true, None, false));
+        assert!(!edit_names_nothing(
+            None,
+            None,
+            &[],
+            false,
+            Some("s"),
+            false
+        ));
+        assert!(!edit_names_nothing(None, None, &[], false, None, true));
     }
 
     #[test]

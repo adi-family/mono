@@ -210,6 +210,23 @@ pub(crate) fn run_tasks(adi: Adi, command: TasksCommand) -> Result<(), String> {
             cwd,
             json,
         } => {
+            // Every field is optional, so clap accepts a call naming none of them — and without
+            // this, the patch below would change nothing yet still print "Updated", which is a
+            // write command claiming to have written.
+            if edit_names_nothing(
+                title.as_deref(),
+                details.as_deref(),
+                tag.as_deref(),
+                assignee.as_deref(),
+                parent.as_deref(),
+                cwd.as_deref(),
+            ) {
+                return Err(
+                    "edit needs at least one of --title, --details, --tag, --assignee, \
+                     --parent, --cwd"
+                        .to_string(),
+                );
+            }
             let task = store
                 .update(
                     &id,
@@ -394,6 +411,24 @@ fn parse_result(
     }
 }
 
+/// Whether an `edit` call named not one field to change — the hole that let it succeed as a
+/// no-op (ADI-56; see the same check in `knowledge::edit_names_nothing`).
+fn edit_names_nothing(
+    title: Option<&str>,
+    details: Option<&str>,
+    tag: Option<&str>,
+    assignee: Option<&str>,
+    parent: Option<&str>,
+    cwd: Option<&str>,
+) -> bool {
+    title.is_none()
+        && details.is_none()
+        && tag.is_none()
+        && assignee.is_none()
+        && parent.is_none()
+        && cwd.is_none()
+}
+
 /// Print a task in the compact human CLI format.
 fn print_task(task: &TaskView) {
     println!(
@@ -501,5 +536,71 @@ fn print_indented_json(value: &serde_json::Value) {
     let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
     for line in pretty.lines() {
         println!("  {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    /// A parser for this group alone, the way `knowledge`'s tests do it.
+    #[derive(Debug, Parser)]
+    struct Harness {
+        #[command(subcommand)]
+        command: TasksCommand,
+    }
+
+    fn parse(args: &[&str]) -> TasksCommand {
+        Harness::try_parse_from(std::iter::once("tasks").chain(args.iter().copied()))
+            .expect("parses")
+            .command
+    }
+
+    /// ADI-56: a call naming no field at all parses (every field on `edit` is optional), but must
+    /// not be mistaken for an edit that actually changed something.
+    #[test]
+    fn edit_naming_no_field_is_recognized_as_empty() {
+        let TasksCommand::Edit {
+            title,
+            details,
+            tag,
+            assignee,
+            parent,
+            cwd,
+            ..
+        } = parse(&["edit", "task-1"])
+        else {
+            panic!("expected edit");
+        };
+        assert!(edit_names_nothing(
+            title.as_deref(),
+            details.as_deref(),
+            tag.as_deref(),
+            assignee.as_deref(),
+            parent.as_deref(),
+            cwd.as_deref()
+        ));
+
+        let TasksCommand::Edit {
+            title,
+            details,
+            tag,
+            assignee,
+            parent,
+            cwd,
+            ..
+        } = parse(&["edit", "task-1", "--title", "New title"])
+        else {
+            panic!("expected edit");
+        };
+        assert!(!edit_names_nothing(
+            title.as_deref(),
+            details.as_deref(),
+            tag.as_deref(),
+            assignee.as_deref(),
+            parent.as_deref(),
+            cwd.as_deref()
+        ));
     }
 }
