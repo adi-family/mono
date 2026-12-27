@@ -302,85 +302,38 @@ struct ContentView: View {
             return info.healthy ? ADI.ok : ADI.warn
         }()
 
-        return VStack(alignment: .leading, spacing: 10) {
-            NavigationLink(value: FleetRoute.node(node)) {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 8) {
-                        StatusDot(color: statusColor)
-                        Text(node.petname)
-                            .font(ADI.sans(15.5, .semibold))
-                            .foregroundStyle(ADI.ink)
-                            .lineLimit(1)
-                        if node.petname == model.justPaired {
-                            Chip(text: "new")
-                        }
-                        if let version = info?.system?.version {
-                            Text(version)
-                                .font(ADI.mono(11.5))
-                                .foregroundStyle(ADI.ink3)
-                        }
-                        Spacer(minLength: 8)
-                        Text(node.shortKey)
-                            .font(ADI.mono(11.5))
-                            .foregroundStyle(ADI.ink3)
-                    }
-
-                    if isLoading {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.mini)
-                            Text("Checking machine status…")
-                                .font(ADI.TextStyle.small)
-                                .foregroundStyle(ADI.ink3)
-                        }
-                    } else if let info, info.online {
-                        HStack(spacing: 6) {
-                            if info.totalServices > 0 {
-                                Text("\(info.runningServices)/\(info.totalServices) services")
-                                    .monospacedDigit()
-                            }
-                            if let mesh = info.mesh {
-                                Text("·")
-                                Text(mesh.running ? "Mesh on" : "Mesh off")
-                                    .foregroundStyle(mesh.running ? ADI.ink2 : ADI.warn)
-                            }
-                        }
-                        .font(ADI.TextStyle.label)
-                        .foregroundStyle(ADI.ink3)
+        return NavigationLink(value: FleetRoute.node(node)) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    StatusDot(color: statusColor)
+                    Text(node.petname)
+                        .font(ADI.sans(15.5, .semibold))
+                        .foregroundStyle(ADI.ink)
                         .lineLimit(1)
-                    } else if let failure = info?.failure {
-                        Text(failure)
+                    if node.petname == model.justPaired {
+                        Chip(text: "new")
+                    }
+                    Spacer(minLength: 8)
+                    if isLoading {
+                        ProgressView().controlSize(.mini)
+                    } else if let info, info.online, info.totalServices > 0 {
+                        Text("\(info.runningServices)/\(info.totalServices) services")
+                            .font(ADI.TextStyle.small.monospacedDigit())
+                            .foregroundStyle(ADI.ink3)
+                    } else if info != nil, info?.online == false {
+                        Text("Offline")
                             .font(ADI.TextStyle.small)
                             .foregroundStyle(ADI.err)
-                            .lineLimit(2)
-                    }
-
-                    if node.renamedItself, let pending = node.pending_nickname {
-                        Text("Now calls itself “\(pending)” (local name unchanged).")
-                            .font(ADI.TextStyle.label)
-                            .foregroundStyle(ADI.ink3)
                     }
                 }
-            }
-
-            HStack(spacing: 8) {
-                Button {
-                    path.append(FleetRoute.service(
-                        node: node,
-                        service: "app",
-                        share: !model.granted("app", on: node),
-                        path: "/"
-                    ))
-                } label: {
-                    HStack(spacing: 5) {
-                        LucideIcon(icon: .layoutGrid, size: .sm)
-                        Text("Panel")
-                    }
+                if node.renamedItself, let pending = node.pending_nickname {
+                    Text("Now calls itself “\(pending)” (local name unchanged).")
+                        .font(ADI.TextStyle.label)
+                        .foregroundStyle(ADI.ink3)
                 }
-                .buttonStyle(.adi(.normal, .small))
-                Spacer(minLength: 0)
             }
+            .padding(.vertical, 6)
         }
-        .padding(.vertical, 6)
     }
 
     /// Nothing paired yet: the empty state with the screen's one orange action.
