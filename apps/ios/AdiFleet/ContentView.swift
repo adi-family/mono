@@ -322,10 +322,20 @@ struct ContentView: View {
                     Spacer(minLength: 8)
                     if isLoading {
                         ProgressView().controlSize(.mini)
-                    } else if let info, info.online, info.totalServices > 0 {
-                        Text("\(info.runningServices)/\(info.totalServices) services")
-                            .font(ADI.TextStyle.small.monospacedDigit())
-                            .foregroundStyle(ADI.ink3)
+                    } else if let info, info.online {
+                        if info.totalServices > 0 {
+                            Text("\(info.runningServices)/\(info.totalServices) services")
+                                .font(ADI.TextStyle.small.monospacedDigit())
+                                .foregroundStyle(ADI.ink3)
+                        } else {
+                            let grantedCount = max(
+                                node.services.count,
+                                (model.dashboards[node.petname] ?? []).filter { $0.service != nil }.count
+                            )
+                            Text(grantedCount > 0 ? "\(grantedCount) services" : "Online")
+                                .font(ADI.TextStyle.small.monospacedDigit())
+                                .foregroundStyle(ADI.ink3)
+                        }
                     } else if info != nil, info?.online == false {
                         Text("Offline")
                             .font(ADI.TextStyle.small)
@@ -396,6 +406,10 @@ private struct NodeControlView: View {
                             .foregroundStyle(ADI.ink)
                         if let version = info?.system?.version {
                             Chip(text: version)
+                        } else if let uptime = info?.health?.uptimeText {
+                            Text(uptime)
+                                .font(ADI.TextStyle.label.monospacedDigit())
+                                .foregroundStyle(ADI.ink3)
                         }
                         Spacer()
                         Button {
@@ -441,15 +455,17 @@ private struct NodeControlView: View {
                         }
                         .buttonStyle(.adi(info?.canGenerateCode == true ? .strong : .normal, .small))
 
-                        Button {
-                            onBrowseFiles()
-                        } label: {
-                            HStack(spacing: 5) {
-                                LucideIcon(icon: .folder, size: .sm)
-                                Text("Files")
+                        if info?.canReadFiles == true {
+                            Button {
+                                onBrowseFiles()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    LucideIcon(icon: .folder, size: .sm)
+                                    Text("Files")
+                                }
                             }
+                            .buttonStyle(.adi(.normal, .small))
                         }
-                        .buttonStyle(.adi(.normal, .small))
 
                         if node.any_service {
                             Button {
@@ -511,7 +527,7 @@ private struct NodeControlView: View {
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                             Spacer(minLength: 6)
-                            if svc.id == "update" {
+                            if svc.id == "update", info?.canCheckUpdates == true {
                                 Button("Check") {
                                     runAction { try await NodeAPI(node: node.petname).checkUpdates() }
                                 }

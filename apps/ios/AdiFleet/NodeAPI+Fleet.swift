@@ -1,8 +1,12 @@
 import Foundation
 
-// MARK: - Fleet, Mesh, ACL & System Control Panel API
+// MARK: - Fleet, Health, Mesh, ACL & System Control Panel API
 
 extension NodeAPI {
+    func health() async throws -> NodeHealthDTO {
+        try await get("/api/health")
+    }
+
     func systemStatus() async throws -> SystemStatusDTO {
         try await get("/api/system")
     }
@@ -33,19 +37,51 @@ extension NodeAPI {
 
 // MARK: - DTOs
 
+struct NodeHealthDTO: Decodable, Equatable, Sendable {
+    let ok: Bool
+    let service: String
+    let version: String
+    let uptimeSecs: UInt64
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = c.value(.ok, or: true)
+        service = c.value(.service, or: "adi-app")
+        version = c.value(.version, or: "")
+        uptimeSecs = c.value(.uptime_secs, or: 0)
+    }
+
+    var uptimeText: String? {
+        guard uptimeSecs > 0 else { return nil }
+        if uptimeSecs < 60 { return "up \(uptimeSecs)s" }
+        if uptimeSecs < 3600 { return "up \(uptimeSecs / 60)m" }
+        let hours = uptimeSecs / 3600
+        let mins = (uptimeSecs % 3600) / 60
+        if hours < 24 { return mins > 0 ? "up \(hours)h \(mins)m" : "up \(hours)h" }
+        let days = hours / 24
+        let remHours = hours % 24
+        return remHours > 0 ? "up \(days)d \(remHours)h" : "up \(days)d"
+    }
+
+    enum CodingKeys: String, CodingKey { case ok, service, version, uptime_secs }
+}
+
 struct AclMeDTO: Decodable, Equatable, Sendable {
     let local: Bool
     let role: String
     let isFullAdmin: Bool
     let permissions: [String: Bool]
 
-    var canGenerateCode: Bool {
-        isFullAdmin || permissions["fleet:manage"] == true
+    func can(_ perm: String) -> Bool {
+        isFullAdmin || permissions[perm] == true
     }
 
-    var canManageMesh: Bool {
-        isFullAdmin || permissions["mesh:manage"] == true
-    }
+    var canGenerateCode: Bool { can("fleet:manage") }
+    var canReadSystem: Bool { can("system:read") }
+    var canReadMesh: Bool { can("mesh:read") }
+    var canManageMesh: Bool { can("mesh:manage") }
+    var canReadFiles: Bool { can("fs:read") }
+    var canCheckUpdates: Bool { can("update:check") }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -141,17 +177,24 @@ struct FleetInviteDTO: Decodable, Equatable, Identifiable, Sendable {
 
 /// Live operational snapshot for one paired machine in the Fleet control panel.
 struct NodeTelemetry: Equatable, Sendable {
+    let health: NodeHealthDTO?
     let system: SystemStatusDTO?
     let mesh: MeshStateDTO?
     let acl: AclMeDTO?
     let failure: String?
 
-    var online: Bool { system != nil || mesh != nil }
+    var online: Bool { health?.ok == true || system != nil || mesh != nil }
     var runningServices: Int { system?.services.filter(\.running).count ?? 0 }
     var totalServices: Int { system?.services.count ?? 0 }
-    var healthy: Bool { online && totalServices > 0 && runningServices == totalServices }
+    var healthy: Bool {
+        guard online else { return false }
+        if totalServices > 0 { return runningServices == totalServices }
+        return true
+    }
     var canGenerateCode: Bool { acl?.canGenerateCode == true }
     var canManageMesh: Bool { acl?.canManageMesh == true }
+    var canReadFiles: Bool { acl?.canReadFiles ?? false }
+    var canCheckUpdates: Bool { acl?.canCheckUpdates == true }
 }
 
 @MainActor
@@ -170,16 +213,26 @@ final class FleetTelemetryStore {
         }
     }
 
+    /// Probes `/api/health` and `/api/acl/me` (both open to every authenticated peer), then fetches
+    /// `/api/system` and `/api/mesh` only when the peer's ACL grants `system:read` / `mesh:read`.
     func refresh(_ node: String) async {
         loading.insert(node)
         defer { loading.remove(node) }
         let api = NodeAPI(node: node)
         do {
-            async let sysReq = api.systemStatus()
-            async let meshReq = try? api.meshState()
+            async let healthReq = api.health()
             async let aclReq = try? api.aclMe()
-            let (sys, mesh, acl) = try await (sysReq, meshReq, aclReq)
+            let (health, acl) = try await (healthReq, aclReq)
+
+            let sys: SystemStatusDTO? = (acl?.canReadSystem ?? false)
+                ? (try? await api.systemStatus())
+                : nil
+            let mesh: MeshStateDTO? = (acl?.canReadMesh ?? false)
+                ? (try? await api.meshState())
+                : nil
+
             byNode[node] = NodeTelemetry(
+                health: health,
                 system: sys,
                 mesh: mesh,
                 acl: acl,
@@ -189,6 +242,7 @@ final class FleetTelemetryStore {
         } catch {
             let existing = byNode[node]
             byNode[node] = NodeTelemetry(
+                health: nil,
                 system: nil,
                 mesh: existing?.mesh,
                 acl: existing?.acl,
