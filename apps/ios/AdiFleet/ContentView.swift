@@ -1,7 +1,15 @@
+import CoreImage
+import CoreImage.CIFilterBuiltins
 import SwiftUI
 
-/// The Fleet Control Panel: live health, services, mesh state, paired peers, grants, and invites
-/// across every machine this device is paired with — without duplicating the Apps grid.
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
+
+/// The Fleet Control Panel: live health, services, mesh state, and pairing code generation across
+/// every machine this device is paired with — without duplicating the Apps grid.
 struct ContentView: View {
     let model: FleetModel
     let chats: ChatStore
@@ -16,7 +24,6 @@ struct ContentView: View {
     @State private var path = NavigationPath()
     @State private var showingLog = false
     @State private var pickingNodeFor: PendingLink?
-    @State private var mintedInvite: MintedInviteSheetData?
     @State private var actionFailure: String?
     @State private var reconnecting = false
 
@@ -109,9 +116,6 @@ struct ContentView: View {
                     #if os(macOS)
                     .frame(minWidth: 480, minHeight: 380)
                     #endif
-            }
-            .sheet(item: $mintedInvite) { item in
-                MintedInviteSheet(nodeName: item.node, invite: item.invite)
             }
             .confirmationDialog(
                 "Choose a machine",
@@ -207,7 +211,7 @@ struct ContentView: View {
     }
 
     private var totalPeersCount: Int {
-        model.nodes.reduce(0) { $0 + (telemetry.byNode[$1.petname]?.peers.count ?? 0) }
+        model.nodes.reduce(0) { $0 + (telemetry.byNode[$1.petname]?.peerCount ?? 0) }
     }
 
     private var shortOwnKey: String {
@@ -235,13 +239,6 @@ struct ContentView: View {
                                 }
                                 Button("Open control panel") {
                                     pushService(node: node, service: "app", path: "/")
-                                }
-                                Button("Mint invite…") {
-                                    mintInvite(on: node)
-                                }
-                                Button("Browse files & directories") {
-                                    path.append(AdiDestination.file(
-                                        FileRoute(node: node.petname, path: "", isDirectory: true)))
                                 }
                                 Button("Refresh status") {
                                     Task { await telemetry.refresh(node.petname) }
@@ -390,9 +387,9 @@ struct ContentView: View {
                                 Text(mesh.running ? "Mesh on" : "Mesh off")
                                     .foregroundStyle(mesh.running ? ADI.ink2 : ADI.warn)
                             }
-                            if !info.peers.isEmpty {
+                            if info.peerCount > 0 {
                                 Text("·")
-                                Text("\(info.peers.count) peers")
+                                Text("\(info.peerCount) peers")
                                     .monospacedDigit()
                             }
                             if let runs = info.system?.liveRuns, runs > 0 {
@@ -420,7 +417,6 @@ struct ContentView: View {
                 }
             }
 
-            // Quick controls for this machine without opening a menu.
             HStack(spacing: 8) {
                 Button {
                     path.append(FleetRoute.service(
@@ -436,44 +432,10 @@ struct ContentView: View {
                     }
                 }
                 .buttonStyle(.adi(.normal, .small))
-
-                Button {
-                    path.append(AdiDestination.file(
-                        FileRoute(node: node.petname, path: "", isDirectory: true)))
-                } label: {
-                    HStack(spacing: 5) {
-                        LucideIcon(icon: .folder, size: .sm)
-                        Text("Files")
-                    }
-                }
-                .buttonStyle(.adi(.normal, .small))
-
-                Button {
-                    mintInvite(on: node)
-                } label: {
-                    HStack(spacing: 5) {
-                        LucideIcon(icon: .qrCode, size: .sm)
-                        Text("Invite")
-                    }
-                }
-                .buttonStyle(.adi(.normal, .small))
-
                 Spacer(minLength: 0)
             }
         }
         .padding(.vertical, 6)
-    }
-
-    private func mintInvite(on node: Node) {
-        Task {
-            do {
-                let invite = try await NodeAPI(node: node.petname).mintFleetInvite()
-                mintedInvite = MintedInviteSheetData(node: node.petname, invite: invite)
-                await telemetry.refresh(node.petname)
-            } catch {
-                actionFailure = error.localizedDescription
-            }
-        }
     }
 
     /// Nothing paired yet: the empty state with the screen's one orange action.
@@ -484,7 +446,7 @@ struct ContentView: View {
             Text("No nodes yet")
                 .font(ADI.TextStyle.section)
                 .foregroundStyle(ADI.ink)
-            Text("Pair a machine to monitor its services, manage peers and grants, and mint invites from here.")
+            Text("Pair a machine to monitor its services and generate pairing codes from here.")
                 .font(ADI.TextStyle.small)
                 .foregroundStyle(ADI.ink2)
                 .multilineTextAlignment(.center)
@@ -511,13 +473,8 @@ private struct NodeControlView: View {
     let onUnpaired: () -> Void
 
     @State private var busy = false
-    @State private var mintedInvite: FleetInviteDTO?
-    @State private var addingGrantFor: FleetPeerDTO?
-    @State private var grantText = "http:app"
-    @State private var renamingPeer: FleetPeerDTO?
-    @State private var renameText = ""
+    @State private var generatedCode: FleetInviteDTO?
     @State private var confirmUnpairSelf = false
-    @State private var confirmUnpairPeer: FleetPeerDTO?
     @State private var failure: String?
     @State private var copiedKey = false
 
@@ -557,16 +514,18 @@ private struct NodeControlView: View {
                     }
 
                     HStack(spacing: 8) {
-                        Button {
-                            mintInvite()
-                        } label: {
-                            HStack(spacing: 5) {
-                                LucideIcon(icon: .qrCode, size: .sm)
-                                Text("Mint invite")
+                        if info?.canGenerateCode == true {
+                            Button {
+                                generateCode()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    LucideIcon(icon: .qrCode, size: .sm)
+                                    Text("Generate code")
+                                }
                             }
+                            .buttonStyle(.adi(.accent, .small))
+                            .disabled(busy)
                         }
-                        .buttonStyle(.adi(.accent, .small))
-                        .disabled(busy)
 
                         Button {
                             onOpenService("app", "/")
@@ -576,7 +535,7 @@ private struct NodeControlView: View {
                                 Text("Panel")
                             }
                         }
-                        .buttonStyle(.adi(.strong, .small))
+                        .buttonStyle(.adi(info?.canGenerateCode == true ? .strong : .normal, .small))
 
                         Button {
                             onBrowseFiles()
@@ -602,7 +561,7 @@ private struct NodeControlView: View {
                 .adiRow()
             }
 
-            // 2. Mesh gateway toggle
+            // 2. Mesh status (read-only while running; only Start if stopped & permitted)
             if let mesh = info?.mesh {
                 Section {
                     HStack(spacing: 10) {
@@ -616,17 +575,13 @@ private struct NodeControlView: View {
                                 .foregroundStyle(ADI.ink3)
                         }
                         Spacer()
-                        Button(mesh.running ? "Stop" : "Start") {
-                            runAction {
-                                if mesh.running {
-                                    try await NodeAPI(node: node.petname).stopMesh()
-                                } else {
-                                    try await NodeAPI(node: node.petname).startMesh()
-                                }
+                        if !mesh.running, info?.canManageMesh == true {
+                            Button("Start") {
+                                runAction { try await NodeAPI(node: node.petname).startMesh() }
                             }
+                            .buttonStyle(.adi(.normal, .small))
+                            .disabled(busy)
                         }
-                        .buttonStyle(.adi(mesh.running ? .danger : .normal, .small))
-                        .disabled(busy)
                     }
                     .padding(.vertical, 4)
                     .adiRow()
@@ -668,144 +623,7 @@ private struct NodeControlView: View {
                 }
             }
 
-            // 4. Paired peers & grants on this machine
-            if let peers = info?.peers {
-                Section {
-                    if peers.isEmpty {
-                        Text("No peers paired with \(node.petname) yet.")
-                            .font(ADI.TextStyle.small)
-                            .foregroundStyle(ADI.ink3)
-                            .adiRow()
-                    } else {
-                        ForEach(peers) { peer in
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(spacing: 8) {
-                                    StatusDot(color: peer.active ? ADI.ok : ADI.ink3)
-                                    Text(peer.petname)
-                                        .font(ADI.sans(14.5, .medium))
-                                        .foregroundStyle(ADI.ink)
-                                    Chip(text: peer.role)
-                                    Spacer(minLength: 6)
-                                    Text(peer.shortKey)
-                                        .font(ADI.mono(11.5))
-                                        .foregroundStyle(ADI.ink3)
-                                }
-
-                                // Removable mono grant pills (§6 Grants)
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 6) {
-                                        ForEach(peer.grants, id: \.self) { grant in
-                                            HStack(spacing: 4) {
-                                                Text(grant)
-                                                    .font(ADI.mono(11.5))
-                                                    .foregroundStyle(ADI.code)
-                                                Button {
-                                                    runAction {
-                                                        try await NodeAPI(node: node.petname)
-                                                            .removeFleetGrant(petname: peer.petname, grant: grant)
-                                                    }
-                                                } label: {
-                                                    LucideIcon(icon: .x, size: .sm, label: "Revoke \(grant)")
-                                                        .foregroundStyle(ADI.ink3)
-                                                }
-                                                .buttonStyle(.plain)
-                                            }
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(ADI.chip, in: Capsule())
-                                        }
-                                        Button {
-                                            grantText = "http:app"
-                                            addingGrantFor = peer
-                                        } label: {
-                                            HStack(spacing: 3) {
-                                                LucideIcon(icon: .plus, size: .sm)
-                                                Text("Grant")
-                                                    .font(ADI.TextStyle.label)
-                                            }
-                                            .foregroundStyle(ADI.ink2)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(ADI.bgRaise, in: Capsule())
-                                            .overlay(Capsule().stroke(ADI.line, lineWidth: 1))
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 4)
-                            .adiRow()
-                            .contextMenu {
-                                Button("Add grant…") {
-                                    grantText = "http:app"
-                                    addingGrantFor = peer
-                                }
-                                Button("Rename…") {
-                                    renameText = peer.petname
-                                    renamingPeer = peer
-                                }
-                                Button("Copy peer key") {
-                                    Platform.copy(peer.key)
-                                }
-                                Divider()
-                                Button("Unpair peer", role: .destructive) {
-                                    confirmUnpairPeer = peer
-                                }
-                            }
-                        }
-                    }
-                } header: {
-                    sectionHeader("Paired peers (\(peers.count))")
-                }
-            }
-
-            // 5. Pending invites on this machine
-            if let invites = info?.invites, !invites.isEmpty {
-                Section {
-                    ForEach(invites) { inv in
-                        HStack(spacing: 10) {
-                            LucideIcon(icon: .keyRound, size: .sm)
-                                .foregroundStyle(ADI.ink3)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(inv.petname ?? "Any machine")
-                                    .font(ADI.sans(14, .medium))
-                                    .foregroundStyle(ADI.ink)
-                                HStack(spacing: 6) {
-                                    Text(inv.shortNonce)
-                                        .font(ADI.mono(11.5))
-                                    if let role = inv.role {
-                                        Text("·")
-                                        Text(role)
-                                    }
-                                    Text("· expires")
-                                    Text(Date(timeIntervalSince1970: Double(inv.expires)),
-                                         format: .relative(presentation: .named, unitsStyle: .abbreviated))
-                                        .monospacedDigit()
-                                }
-                                .font(ADI.TextStyle.label)
-                                .foregroundStyle(ADI.ink3)
-                            }
-                            Spacer()
-                            Button {
-                                runAction {
-                                    try await NodeAPI(node: node.petname).cancelFleetInvite(nonce: inv.nonce)
-                                }
-                            } label: {
-                                LucideIcon(icon: .x, size: .sm, label: "Cancel invite")
-                                    .foregroundStyle(ADI.ink3)
-                            }
-                            .buttonStyle(.adi(.quiet, .small))
-                            .disabled(busy)
-                        }
-                        .padding(.vertical, 4)
-                        .adiRow()
-                    }
-                } header: {
-                    sectionHeader("Open invites (\(invites.count))")
-                }
-            }
-
-            // 6. Danger zone
+            // 4. Danger zone
             Section {
                 Button("Unpair \(node.petname) from this device", role: .destructive) {
                     confirmUnpairSelf = true
@@ -831,44 +649,8 @@ private struct NodeControlView: View {
         }
         .refreshable { await telemetry.refresh(node.petname) }
         .task { await telemetry.refresh(node.petname) }
-        .sheet(item: $mintedInvite) { invite in
-            MintedInviteSheet(nodeName: node.petname, invite: invite)
-        }
-        .alert(
-            "Add grant for \(addingGrantFor?.petname ?? "")",
-            isPresented: .init(get: { addingGrantFor != nil }, set: { if !$0 { addingGrantFor = nil } })
-        ) {
-            TextField("http:app or http:*", text: $grantText)
-                .adiNoAutocap()
-                .autocorrectionDisabled()
-            Button("Add") {
-                guard let peer = addingGrantFor else { return }
-                let grant = grantText.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !grant.isEmpty else { return }
-                runAction {
-                    try await NodeAPI(node: node.petname).addFleetGrant(petname: peer.petname, grant: grant)
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Examples: http:app, http:*, http:<service>")
-        }
-        .alert(
-            "Rename peer",
-            isPresented: .init(get: { renamingPeer != nil }, set: { if !$0 { renamingPeer = nil } })
-        ) {
-            TextField("New name", text: $renameText)
-                .adiNoAutocap()
-                .autocorrectionDisabled()
-            Button("Rename") {
-                guard let peer = renamingPeer else { return }
-                let to = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !to.isEmpty else { return }
-                runAction {
-                    try await NodeAPI(node: node.petname).renameFleetPeer(petname: peer.petname, to: to)
-                }
-            }
-            Button("Cancel", role: .cancel) {}
+        .sheet(item: $generatedCode) { invite in
+            GeneratedCodeSheet(nodeName: node.petname, invite: invite)
         }
         .confirmationDialog(
             "Unpair \(node.petname)?",
@@ -884,18 +666,6 @@ private struct NodeControlView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Removes \(node.petname) and its password from this device.")
-        }
-        .confirmationDialog(
-            "Unpair \(confirmUnpairPeer?.petname ?? "") from \(node.petname)?",
-            isPresented: .init(get: { confirmUnpairPeer != nil }, set: { if !$0 { confirmUnpairPeer = nil } }),
-            titleVisibility: .visible
-        ) {
-            if let peer = confirmUnpairPeer {
-                Button("Unpair \(peer.petname)", role: .destructive) {
-                    runAction { try await NodeAPI(node: node.petname).unpairFleetPeer(petname: peer.petname) }
-                }
-            }
-            Button("Cancel", role: .cancel) {}
         }
         .alert(
             "Action failed",
@@ -914,14 +684,13 @@ private struct NodeControlView: View {
             .textCase(nil)
     }
 
-    private func mintInvite() {
+    private func generateCode() {
         guard !busy else { return }
         busy = true
         Task {
             defer { busy = false }
             do {
-                mintedInvite = try await NodeAPI(node: node.petname).mintFleetInvite()
-                await telemetry.refresh(node.petname)
+                generatedCode = try await NodeAPI(node: node.petname).generatePairingCode()
             } catch {
                 failure = error.localizedDescription
             }
@@ -943,15 +712,9 @@ private struct NodeControlView: View {
     }
 }
 
-// MARK: - Minted Invite Sheet
+// MARK: - Generated Pairing Code Sheet (QR + Copy)
 
-private struct MintedInviteSheetData: Identifiable {
-    let node: String
-    let invite: FleetInviteDTO
-    var id: String { "\(node)/\(invite.token)" }
-}
-
-private struct MintedInviteSheet: View {
+private struct GeneratedCodeSheet: View {
     let nodeName: String
     let invite: FleetInviteDTO
 
@@ -963,9 +726,23 @@ private struct MintedInviteSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    Text("Run this single-use command on the machine you want to pair with \(nodeName), or paste the token into another adi Fleet app.")
+                    Text("Scan this code from another adi Fleet app, or run the command on a machine you want to pair with \(nodeName).")
                         .font(ADI.TextStyle.small)
                         .foregroundStyle(ADI.ink2)
+
+                    if let qr = QRCodeImage.render(invite.token) {
+                        HStack {
+                            Spacer()
+                            qr
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 220, height: 220)
+                                .padding(16)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: ADI.Radius.lg))
+                            Spacer()
+                        }
+                    }
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Join command")
@@ -974,7 +751,7 @@ private struct MintedInviteSheet: View {
                         Text(invite.joinCommand)
                             .font(ADI.mono(12))
                             .foregroundStyle(ADI.code)
-                            .lineLimit(5)
+                            .lineLimit(4)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .adiCodeBlock()
@@ -1012,7 +789,7 @@ private struct MintedInviteSheet: View {
                 .padding(20)
             }
             .background(ADI.bg)
-            .navigationTitle("Invite to \(nodeName)")
+            .navigationTitle("Pairing code · \(nodeName)")
             .adiInlineTitle()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -1021,7 +798,25 @@ private struct MintedInviteSheet: View {
             }
         }
         #if os(macOS)
-        .frame(minWidth: 480, minHeight: 340)
+        .frame(minWidth: 480, minHeight: 520)
+        #endif
+    }
+}
+
+private enum QRCodeImage {
+    private static let context = CIContext()
+
+    static func render(_ payload: String) -> Image? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(payload.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage,
+              let cgImage = context.createCGImage(output, from: output.extent)
+        else { return nil }
+        #if canImport(UIKit)
+        return Image(uiImage: UIImage(cgImage: cgImage))
+        #else
+        return Image(nsImage: NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height)))
         #endif
     }
 }

@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Fleet, Mesh & System Control Panel API
+// MARK: - Fleet, Mesh, ACL & System Control Panel API
 
 extension NodeAPI {
     func systemStatus() async throws -> SystemStatusDTO {
@@ -15,8 +15,8 @@ extension NodeAPI {
         let _: Ignored = try await post("/api/mesh/start", [:])
     }
 
-    func stopMesh() async throws {
-        let _: Ignored = try await post("/api/mesh/stop", [:])
+    func aclMe() async throws -> AclMeDTO {
+        try await get("/api/acl/me")
     }
 
     func fleetPeers() async throws -> [FleetPeerDTO] {
@@ -24,36 +24,11 @@ extension NodeAPI {
         return reply.nodes
     }
 
-    func fleetInvites() async throws -> [FleetPendingInviteDTO] {
-        let reply: FleetInvitesReply = try await get("/api/fleet/invites")
-        return reply.invites
-    }
-
-    func mintFleetInvite(petname: String? = nil, role: String? = nil) async throws -> FleetInviteDTO {
+    func generatePairingCode(petname: String? = nil, role: String? = nil) async throws -> FleetInviteDTO {
         var body: [String: Any] = [:]
         if let petname, !petname.isEmpty { body["petname"] = petname }
         if let role, !role.isEmpty { body["role"] = role }
         return try await post("/api/fleet/invite", body)
-    }
-
-    func cancelFleetInvite(nonce: String) async throws {
-        let _: Ignored = try await post("/api/fleet/invites/cancel", ["nonce": nonce])
-    }
-
-    func addFleetGrant(petname: String, grant: String) async throws {
-        let _: Ignored = try await post("/api/fleet/grants/add", ["petname": petname, "grant": grant])
-    }
-
-    func removeFleetGrant(petname: String, grant: String) async throws {
-        let _: Ignored = try await post("/api/fleet/grants/remove", ["petname": petname, "grant": grant])
-    }
-
-    func renameFleetPeer(petname: String, to newName: String) async throws {
-        let _: Ignored = try await post("/api/fleet/rename", ["petname": petname, "to": newName])
-    }
-
-    func unpairFleetPeer(petname: String) async throws {
-        let _: Ignored = try await post("/api/fleet/unpair", ["petname": petname])
     }
 
     func checkUpdates() async throws {
@@ -62,6 +37,31 @@ extension NodeAPI {
 }
 
 // MARK: - DTOs
+
+struct AclMeDTO: Decodable, Equatable, Sendable {
+    let local: Bool
+    let role: String
+    let isFullAdmin: Bool
+    let permissions: [String: Bool]
+
+    var canGenerateCode: Bool {
+        isFullAdmin || permissions["fleet:manage"] == true
+    }
+
+    var canManageMesh: Bool {
+        isFullAdmin || permissions["mesh:manage"] == true
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        local = c.value(.local, or: false)
+        role = c.value(.role, or: "member")
+        isFullAdmin = c.value(.is_full_admin, or: false)
+        permissions = c.value(.permissions, or: [:])
+    }
+
+    enum CodingKeys: String, CodingKey { case local, role, is_full_admin, permissions }
+}
 
 struct SystemStatusDTO: Decodable, Equatable, Sendable {
     let anyRunning: Bool
@@ -136,69 +136,17 @@ private struct FleetPeersReply: Decodable {
 
 struct FleetPeerDTO: Decodable, Equatable, Hashable, Identifiable, Sendable {
     let petname: String
-    let key: String
-    let nickname: String
-    let pairedAt: UInt64
-    let grants: [String]
     let active: Bool
-    let lastReached: UInt64?
-    let role: String
 
     var id: String { petname }
-
-    var shortKey: String {
-        key.count > 16 ? "\(key.prefix(8))…\(key.suffix(6))" : key
-    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         petname = c.value(.petname, or: "")
-        key = c.value(.key, or: "")
-        nickname = c.value(.nickname, or: petname)
-        pairedAt = c.value(.paired_at, or: 0)
-        grants = c.value(.grants, or: [])
         active = c.value(.active, or: false)
-        lastReached = c.optional(.last_reached)
-        role = c.value(.role, or: "admin")
     }
 
-    enum CodingKeys: String, CodingKey {
-        case petname, key, nickname, paired_at, grants, active, last_reached, role
-    }
-}
-
-private struct FleetInvitesReply: Decodable {
-    let invites: [FleetPendingInviteDTO]
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        invites = c.value(.invites, or: [])
-    }
-
-    enum CodingKeys: String, CodingKey { case invites }
-}
-
-struct FleetPendingInviteDTO: Decodable, Equatable, Hashable, Identifiable, Sendable {
-    let nonce: String
-    let expires: UInt64
-    let petname: String?
-    let role: String?
-
-    var id: String { nonce }
-
-    var shortNonce: String {
-        nonce.count > 12 ? String(nonce.prefix(12)) + "…" : nonce
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        nonce = c.value(.nonce, or: "")
-        expires = c.value(.expires, or: 0)
-        petname = c.optional(.petname)
-        role = c.optional(.role)
-    }
-
-    enum CodingKeys: String, CodingKey { case nonce, expires, petname, role }
+    enum CodingKeys: String, CodingKey { case petname, active }
 }
 
 struct FleetInviteDTO: Decodable, Equatable, Identifiable, Sendable {
@@ -226,14 +174,16 @@ struct FleetInviteDTO: Decodable, Equatable, Identifiable, Sendable {
 struct NodeTelemetry: Equatable, Sendable {
     let system: SystemStatusDTO?
     let mesh: MeshStateDTO?
-    let peers: [FleetPeerDTO]
-    let invites: [FleetPendingInviteDTO]
+    let acl: AclMeDTO?
+    let peerCount: Int
     let failure: String?
 
     var online: Bool { system != nil || mesh != nil }
     var runningServices: Int { system?.services.filter(\.running).count ?? 0 }
     var totalServices: Int { system?.services.count ?? 0 }
     var healthy: Bool { online && totalServices > 0 && runningServices == totalServices }
+    var canGenerateCode: Bool { acl?.canGenerateCode == true }
+    var canManageMesh: Bool { acl?.canManageMesh == true }
 }
 
 @MainActor
@@ -259,14 +209,14 @@ final class FleetTelemetryStore {
         do {
             async let sysReq = api.systemStatus()
             async let meshReq = try? api.meshState()
+            async let aclReq = try? api.aclMe()
             async let peersReq = try? api.fleetPeers()
-            async let invitesReq = try? api.fleetInvites()
-            let (sys, mesh, peers, invites) = try await (sysReq, meshReq, peersReq, invitesReq)
+            let (sys, mesh, acl, peers) = try await (sysReq, meshReq, aclReq, peersReq)
             byNode[node] = NodeTelemetry(
                 system: sys,
                 mesh: mesh,
-                peers: peers ?? [],
-                invites: invites ?? [],
+                acl: acl,
+                peerCount: peers?.count ?? 0,
                 failure: nil
             )
             EventLog.shared.succeeded(node, "Fleet")
@@ -275,8 +225,8 @@ final class FleetTelemetryStore {
             byNode[node] = NodeTelemetry(
                 system: nil,
                 mesh: existing?.mesh,
-                peers: existing?.peers ?? [],
-                invites: existing?.invites ?? [],
+                acl: existing?.acl,
+                peerCount: existing?.peerCount ?? 0,
                 failure: error.localizedDescription
             )
             EventLog.shared.failed(node, "Fleet", error.localizedDescription)
