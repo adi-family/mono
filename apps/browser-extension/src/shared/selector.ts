@@ -107,6 +107,7 @@ export function extractElementMeta(el: Element, width: number, height: number): 
     pageTitle: typeof document !== "undefined" ? document.title.trim() : "",
     selector: buildCssSelector(el),
     tagLabel: describeElementTag(el),
+    kind: "element",
     width: Math.round(width),
     height: Math.round(height),
   };

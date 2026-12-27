@@ -1,5 +1,7 @@
+export type CapturePickerMode = "element" | "area";
+
 interface AppCaptureApi {
-  start(): void;
+  start(mode?: CapturePickerMode): void;
   stop(): void;
   isActive(): boolean;
 }
@@ -19,7 +21,7 @@ function ensureCaptureOverlay(): Promise<AppCaptureApi> {
 
   loadPromise = new Promise<AppCaptureApi>((resolve, reject) => {
     const script = document.createElement("script");
-    script.src = "/capture-overlay.js?v=4";
+    script.src = "/capture-overlay.js?v=5";
     script.async = true;
     script.onload = () => {
       if (win.__adiAppCapture) {
@@ -39,8 +41,8 @@ function ensureCaptureOverlay(): Promise<AppCaptureApi> {
   return loadPromise;
 }
 
-/** Lazy-load the shared ADI element capture overlay and begin selecting an element. */
-export async function startElementCapture(): Promise<void> {
+/** Lazy-load the shared ADI capture overlay and begin selecting an element or page area. */
+export async function startElementCapture(mode: CapturePickerMode = "element"): Promise<void> {
   const api = await ensureCaptureOverlay();
-  api.start();
+  api.start(mode);
 }

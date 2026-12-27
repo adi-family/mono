@@ -9,11 +9,16 @@ export interface CaptureRect {
   devicePixelRatio: number;
 }
 
+export type PickerMode = "element" | "area";
+
+export type CaptureSelectionKind = "element" | "area";
+
 export interface ElementMeta {
   url: string;
   pageTitle: string;
   selector: string;
   tagLabel: string;
+  kind?: CaptureSelectionKind;
   width: number;
   height: number;
 }

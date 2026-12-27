@@ -1,3 +1,4 @@
+import type { PickerMode } from "../shared/types";
 import { runtimeSendMessage, tabsQueryActive } from "./webext";
 
 interface HealthResp {
@@ -14,16 +15,19 @@ interface ConfigResp {
   health?: { ok: boolean; baseUrl: string; version?: string } | null;
 }
 
-const captureBtn = document.getElementById("capture-btn") as HTMLButtonElement;
+const captureElementBtn = document.getElementById("capture-element-btn") as HTMLButtonElement;
+const captureAreaBtn = document.getElementById("capture-area-btn") as HTMLButtonElement;
 const saveUrlBtn = document.getElementById("save-url-btn") as HTMLButtonElement;
 const urlInput = document.getElementById("server-url") as HTMLInputElement;
 const statusDot = document.getElementById("status-dot") as HTMLElement;
 const statusText = document.getElementById("status-text") as HTMLElement;
 const feedback = document.getElementById("feedback") as HTMLElement;
-const shortcutHint = document.getElementById("shortcut-hint") as HTMLElement;
+const shortcutElementHint = document.getElementById("shortcut-element-hint") as HTMLElement;
+const shortcutAreaHint = document.getElementById("shortcut-area-hint") as HTMLElement;
 
 if (/Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)) {
-  shortcutHint.textContent = "⌥⇧E";
+  shortcutElementHint.textContent = "⌥⇧E";
+  shortcutAreaHint.textContent = "⌥⇧A";
 }
 
 function setFeedback(text: string, isError = false) {
@@ -63,8 +67,9 @@ async function loadConfig() {
   }
 }
 
-captureBtn.addEventListener("click", async () => {
-  captureBtn.disabled = true;
+async function launchCapture(mode: PickerMode) {
+  captureElementBtn.disabled = true;
+  captureAreaBtn.disabled = true;
   setFeedback("");
   try {
     const tab = await tabsQueryActive();
@@ -74,6 +79,7 @@ captureBtn.addEventListener("click", async () => {
     const res = await runtimeSendMessage<{ ok?: boolean; error?: string }>({
       type: "start-picker",
       tabId: tab.id,
+      mode,
     });
     if (!res?.ok) {
       throw new Error(res?.error || "Cannot capture on this browser page");
@@ -81,12 +87,16 @@ captureBtn.addEventListener("click", async () => {
     window.close();
   } catch (error) {
     setFeedback(
-      error instanceof Error ? error.message : "Could not start element picker on this page",
+      error instanceof Error ? error.message : "Could not start capture on this page",
       true,
     );
-    captureBtn.disabled = false;
+    captureElementBtn.disabled = false;
+    captureAreaBtn.disabled = false;
   }
-});
+}
+
+captureElementBtn.addEventListener("click", () => void launchCapture("element"));
+captureAreaBtn.addEventListener("click", () => void launchCapture("area"));
 
 saveUrlBtn.addEventListener("click", async () => {
   saveUrlBtn.disabled = true;

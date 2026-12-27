@@ -116,6 +116,18 @@
         padding: 7px 12px;
       }
 
+      .actions {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .shortcuts {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
       .shortcut {
         display: flex;
         align-items: center;
@@ -184,19 +196,43 @@
       </span>
     </header>
     <main class="body">
-      <p class="lead">Select any element or drag an area to screenshot, then create an ADI task, copy it, or send it to chat.</p>
+      <p class="lead">Select an element or drag any portion of the page to screenshot, then create an ADI task, copy it, or send it to chat.</p>
 
-      <button type="button" class="btn primary" id="capture-btn">
-        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M6 2v14a2 2 0 0 0 2 2h14"/>
-          <path d="M18 22V8a2 2 0 0 0-2-2H2"/>
-        </svg>
-        <span>Select element on page</span>
-      </button>
+      <div class="actions">
+        <button type="button" class="btn primary" id="capture-element-btn">
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12.034 12.681a.498.498 0 0 1 .647-.647l9 3.5a.5.5 0 0 1-.033.943l-3.444 1.068a1 1 0 0 0-.66.66l-1.067 3.443a.5.5 0 0 1-.943.033z"/>
+            <path d="M5 3a2 2 0 0 0-2 2"/>
+            <path d="M19 3a2 2 0 0 1 2 2"/>
+            <path d="M5 21a2 2 0 0 1-2-2"/>
+            <path d="M9 3h1"/>
+            <path d="M9 21h2"/>
+            <path d="M14 3h1"/>
+            <path d="M3 9v1"/>
+            <path d="M21 9v2"/>
+            <path d="M3 14v1"/>
+          </svg>
+          <span>Select element on page</span>
+        </button>
 
-      <div class="shortcut">
-        <span>Keyboard shortcut</span>
-        <kbd id="shortcut-hint">Alt+Shift+E</kbd>
+        <button type="button" class="btn" id="capture-area-btn">
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M6 2v14a2 2 0 0 0 2 2h14"/>
+            <path d="M18 22V8a2 2 0 0 0-2-2H2"/>
+          </svg>
+          <span>Select area on page</span>
+        </button>
+      </div>
+
+      <div class="shortcuts">
+        <div class="shortcut">
+          <span>Select element</span>
+          <kbd id="shortcut-element-hint">Alt+Shift+E</kbd>
+        </div>
+        <div class="shortcut">
+          <span>Select area</span>
+          <kbd id="shortcut-area-hint">Alt+Shift+A</kbd>
+        </div>
       </div>
 
       <div class="divider"></div>

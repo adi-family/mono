@@ -56,6 +56,39 @@ export const OVERLAY_CSS = `
   pointer-events: none;
 }
 
+.picker-layer.area-mode {
+  pointer-events: auto;
+  cursor: crosshair;
+}
+
+.picker-scrim {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, .38);
+  pointer-events: none;
+  display: none;
+}
+
+.picker-guide-x {
+  position: fixed;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: rgba(236, 234, 230, .28);
+  pointer-events: none;
+  display: none;
+}
+
+.picker-guide-y {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(236, 234, 230, .28);
+  pointer-events: none;
+  display: none;
+}
+
 .picker-box {
   position: fixed;
   border: 2px solid var(--ink);
@@ -92,6 +125,11 @@ export const OVERLAY_CSS = `
   text-overflow: ellipsis;
 }
 
+.picker-badge .tag.is-area {
+  font-family: var(--sans);
+  color: var(--ink-2);
+}
+
 .picker-badge .dims {
   color: var(--ink-3);
   font-size: 12px;
@@ -103,17 +141,77 @@ export const OVERLAY_CSS = `
   left: 50%;
   bottom: 16px;
   transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100vw - 24px);
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 8px 12px;
+  padding: 6px 8px;
   background: var(--bg-side);
   border: 1px solid var(--line-strong);
   border-radius: var(--r-lg);
   color: var(--ink-2);
   font-size: 13px;
   pointer-events: auto;
+  cursor: default;
   z-index: 2147483647;
+}
+
+.picker-bar .btn {
+  flex-shrink: 0;
+}
+
+@media (max-width: 720px) {
+  .picker-hints,
+  .picker-sep {
+    display: none;
+  }
+}
+
+.picker-mode {
+  display: inline-grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  padding: 2px;
+  background: var(--bg-raise);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  flex-shrink: 0;
+}
+
+.picker-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font-family: var(--sans);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.25;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.picker-mode-btn:hover {
+  color: var(--ink);
+}
+
+.picker-mode-btn[aria-selected="true"] {
+  background: var(--bg-active);
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.picker-hints {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  white-space: nowrap;
 }
 
 .picker-bar strong {
@@ -249,6 +347,11 @@ export const OVERLAY_CSS = `
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.preview-selector.is-area {
+  font-family: var(--sans);
+  color: var(--ink-2);
 }
 
 .quick-actions {

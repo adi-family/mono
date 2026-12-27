@@ -35,7 +35,7 @@ function buildManifest(target: BrowserTarget): Record<string, unknown> {
     name: "ADI Capture",
     version: EXTENSION_VERSION,
     description:
-      "Select any element on a page, take a crisp screenshot, and create an ADI task, copy it, or send it to chat.",
+      "Select any element or drag a portion of a page to screenshot, then create an ADI task, copy it, or send it to chat.",
     icons: ICONS,
     permissions: ["activeTab", "scripting", "storage", "contextMenus", "clipboardWrite"],
     host_permissions: HOST_PERMISSIONS,
@@ -51,6 +51,13 @@ function buildManifest(target: BrowserTarget): Record<string, unknown> {
           mac: "Alt+Shift+E",
         },
         description: "Select an element on the page to screenshot for ADI",
+      },
+      "start-area-capture": {
+        suggested_key: {
+          default: "Alt+Shift+A",
+          mac: "Alt+Shift+A",
+        },
+        description: "Select an area of the page to screenshot for ADI",
       },
     },
   };

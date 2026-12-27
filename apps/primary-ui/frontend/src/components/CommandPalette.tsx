@@ -150,12 +150,24 @@ export function CommandPalette() {
         id: "action:capture-element",
         group: "Actions",
         label: "Capture element screenshot",
-        hint: "Select any element, copy or send to ADI chat (⇧⌘E)",
+        hint: "Select an element or drag an area, create a task or send to chat (⇧⌘E)",
         icon: Crop,
-        keywords: "screenshot capture element crop snap copy image chat",
+        keywords: "screenshot capture element crop snap copy image chat task",
         run: () => {
           setOpen(false);
-          requestAnimationFrame(() => void startElementCapture());
+          requestAnimationFrame(() => void startElementCapture("element"));
+        },
+      },
+      {
+        id: "action:capture-area",
+        group: "Actions",
+        label: "Capture area screenshot",
+        hint: "Drag to select any portion of the page, create a task or send to chat",
+        icon: Crop,
+        keywords: "screenshot capture area region portion selection drag crop snap",
+        run: () => {
+          setOpen(false);
+          requestAnimationFrame(() => void startElementCapture("area"));
         },
       },
       {

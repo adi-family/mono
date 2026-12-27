@@ -437,7 +437,17 @@ export async function fetchAgentChats(
   return { chats };
 }
 
-/** Compose the outgoing chat message, always including the page URL and element selector. */
+function formatCaptureTargetLine(meta: ElementMeta): string | null {
+  if (meta.kind === "area" || meta.selector === "region" || meta.selector === "area") {
+    return `Area: ${meta.width}×${meta.height}`;
+  }
+  if (meta.selector) {
+    return `Element: \`${meta.selector}\` (${meta.width}×${meta.height})`;
+  }
+  return null;
+}
+
+/** Compose the outgoing chat message, always including the page URL and captured target metadata. */
 export function buildChatMessage(note: string, meta: ElementMeta): string {
   const parts: string[] = [];
   const trimmedNote = note.trim();
@@ -446,8 +456,9 @@ export function buildChatMessage(note: string, meta: ElementMeta): string {
   }
   const contextLines: string[] = [];
   if (meta.url) contextLines.push(`Page: ${meta.url}`);
-  if (meta.selector) {
-    contextLines.push(`Element: \`${meta.selector}\` (${meta.width}×${meta.height})`);
+  const targetLine = formatCaptureTargetLine(meta);
+  if (targetLine) {
+    contextLines.push(targetLine);
   }
   if (contextLines.length > 0) {
     parts.push(contextLines.join("\n"));
@@ -746,8 +757,9 @@ export function buildTaskDetails(note: string, attachmentId: string, meta: Eleme
   parts.push(`![Captured screenshot](/api/agents/attachment/${encodeURIComponent(attachmentId)})`);
   const contextLines: string[] = [];
   if (meta.url) contextLines.push(`Page: ${meta.url}`);
-  if (meta.selector) {
-    contextLines.push(`Element: \`${meta.selector}\` (${meta.width}×${meta.height})`);
+  const targetLine = formatCaptureTargetLine(meta);
+  if (targetLine) {
+    contextLines.push(targetLine);
   }
   if (contextLines.length > 0) {
     parts.push(contextLines.join("\n"));

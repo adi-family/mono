@@ -122,7 +122,8 @@ function inlineImageToDataUrl(img: HTMLImageElement): string | null {
 }
 
 function cloneWithInlineStyles(source: Element): Element {
-  const clone = source.cloneNode(false) as Element;
+  const isRootDoc = source.tagName === "BODY" || source.tagName === "HTML";
+  const clone = isRootDoc ? document.createElement("div") : (source.cloneNode(false) as Element);
   const computed = getComputedStyle(source);
 
   if (clone instanceof HTMLElement || clone instanceof SVGElement) {

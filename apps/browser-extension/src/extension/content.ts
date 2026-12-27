@@ -5,6 +5,7 @@ import type {
   CreateTaskRequest,
   CreateTaskResult,
   DestinationsResponse,
+  PickerMode,
   SendToChatRequest,
   SendToChatResult,
   TaskContextResponse,
@@ -126,9 +127,9 @@ if (!win.__adiCaptureController) {
 
   const ext = getExt();
   ext.runtime.onMessage.addListener((raw, _sender, sendResponse) => {
-    const msg = raw as { type?: string } | null;
+    const msg = raw as { type?: string; mode?: PickerMode } | null;
     if (msg?.type === "adi-start-picker") {
-      controller.start();
+      controller.start(msg.mode === "area" ? "area" : "element");
       sendResponse({ ok: true });
       return false;
     }

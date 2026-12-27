@@ -3,7 +3,7 @@ import { openCaptureModal, type CaptureModalHandle } from "./modal";
 import { OVERLAY_CSS } from "./overlay-styles";
 import { startElementPicker, type PickerSession } from "./picker";
 import { buildCaptureFilename } from "./selector";
-import type { CaptureHostBridge, CapturedImage } from "./types";
+import type { CaptureHostBridge, CapturedImage, PickerMode } from "./types";
 
 const HOST_ELEMENT_ID = "adi-capture-overlay-host";
 
@@ -13,6 +13,7 @@ export class CaptureController {
   private picker: PickerSession | null = null;
   private modal: CaptureModalHandle | null = null;
   private capturing = false;
+  private lastMode: PickerMode = "element";
 
   constructor(private readonly bridge: CaptureHostBridge) {}
 
@@ -20,8 +21,9 @@ export class CaptureController {
     return this.picker !== null || this.modal !== null || this.capturing;
   }
 
-  start(): void {
+  start(mode: PickerMode = "element"): void {
     this.stop();
+    this.lastMode = mode;
     const { host, shadow } = this.ensureMount();
 
     this.picker = startElementPicker(
@@ -29,12 +31,14 @@ export class CaptureController {
       host,
       (picked) => {
         this.picker = null;
+        this.lastMode = picked.mode;
         void this.captureAndOpenModal(picked.rect, picked.meta, picked.element);
       },
       () => {
         this.picker = null;
         this.unmount();
       },
+      { initialMode: mode },
     );
   }
 
@@ -137,7 +141,7 @@ export class CaptureController {
       this.modal = openCaptureModal(shadow, image, this.bridge, {
         onRetake: () => {
           this.modal = null;
-          this.start();
+          this.start(this.lastMode);
         },
         onClose: () => {
           this.modal = null;

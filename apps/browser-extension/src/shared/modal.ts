@@ -112,19 +112,24 @@ export function openCaptureModal(
   const previewFrame = document.createElement("div");
   previewFrame.className = "preview-frame";
 
+  const isAreaCapture =
+    image.meta.kind === "area" ||
+    image.meta.selector === "region" ||
+    image.meta.selector === "area";
+
   const previewStage = document.createElement("div");
   previewStage.className = "preview-stage";
   const img = document.createElement("img");
   img.src = image.dataUrl;
-  img.alt = "Captured element screenshot";
+  img.alt = isAreaCapture ? "Captured area screenshot" : "Captured element screenshot";
   previewStage.appendChild(img);
 
   const previewFoot = document.createElement("div");
   previewFoot.className = "preview-foot";
   const selectorEl = document.createElement("span");
-  selectorEl.className = "preview-selector";
-  selectorEl.textContent = image.meta.selector;
-  selectorEl.title = image.meta.selector;
+  selectorEl.className = isAreaCapture ? "preview-selector is-area" : "preview-selector";
+  selectorEl.textContent = isAreaCapture ? "Selected area" : image.meta.selector;
+  selectorEl.title = isAreaCapture ? "Selected area" : image.meta.selector;
 
   const quickActions = document.createElement("div");
   quickActions.className = "quick-actions";
@@ -330,7 +335,9 @@ export function openCaptureModal(
   noteLabelText.textContent = "Details (optional)";
   const noteHint = document.createElement("span");
   noteHint.className = "section-hint";
-  noteHint.textContent = "Screenshot & element attached";
+  noteHint.textContent = isAreaCapture
+    ? "Screenshot & area attached"
+    : "Screenshot & element attached";
   noteLabelRow.append(noteLabelText, noteHint);
 
   const noteInput = document.createElement("textarea");

@@ -8,7 +8,12 @@ import {
   probeAdiHealth,
   resolveAdiBaseUrl,
 } from "../shared/api";
-import type { CreateTaskRequest, SendToChatRequest, TaskDefaults } from "../shared/types";
+import type {
+  CreateTaskRequest,
+  PickerMode,
+  SendToChatRequest,
+  TaskDefaults,
+} from "../shared/types";
 import {
   getExt,
   scriptingInject,
@@ -24,10 +29,11 @@ import {
 const CONFIG_URL_KEY = "adi.capture.baseUrl";
 const LAST_DEST_KEY = "adi.capture.lastDestinationKey";
 const LAST_TASK_DEFAULTS_KEY = "adi.capture.lastTaskDefaults";
-const CONTEXT_MENU_ID = "adi-capture-element";
+const CONTEXT_MENU_ELEMENT_ID = "adi-capture-element";
+const CONTEXT_MENU_AREA_ID = "adi-capture-area";
 
 type BgRequest =
-  | { type: "start-picker"; tabId?: number }
+  | { type: "start-picker"; tabId?: number; mode?: PickerMode }
   | { type: "capture-visible-tab" }
   | { type: "check-health" }
   | { type: "get-config" }
@@ -54,15 +60,17 @@ async function resolveActiveBaseUrl(): Promise<string> {
   return resolveAdiBaseUrl(preferred);
 }
 
-async function startPickerOnTab(tabId?: number): Promise<void> {
+async function startPickerOnTab(tabId?: number, mode: PickerMode = "element"): Promise<void> {
   const resolvedTabId = tabId ?? (await tabsQueryActive())?.id;
   if (typeof resolvedTabId !== "number") {
     throw new Error("No active tab to capture");
   }
 
+  const startMsg = { type: "adi-start-picker", mode };
+
   // Ping an already-injected content script first; inject on demand if absent.
   try {
-    const ping = (await tabsSendMessage(resolvedTabId, { type: "adi-start-picker" })) as {
+    const ping = (await tabsSendMessage(resolvedTabId, startMsg)) as {
       ok?: boolean;
     };
     if (ping?.ok) return;
@@ -71,7 +79,7 @@ async function startPickerOnTab(tabId?: number): Promise<void> {
   }
 
   await scriptingInject(resolvedTabId, "content.js");
-  await tabsSendMessage(resolvedTabId, { type: "adi-start-picker" });
+  await tabsSendMessage(resolvedTabId, startMsg);
 }
 
 async function handleMessage(
@@ -86,7 +94,10 @@ async function handleMessage(
   try {
     switch (msg.type) {
       case "start-picker": {
-        await startPickerOnTab(msg.tabId ?? sender.tab?.id);
+        await startPickerOnTab(
+          msg.tabId ?? sender.tab?.id,
+          msg.mode === "area" ? "area" : "element",
+        );
         return { ok: true };
       }
 
@@ -198,8 +209,13 @@ function registerContextMenu(): void {
   try {
     ext.contextMenus.removeAll(() => {
       ext.contextMenus?.create({
-        id: CONTEXT_MENU_ID,
+        id: CONTEXT_MENU_ELEMENT_ID,
         title: "Capture element for ADI",
+        contexts: ["page", "image", "link", "selection"],
+      });
+      ext.contextMenus?.create({
+        id: CONTEXT_MENU_AREA_ID,
+        title: "Capture area for ADI",
         contexts: ["page", "image", "link", "selection"],
       });
     });
@@ -220,13 +236,17 @@ ext.runtime.onInstalled?.addListener(() => {
 });
 
 ext.contextMenus?.onClicked.addListener((info, tab) => {
-  if (info.menuItemId === CONTEXT_MENU_ID) {
-    void startPickerOnTab(tab?.id);
+  if (info.menuItemId === CONTEXT_MENU_ELEMENT_ID) {
+    void startPickerOnTab(tab?.id, "element");
+  } else if (info.menuItemId === CONTEXT_MENU_AREA_ID) {
+    void startPickerOnTab(tab?.id, "area");
   }
 });
 
 ext.commands?.onCommand.addListener((command) => {
   if (command === "start-capture") {
-    void startPickerOnTab();
+    void startPickerOnTab(undefined, "element");
+  } else if (command === "start-area-capture") {
+    void startPickerOnTab(undefined, "area");
   }
 });

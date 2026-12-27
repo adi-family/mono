@@ -338,6 +338,15 @@
     }).sort((a, b) => Number(b.running) - Number(a.running) || Number(b.starred) - Number(a.starred) || b.lastActivity - a.lastActivity);
     return { chats };
   }
+  function formatCaptureTargetLine(meta) {
+    if (meta.kind === "area" || meta.selector === "region" || meta.selector === "area") {
+      return `Area: ${meta.width}×${meta.height}`;
+    }
+    if (meta.selector) {
+      return `Element: \`${meta.selector}\` (${meta.width}×${meta.height})`;
+    }
+    return null;
+  }
   function buildChatMessage(note, meta) {
     const parts = [];
     const trimmedNote = note.trim();
@@ -347,8 +356,9 @@
     const contextLines = [];
     if (meta.url)
       contextLines.push(`Page: ${meta.url}`);
-    if (meta.selector) {
-      contextLines.push(`Element: \`${meta.selector}\` (${meta.width}×${meta.height})`);
+    const targetLine = formatCaptureTargetLine(meta);
+    if (targetLine) {
+      contextLines.push(targetLine);
     }
     if (contextLines.length > 0) {
       parts.push(contextLines.join(`
@@ -582,8 +592,9 @@
     const contextLines = [];
     if (meta.url)
       contextLines.push(`Page: ${meta.url}`);
-    if (meta.selector) {
-      contextLines.push(`Element: \`${meta.selector}\` (${meta.width}×${meta.height})`);
+    const targetLine = formatCaptureTargetLine(meta);
+    if (targetLine) {
+      contextLines.push(targetLine);
     }
     if (contextLines.length > 0) {
       parts.push(contextLines.join(`
@@ -668,6 +679,7 @@
     plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
     "refresh-cw": '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
     search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+    "square-dashed-mouse-pointer": '<path d="M12.034 12.681a.498.498 0 0 1 .647-.647l9 3.5a.5.5 0 0 1-.033.943l-3.444 1.068a1 1 0 0 0-.66.66l-1.067 3.443a.5.5 0 0 1-.943.033z"/><path d="M5 3a2 2 0 0 0-2 2"/><path d="M19 3a2 2 0 0 1 2 2"/><path d="M5 21a2 2 0 0 1-2-2"/><path d="M9 3h1"/><path d="M9 21h2"/><path d="M14 3h1"/><path d="M3 9v1"/><path d="M21 9v2"/><path d="M3 14v1"/>',
     star: '<path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z"/>',
     users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
     x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>'
@@ -734,18 +746,19 @@
     body.className = "dialog-body";
     const previewFrame = document.createElement("div");
     previewFrame.className = "preview-frame";
+    const isAreaCapture = image.meta.kind === "area" || image.meta.selector === "region" || image.meta.selector === "area";
     const previewStage = document.createElement("div");
     previewStage.className = "preview-stage";
     const img = document.createElement("img");
     img.src = image.dataUrl;
-    img.alt = "Captured element screenshot";
+    img.alt = isAreaCapture ? "Captured area screenshot" : "Captured element screenshot";
     previewStage.appendChild(img);
     const previewFoot = document.createElement("div");
     previewFoot.className = "preview-foot";
     const selectorEl = document.createElement("span");
-    selectorEl.className = "preview-selector";
-    selectorEl.textContent = image.meta.selector;
-    selectorEl.title = image.meta.selector;
+    selectorEl.className = isAreaCapture ? "preview-selector is-area" : "preview-selector";
+    selectorEl.textContent = isAreaCapture ? "Selected area" : image.meta.selector;
+    selectorEl.title = isAreaCapture ? "Selected area" : image.meta.selector;
     const quickActions = document.createElement("div");
     quickActions.className = "quick-actions";
     const copyBtn = document.createElement("button");
@@ -911,7 +924,7 @@
     noteLabelText.textContent = "Details (optional)";
     const noteHint = document.createElement("span");
     noteHint.className = "section-hint";
-    noteHint.textContent = "Screenshot & element attached";
+    noteHint.textContent = isAreaCapture ? "Screenshot & area attached" : "Screenshot & element attached";
     noteLabelRow.append(noteLabelText, noteHint);
     const noteInput = document.createElement("textarea");
     noteInput.className = "textarea";
@@ -1782,6 +1795,39 @@
   pointer-events: none;
 }
 
+.picker-layer.area-mode {
+  pointer-events: auto;
+  cursor: crosshair;
+}
+
+.picker-scrim {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, .38);
+  pointer-events: none;
+  display: none;
+}
+
+.picker-guide-x {
+  position: fixed;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: rgba(236, 234, 230, .28);
+  pointer-events: none;
+  display: none;
+}
+
+.picker-guide-y {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(236, 234, 230, .28);
+  pointer-events: none;
+  display: none;
+}
+
 .picker-box {
   position: fixed;
   border: 2px solid var(--ink);
@@ -1818,6 +1864,11 @@
   text-overflow: ellipsis;
 }
 
+.picker-badge .tag.is-area {
+  font-family: var(--sans);
+  color: var(--ink-2);
+}
+
 .picker-badge .dims {
   color: var(--ink-3);
   font-size: 12px;
@@ -1829,17 +1880,77 @@
   left: 50%;
   bottom: 16px;
   transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100vw - 24px);
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 8px 12px;
+  padding: 6px 8px;
   background: var(--bg-side);
   border: 1px solid var(--line-strong);
   border-radius: var(--r-lg);
   color: var(--ink-2);
   font-size: 13px;
   pointer-events: auto;
+  cursor: default;
   z-index: 2147483647;
+}
+
+.picker-bar .btn {
+  flex-shrink: 0;
+}
+
+@media (max-width: 720px) {
+  .picker-hints,
+  .picker-sep {
+    display: none;
+  }
+}
+
+.picker-mode {
+  display: inline-grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  padding: 2px;
+  background: var(--bg-raise);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  flex-shrink: 0;
+}
+
+.picker-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font-family: var(--sans);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.25;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.picker-mode-btn:hover {
+  color: var(--ink);
+}
+
+.picker-mode-btn[aria-selected="true"] {
+  background: var(--bg-active);
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.picker-hints {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  white-space: nowrap;
 }
 
 .picker-bar strong {
@@ -1975,6 +2086,11 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.preview-selector.is-area {
+  font-family: var(--sans);
+  color: var(--ink-2);
 }
 
 .quick-actions {
@@ -2453,15 +2569,51 @@
       pageTitle: typeof document !== "undefined" ? document.title.trim() : "",
       selector: buildCssSelector(el),
       tagLabel: describeElementTag(el),
+      kind: "element",
       width: Math.round(width),
       height: Math.round(height)
     };
   }
 
   // src/shared/picker.ts
-  function startElementPicker(shadow, hostEl, onPick, onCancel) {
+  var MIN_AREA_DRAG_PX = 6;
+  function clampRectToViewport(raw, viewportWidth, viewportHeight) {
+    const vw = Math.max(0, viewportWidth);
+    const vh = Math.max(0, viewportHeight);
+    const left = Math.max(0, Math.min(vw, raw.left));
+    const top = Math.max(0, Math.min(vh, raw.top));
+    const right = Math.max(left, Math.min(vw, raw.left + raw.width));
+    const bottom = Math.max(top, Math.min(vh, raw.top + raw.height));
+    return { x: left, y: top, width: right - left, height: bottom - top };
+  }
+  function computeDragRect(startX, startY, currentX, currentY, viewportWidth, viewportHeight) {
+    return clampRectToViewport({
+      left: Math.min(startX, currentX),
+      top: Math.min(startY, currentY),
+      width: Math.abs(currentX - startX),
+      height: Math.abs(currentY - startY)
+    }, viewportWidth, viewportHeight);
+  }
+  function buildAreaMeta(rect, url, pageTitle) {
+    return {
+      url,
+      pageTitle: pageTitle.trim(),
+      selector: "area",
+      tagLabel: "area",
+      kind: "area",
+      width: Math.round(rect.width),
+      height: Math.round(rect.height)
+    };
+  }
+  function startElementPicker(shadow, hostEl, onPick, onCancel, options) {
     const layer = document.createElement("div");
     layer.className = "picker-layer";
+    const scrim = document.createElement("div");
+    scrim.className = "picker-scrim";
+    const guideX = document.createElement("div");
+    guideX.className = "picker-guide-x";
+    const guideY = document.createElement("div");
+    guideY.className = "picker-guide-y";
     const box = document.createElement("div");
     box.className = "picker-box";
     const badge = document.createElement("div");
@@ -2473,49 +2625,79 @@
     badge.append(badgeTag, badgeDims);
     const bar = document.createElement("div");
     bar.className = "picker-bar";
-    bar.innerHTML = `
-    <strong>Select element</strong>
-    <span class="picker-sep"></span>
-    <span><kbd>Click</kbd> capture</span>
-    <span><kbd>↑</kbd><kbd>↓</kbd> parent/child</span>
-    <span><kbd>Shift+Drag</kbd> area</span>
-    <span><kbd>Esc</kbd> cancel</span>
-  `;
+    const modeSwitch = document.createElement("div");
+    modeSwitch.className = "picker-mode";
+    modeSwitch.setAttribute("role", "tablist");
+    modeSwitch.setAttribute("aria-label", "Capture mode");
+    const elementModeBtn = document.createElement("button");
+    elementModeBtn.type = "button";
+    elementModeBtn.className = "picker-mode-btn";
+    elementModeBtn.setAttribute("role", "tab");
+    elementModeBtn.setAttribute("data-mode", "element");
+    elementModeBtn.innerHTML = `${iconSvg("square-dashed-mouse-pointer", 14)}<span>Element</span>`;
+    const areaModeBtn = document.createElement("button");
+    areaModeBtn.type = "button";
+    areaModeBtn.className = "picker-mode-btn";
+    areaModeBtn.setAttribute("role", "tab");
+    areaModeBtn.setAttribute("data-mode", "area");
+    areaModeBtn.innerHTML = `${iconSvg("crop", 14)}<span>Area</span>`;
+    modeSwitch.append(elementModeBtn, areaModeBtn);
+    const sep = document.createElement("span");
+    sep.className = "picker-sep";
+    const hints = document.createElement("span");
+    hints.className = "picker-hints";
     const cancelBtn = document.createElement("button");
     cancelBtn.type = "button";
     cancelBtn.className = "btn quiet";
     cancelBtn.textContent = "Cancel";
-    bar.appendChild(cancelBtn);
-    layer.append(box, badge);
+    bar.append(modeSwitch, sep, hints, cancelBtn);
+    layer.append(scrim, guideX, guideY, box, badge);
     shadow.append(layer, bar);
     let active = true;
+    let mode = options?.initialMode === "area" ? "area" : "element";
     let hoveredEl = null;
     const childHistory = [];
+    let lastPointerX = null;
+    let lastPointerY = null;
+    let pointerDown = false;
     let dragging = false;
     let dragStartX = 0;
     let dragStartY = 0;
     let dragRect = null;
+    let suppressNextClick = false;
     function clampToViewport(raw) {
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
-      const left = Math.max(0, Math.min(vw, raw.left));
-      const top = Math.max(0, Math.min(vh, raw.top));
-      const right = Math.max(left, Math.min(vw, raw.left + raw.width));
-      const bottom = Math.max(top, Math.min(vh, raw.top + raw.height));
-      return { x: left, y: top, width: right - left, height: bottom - top };
+      return clampRectToViewport(raw, window.innerWidth, window.innerHeight);
     }
-    function renderHighlight(rect, label) {
+    function syncLayerInteractivity() {
+      const capturePointer = mode === "area" || dragging;
+      hostEl.style.pointerEvents = capturePointer ? "auto" : "none";
+      layer.classList.toggle("area-mode", capturePointer);
+    }
+    function hideGuides() {
+      guideX.style.display = "none";
+      guideY.style.display = "none";
+    }
+    function showGuides(x, y) {
+      guideX.style.top = `${y}px`;
+      guideY.style.left = `${x}px`;
+      guideX.style.display = "block";
+      guideY.style.display = "block";
+    }
+    function renderHighlight(rect, label, isArea = false) {
       if (rect.width < 2 || rect.height < 2) {
         box.style.display = "none";
         badge.style.display = "none";
+        scrim.style.display = mode === "area" ? "block" : "none";
         return;
       }
+      scrim.style.display = "none";
       box.style.display = "block";
       box.style.left = `${rect.x}px`;
       box.style.top = `${rect.y}px`;
       box.style.width = `${rect.width}px`;
       box.style.height = `${rect.height}px`;
       badgeTag.textContent = label;
+      badgeTag.classList.toggle("is-area", isArea);
       badgeDims.textContent = `${Math.round(rect.width)} × ${Math.round(rect.height)}`;
       badge.style.display = "flex";
       const badgeHeight = 28;
@@ -2535,7 +2717,7 @@
       const domRect = el.getBoundingClientRect();
       const clamped = clampToViewport(domRect);
       const meta = extractElementMeta(el, clamped.width, clamped.height);
-      renderHighlight(clamped, meta.tagLabel);
+      renderHighlight(clamped, meta.tagLabel, false);
     }
     function elementAtPoint(x, y) {
       const prev = hostEl.style.pointerEvents;
@@ -2553,6 +2735,63 @@
       const path = typeof event.composedPath === "function" ? event.composedPath() : [];
       return path.includes(bar);
     }
+    function renderModeBar() {
+      const isArea = mode === "area";
+      elementModeBtn.setAttribute("aria-selected", String(!isArea));
+      areaModeBtn.setAttribute("aria-selected", String(isArea));
+      hints.innerHTML = isArea ? `
+        <span><kbd>Drag</kbd> select area</span>
+        <span><kbd>Tab</kbd> switch</span>
+        <span><kbd>Esc</kbd> cancel</span>
+      ` : `
+        <span><kbd>Click</kbd> element</span>
+        <span><kbd>Drag</kbd> area</span>
+        <span><kbd>↑</kbd><kbd>↓</kbd> parent/child</span>
+        <span><kbd>Tab</kbd> switch</span>
+        <span><kbd>Esc</kbd> cancel</span>
+      `;
+    }
+    function setMode(nextMode) {
+      if (!active)
+        return;
+      mode = nextMode;
+      pointerDown = false;
+      dragging = false;
+      dragRect = null;
+      childHistory.length = 0;
+      renderModeBar();
+      syncLayerInteractivity();
+      if (mode === "area") {
+        hoveredEl = null;
+        box.style.display = "none";
+        badge.style.display = "none";
+        scrim.style.display = "block";
+        if (lastPointerX !== null && lastPointerY !== null) {
+          showGuides(lastPointerX, lastPointerY);
+        } else {
+          hideGuides();
+        }
+      } else {
+        scrim.style.display = "none";
+        hideGuides();
+        if (lastPointerX !== null && lastPointerY !== null) {
+          highlightElement(elementAtPoint(lastPointerX, lastPointerY));
+        } else {
+          highlightElement(null);
+        }
+      }
+    }
+    function swallowTrailingClick() {
+      const handler = (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        window.removeEventListener("click", handler, true);
+      };
+      window.addEventListener("click", handler, true);
+      setTimeout(() => {
+        window.removeEventListener("click", handler, true);
+      }, 150);
+    }
     function cleanup() {
       if (!active)
         return;
@@ -2564,10 +2803,13 @@
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("scroll", onViewportChange, true);
       window.removeEventListener("resize", onViewportChange, true);
+      window.removeEventListener("blur", onWindowBlur, true);
+      document.documentElement.removeEventListener("mouseleave", onMouseLeave);
+      hostEl.style.pointerEvents = "none";
       layer.remove();
       bar.remove();
     }
-    function confirmCapture(rect, meta, element) {
+    function confirmCapture(rect, meta, element, capturedMode) {
       if (rect.width < 2 || rect.height < 2)
         return;
       cleanup();
@@ -2584,27 +2826,58 @@
               devicePixelRatio: window.devicePixelRatio || 1
             },
             meta,
-            element
+            element,
+            mode: capturedMode
           });
         });
       });
     }
+    function resetAbandonedDrag(clientX, clientY) {
+      pointerDown = false;
+      dragging = false;
+      dragRect = null;
+      syncLayerInteractivity();
+      if (mode === "area") {
+        box.style.display = "none";
+        badge.style.display = "none";
+        scrim.style.display = "block";
+        if (typeof clientX === "number" && typeof clientY === "number") {
+          showGuides(clientX, clientY);
+        }
+      } else if (typeof clientX === "number" && typeof clientY === "number") {
+        highlightElement(elementAtPoint(clientX, clientY));
+      } else {
+        highlightElement(hoveredEl);
+      }
+    }
     function onMouseMove(event) {
       if (!active)
         return;
+      lastPointerX = event.clientX;
+      lastPointerY = event.clientY;
+      if (pointerDown && !dragging) {
+        const distance = Math.hypot(event.clientX - dragStartX, event.clientY - dragStartY);
+        if (mode === "area" && distance >= 2 || distance >= MIN_AREA_DRAG_PX) {
+          dragging = true;
+          hideGuides();
+          syncLayerInteractivity();
+        }
+      }
       if (dragging) {
         event.preventDefault();
         event.stopPropagation();
-        const x = Math.min(dragStartX, event.clientX);
-        const y = Math.min(dragStartY, event.clientY);
-        const width = Math.abs(event.clientX - dragStartX);
-        const height = Math.abs(event.clientY - dragStartY);
-        dragRect = clampToViewport({ left: x, top: y, width, height });
-        renderHighlight(dragRect, "Selected area");
+        dragRect = computeDragRect(dragStartX, dragStartY, event.clientX, event.clientY, window.innerWidth, window.innerHeight);
+        renderHighlight(dragRect, "Selected area", true);
         return;
       }
-      if (isInBar(event))
+      if (isInBar(event)) {
+        hideGuides();
         return;
+      }
+      if (mode === "area") {
+        showGuides(event.clientX, event.clientY);
+        return;
+      }
       const el = elementAtPoint(event.clientX, event.clientY);
       if (el && el !== hoveredEl) {
         childHistory.length = 0;
@@ -2618,31 +2891,47 @@
         return;
       event.preventDefault();
       event.stopPropagation();
-      if (event.shiftKey) {
+      pointerDown = true;
+      dragStartX = event.clientX;
+      dragStartY = event.clientY;
+      dragRect = { x: dragStartX, y: dragStartY, width: 0, height: 0 };
+      if (mode === "area" || event.shiftKey) {
         dragging = true;
-        dragStartX = event.clientX;
-        dragStartY = event.clientY;
-        dragRect = { x: dragStartX, y: dragStartY, width: 0, height: 0 };
-        renderHighlight(dragRect, "Selected area");
+        hideGuides();
+        syncLayerInteractivity();
+        renderHighlight(dragRect, "Selected area", true);
       }
     }
     function onMouseUp(event) {
-      if (!active || !dragging)
+      if (!active || !pointerDown)
         return;
-      event.preventDefault();
-      event.stopPropagation();
-      dragging = false;
-      const finalRect = dragRect;
-      dragRect = null;
-      if (finalRect && finalRect.width >= 6 && finalRect.height >= 6) {
-        confirmCapture(finalRect, {
-          url: window.location.href,
-          pageTitle: document.title.trim(),
-          selector: "region",
-          tagLabel: "area",
-          width: Math.round(finalRect.width),
-          height: Math.round(finalRect.height)
-        }, null);
+      pointerDown = false;
+      if (dragging) {
+        event.preventDefault();
+        event.stopPropagation();
+        dragging = false;
+        const finalRect = dragRect;
+        dragRect = null;
+        suppressNextClick = true;
+        setTimeout(() => {
+          suppressNextClick = false;
+        }, 100);
+        if (finalRect && finalRect.width >= MIN_AREA_DRAG_PX && finalRect.height >= MIN_AREA_DRAG_PX) {
+          swallowTrailingClick();
+          confirmCapture(finalRect, buildAreaMeta(finalRect, window.location.href, document.title), null, "area");
+        } else {
+          resetAbandonedDrag(event.clientX, event.clientY);
+        }
+        return;
+      }
+      if (mode === "area") {
+        event.preventDefault();
+        event.stopPropagation();
+        suppressNextClick = true;
+        setTimeout(() => {
+          suppressNextClick = false;
+        }, 100);
+        resetAbandonedDrag(event.clientX, event.clientY);
       }
     }
     function onClick(event) {
@@ -2650,14 +2939,14 @@
         return;
       event.preventDefault();
       event.stopPropagation();
-      if (dragging)
+      if (dragging || suppressNextClick || mode === "area")
         return;
       const target = hoveredEl ?? elementAtPoint(event.clientX, event.clientY);
       if (!target)
         return;
       const clamped = clampToViewport(target.getBoundingClientRect());
       const meta = extractElementMeta(target, clamped.width, clamped.height);
-      confirmCapture(clamped, meta, target);
+      confirmCapture(clamped, meta, target, "element");
     }
     function onKeyDown(event) {
       if (!active)
@@ -2669,6 +2958,16 @@
         onCancel();
         return;
       }
+      if (event.key === "Tab" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!dragging) {
+          setMode(mode === "element" ? "area" : "element");
+        }
+        return;
+      }
+      if (mode !== "element")
+        return;
       if (event.key === "ArrowUp" && hoveredEl?.parentElement) {
         event.preventDefault();
         event.stopPropagation();
@@ -2691,14 +2990,34 @@
         event.stopPropagation();
         const clamped = clampToViewport(hoveredEl.getBoundingClientRect());
         const meta = extractElementMeta(hoveredEl, clamped.width, clamped.height);
-        confirmCapture(clamped, meta, hoveredEl);
+        confirmCapture(clamped, meta, hoveredEl, "element");
       }
     }
     function onViewportChange() {
-      if (!active || dragging || !hoveredEl)
+      if (!active || dragging || mode !== "element" || !hoveredEl)
         return;
       highlightElement(hoveredEl);
     }
+    function onWindowBlur() {
+      if (!active || !pointerDown && !dragging)
+        return;
+      resetAbandonedDrag();
+    }
+    function onMouseLeave() {
+      if (!active || dragging)
+        return;
+      hideGuides();
+    }
+    elementModeBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      setMode("element");
+    });
+    areaModeBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      setMode("area");
+    });
     cancelBtn.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
@@ -2712,9 +3031,18 @@
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("scroll", onViewportChange, true);
     window.addEventListener("resize", onViewportChange, true);
+    window.addEventListener("blur", onWindowBlur, true);
+    document.documentElement.addEventListener("mouseleave", onMouseLeave);
+    setMode(mode);
     return {
       cancel() {
         cleanup();
+      },
+      setMode(nextMode) {
+        setMode(nextMode);
+      },
+      getMode() {
+        return mode;
       }
     };
   }
@@ -2729,22 +3057,25 @@
     picker = null;
     modal = null;
     capturing = false;
+    lastMode = "element";
     constructor(bridge) {
       this.bridge = bridge;
     }
     isActive() {
       return this.picker !== null || this.modal !== null || this.capturing;
     }
-    start() {
+    start(mode = "element") {
       this.stop();
+      this.lastMode = mode;
       const { host, shadow } = this.ensureMount();
       this.picker = startElementPicker(shadow, host, (picked) => {
         this.picker = null;
+        this.lastMode = picked.mode;
         this.captureAndOpenModal(picked.rect, picked.meta, picked.element);
       }, () => {
         this.picker = null;
         this.unmount();
-      });
+      }, { initialMode: mode });
     }
     stop() {
       this.capturing = false;
@@ -2834,7 +3165,7 @@
         this.modal = openCaptureModal(shadow, image, this.bridge, {
           onRetake: () => {
             this.modal = null;
-            this.start();
+            this.start(this.lastMode);
           },
           onClose: () => {
             this.modal = null;
@@ -2960,7 +3291,8 @@
     }
   }
   function cloneWithInlineStyles(source) {
-    const clone = source.cloneNode(false);
+    const isRootDoc = source.tagName === "BODY" || source.tagName === "HTML";
+    const clone = isRootDoc ? document.createElement("div") : source.cloneNode(false);
     const computed = getComputedStyle(source);
     if (clone instanceof HTMLElement || clone instanceof SVGElement) {
       const cssParts = [];
@@ -3395,7 +3727,7 @@
   if (!win.__adiAppCapture) {
     const controller = new CaptureController(createAppBridge());
     win.__adiAppCapture = {
-      start: () => controller.start(),
+      start: (mode) => controller.start(mode),
       stop: () => controller.stop(),
       isActive: () => controller.isActive()
     };

@@ -68,6 +68,24 @@ describe("ADI API client", () => {
     );
   });
 
+  test("formats area captures cleanly in chat messages and task details", () => {
+    const areaMeta: ElementMeta = {
+      url: "https://example.com/pricing",
+      pageTitle: "Pricing",
+      selector: "area",
+      tagLabel: "area",
+      kind: "area",
+      width: 420,
+      height: 260,
+    };
+    expect(buildChatMessage("Check this section", areaMeta)).toBe(
+      "Check this section\n\nPage: https://example.com/pricing\nArea: 420×260",
+    );
+    expect(buildTaskDetails("Broken chart alignment", "att-77", areaMeta)).toBe(
+      "Broken chart alignment\n\n![Captured screenshot](/api/agents/attachment/att-77)\n\nPage: https://example.com/pricing\nArea: 420×260",
+    );
+  });
+
   test("orders destinations like the ADI sidebar: featured_agents -> starred -> custom chats -> others", async () => {
     const mockFetch: FetchLike = async (url) => {
       if (url.endsWith("/api/user/me/config")) {

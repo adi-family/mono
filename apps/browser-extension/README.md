@@ -1,6 +1,6 @@
-# ADI Capture — Browser & App Element Screenshot Plugin
+# ADI Capture — Browser & App Screenshot Plugin
 
-Select any element (or Shift+Drag a region) on any web page, take a crisp Retina screenshot, and **create an ADI task** (default), **copy it to your clipboard**, or **send it to an ADI chat** (an existing agent thread, a custom chat room, or a new agent conversation).
+Select any element or drag any portion of a web page, take a crisp Retina screenshot, and **create an ADI task** (default), **copy it to your clipboard**, or **send it to an ADI chat** (an existing agent thread, a custom chat room, or a new agent conversation).
 
 One shared TypeScript codebase builds for all four targets:
 - **Chrome / Chromium** (`dist/chrome/`) — Manifest V3
@@ -26,9 +26,11 @@ bun run build:safari-appex  # builds Safari Web Extension .appex (macOS)
 
 ## Controls
 
-- **Hover**: highlight element under cursor
-- **↑ / ↓**: expand to parent element / return to child element
-- **Shift + Drag**: select a freehand rectangle
-- **Click / Enter**: take screenshot and open Create task / Copy / Send to chat modal
+- **Element / Area switch** (`Tab` or toolbar toggle): switch between picking a DOM element and dragging a freehand portion of the page
+- **Hover** (Element mode): highlight element under cursor
+- **↑ / ↓** (Element mode): expand to parent element / return to child element
+- **Drag** (Area mode, or drag / Shift+Drag in Element mode): select any rectangular portion of the page
+- **Click / Enter** (Element mode): take screenshot and open Create task / Copy / Send to chat modal
+- **Shortcuts**: `Alt+Shift+E` (`⌥⇧E`) starts Element capture, `Alt+Shift+A` (`⌥⇧A`) starts Area capture
 - **⌘Enter / Ctrl+Enter**: create the ADI task (or send to chat when in Send to chat tab)
 - **Esc**: cancel

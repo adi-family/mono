@@ -15,6 +15,7 @@ import type {
   CopyResult,
   CreateTaskRequest,
   CreateTaskResult,
+  PickerMode,
   SendToChatRequest,
   SendToChatResult,
   TaskDefaults,
@@ -46,7 +47,7 @@ interface AppCaptureWindow extends Window {
     error?: string | null,
   ) => void;
   __adiAppCapture?: {
-    start(): void;
+    start(mode?: PickerMode): void;
     stop(): void;
     isActive(): boolean;
   };
@@ -209,7 +210,7 @@ function createAppBridge(): CaptureHostBridge {
 if (!win.__adiAppCapture) {
   const controller = new CaptureController(createAppBridge());
   win.__adiAppCapture = {
-    start: () => controller.start(),
+    start: (mode?: PickerMode) => controller.start(mode),
     stop: () => controller.stop(),
     isActive: () => controller.isActive(),
   };
