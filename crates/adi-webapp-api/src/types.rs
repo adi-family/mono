@@ -3270,11 +3270,11 @@ pub const DEFAULT_HIDDEN_EVENTS: &[&str] = &["agent.stopped", "agent.updated", "
 /// Event type prefixes that stay visible outside compacted action groups by default (unless listed
 /// in [`DEFAULT_HIDDEN_EVENTS`]).
 ///
-/// Everything about agents (`agent.*` except `agent.stopped`/`agent.updated`), tasks (`task.*`),
-/// knowledge (`knowledge.*`), and turn boundaries (`turn.started`) remains a standalone row
-/// breaking a compacted section. Every other platform event (`await.registered`, `workflow.*`,
-/// etc.) compacts into the surrounding actions group alongside tool calls and thinking blocks.
-pub const VISIBLE_EVENT_PREFIXES: &[&str] = &["agent.", "task.", "knowledge.", "turn.started"];
+/// Empty by default so every non-hidden platform event (`agent.*`, `task.*`, `knowledge.*`,
+/// `turn.started`, `await.registered`, `workflow.*`, etc.) compacts into the surrounding actions
+/// group alongside tool calls and thinking blocks. Callers can still opt individual types or
+/// prefixes back into standalone rows via `visible_events`.
+pub const VISIBLE_EVENT_PREFIXES: &[&str] = &[];
 
 /// Default display mode for a platform event type.
 #[must_use]
@@ -3345,6 +3345,9 @@ pub fn event_action_label(event_type: &str, name: &str) -> String {
         "await.registered" => "Waiting".to_string(),
         "turn.started" => "Turn started".to_string(),
         t if t.starts_with("workflow.") => "Workflow".to_string(),
+        t if t.starts_with("agent.") => "Agent".to_string(),
+        t if t.starts_with("task.") => "Task".to_string(),
+        t if t.starts_with("knowledge.") => "Knowledge".to_string(),
         _ => {
             let trimmed = name.trim();
             if !trimmed.is_empty() {
@@ -3361,10 +3364,9 @@ pub fn event_action_label(event_type: &str, name: &str) -> String {
 impl AgentStep {
     /// Whether this step belongs to a compacted *action run* under the default visibility rule.
     ///
-    /// Tool calls, thinking blocks, and non-standalone platform events (`await.registered`,
-    /// `turn.started`, `workflow.*`, …) fold together into one actions group. Messages and
-    /// standalone milestones (`agent.*`, `task.*`, `knowledge.*`) break the group and stay
-    /// visible on their own.
+    /// Tool calls, thinking blocks, and non-hidden platform events (`turn.started`, `agent.*`,
+    /// `task.*`, `knowledge.*`, `await.registered`, `workflow.*`, …) fold together into one
+    /// actions group. Only messages break a group by default.
     #[must_use]
     pub fn in_run(&self) -> bool {
         self.in_run_with(is_visible_event)
@@ -9132,7 +9134,7 @@ mod tests {
     }
 
     #[test]
-    fn event_step_serializes_as_kind_event_and_breaks_tool_folds() {
+    fn event_step_serializes_as_kind_event_and_compacts_into_tool_folds() {
         let ev = AgentStep::Event {
             name: "Agent reviewer started".into(),
             event_type: "agent.started".into(),
@@ -9144,7 +9146,10 @@ mod tests {
         assert_eq!(wire["type"], "agent.started");
         assert_eq!(wire["metadata"]["agent"], "reviewer");
         assert_eq!(wire["metadata"]["run_id"], "r1");
-        assert!(!ev.in_run(), "events must not collapse inside tool runs");
+        assert!(
+            ev.in_run(),
+            "non-hidden events compact into tool runs by default"
+        );
 
         let steps = vec![
             AgentStep::Tool {
@@ -9161,15 +9166,24 @@ mod tests {
                 output: String::new(),
             },
         ];
-        let folded = fold_steps(steps);
-        assert_eq!(folded.len(), 3, "tool run, event, tool run: {folded:?}");
-        assert!(matches!(folded[0], AgentStep::Calls { count: 1, .. }));
-        assert_eq!(folded[1], ev);
-        assert!(matches!(folded[2], AgentStep::Calls { count: 1, .. }));
+        let folded = fold_steps(steps.clone());
+        assert_eq!(folded.len(), 1, "single compacted run: {folded:?}");
+        assert!(matches!(
+            &folded[0],
+            AgentStep::Calls { from: 0, to: 3, count: 3, tools, .. }
+            if tools == &["Bash", "Agent", "Read"]
+        ));
+
+        // Explicit visible rule still splits the run into tool run, event, tool run.
+        let split = fold_steps_with(steps, |event_type| event_type == "agent.started");
+        assert_eq!(split.len(), 3, "tool run, event, tool run: {split:?}");
+        assert!(matches!(split[0], AgentStep::Calls { count: 1, .. }));
+        assert_eq!(split[1], ev);
+        assert!(matches!(split[2], AgentStep::Calls { count: 1, .. }));
     }
 
     #[test]
-    fn non_visible_events_compact_into_actions_while_agent_task_and_knowledge_stay_visible() {
+    fn non_hidden_events_compact_into_one_actions_group_by_default() {
         let ev = |name: &str, event_type: &str| AgentStep::Event {
             name: name.into(),
             event_type: event_type.into(),
@@ -9182,40 +9196,25 @@ mod tests {
         let kb_deleted = ev("Knowledge note deleted", "knowledge.deleted");
 
         let steps = vec![
-            turn_started.clone(),
+            turn_started,
             tool("mcp__adi__PyCode", "{}", AgentToolStatus::Ok),
             tool("mcp__adi__PyCode", "{}", AgentToolStatus::Ok),
             ev("Waiting on adi.agents.run.finished", "await.registered"),
-            agent_started.clone(),
+            agent_started,
             tool("Bash", "{}", AgentToolStatus::Ok),
-            task_created.clone(),
+            task_created,
             ev("Workflow nightly started", "workflow.started"),
-            kb_created.clone(),
-            kb_deleted.clone(),
+            kb_created,
+            kb_deleted,
         ];
 
         let folded = fold_steps(steps);
-        assert_eq!(folded.len(), 8, "unexpected folded shape: {folded:?}");
-        assert_eq!(folded[0], turn_started);
+        assert_eq!(folded.len(), 1, "unexpected folded shape: {folded:?}");
         assert!(matches!(
-            &folded[1],
-            AgentStep::Calls { from: 1, to: 4, count: 3, tools, .. }
-            if tools == &["mcp__adi__PyCode", "Waiting"]
+            &folded[0],
+            AgentStep::Calls { from: 0, to: 10, count: 10, tools, .. }
+            if tools == &["Turn started", "mcp__adi__PyCode", "Waiting", "Agent", "Bash", "Task", "Workflow", "Knowledge"]
         ));
-        assert_eq!(folded[2], agent_started);
-        assert!(matches!(
-            &folded[3],
-            AgentStep::Calls { from: 5, to: 6, count: 1, tools, .. }
-            if tools == &["Bash"]
-        ));
-        assert_eq!(folded[4], task_created);
-        assert!(matches!(
-            &folded[5],
-            AgentStep::Calls { from: 7, to: 8, count: 1, tools, .. }
-            if tools == &["Workflow"]
-        ));
-        assert_eq!(folded[6], kb_created);
-        assert_eq!(folded[7], kb_deleted);
     }
 
     #[test]
@@ -9259,7 +9258,7 @@ mod tests {
         );
         assert_eq!(
             default_event_visibility("agent.started"),
-            EventVisibility::Visible
+            EventVisibility::Compacted
         );
 
         let steps = vec![

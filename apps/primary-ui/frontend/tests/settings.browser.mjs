@@ -1291,13 +1291,13 @@ try {
     const checkedOf = (selector) => evaluate(`${q(selector)}.getAttribute("aria-checked") === "true"`);
 
     assert.equal(await checkedOf('[data-slot="preferences-compact-notes-switch"]'), true, "compact platform notes defaults on");
-    assert.equal(await eventMode("turn.started"), "visible", "turn.started defaults visible");
+    assert.equal(await eventMode("turn.started"), "compacted", "turn.started defaults compacted");
     assert.equal(await eventMode("tool.call"), "compacted", "tool.call defaults compacted");
-    assert.equal(await eventMode("agent.started"), "visible", "agent.started defaults visible");
+    assert.equal(await eventMode("agent.started"), "compacted", "agent.started defaults compacted");
     assert.equal(await eventMode("agent.stopped"), "hidden", "agent.stopped defaults hidden");
     assert.equal(await eventMode("agent.updated"), "hidden", "agent.updated defaults hidden");
-    assert.equal(await eventMode("task.created"), "visible", "task.created defaults visible");
-    assert.equal(await eventMode("knowledge.created"), "visible", "knowledge.created defaults visible");
+    assert.equal(await eventMode("task.created"), "compacted", "task.created defaults compacted");
+    assert.equal(await eventMode("knowledge.created"), "compacted", "knowledge.created defaults compacted");
     assert.equal(await eventMode("await.registered"), "compacted", "await.registered defaults compacted");
     assert.equal(await evaluate(`${q('[data-slot="preferences-reset"]')}.disabled`), true, "reset is disabled at defaults");
 
@@ -1315,7 +1315,7 @@ try {
     assert.equal(await eventMode("task.created"), "hidden", "hidden tasks persist across reload");
 
     await click('[data-slot="preferences-reset"]');
-    await until(async () => (await eventMode("tool.call")) === "compacted" && (await eventMode("await.registered")) === "compacted" && (await eventMode("task.created")) === "visible", "reset restores defaults");
+    await until(async () => (await eventMode("tool.call")) === "compacted" && (await eventMode("await.registered")) === "compacted" && (await eventMode("task.created")) === "compacted", "reset restores defaults");
     assert.equal(await evaluate(`${q('[data-slot="preferences-reset"]')}.disabled`), true, "reset disables again at defaults");
   });
 

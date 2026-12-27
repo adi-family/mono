@@ -10,6 +10,7 @@ import {
   foldEventRulesForRequest,
   isDefaultChatPreferences,
   isDefaultEventModes,
+  LEGACY_CHAT_PREFERENCES_STORAGE_KEY,
   normalizeChatPreferences,
   readChatPreferences,
   resetChatPreferences,
@@ -45,14 +46,15 @@ function withStorage(fn: (store: Map<string, string>) => void) {
 }
 
 describe("chat preferences", () => {
-  it("sets visible, compacted, and hidden defaults including hidden agent.stopped/agent.updated and compacted tool calls", () => {
-    assert.equal(defaultEventMode("turn.started"), "visible");
-    assert.equal(defaultEventMode("agent.started"), "visible");
-    assert.equal(defaultEventMode("agent.created"), "visible");
+  it("compacts all non-hidden timeline events by default while keeping stopped/updated/reaction hidden", () => {
+    assert.equal(defaultEventMode("turn.started"), "compacted");
+    assert.equal(defaultEventMode("agent.started"), "compacted");
+    assert.equal(defaultEventMode("agent.created"), "compacted");
     assert.equal(defaultEventMode("agent.stopped"), "hidden");
     assert.equal(defaultEventMode("agent.updated"), "hidden");
-    assert.equal(defaultEventMode("task.created"), "visible");
-    assert.equal(defaultEventMode("knowledge.created"), "visible");
+    assert.equal(defaultEventMode("message.reaction"), "hidden");
+    assert.equal(defaultEventMode("task.created"), "compacted");
+    assert.equal(defaultEventMode("knowledge.created"), "compacted");
     assert.equal(defaultEventMode("tool.call"), "compacted");
     assert.equal(defaultEventMode("thinking"), "compacted");
     assert.equal(defaultEventMode("await.registered"), "compacted");
@@ -64,8 +66,10 @@ describe("chat preferences", () => {
   it("supports visible, compacted, and hidden overrides per event and category, persists, and resets", () => {
     withStorage((map) => {
       assert.deepEqual(readChatPreferences(), DEFAULT_CHAT_PREFERENCES);
+      assert.equal(categoryDisplayMode(readChatPreferences(), "turns"), "compacted");
       assert.equal(categoryDisplayMode(readChatPreferences(), "agents"), "mixed");
-      assert.equal(categoryDisplayMode(readChatPreferences(), "tasks"), "visible");
+      assert.equal(categoryDisplayMode(readChatPreferences(), "tasks"), "compacted");
+      assert.equal(categoryDisplayMode(readChatPreferences(), "knowledge"), "compacted");
       assert.equal(categoryDisplayMode(readChatPreferences(), "other"), "compacted");
 
       // Hide tool calls completely and make await.registered visible.
@@ -78,10 +82,11 @@ describe("chat preferences", () => {
       assert.equal(eventDisplayMode(loaded, "tool.call"), "hidden");
       assert.equal(eventDisplayMode(loaded, "await.registered"), "visible");
       const rules = foldEventRulesForRequest(loaded);
-      assert.ok(rules.visible_events?.includes("await.registered"));
+      assert.deepEqual(rules.visible_events, ["await.registered"]);
       assert.ok(rules.hidden_events?.includes("tool.call"));
       assert.ok(rules.hidden_events?.includes("agent.stopped"));
       assert.ok(rules.hidden_events?.includes("agent.updated"));
+      assert.ok(rules.hidden_events?.includes("message.reaction"));
       assert.ok(map.has(CHAT_PREFERENCES_STORAGE_KEY));
 
       // Hide the entire tasks category.
@@ -96,13 +101,49 @@ describe("chat preferences", () => {
     });
   });
 
+  it("resets v1 event modes to all-compacted defaults on upgrade while preserving compactPlatformNotes", () => {
+    withStorage((map) => {
+      map.set(
+        LEGACY_CHAT_PREFERENCES_STORAGE_KEY,
+        JSON.stringify({
+          eventModes: { "agent.started": "visible", "task.created": "visible" },
+          compactPlatformNotes: false,
+        }),
+      );
+      const migrated = readChatPreferences();
+      assert.deepEqual(migrated, { eventModes: {}, compactPlatformNotes: false });
+      assert.equal(eventDisplayMode(migrated, "agent.started"), "compacted");
+      assert.equal(eventDisplayMode(migrated, "task.created"), "compacted");
+      assert.equal(map.has(LEGACY_CHAT_PREFERENCES_STORAGE_KEY), false);
+      assert.equal(
+        map.get(CHAT_PREFERENCES_STORAGE_KEY),
+        JSON.stringify({ eventModes: {}, compactPlatformNotes: false }),
+      );
+      resetChatPreferences();
+    });
+
+    withStorage((map) => {
+      map.set(
+        LEGACY_CHAT_PREFERENCES_STORAGE_KEY,
+        JSON.stringify({
+          eventModes: { "turn.started": "visible" },
+          compactPlatformNotes: true,
+        }),
+      );
+      const migrated = readChatPreferences();
+      assert.deepEqual(migrated, DEFAULT_CHAT_PREFERENCES);
+      assert.equal(map.has(LEGACY_CHAT_PREFERENCES_STORAGE_KEY), false);
+      assert.equal(map.has(CHAT_PREFERENCES_STORAGE_KEY), false);
+    });
+  });
+
   it("migrates legacy visibleEvents storage and ignores invalid entries", () => {
     assert.deepEqual(normalizeChatPreferences(null), DEFAULT_CHAT_PREFERENCES);
     assert.deepEqual(normalizeChatPreferences("bad"), DEFAULT_CHAT_PREFERENCES);
     const parsed = normalizeChatPreferences({
       eventModes: {
         "tool.call": "hidden",
-        "agent.started": "visible", // matches default -> pruned
+        "agent.started": "compacted", // matches default -> pruned
         "bad.mode": "nope",
       },
       compactPlatformNotes: false,
@@ -115,6 +156,7 @@ describe("chat preferences", () => {
     const migrated = normalizeChatPreferences({
       visibleEvents: ["agent.started", "await.registered"],
     });
+    assert.equal(eventDisplayMode(migrated, "agent.started"), "visible");
     assert.equal(eventDisplayMode(migrated, "await.registered"), "visible");
     assert.equal(eventDisplayMode(migrated, "task.created"), "compacted");
   });

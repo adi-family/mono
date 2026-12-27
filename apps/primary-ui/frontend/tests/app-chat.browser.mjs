@@ -1452,17 +1452,13 @@ addEventListener("message", ({ data }) => {
     snapshots.set(idOf(compact), saved);
   });
 
-  await check("compacted actions group tools and waiting events while keeping agent, task, and knowledge events visible", async () => {
+  await check("compacted actions group tools and platform events together into one collapsible block", async () => {
     const saved = copy(snapshots.get(idOf(compact)));
     const next = copy(saved);
     next.turns = [
       user("Run analysis and save knowledge", 0),
       assistant("All steps finished.", 1, [
-        { kind: "calls", from: 0, to: 3, count: 3, tools: ["mcp__adi__PyCode", "Waiting"], preview: "Waiting on adi.agents.run.finished", status: "ok" },
-        { kind: "event", name: "Agent layout-reviewer started", type: "agent.started", metadata: { agent: child.agent, run_id: child.runId } },
-        { kind: "event", name: "Task BUG-1 created", type: "task.created", metadata: { id: "BUG-1" } },
-        { kind: "event", name: "Knowledge Finding summary added", type: "knowledge.created", metadata: { id: "k-1", base: "global/notes" } },
-        { kind: "calls", from: 6, to: 8, count: 2, tools: ["mcp__adi__PyCode", "Bash"], preview: "echo done", status: "ok" },
+        { kind: "calls", from: 0, to: 8, count: 8, tools: ["mcp__adi__PyCode", "Waiting", "Agent", "Task", "Knowledge", "Bash"], preview: "echo done", status: "ok" },
       ]),
     ];
     next.total_turns = 2;
@@ -1483,17 +1479,19 @@ addEventListener("message", ({ data }) => {
 
     await open(compact, "All steps finished.");
     const groups = await evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(`${chat} [data-slot="chat-tool-call"][data-grouped="true"] [data-slot="chat-tool-call-title"]`)})).map(el => el.textContent)`);
-    assert.deepEqual(groups, ["3 actions · PyCode, Waiting", "2 actions · PyCode, Bash"]);
+    assert.deepEqual(groups, ["8 actions · PyCode, Waiting, Agent, Task, Knowledge, Bash"]);
     const groupStyle = await evaluate(`(() => {
       const el = ${q(`${chat} [data-slot="chat-tool-call"][data-grouped="true"]`)};
       return { kind: el.dataset.kind, borderLeft: getComputedStyle(el).borderLeftWidth };
     })()`);
     assert.deepEqual(groupStyle, { kind: "actions", borderLeft: "2px" });
     const visibleEvents = await evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(`${chat} [data-slot="app-chat-event"]`)})).map(el => el.dataset.type)`);
-    assert.deepEqual(visibleEvents, ["agent.started", "task.created", "knowledge.created"]);
+    assert.deepEqual(visibleEvents, []);
 
     await click(`${chat} [data-slot="chat-tool-call"][data-grouped="true"] [data-slot="chat-tool-call-trigger"]`);
-    await until(() => evaluate(`!!document.querySelector(${JSON.stringify(`${chat} [data-slot="app-chat-event"][data-type="await.registered"]`)})`), "compacted waiting event appears inside expanded actions group");
+    await until(() => evaluate(`!!document.querySelector(${JSON.stringify(`${chat} [data-slot="app-chat-event"][data-type="await.registered"]`)})`), "compacted events appear inside expanded actions group");
+    const expandedEvents = await evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(`${chat} [data-slot="app-chat-event"]`)})).map(el => el.dataset.type)`);
+    assert.deepEqual(expandedEvents, ["await.registered", "agent.started", "task.created", "knowledge.created"]);
     assert.equal(
       await evaluate(`getComputedStyle(${q(`${chat} [data-slot="app-chat-event"][data-type="await.registered"]`)}).borderLeftWidth`),
       "0px",
@@ -1501,7 +1499,7 @@ addEventListener("message", ({ data }) => {
     );
     assert.equal(
       await evaluate(`${q(`${chat} [data-slot="chat-tool-call"][data-grouped="true"] [data-slot="chat-tool-call-title"]`)}.textContent`),
-      "3 actions · PyCode, Waiting",
+      "8 actions · PyCode, Waiting, Agent, Task, Knowledge, Bash",
       "expanded title keeps total action count including compacted events",
     );
 

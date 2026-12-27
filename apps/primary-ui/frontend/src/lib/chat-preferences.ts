@@ -1,5 +1,7 @@
 import { useSyncExternalStore } from "react";
 
+import { DEFAULT_HIDDEN_EVENT_TYPES } from "./app-chat-transcript";
+
 export type TranscriptEventCategoryId = "turns" | "agents" | "tasks" | "knowledge" | "other";
 export type EventDisplayMode = "visible" | "compacted" | "hidden";
 
@@ -27,7 +29,7 @@ export const TRANSCRIPT_EVENT_CATEGORIES: readonly TranscriptEventCategory[] = [
         type: "turn.started",
         label: "Turn started",
         description: "Timestamp header at the start of a detached turn.",
-        defaultMode: "visible",
+        defaultMode: "compacted",
       },
       {
         type: "tool.call",
@@ -52,13 +54,13 @@ export const TRANSCRIPT_EVENT_CATEGORIES: readonly TranscriptEventCategory[] = [
         type: "agent.started",
         label: "Agent started",
         description: "Clickable row when a child agent run is launched.",
-        defaultMode: "visible",
+        defaultMode: "compacted",
       },
       {
         type: "agent.created",
         label: "Agent created",
         description: "A new agent definition was created.",
-        defaultMode: "visible",
+        defaultMode: "compacted",
       },
       {
         type: "agent.updated",
@@ -76,7 +78,7 @@ export const TRANSCRIPT_EVENT_CATEGORIES: readonly TranscriptEventCategory[] = [
         type: "agent.deleted",
         label: "Agent deleted",
         description: "An agent definition was removed.",
-        defaultMode: "visible",
+        defaultMode: "compacted",
       },
     ],
   },
@@ -89,43 +91,43 @@ export const TRANSCRIPT_EVENT_CATEGORIES: readonly TranscriptEventCategory[] = [
         type: "task.created",
         label: "Task created",
         description: "A new task was filed.",
-        defaultMode: "visible",
+        defaultMode: "compacted",
       },
       {
         type: "task.updated",
         label: "Task updated",
         description: "Task details or assignment changed.",
-        defaultMode: "visible",
+        defaultMode: "compacted",
       },
       {
         type: "task.completed",
         label: "Task completed",
         description: "A task was marked complete.",
-        defaultMode: "visible",
+        defaultMode: "compacted",
       },
       {
         type: "task.gave_up",
         label: "Task given up",
         description: "An agent gave up on a task.",
-        defaultMode: "visible",
+        defaultMode: "compacted",
       },
       {
         type: "task.archived",
         label: "Task archived",
         description: "A task was archived.",
-        defaultMode: "visible",
+        defaultMode: "compacted",
       },
       {
         type: "task.reopened",
         label: "Task reopened",
         description: "A closed task was reopened.",
-        defaultMode: "visible",
+        defaultMode: "compacted",
       },
       {
         type: "task.deleted",
         label: "Task deleted",
         description: "A task was deleted.",
-        defaultMode: "visible",
+        defaultMode: "compacted",
       },
     ],
   },
@@ -138,39 +140,38 @@ export const TRANSCRIPT_EVENT_CATEGORIES: readonly TranscriptEventCategory[] = [
         type: "knowledge.created",
         label: "Knowledge added",
         description: "A knowledge note was created.",
-        defaultMode: "visible",
+        defaultMode: "compacted",
       },
       {
         type: "knowledge.updated",
         label: "Knowledge updated",
         description: "A knowledge note was edited.",
-        defaultMode: "visible",
+        defaultMode: "compacted",
       },
       {
         type: "knowledge.deleted",
         label: "Knowledge deleted",
         description: "A knowledge note was deleted.",
-        defaultMode: "visible",
+        defaultMode: "compacted",
       },
       {
         type: "knowledge.base_created",
         label: "Knowledge base created",
         description: "A new knowledge base was created.",
-        defaultMode: "visible",
+        defaultMode: "compacted",
       },
       {
         type: "knowledge.base_deleted",
         label: "Knowledge base deleted",
         description: "A knowledge base was deleted.",
-        defaultMode: "visible",
+        defaultMode: "compacted",
       },
     ],
   },
   {
     id: "other",
     label: "Waits & workflows",
-    description:
-      "Background awaits and workflow lifecycle events (compacted into actions by default).",
+    description: "Background awaits and workflow lifecycle events.",
     events: [
       {
         type: "await.registered",
@@ -216,11 +217,12 @@ const DEFAULT_MODES_BY_TYPE = new Map<string, EventDisplayMode>(
   ),
 );
 
-const DEFAULT_VISIBLE_PREFIXES = ["agent.", "task.", "knowledge.", "turn.started"] as const;
+const DEFAULT_VISIBLE_PREFIXES: readonly string[] = [];
 
 export function defaultEventMode(eventType: string): EventDisplayMode {
   const known = DEFAULT_MODES_BY_TYPE.get(eventType);
   if (known) return known;
+  if ((DEFAULT_HIDDEN_EVENT_TYPES as readonly string[]).includes(eventType)) return "hidden";
   return DEFAULT_VISIBLE_PREFIXES.some((prefix) => eventType.startsWith(prefix))
     ? "visible"
     : "compacted";
@@ -238,7 +240,8 @@ export const DEFAULT_CHAT_PREFERENCES: ChatPreferences = {
   compactPlatformNotes: true,
 };
 
-export const CHAT_PREFERENCES_STORAGE_KEY = "adi.chat.preferences.v1";
+export const LEGACY_CHAT_PREFERENCES_STORAGE_KEY = "adi.chat.preferences.v1";
+export const CHAT_PREFERENCES_STORAGE_KEY = "adi.chat.preferences.v2";
 
 function isEventDisplayMode(value: unknown): value is EventDisplayMode {
   return value === "visible" || value === "compacted" || value === "hidden";
@@ -328,7 +331,11 @@ export function foldEventRulesForRequest(prefs: ChatPreferences): {
   const knownSet = new Set(ALL_TRANSCRIPT_EVENT_TYPES);
   const allTypes = [
     ...ALL_TRANSCRIPT_EVENT_TYPES,
-    ...Object.keys(prefs.eventModes).filter((type) => !knownSet.has(type)),
+    ...DEFAULT_HIDDEN_EVENT_TYPES.filter((type) => !knownSet.has(type)),
+    ...Object.keys(prefs.eventModes).filter(
+      (type) =>
+        !knownSet.has(type) && !(DEFAULT_HIDDEN_EVENT_TYPES as readonly string[]).includes(type),
+    ),
   ];
   const visible: string[] = [];
   const hidden: string[] = [];
@@ -408,6 +415,37 @@ export function readChatPreferences(): ChatPreferences {
   let raw: string | null;
   try {
     raw = store.getItem(CHAT_PREFERENCES_STORAGE_KEY);
+    // On upgrade from v1, reset stored event overrides so all timeline events adopt the new
+    // all-compacted defaults while preserving unrelated preferences like compactPlatformNotes.
+    if (raw === null) {
+      const legacyRaw = store.getItem(LEGACY_CHAT_PREFERENCES_STORAGE_KEY);
+      if (legacyRaw !== null) {
+        store.removeItem(LEGACY_CHAT_PREFERENCES_STORAGE_KEY);
+        let compactPlatformNotes = DEFAULT_CHAT_PREFERENCES.compactPlatformNotes;
+        try {
+          const parsed: unknown = JSON.parse(legacyRaw);
+          if (
+            parsed &&
+            typeof parsed === "object" &&
+            !Array.isArray(parsed) &&
+            typeof (parsed as Record<string, unknown>).compactPlatformNotes === "boolean"
+          ) {
+            compactPlatformNotes = (parsed as Record<string, unknown>)
+              .compactPlatformNotes as boolean;
+          }
+        } catch {
+          // Ignore malformed legacy payload.
+        }
+        const migrated: ChatPreferences = { eventModes: {}, compactPlatformNotes };
+        if (!isDefaultChatPreferences(migrated)) {
+          raw = JSON.stringify(migrated);
+          store.setItem(CHAT_PREFERENCES_STORAGE_KEY, raw);
+        }
+        cachedRaw = raw;
+        cachedSnapshot = isDefaultChatPreferences(migrated) ? DEFAULT_CHAT_PREFERENCES : migrated;
+        return cachedSnapshot;
+      }
+    }
   } catch {
     return DEFAULT_CHAT_PREFERENCES;
   }
@@ -430,6 +468,7 @@ export function writeChatPreferences(next: ChatPreferences): ChatPreferences {
   const store = storage();
   if (store) {
     try {
+      store.removeItem(LEGACY_CHAT_PREFERENCES_STORAGE_KEY);
       if (isDefaultChatPreferences(normalized)) {
         store.removeItem(CHAT_PREFERENCES_STORAGE_KEY);
         cachedRaw = null;

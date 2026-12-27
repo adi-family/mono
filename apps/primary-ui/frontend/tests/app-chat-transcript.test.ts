@@ -317,14 +317,14 @@ describe("transcript ordering", () => {
     assert.equal(parts[0].kind, "activity");
   });
 
-  it("keeps agent, task, and knowledge events visible while compacting other events into actions", () => {
-    assert.equal(isVisibleEvent("agent.started"), true);
-    assert.equal(isVisibleEvent("agent.created"), true);
-    assert.equal(isVisibleEvent("task.created"), true);
-    assert.equal(isVisibleEvent("task.completed"), true);
-    assert.equal(isVisibleEvent("knowledge.created"), true);
-    assert.equal(isVisibleEvent("knowledge.deleted"), true);
-    assert.equal(isVisibleEvent("turn.started"), true);
+  it("compacts all non-hidden events into one actions group by default and honors explicit visible overrides", () => {
+    assert.equal(isVisibleEvent("agent.started"), false);
+    assert.equal(isVisibleEvent("agent.created"), false);
+    assert.equal(isVisibleEvent("task.created"), false);
+    assert.equal(isVisibleEvent("task.completed"), false);
+    assert.equal(isVisibleEvent("knowledge.created"), false);
+    assert.equal(isVisibleEvent("knowledge.deleted"), false);
+    assert.equal(isVisibleEvent("turn.started"), false);
     assert.equal(isVisibleEvent("await.registered"), false);
     assert.equal(isVisibleEvent("workflow.started"), false);
 
@@ -333,8 +333,18 @@ describe("transcript ordering", () => {
       "Waiting",
     );
     assert.equal(eventActionLabel({ type: "turn.started", name: "Turn started" }), "Turn started");
+    assert.equal(
+      eventActionLabel({ type: "agent.started", name: "Agent helper started" }),
+      "Agent",
+    );
+    assert.equal(eventActionLabel({ type: "task.created", name: "Task T-1 created" }), "Task");
+    assert.equal(
+      eventActionLabel({ type: "knowledge.created", name: "Knowledge long note title" }),
+      "Knowledge",
+    );
     assert.equal(toolDisplayName("Turn started"), "Turn started");
     assert.equal(toolDisplayName("Waiting"), "Waiting");
+    assert.equal(toolDisplayName("Agent"), "Agent");
 
     const parts = transcriptParts(
       turn({
@@ -357,13 +367,23 @@ describe("transcript ordering", () => {
           ? ["activity", part.steps.map(({ step }) => step.kind)]
           : [part.kind, part.kind === "event" ? part.step.type : part.text],
       ),
-      [
-        ["activity", ["tool", "event"]],
-        ["event", "agent.started"],
-        ["activity", ["tool"]],
-        ["event", "task.created"],
-        ["event", "knowledge.created"],
-      ],
+      [["activity", ["tool", "event", "event", "tool", "event", "event"]]],
+    );
+
+    // Explicit visible rules still split runs into standalone event rows.
+    const split = transcriptParts(
+      turn({
+        steps: [
+          { kind: "tool", name: "Bash", input: "{}", output: "", status: "ok" },
+          { kind: "event", name: "Agent reviewer started", type: "agent.started" },
+          { kind: "tool", name: "Read", input: "{}", output: "", status: "ok" },
+        ],
+      }),
+      (type) => (type === "agent.started" ? "visible" : "compacted"),
+    );
+    assert.deepEqual(
+      split.map((part) => (part.kind === "event" ? part.step.type : part.kind)),
+      ["activity", "agent.started", "activity"],
     );
 
     // Hidden tool calls are omitted from activity as well.

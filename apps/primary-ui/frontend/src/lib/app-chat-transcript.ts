@@ -154,14 +154,10 @@ export const DEFAULT_HIDDEN_EVENT_TYPES = [
 
 /**
  * Event type prefixes that remain visible outside compacted action groups by default (unless
- * listed in `DEFAULT_HIDDEN_EVENT_TYPES`). Everything else compacts into actions.
+ * listed in `DEFAULT_HIDDEN_EVENT_TYPES`). Empty by default so all non-hidden events compact into
+ * one actions group.
  */
-export const DEFAULT_VISIBLE_EVENT_PREFIXES = [
-  "agent.",
-  "task.",
-  "knowledge.",
-  "turn.started",
-] as const;
+export const DEFAULT_VISIBLE_EVENT_PREFIXES: readonly string[] = [];
 
 export type EventVisibilityMode = "visible" | "compacted" | "hidden";
 
@@ -183,6 +179,9 @@ export function eventActionLabel(step: Pick<EventStep, "type" | "name">): string
   if (step.type === "await.registered") return "Waiting";
   if (step.type === "turn.started") return "Turn started";
   if (step.type.startsWith("workflow.")) return "Workflow";
+  if (step.type.startsWith("agent.")) return "Agent";
+  if (step.type.startsWith("task.")) return "Task";
+  if (step.type.startsWith("knowledge.")) return "Knowledge";
   return step.name.trim() || step.type || "Event";
 }
 
