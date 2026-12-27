@@ -265,11 +265,14 @@ struct ContentView: View {
             Text("\(onlineCount)/\(model.nodes.count) online")
                 .font(ADI.sans(13.5, .medium).monospacedDigit())
                 .foregroundStyle(ADI.ink)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             Text("·")
                 .foregroundStyle(ADI.ink3)
             Text(model.ready ? "Relay ready" : "Connecting…")
                 .font(ADI.TextStyle.small)
                 .foregroundStyle(ADI.ink2)
+                .lineLimit(1)
             Spacer(minLength: 8)
             Button {
                 guard !reconnecting else { return }
@@ -283,9 +286,12 @@ struct ContentView: View {
                 HStack(spacing: 4) {
                     LucideIcon(icon: .refreshCw, size: .sm)
                     Text(reconnecting ? "Reconnecting…" : "Reconnect")
+                        .lineLimit(1)
                 }
+                .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(.adi(.quiet, .small))
+            .layoutPriority(1)
             .disabled(reconnecting)
         }
         .padding(.horizontal, 20)
