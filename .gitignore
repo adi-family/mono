@@ -11,6 +11,7 @@ apps/*/build/
 # hundred MB of precompiled modules and build logs that rebuild from source in one command.
 apps/*/.build/
 apps/*/.build-device/
+apps/*/.build-mac/
 # Xcode per-user state inside a generated project
 *.xcodeproj/xcuserdata/
 *.xcworkspace/xcuserdata/
