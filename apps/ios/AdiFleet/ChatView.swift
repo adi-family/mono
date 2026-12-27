@@ -105,8 +105,8 @@ struct ChatView: View {
                             }
                             Color.clear.frame(height: 6).id(Self.end)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.top, 12)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 14)
                         .frame(maxWidth: 720)
                         .frame(maxWidth: .infinity)
                     }
@@ -628,17 +628,15 @@ private struct TurnView: View {
             .frame(maxWidth: .infinity, alignment: .trailing)
         } else {
             let hasClosingText = !turn.text.isEmpty && turn.steps.last != .message(turn.text)
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(Array(turn.steps.enumerated()), id: \.offset) { idx, step in
-                    if case let .message(msgText) = step {
-                        let isLast = !hasClosingText && idx == turn.steps.count - 1
-                        incomingBubble(text: msgText, showTime: isLast)
-                    } else {
-                        StepView(step: step, turn: turn.seq, thread: thread, onSendSnippet: onSendSnippet)
-                    }
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(Array(turn.steps.enumerated()), id: \.offset) { _, step in
+                    StepView(step: step, turn: turn.seq, thread: thread, onSendSnippet: onSendSnippet)
                 }
                 if hasClosingText {
-                    incomingBubble(text: turn.text, showTime: !turn.pending)
+                    MarkdownView(text: turn.text, onSendSnippetMessage: onSendSnippet).equatable()
+                        .contextMenu {
+                            Button("Copy") { Platform.copy(turn.text) }
+                        }
                 }
                 if turn.pending, turn.text.isEmpty, turn.steps.isEmpty {
                     HStack(spacing: 8) {
@@ -647,38 +645,13 @@ private struct TurnView: View {
                             .font(ADI.TextStyle.small)
                             .foregroundStyle(ADI.ink3)
                     }
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 9)
-                    .background(ADI.bgRaise, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .stroke(ADI.line, lineWidth: 1)
-                    )
+                } else if !turn.pending, let timeText {
+                    Text(timeText)
+                        .font(ADI.sans(10.5).monospacedDigit())
+                        .foregroundStyle(ADI.ink3)
                 }
             }
-            .padding(.trailing, 32)
             .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private func incomingBubble(text: String, showTime: Bool) -> some View {
-        VStack(alignment: .trailing, spacing: 4) {
-            MarkdownView(text: text, onSendSnippetMessage: onSendSnippet).equatable()
-            if showTime, let timeText {
-                Text(timeText)
-                    .font(ADI.sans(10.5).monospacedDigit())
-                    .foregroundStyle(ADI.ink3)
-            }
-        }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 9)
-        .background(ADI.bgRaise, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(ADI.line, lineWidth: 1)
-        )
-        .contextMenu {
-            Button("Copy") { Platform.copy(text) }
         }
     }
 }
