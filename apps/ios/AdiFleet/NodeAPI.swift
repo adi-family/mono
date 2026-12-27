@@ -211,9 +211,9 @@ extension NodeAPI {
     /// How many turns one read asks for. Earlier ones are fetched by asking for more.
     static let page = 20
 
-    /// Every agent and its conversations, newest activity first once flattened.
-    func chats(filter: ChatFilter) async throws -> AllRuns {
-        try await get("/api/agents/runs/all?hidden=false&limit=100" + (filter == .all ? "" : "&filter=\(filter.rawValue)"))
+    /// Every agent and its non-hidden conversations, newest activity first once flattened.
+    func chats() async throws -> AllRuns {
+        try await get("/api/agents/runs/all?hidden=false&limit=100")
     }
 
     /// The node's agents, with the star its operator gave each — what a new chat is picked from.

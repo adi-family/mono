@@ -9,7 +9,7 @@ struct Chat: Identifiable, Hashable {
     let title: String
     let lastActivity: Date
     let running: Bool
-    let starred: Bool
+    let pinned: Bool
     /// The agent is waiting on an answer from its person.
     let asking: Bool
     /// Active awaits registered by this run.
@@ -30,7 +30,7 @@ struct Chat: Identifiable, Hashable {
         case running
         /// Waiting on a wake it left itself.
         case awaiting
-        case starred
+        case pinned
         case idle
 
         static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
@@ -40,7 +40,7 @@ struct Chat: Identifiable, Hashable {
         if asking { return .asking }
         if running { return .running }
         if awaiting { return .awaiting }
-        return starred ? .starred : .idle
+        return pinned ? .pinned : .idle
     }
 }
 
@@ -49,42 +49,14 @@ struct ChatAgent: Identifiable, Hashable {
     let node: String
     let name: String
     let project: String?
-    /// Starred on its machine, by whoever runs that machine — for everybody.
-    let starred: Bool
 
     var id: String { "\(node)/\(name)" }
 }
 
-/// Every conversation on every paired node.
-///
-/// Each node is asked on its own and answers on its own, for the reason the fleet list does the
-/// same: they are independent machines, and one that is asleep must not blank the chats of the two
-/// that are awake.
-/// Which conversations the list shows — the control panel's own four choices, in its own words.
-enum ChatFilter: String, CaseIterable, Identifiable {
-    case all, starred, mine, me
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .all: "All sessions"
-        case .starred: "Only starred"
-        case .mine: "Only started by any user"
-        case .me: "Only started by me"
-        }
-    }
-}
-
+/// Every conversation on every paired node, organized by chat folders (dirs).
 @MainActor
 @Observable
 final class ChatStore {
-    /// Started by *me*, by default: on a shared machine or fleet where other people and agents
-    /// launch runs, only this person's own sessions belong in the default inbox.
-    var filter: ChatFilter = ChatFilter(rawValue: UserDefaults.standard.string(forKey: "chat.filter") ?? "") ?? .me {
-        didSet { UserDefaults.standard.set(filter.rawValue, forKey: "chat.filter") }
-    }
-
     /// Selected chat folder/dir ID (`nil` means "All").
     var activeFolderID: String? = UserDefaults.standard.string(forKey: "chat.activeFolder") {
         didSet {
@@ -126,28 +98,14 @@ final class ChatStore {
                 }
             }
     }
-    /// Every agent a chat can be started with, starred first and then by name — the order the
-    /// control panel's own picker lists them in.
+    /// Every runnable non-interactive agent across paired nodes, sorted by name.
     private(set) var agents: [ChatAgent] = []
     /// Why a node's agents could not be read, by petname.
     private(set) var agentFailures: [String: String] = [:]
-    /// The agents this phone's owner took the star off **for themselves**, by `ChatAgent.id`.
-    ///
-    /// A star belongs to the machine and is the same for everyone paired with it; this is the
-    /// personal half, the same one the panel's web UI keeps in the browser. It never leaves the
-    /// phone and changes nothing on the node.
-    private(set) var unstarred: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "chat.unstarred") ?? [])
-
-    /// Take the star off an agent for this phone only, or put it back.
-    func setUnstarred(_ agent: ChatAgent, _ off: Bool) {
-        if off { unstarred.insert(agent.id) } else { unstarred.remove(agent.id) }
-        UserDefaults.standard.set(unstarred.sorted(), forKey: "chat.unstarred")
-    }
 
     private var agentsByNode: [String: [ChatAgent]] = [:]
 
-    /// Ask every node for its agents. Separate from the chat listing because it is only wanted
-    /// when a new chat is being started, and is the slower of the two on a machine with many.
+    /// Ask every node for its agents.
     func refreshAgents(_ nodes: [Node]) async {
         let known = Set(nodes.map(\.petname))
         for gone in agentsByNode.keys where !known.contains(gone) { agentsByNode[gone] = nil }
@@ -156,8 +114,6 @@ final class ChatStore {
             for node in nodes {
                 group.addTask { @MainActor in
                     do {
-                        // One that lives in a terminal has no transcript to chat in, and one that
-                        // cannot run has nothing to start.
                         let loaded = try await NodeAPI(node: node.petname).agents()
                         for info in loaded {
                             if let project = info.project, !project.isEmpty {
@@ -166,7 +122,7 @@ final class ChatStore {
                         }
                         self.agentsByNode[node.petname] = loaded
                             .filter { $0.runnable && !$0.interactive }
-                            .map { ChatAgent(node: node.petname, name: $0.name, project: $0.project, starred: $0.starred) }
+                            .map { ChatAgent(node: node.petname, name: $0.name, project: $0.project) }
                         self.agentFailures[node.petname] = nil
                         EventLog.shared.succeeded(node.petname, "Agents")
                     } catch {
@@ -174,9 +130,7 @@ final class ChatStore {
                         EventLog.shared.failed(node.petname, "Agents", error.localizedDescription)
                     }
                     self.agents = self.agentsByNode.values.joined().sorted {
-                        $0.starred != $1.starred
-                            ? $0.starred
-                            : $0.name.localizedStandardCompare($1.name) == .orderedAscending
+                        $0.name.localizedStandardCompare($1.name) == .orderedAscending
                     }
                 }
             }
@@ -305,7 +259,7 @@ final class ChatStore {
         if hasType {
             let allowsThreads = folder.include_types.contains("threads")
                 || folder.include_types.contains("agents")
-                || (chat.starred && folder.include_types.contains("pinned"))
+                || (chat.pinned && folder.include_types.contains("pinned"))
             if !allowsThreads { return false }
         }
         if hasSource {
@@ -351,11 +305,7 @@ final class ChatStore {
 
     func refresh(_ node: String) async {
         do {
-            let asked = filter
-            let all = try await NodeAPI(node: node).chats(filter: asked)
-            // The filter changed while this was in flight: the answer is to a question nobody is
-            // asking any more, and the read the change started is already on its way.
-            guard asked == filter else { return }
+            let all = try await NodeAPI(node: node).chats()
             var chats: [Chat] = []
             for agent in all.agents {
                 for run in agent.runs {
@@ -364,7 +314,7 @@ final class ChatStore {
                         node: node, agent: agent.name, runID: run.runID,
                         title: Self.title(run),
                         lastActivity: Date(timeIntervalSince1970: Double(active) / 1000),
-                        running: run.running, starred: run.starred, asking: run.asking,
+                        running: run.running, pinned: run.starred, asking: run.asking,
                         awaits: run.awaits, launchedBy: run.launchedBy,
                         project: agentProjects["\(node)/\(agent.name)"]))
                 }

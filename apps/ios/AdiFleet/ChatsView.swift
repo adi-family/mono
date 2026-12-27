@@ -54,28 +54,6 @@ struct ChatsView: View {
             .navigationTitle("Chats")
             .adiInlineTitle()
             .toolbar {
-                ToolbarItem(placement: .adiLeading) {
-                    Menu {
-                        Picker("Show sessions", selection: Binding(
-                            get: { store.filter },
-                            set: { choice in
-                                store.filter = choice
-                                Task { await store.refresh(model.nodes) }
-                            }
-                        )) {
-                            ForEach(ChatFilter.allCases) { Text($0.label).tag($0) }
-                        }
-                        Divider()
-                        Button("New folder…") { creatingFolder = true }
-                    } label: {
-                        // Ink when a filter is narrowing the list, dim when it is not: the
-                        // state is the control's own tone, never the accent.
-                        LucideIcon(icon: .listFilter, label: "Show sessions: \(store.filter.label)")
-                            .foregroundStyle(store.filter == .all ? ADI.ink3 : ADI.ink)
-                    }
-                    .disabled(model.nodes.isEmpty)
-                    .accessibilityIdentifier("filter")
-                }
                 ToolbarItem(placement: .primaryAction) {
                     HStack(spacing: 12) {
                         Button {
@@ -218,16 +196,6 @@ struct ChatsView: View {
                         .frame(maxWidth: 320)
                 }
                 if store.failures.isEmpty {
-                    if store.filter != .all {
-                        Text("Nothing matches “\(store.filter.label)”.")
-                            .font(ADI.TextStyle.small)
-                            .foregroundStyle(ADI.ink2)
-                        Button("Show all sessions") {
-                            store.filter = .all
-                            Task { await store.refresh(model.nodes) }
-                        }
-                        .buttonStyle(.adi())
-                    }
                     Button("New chat") { starting = true }
                         .buttonStyle(.adi(.accent))
                         .padding(.top, 8)
@@ -273,25 +241,6 @@ struct ChatsView: View {
                         .background(ADI.chip, in: Capsule())
                 }
                 .buttonStyle(.plain)
-
-                if store.filter == .me {
-                    Button {
-                        store.filter = .all
-                        Task { await store.refresh(model.nodes) }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text("Started by me")
-                            LucideIcon(icon: .x, size: .sm)
-                        }
-                        .font(ADI.TextStyle.label)
-                        .foregroundStyle(ADI.ink2)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(ADI.bgRaise, in: Capsule())
-                        .overlay(Capsule().stroke(ADI.line, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
@@ -375,9 +324,9 @@ struct ChatsView: View {
                         title = chat.title
                         renaming = chat
                     }
-                    Button(chat.starred ? "Remove star" : "Star") {
+                    Button(chat.pinned ? "Unpin" : "Pin") {
                         act(on: chat) {
-                            try await $0.star(agent: chat.agent, run: chat.runID, starred: !chat.starred)
+                            try await $0.star(agent: chat.agent, run: chat.runID, starred: !chat.pinned)
                         }
                     }
                     Button("Copy ADI link") {
@@ -443,7 +392,7 @@ private struct ChatRow: View {
         case .asking: (ADI.warn, "Needs your answer")
         case .running: (Color(hex: 0x60A5FA), "Running")
         case .awaiting: (ADI.ink3, "Awaiting")
-        case .starred, .idle: nil
+        case .pinned, .idle: nil
         }
     }
 
@@ -459,8 +408,8 @@ private struct ChatRow: View {
                     .font(ADI.sans(15))
                     .foregroundStyle(ADI.ink)
                     .lineLimit(1)
-                if chat.starred {
-                    LucideIcon(icon: .star, size: .sm, label: "Starred")
+                if chat.pinned {
+                    LucideIcon(icon: .pin, size: .sm, label: "Pinned")
                         .foregroundStyle(ADI.ink3)
                 }
             }
@@ -484,13 +433,7 @@ private struct ChatRow: View {
     }
 }
 
-/// Pick the agent a new chat is with — the control panel's own picker.
-///
-/// It leads with the **starred** agents, because on a machine with dozens of agents those are the
-/// ones somebody decided are worth reaching for. A star is the machine's and the same for everyone
-/// paired with it, so the personal half is here too: *Unstar for me* takes one out of this phone's
-/// list without touching the machine, and *Unstarred for me* is where it goes and comes back from.
-/// Every other agent is one disclosure, or one search, away.
+/// Pick the agent a new chat is with.
 struct NewChatView: View {
     let store: ChatStore
     let nodes: [Node]
@@ -498,8 +441,6 @@ struct NewChatView: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
-    @State private var showingUnstarred = false
-    @State private var showingAll = false
     @State private var loading = true
 
     var body: some View {
@@ -548,65 +489,24 @@ struct NewChatView: View {
         #endif
     }
 
-    private var starred: [ChatAgent] {
-        store.agents.filter { $0.starred && !store.unstarred.contains($0.id) }
-    }
-
-    private var unstarred: [ChatAgent] {
-        store.agents.filter { $0.starred && store.unstarred.contains($0.id) }
-    }
-
     private var found: [ChatAgent] {
         let needle = query.trimmingCharacters(in: .whitespaces)
+        guard !needle.isEmpty else { return store.agents }
         return store.agents.filter {
-            $0.name.localizedCaseInsensitiveContains(needle) || $0.node.localizedCaseInsensitiveContains(needle)
+            $0.name.localizedCaseInsensitiveContains(needle)
+                || $0.node.localizedCaseInsensitiveContains(needle)
+                || ($0.project ?? "").localizedCaseInsensitiveContains(needle)
         }
     }
 
     private var list: some View {
         List {
-            if !query.trimmingCharacters(in: .whitespaces).isEmpty {
-                // A search is over every agent: what is being looked for is usually the one that
-                // is not starred.
-                ForEach(found) { row($0) }
-                if found.isEmpty {
-                    hint("No agents match your search.")
-                }
-            } else {
-                header("Starred agents")
-                ForEach(starred) { agent in
-                    row(agent)
-                        .swipeActions {
-                            Button("Unstar for me") { store.setUnstarred(agent, true) }
-                                .tint(ADI.bgActive)
-                        }
-                        .contextMenu {
-                            Button("Unstar for me") { store.setUnstarred(agent, true) }
-                        }
-                }
-                if starred.isEmpty {
-                    hint("No starred agents on your machines. Choose one from all agents below.")
-                }
-                if !unstarred.isEmpty {
-                    disclosure("Unstarred for me", count: unstarred.count, open: $showingUnstarred)
-                    if showingUnstarred {
-                        ForEach(unstarred) { agent in
-                            row(agent, dim: true)
-                                .swipeActions {
-                                    Button("Restore star") { store.setUnstarred(agent, false) }
-                                        .tint(ADI.bgActive)
-                                }
-                                .contextMenu {
-                                    Button("Restore star for me") { store.setUnstarred(agent, false) }
-                                }
-                        }
-                    }
-                }
-                disclosure("All agents", count: store.agents.count, open: $showingAll)
-                    .accessibilityIdentifier("all-agents")
-                if showingAll {
-                    ForEach(store.agents) { row($0) }
-                }
+            ForEach(found) { row($0) }
+            if found.isEmpty {
+                Text("No agents match your search.")
+                    .font(ADI.TextStyle.small)
+                    .foregroundStyle(ADI.ink2)
+                    .adiRow()
             }
         }
         .listStyle(.plain)
@@ -614,18 +514,16 @@ struct NewChatView: View {
         .searchable(text: $query, prompt: "Search agents")
     }
 
-    private func row(_ agent: ChatAgent, dim: Bool = false) -> some View {
+    private func row(_ agent: ChatAgent) -> some View {
         Button {
             pick(agent)
         } label: {
             HStack(spacing: 10) {
-                // The star says why it is in this list; a personal un-star dims it rather than
-                // hiding that the machine still stars it.
-                LucideIcon(icon: agent.starred ? .star : .bot)
-                    .foregroundStyle(dim ? ADI.ink3 : ADI.ink2)
+                LucideIcon(icon: .bot)
+                    .foregroundStyle(ADI.ink2)
                 Text(agent.name)
                     .font(ADI.sans(15))
-                    .foregroundStyle(dim ? ADI.ink2 : ADI.ink)
+                    .foregroundStyle(ADI.ink)
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 if nodes.count > 1 {
@@ -641,42 +539,6 @@ struct NewChatView: View {
         .buttonStyle(.plain)
         .adiRow()
         .accessibilityIdentifier("agent")
-    }
-
-    private func header(_ title: String) -> some View {
-        Text(title)
-            .font(ADI.TextStyle.label)
-            .foregroundStyle(ADI.ink3)
-            .adiRow()
-            .listRowSeparator(.hidden, edges: .top)
-    }
-
-    private func hint(_ text: String) -> some View {
-        Text(text)
-            .font(ADI.TextStyle.small)
-            .foregroundStyle(ADI.ink2)
-            .adiRow()
-    }
-
-    /// A section that stays folded until asked for, with how much is in it.
-    private func disclosure(_ title: String, count: Int, open: Binding<Bool>) -> some View {
-        Button {
-            open.wrappedValue.toggle()
-        } label: {
-            HStack(spacing: 8) {
-                LucideIcon(icon: open.wrappedValue ? .chevronDown : .chevronRight, size: .sm)
-                Text(title)
-                Text("\(count)")
-                    .monospacedDigit()
-                Spacer(minLength: 0)
-            }
-            .font(ADI.TextStyle.label)
-            .foregroundStyle(ADI.ink3)
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .adiRow()
     }
 }
 
