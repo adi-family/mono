@@ -43,7 +43,8 @@ struct ChatsView: View {
                     if model.nodes.isEmpty {
                         unpaired
                     } else if store.chats.isEmpty
-                        && store.featuredAgents.isEmpty
+                        && store.sidebarAgents.isEmpty
+                        && store.agents.isEmpty
                         && store.rooms.isEmpty
                         && store.featuredUsers.isEmpty
                     {
@@ -218,7 +219,7 @@ struct ChatsView: View {
                     id: nil,
                     icon: .layers,
                     name: "All",
-                    count: store.featuredAgents.count + store.rooms.count + store.featuredUsers.count + store.chats.count,
+                    count: store.sidebarAgents.count + store.rooms.count + store.featuredUsers.count + store.chats.count,
                     hasAttention: store.chats.contains(where: \.asking)
                 )
                 ForEach(store.folders) { folder in
@@ -560,15 +561,17 @@ struct ChatsView: View {
     }
 }
 
-/// One agent row in the Chats list (mirrors desktop `AgentCardContent`).
+/// One agent card row in the Chats list (mirrors desktop `AgentCardContent`).
 private struct AgentSidebarRow: View {
     let agent: ChatAgent
     let stats: (asking: Int, running: Int, awaiting: Int)
     let showsNode: Bool
 
+    private var isRunning: Bool { stats.running > 0 || agent.running }
+
     private var status: (color: Color, text: String)? {
         if stats.asking > 0 { return (ADI.warn, "Needs answer") }
-        if stats.running > 0 { return (Color(hex: 0x60A5FA), "Running") }
+        if isRunning { return (Color(hex: 0x60A5FA), "Running") }
         if stats.awaiting > 0 { return (ADI.ink3, "Awaiting") }
         return nil
     }
@@ -581,12 +584,11 @@ private struct AgentSidebarRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            LucideIcon(icon: .bot)
-                .foregroundStyle(ADI.ink2)
+        HStack(spacing: 11) {
+            AgentAvatarBadge(node: agent.node, avatarUrl: agent.avatarUrl)
             VStack(alignment: .leading, spacing: 2) {
                 Text(agent.name)
-                    .font(ADI.sans(15, (stats.asking > 0 || stats.running > 0) ? .semibold : .regular))
+                    .font(ADI.sans(15, (stats.asking > 0 || isRunning) ? .semibold : .medium))
                     .foregroundStyle(ADI.ink)
                     .lineLimit(1)
                 if let status {
@@ -618,7 +620,7 @@ private struct AgentSidebarRow: View {
                 countBadge(stats.awaiting, fill: ADI.bgActive, fg: ADI.ink2)
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 5)
     }
 
     private func countBadge(_ count: Int, fill: Color, fg: Color) -> some View {
@@ -628,6 +630,78 @@ private struct AgentSidebarRow: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(fill, in: Capsule())
+    }
+}
+
+/// Cached in-memory avatar loader for uploaded `/api/agents/avatar/...` images over the mesh.
+@MainActor
+private final class AgentAvatarCache {
+    static let shared = AgentAvatarCache()
+    private var images: [String: PlatformImage] = [:]
+    private var failed: Set<String> = []
+
+    func cached(node: String, path: String) -> PlatformImage? {
+        images["\(node)::\(path)"]
+    }
+
+    func load(node: String, path: String) async -> PlatformImage? {
+        let key = "\(node)::\(path)"
+        if let hit = images[key] { return hit }
+        if failed.contains(key) { return nil }
+        guard let data = try? await NodeAPI(node: node).fetchData(path),
+              let img = PlatformImage(data: data)
+        else {
+            failed.insert(key)
+            return nil
+        }
+        images[key] = img
+        return img
+    }
+}
+
+#if os(iOS)
+private typealias PlatformImage = UIImage
+#else
+private typealias PlatformImage = NSImage
+#endif
+
+private struct AgentAvatarBadge: View {
+    let node: String
+    let avatarUrl: String?
+    @State private var image: PlatformImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                #if os(iOS)
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                #else
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFill()
+                #endif
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(ADI.bgRaise)
+                    LucideIcon(icon: .bot, size: .md)
+                        .foregroundStyle(ADI.ink2)
+                }
+            }
+        }
+        .frame(width: 32, height: 32)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(ADI.line, lineWidth: 1))
+        .task(id: avatarUrl) {
+            guard let avatarUrl, !avatarUrl.isEmpty else { return }
+            if let hit = AgentAvatarCache.shared.cached(node: node, path: avatarUrl) {
+                image = hit
+            } else {
+                image = await AgentAvatarCache.shared.load(node: node, path: avatarUrl)
+            }
+        }
     }
 }
 

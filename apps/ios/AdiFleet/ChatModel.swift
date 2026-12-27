@@ -44,11 +44,14 @@ struct Chat: Identifiable, Hashable {
     }
 }
 
-/// An agent a new conversation can be started with.
+/// An agent a new conversation can be started with, and an agent card in the Chats list.
 struct ChatAgent: Identifiable, Hashable {
     let node: String
     let name: String
     let project: String?
+    var starred: Bool = false
+    var running: Bool = false
+    var avatarUrl: String? = nil
 
     var id: String { "\(node)/\(name)" }
 }
@@ -113,7 +116,8 @@ final class ChatStore {
     private var roomsByNode: [String: [ScopedCustomRoom]] = [:]
     private var usersByNode: [String: [ScopedFleetUser]] = [:]
     private var lastNodes: [Node] = []
-    private var catalogLoaded = false
+    private var agentsLoadedNodes: Set<String> = []
+    private var catalogLoadedNodes: Set<String> = []
     /// Every active await across all chats and paired nodes.
     var allAwaits: [PendingAwait] {
         chats
@@ -149,6 +153,7 @@ final class ChatStore {
         let known = Set(nodes.map(\.petname))
         for gone in agentsByNode.keys where !known.contains(gone) { agentsByNode[gone] = nil }
         agentFailures = agentFailures.filter { known.contains($0.key) }
+        agentsLoadedNodes.formIntersection(known)
         await withTaskGroup(of: Void.self) { group in
             for node in nodes {
                 group.addTask { @MainActor in
@@ -161,8 +166,18 @@ final class ChatStore {
                         }
                         self.agentsByNode[node.petname] = loaded
                             .filter { $0.runnable && !$0.interactive }
-                            .map { ChatAgent(node: node.petname, name: $0.name, project: $0.project) }
+                            .map {
+                                ChatAgent(
+                                    node: node.petname,
+                                    name: $0.name,
+                                    project: $0.project,
+                                    starred: $0.starred,
+                                    running: $0.running,
+                                    avatarUrl: $0.avatarUrl
+                                )
+                            }
                         self.agentFailures[node.petname] = nil
+                        self.agentsLoadedNodes.insert(node.petname)
                         EventLog.shared.succeeded(node.petname, "Agents")
                     } catch {
                         self.agentFailures[node.petname] = error.localizedDescription
@@ -171,6 +186,7 @@ final class ChatStore {
                     self.agents = self.agentsByNode.values.joined().sorted {
                         $0.name.localizedStandardCompare($1.name) == .orderedAscending
                     }
+                    self.rebuildFeatured(nodes: self.lastNodes)
                 }
             }
         }
@@ -183,10 +199,13 @@ final class ChatStore {
     private var byNode: [String: [Chat]] = [:]
 
     func refresh(_ nodes: [Node]) async {
+        lastNodes = nodes
         let known = Set(nodes.map(\.petname))
         for gone in byNode.keys where !known.contains(gone) { byNode[gone] = nil }
         failures = failures.filter { known.contains($0.key) }
         answered.formIntersection(known)
+        agentsLoadedNodes.formIntersection(known)
+        catalogLoadedNodes.formIntersection(known)
         await withTaskGroup(of: Void.self) { group in
             for node in nodes {
                 group.addTask { @MainActor in await self.refresh(node.petname) }
@@ -194,9 +213,11 @@ final class ChatStore {
         }
         publish()
         Task { await refreshFolders(nodes) }
-        if !catalogLoaded, !nodes.isEmpty {
-            catalogLoaded = true
-            Task { await refreshFolderCatalog(nodes) }
+        let missingCatalog = nodes.filter {
+            !agentsLoadedNodes.contains($0.petname) || !catalogLoadedNodes.contains($0.petname)
+        }
+        if !missingCatalog.isEmpty {
+            Task { await refreshFolderCatalog(missingCatalog) }
         }
     }
 
@@ -248,6 +269,9 @@ final class ChatStore {
                         self.usersByNode[petname] = loadedUsers.map {
                             ScopedFleetUser(node: petname, user: $0)
                         }
+                    }
+                    if projs != nil || loadedRooms != nil || loadedUsers != nil {
+                        self.catalogLoadedNodes.insert(petname)
                     }
                 }
             }
@@ -596,20 +620,44 @@ final class ChatStore {
         return out
     }
 
-    /// Agent rows shown in the Chats list: featured agents (plus agents explicitly included in `folder`).
+    /// Base sidebar agent pool: per node, uses `featured_agents` when configured; otherwise falls
+    /// back to starred agents on that node (or all runnable agents on that node if none are starred).
+    var sidebarAgents: [ChatAgent] {
+        var featuredNodes = Set(featuredAgents.map(\.node))
+        // Also treat any node whose config explicitly has `seen_find_agent == true` and non-empty featured_agents.
+        var out: [ChatAgent] = featuredAgents
+        var seen = Set(out.map(\.id))
+
+        let nodesWithAgents = Array(Set(agents.map(\.node))).sorted()
+        for node in nodesWithAgents where !featuredNodes.contains(node) {
+            let onNode = agents.filter { $0.node == node }
+            let starred = onNode.filter(\.starred)
+            let chosen = starred.isEmpty ? onNode : starred
+            for agent in chosen where seen.insert(agent.id).inserted {
+                out.append(agent)
+            }
+            featuredNodes.insert(node)
+        }
+        return out
+    }
+
+    /// Agent rows shown in the Chats list: `sidebarAgents` (plus any agent explicitly included or
+    /// matched by type/source rules inside `folder`).
     func visibleAgents(for folder: ChatFolder?) -> [ChatAgent] {
-        guard let folder else { return featuredAgents }
+        let base = sidebarAgents
+        guard let folder else { return base }
         var out: [ChatAgent] = []
         var seen: Set<String> = []
-        for agent in featuredAgents {
+        for agent in base {
             if folder.matches(folderCandidate(for: agent)), seen.insert(agent.id).inserted {
                 out.append(agent)
             }
         }
-        let agentsOnlyTyped = folder.include_types == [ChatFolderItemType.agents.rawValue]
+        let allowsAgentsByType = folder.include_types.contains(ChatFolderItemType.agents.rawValue)
         for agent in agents where seen.insert(agent.id).inserted {
             let key = "agent:\(agent.node):\(agent.name)"
-            guard agentsOnlyTyped || folder.include_items.contains(key) else { continue }
+            let explicitlyIncluded = folder.include_items.contains(key)
+            guard explicitlyIncluded || allowsAgentsByType else { continue }
             if folder.matches(folderCandidate(for: agent)) {
                 out.append(agent)
             }

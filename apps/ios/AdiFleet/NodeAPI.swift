@@ -25,6 +25,18 @@ struct NodeAPI: Sendable {
         try await send(path, body: try JSONSerialization.data(withJSONObject: body))
     }
 
+    /// Fetch raw bytes (e.g. an uploaded agent avatar) from `path` with the node's auth.
+    func fetchData(_ path: String) async throws -> Data {
+        var req = try await request(path)
+        req.httpMethod = "GET"
+        let (data, response) = try await Self.session.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            throw Failure(message: "\(node) answered \(status) for \(path)")
+        }
+        return data
+    }
+
     /// Execute a GraphQL query or mutation against `/api/graphql`.
     func graphql<T: Decodable>(
         _ query: String,
@@ -271,12 +283,12 @@ extension NodeAPI {
         return reply.activeThreads
     }
 
-    /// The node's agents — what a new chat is picked from.
+    /// The node's agents — what a new chat is picked from and what draws agent cards.
     func agents() async throws -> [AgentInfo] {
         struct DataReply: Decodable { let agents: [AgentInfo] }
         let query = """
             query ChatAgents {
-              agents { name project starred runnable caps }
+              agents { name project starred runnable running avatarUrl caps }
             }
             """
         let reply: DataReply = try await graphql(query)
@@ -466,6 +478,8 @@ struct AgentInfo: Decodable {
     let starred: Bool
     /// False for one that cannot be launched as it stands — no backend it can run on.
     let runnable: Bool
+    let running: Bool
+    let avatarUrl: String?
     /// True for an agent that lives in a terminal rather than in a transcript.
     let interactive: Bool
 
@@ -475,6 +489,9 @@ struct AgentInfo: Decodable {
         project = c.optional(.project)
         starred = c.value(.starred, or: false)
         runnable = c.value(.runnable, or: true)
+        running = c.value(.running, or: false)
+        let rawAvatar: String? = c.optional(.avatarUrl)
+        avatarUrl = rawAvatar.flatMap { $0.isEmpty ? nil : $0 }
         interactive = (c.optional(.caps) as Caps?)?.interactive ?? false
     }
 
@@ -482,7 +499,7 @@ struct AgentInfo: Decodable {
         let interactive: Bool?
     }
 
-    enum CodingKeys: String, CodingKey { case name, project, starred, runnable, caps }
+    enum CodingKeys: String, CodingKey { case name, project, starred, runnable, running, avatarUrl, caps }
 }
 
 /// One row from the `activeThreads` GraphQL query.
