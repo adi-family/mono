@@ -101,6 +101,8 @@ final class ChatStore {
     private(set) var featuredAgents: [ChatAgent] = []
     /// Paired fleet users featured as rows in the Chats list (synced from `featured_users`).
     private(set) var featuredUsers: [ScopedFleetUser] = []
+    /// Agent IDs (`<node>/<name>`) pinned to the top of the Chats list.
+    private(set) var pinnedAgentIDs: [String] = UserDefaults.standard.stringArray(forKey: "chat.pinnedAgents") ?? []
     /// Known projects across paired nodes (from GraphQL `projects` + agents).
     private(set) var projects: [String] = []
     /// Custom chat rooms across paired nodes (for folder membership & picking).
@@ -643,28 +645,59 @@ final class ChatStore {
         return out
     }
 
+    func isPinned(agent: ChatAgent) -> Bool {
+        pinnedAgentIDs.contains(agent.id)
+    }
+
+    func togglePin(agent: ChatAgent) {
+        if let idx = pinnedAgentIDs.firstIndex(of: agent.id) {
+            pinnedAgentIDs.remove(at: idx)
+        } else {
+            pinnedAgentIDs.insert(agent.id, at: 0)
+        }
+        UserDefaults.standard.set(pinnedAgentIDs, forKey: "chat.pinnedAgents")
+    }
+
+    func agent(node: String, name: String) -> ChatAgent? {
+        agents.first { $0.node == node && $0.name == name }
+            ?? featuredAgents.first { $0.node == node && $0.name == name }
+    }
+
     /// Agent rows shown in the Chats list: `sidebarAgents` (plus any agent explicitly included or
-    /// matched by type/source rules inside `folder`).
+    /// matched by type/source rules inside `folder`), with pinned agents sorted to the top.
     func visibleAgents(for folder: ChatFolder?) -> [ChatAgent] {
         let base = sidebarAgents
-        guard let folder else { return base }
-        var out: [ChatAgent] = []
-        var seen: Set<String> = []
-        for agent in base {
-            if folder.matches(folderCandidate(for: agent)), seen.insert(agent.id).inserted {
-                out.append(agent)
+        var out: [ChatAgent]
+        if let folder {
+            out = []
+            var seen: Set<String> = []
+            for agent in base {
+                if folder.matches(folderCandidate(for: agent)), seen.insert(agent.id).inserted {
+                    out.append(agent)
+                }
+            }
+            let allowsAgentsByType = folder.include_types.contains(ChatFolderItemType.agents.rawValue)
+            for agent in agents where seen.insert(agent.id).inserted {
+                let key = "agent:\(agent.node):\(agent.name)"
+                let explicitlyIncluded = folder.include_items.contains(key)
+                guard explicitlyIncluded || allowsAgentsByType else { continue }
+                if folder.matches(folderCandidate(for: agent)) {
+                    out.append(agent)
+                }
+            }
+        } else {
+            out = base
+        }
+        guard !pinnedAgentIDs.isEmpty else { return out }
+        let order = Dictionary(uniqueKeysWithValues: pinnedAgentIDs.enumerated().map { ($1, $0) })
+        return out.sorted { lhs, rhs in
+            switch (order[lhs.id], order[rhs.id]) {
+            case let (a?, b?): return a < b
+            case (_?, nil): return true
+            case (nil, _?): return false
+            case (nil, nil): return false
             }
         }
-        let allowsAgentsByType = folder.include_types.contains(ChatFolderItemType.agents.rawValue)
-        for agent in agents where seen.insert(agent.id).inserted {
-            let key = "agent:\(agent.node):\(agent.name)"
-            let explicitlyIncluded = folder.include_items.contains(key)
-            guard explicitlyIncluded || allowsAgentsByType else { continue }
-            if folder.matches(folderCandidate(for: agent)) {
-                out.append(agent)
-            }
-        }
-        return out
     }
 
     /// Total count of items shown inside `folder` (agents + rooms + people + chats).

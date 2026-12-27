@@ -25,54 +25,66 @@ struct ChatView: View {
         _thread = State(initialValue: ChatThread(node: route.node, agent: route.agent, runID: route.runID))
     }
 
+    private var agentInfo: ChatAgent? {
+        store.agent(node: route.node, name: route.agent)
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
-            ScrollView {
-                // Not lazy, on purpose. A lazy stack estimates the heights of rows it has not built,
-                // and with the scroll anchored to the bottom every correction to an estimate moves
-                // the content and asks for another: scrolling up through a long answer spun the main
-                // thread without ever settling. A read holds one page of turns, which is cheap to
-                // lay out whole.
-                VStack(alignment: .leading, spacing: 20) {
-                    if !thread.loaded {
-                        ProgressView()
-                            .controlSize(.large)
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, 48)
-                    } else if thread.turns.isEmpty, thread.runID == nil {
-                        opening
-                    }
-                    if thread.hasEarlier {
-                        Button("Earlier messages") { Task { await thread.loadEarlier() } }
-                            .buttonStyle(.adi(.quiet, .small))
-                            .frame(maxWidth: .infinity)
-                    }
-                    ForEach(thread.turns) { turn in
-                        TurnView(turn: turn, thread: thread) { text in
-                            Task {
-                                if await thread.send(text) {
-                                    withAnimation(nil) { proxy.scrollTo(Self.end, anchor: .bottom) }
+            Group {
+                if thread.loaded, thread.turns.isEmpty, thread.runID == nil {
+                    // Empty new chat: centered cleanly on the canvas instead of smashed to the bottom.
+                    opening
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .onTapGesture { typing = false }
+                } else {
+                    ScrollView {
+                        // Not lazy, on purpose. A lazy stack estimates the heights of rows it has not built,
+                        // and with the scroll anchored to the bottom every correction to an estimate moves
+                        // the content and asks for another: scrolling up through a long answer spun the main
+                        // thread without ever settling. A read holds one page of turns, which is cheap to
+                        // lay out whole.
+                        VStack(alignment: .leading, spacing: 18) {
+                            if !thread.loaded {
+                                ProgressView()
+                                    .controlSize(.regular)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.top, 48)
+                            }
+                            if thread.hasEarlier {
+                                Button("Earlier messages") { Task { await thread.loadEarlier() } }
+                                    .buttonStyle(.adi(.quiet, .small))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            ForEach(thread.turns) { turn in
+                                TurnView(turn: turn, thread: thread) { text in
+                                    Task {
+                                        if await thread.send(text) {
+                                            withAnimation(nil) { proxy.scrollTo(Self.end, anchor: .bottom) }
+                                        }
+                                    }
                                 }
                             }
+                            if let ask = thread.ask {
+                                AskCard(ask: ask) { replies in await thread.answer(ask, replies: replies) }
+                                    // A new question is a new form: answers ticked for the last one must
+                                    // not carry over to it.
+                                    .id(ask.id)
+                            }
+                            Color.clear.frame(height: 4).id(Self.end)
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 14)
+                        .frame(maxWidth: 720)
+                        .frame(maxWidth: .infinity)
                     }
-                    if let ask = thread.ask {
-                        AskCard(ask: ask) { replies in await thread.answer(ask, replies: replies) }
-                            // A new question is a new form: answers ticked for the last one must
-                            // not carry over to it.
-                            .id(ask.id)
-                    }
-                    Color.clear.frame(height: 1).id(Self.end)
+                    // Opens at the latest message and stays there while an answer grows — unless the
+                    // reader has scrolled up, which the anchor leaves alone.
+                    .defaultScrollAnchor(.bottom)
+                    .scrollDismissesKeyboard(.interactively)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 16)
-                .frame(maxWidth: 720)
-                .frame(maxWidth: .infinity)
             }
-            // Opens at the latest message and stays there while an answer grows — unless the
-            // reader has scrolled up, which the anchor leaves alone.
-            .defaultScrollAnchor(.bottom)
-            .scrollDismissesKeyboard(.interactively)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 composer { withAnimation(nil) { proxy.scrollTo(Self.end, anchor: .bottom) } }
             }
@@ -83,6 +95,33 @@ struct ChatView: View {
         .navigationTitle(route.title)
         .adiInlineTitle()
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                HStack(spacing: 8) {
+                    AgentAvatarBadge(
+                        node: route.node,
+                        avatar: agentInfo?.avatar,
+                        avatarUrl: agentInfo?.avatarUrl,
+                        size: 26
+                    )
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(route.title)
+                            .font(ADI.sans(14.5, .semibold))
+                            .foregroundStyle(ADI.ink)
+                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            if thread.running {
+                                StatusDot(color: Color(hex: 0x60A5FA))
+                                Text("Running")
+                            } else {
+                                Text(route.node)
+                            }
+                        }
+                        .font(ADI.sans(11))
+                        .foregroundStyle(ADI.ink3)
+                        .lineLimit(1)
+                    }
+                }
+            }
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     if let runID = thread.runID {
@@ -129,91 +168,111 @@ struct ChatView: View {
         return "/chats/\(encoded)"
     }
 
-    /// A chat that has not started: who it is with, and where.
+    /// A chat that has not started: centered native hero with the agent's real avatar.
     private var opening: some View {
         VStack(spacing: 12) {
-            LucideIcon(icon: .bot, size: .xl)
-                .foregroundStyle(ADI.ink3)
+            AgentAvatarBadge(
+                node: route.node,
+                avatar: agentInfo?.avatar,
+                avatarUrl: agentInfo?.avatarUrl,
+                size: 64
+            )
             Text(route.agent)
-                .font(ADI.TextStyle.section)
+                .font(ADI.sans(20, .semibold))
                 .foregroundStyle(ADI.ink)
-            Text("A new chat on \(route.node). It starts with your first message.")
-                .font(ADI.TextStyle.small)
-                .foregroundStyle(ADI.ink2)
-                .multilineTextAlignment(.center)
+            HStack(spacing: 6) {
+                if let project = agentInfo?.project, !project.isEmpty {
+                    Text(project)
+                    Text("·")
+                }
+                Text(route.node)
+            }
+            .font(ADI.TextStyle.small)
+            .foregroundStyle(ADI.ink3)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.top, 48)
+        .padding(.horizontal, 32)
     }
 
-    /// The composer (§6): the raised surface, a strong hairline, radius 10, and the orange square.
+    /// Native capsule composer bar with circular send/stop button and translucent backing.
     private func composer(scroll: @escaping () -> Void) -> some View {
         let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        // With nothing typed and the agent working, the button's job is to stop it. Typing brings
-        // the send arrow back: a message sent mid-answer is queued behind it.
         let stops = empty && thread.running
-        return VStack(spacing: 8) {
-            if !thread.awaits.isEmpty {
-                ChatAwaitsPanel(
-                    node: route.node,
-                    awaits: thread.awaits,
-                    onIgnore: { id in await thread.ignoreAwait(id) },
-                    onApproveReport: { id in await thread.approveAdiReport(id) },
-                    onDeclineReport: { id in await thread.declineAdiReport(id) },
-                    onOpenTarget: { target in navigate(.chat(target)) },
-                    onOpenPanel: {
-                        let path = thread.runID.map { Self.panelPath(route.agent, $0) } ?? "/"
-                        navigate(.app(AppRoute(node: route.node, service: "app", path: path)))
-                    }
-                )
-            }
-            if let failure = thread.writeFailure ?? thread.failure {
-                Note(icon: .triangleAlert, text: failure)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField("Message \(route.agent)", text: $draft, axis: .vertical)
-                    .lineLimit(1...6)
-                    .font(ADI.TextStyle.body)
-                    .foregroundStyle(ADI.ink)
-                    .focused($typing)
-                    .accessibilityIdentifier("composer")
-                    .padding(.vertical, 6)
-                Button {
-                    if stops {
-                        Task { await thread.stop() }
-                    } else {
-                        let text = draft
-                        draft = ""
-                        Task {
-                            if await thread.send(text) {
-                                scroll()
-                            } else {
-                                draft = ChatThread.putBack(text, above: draft)
+        return VStack(spacing: 0) {
+            Hairline()
+            VStack(spacing: 8) {
+                if !thread.awaits.isEmpty {
+                    ChatAwaitsPanel(
+                        node: route.node,
+                        awaits: thread.awaits,
+                        onIgnore: { id in await thread.ignoreAwait(id) },
+                        onApproveReport: { id in await thread.approveAdiReport(id) },
+                        onDeclineReport: { id in await thread.declineAdiReport(id) },
+                        onOpenTarget: { target in navigate(.chat(target)) },
+                        onOpenPanel: {
+                            let path = thread.runID.map { Self.panelPath(route.agent, $0) } ?? "/"
+                            navigate(.app(AppRoute(node: route.node, service: "app", path: path)))
+                        }
+                    )
+                }
+                if let failure = thread.writeFailure ?? thread.failure {
+                    Note(icon: .triangleAlert, text: failure)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                HStack(alignment: .bottom, spacing: 8) {
+                    TextField("Message", text: $draft, axis: .vertical)
+                        .lineLimit(1...6)
+                        .font(ADI.TextStyle.body)
+                        .foregroundStyle(ADI.ink)
+                        .focused($typing)
+                        .accessibilityIdentifier("composer")
+                        .padding(.vertical, 7)
+                        .padding(.leading, 6)
+                    Button {
+                        #if os(iOS)
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        #endif
+                        if stops {
+                            Task { await thread.stop() }
+                        } else {
+                            let text = draft
+                            draft = ""
+                            Task {
+                                if await thread.send(text) {
+                                    scroll()
+                                } else {
+                                    draft = ChatThread.putBack(text, above: draft)
+                                }
                             }
                         }
+                    } label: {
+                        LucideIcon(icon: stops ? .square : .arrowUp, size: .md, label: stops ? "Stop" : "Send")
+                            .foregroundStyle(stops ? ADI.ink : (empty ? ADI.ink3 : ADI.onAccent))
+                            .frame(width: 32, height: 32)
+                            .background(
+                                stops ? ADI.bgActive : (empty ? ADI.chip : ADI.accent),
+                                in: Circle()
+                            )
                     }
-                } label: {
-                    LucideIcon(icon: stops ? .square : .arrowUp, label: stops ? "Stop" : "Send")
-                        .foregroundStyle(stops ? ADI.ink : ADI.onAccent)
-                        .frame(width: 32, height: 32)
-                        .background(stops ? ADI.btn : ADI.accent, in: RoundedRectangle(cornerRadius: ADI.Radius.md))
+                    .buttonStyle(.plain)
+                    .disabled((empty && !stops) || thread.sending)
+                    .padding(.bottom, 2)
                 }
-                .buttonStyle(.plain)
-                .disabled((empty && !stops) || thread.sending)
-                .opacity((empty && !stops) || thread.sending ? 0.5 : 1)
+                .padding(.leading, 10)
+                .padding(.trailing, 5)
+                .padding(.vertical, 4)
+                .background(ADI.bgRaise, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .stroke(typing ? ADI.lineStrong : ADI.line, lineWidth: 1)
+                )
             }
-            .padding(.leading, 12)
-            .padding(.trailing, 6)
-            .padding(.vertical, 6)
-            .background(ADI.bgRaise, in: RoundedRectangle(cornerRadius: ADI.Radius.lg))
-            .overlay(RoundedRectangle(cornerRadius: ADI.Radius.lg).stroke(ADI.lineStrong, lineWidth: 1))
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, 8)
+            .frame(maxWidth: 744)
+            .frame(maxWidth: .infinity)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .frame(maxWidth: 744)
-        .frame(maxWidth: .infinity)
-        .background(ADI.bg)
+        .background(.bar)
     }
 }
 
@@ -231,11 +290,14 @@ private struct TurnView: View {
                 Text(Markdown.inline(turn.text))
                     .font(ADI.TextStyle.body)
                     .foregroundStyle(ADI.ink)
-                    .lineSpacing(4)
+                    .lineSpacing(3)
                     .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(ADI.bgActive, in: RoundedRectangle(cornerRadius: ADI.Radius.lg))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(ADI.bgActive, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .contextMenu {
+                        Button("Copy") { Platform.copy(turn.text) }
+                    }
                 if turn.attachments > 0 || turn.queued {
                     HStack(spacing: 8) {
                         if turn.attachments > 0 {
@@ -264,11 +326,14 @@ private struct TurnView: View {
                 // mid-turn would be the answer twice.
                 if !turn.text.isEmpty, turn.steps.last != .message(turn.text) {
                     MarkdownView(text: turn.text, onSendSnippetMessage: onSendSnippet).equatable()
+                        .contextMenu {
+                            Button("Copy") { Platform.copy(turn.text) }
+                        }
                 }
                 if turn.pending, turn.text.isEmpty, turn.steps.isEmpty {
                     HStack(spacing: 8) {
-                        StatusDot(color: ADI.accent)
-                        Text("Working")
+                        ProgressView().controlSize(.mini)
+                        Text("Working…")
                             .font(ADI.TextStyle.small)
                             .foregroundStyle(ADI.ink3)
                     }

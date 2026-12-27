@@ -58,34 +58,6 @@ struct ChatsView: View {
             .background(ADI.bg)
             .navigationTitle("Chats")
             .adiInlineTitle()
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    HStack(spacing: 12) {
-                        Button {
-                            showingAwaits = true
-                        } label: {
-                            HStack(spacing: 4) {
-                                LucideIcon(icon: .clock, label: "Awaits")
-                                    .foregroundStyle(store.allAwaits.isEmpty ? ADI.ink3 : ADI.ink)
-                                if !store.allAwaits.isEmpty {
-                                    Text("\(store.allAwaits.count)")
-                                        .font(ADI.TextStyle.label.monospacedDigit())
-                                        .foregroundStyle(ADI.ink2)
-                                }
-                            }
-                        }
-                        .disabled(model.nodes.isEmpty)
-                        .accessibilityIdentifier("awaits-button")
-
-                        Button {
-                            starting = true
-                        } label: {
-                            LucideIcon(icon: .plus, label: "New chat")
-                        }
-                        .disabled(model.nodes.isEmpty)
-                    }
-                }
-            }
             .adiDestinations(model: model, chats: store, tasks: tasks, knowledge: knowledge) {
                 path.append($0)
             }
@@ -349,18 +321,31 @@ struct ChatsView: View {
                 chatRowLink(chat)
             }
             ForEach(shownAgents) { agent in
+                let pinned = store.isPinned(agent: agent)
                 NavigationLink(value: AdiDestination.chat(ChatRoute(
                     node: agent.node, agent: agent.name, runID: nil, title: agent.name))
                 ) {
                     AgentSidebarRow(
                         agent: agent,
+                        pinned: pinned,
                         stats: store.agentStats(for: agent),
                         showsNode: model.nodes.count > 1
                     )
                 }
                 .accessibilityIdentifier("agent-row")
                 .adiRow()
+                .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                    Button {
+                        store.togglePin(agent: agent)
+                    } label: {
+                        Label { Text(pinned ? "Unpin" : "Pin") } icon: { LucideIcon(icon: .pin) }
+                    }
+                    .tint(pinned ? ADI.bgActive : ADI.accent)
+                }
                 .contextMenu {
+                    Button(pinned ? "Unpin" : "Pin") {
+                        store.togglePin(agent: agent)
+                    }
                     Button("New chat") {
                         path.append(AdiDestination.chat(ChatRoute(
                             node: agent.node, agent: agent.name, runID: nil, title: agent.name)))
@@ -463,7 +448,17 @@ struct ChatsView: View {
         }
         .accessibilityIdentifier("chat")
         .adiRow()
-        .swipeActions {
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            Button {
+                act(on: chat) {
+                    try await $0.star(agent: chat.agent, run: chat.runID, starred: !chat.pinned)
+                }
+            } label: {
+                Label { Text(chat.pinned ? "Unpin" : "Pin") } icon: { LucideIcon(icon: .pin) }
+            }
+            .tint(chat.pinned ? ADI.bgActive : ADI.accent)
+        }
+        .swipeActions(edge: .trailing) {
             Button("Hide") {
                 act(on: chat) { try await $0.hide(agent: chat.agent, run: chat.runID) }
             }
@@ -564,6 +559,7 @@ struct ChatsView: View {
 /// One agent card row in the Chats list (mirrors desktop `AgentCardContent`).
 private struct AgentSidebarRow: View {
     let agent: ChatAgent
+    let pinned: Bool
     let stats: (asking: Int, running: Int, awaiting: Int)
     let showsNode: Bool
 
@@ -587,10 +583,16 @@ private struct AgentSidebarRow: View {
         HStack(spacing: 11) {
             AgentAvatarBadge(node: agent.node, avatar: agent.avatar, avatarUrl: agent.avatarUrl)
             VStack(alignment: .leading, spacing: 2) {
-                Text(agent.name)
-                    .font(ADI.sans(15, (stats.asking > 0 || isRunning) ? .semibold : .medium))
-                    .foregroundStyle(ADI.ink)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(agent.name)
+                        .font(ADI.sans(15, (stats.asking > 0 || isRunning) ? .semibold : .medium))
+                        .foregroundStyle(ADI.ink)
+                        .lineLimit(1)
+                    if pinned {
+                        LucideIcon(icon: .pin, size: .sm, label: "Pinned")
+                            .foregroundStyle(ADI.ink3)
+                    }
+                }
                 if let status {
                     HStack(spacing: 6) {
                         StatusDot(color: status.color)
@@ -671,10 +673,11 @@ private typealias PlatformImage = UIImage
 private typealias PlatformImage = NSImage
 #endif
 
-private struct AgentAvatarBadge: View {
+struct AgentAvatarBadge: View {
     let node: String
     let avatar: String?
     let avatarUrl: String?
+    var size: CGFloat = 34
     @State private var remoteImage: PlatformImage?
 
     private var presetImage: PlatformImage? {
@@ -723,12 +726,12 @@ private struct AgentAvatarBadge: View {
                 ZStack {
                     Circle()
                         .fill(ADI.bgRaise)
-                    LucideIcon(icon: .bot, size: .md)
+                    LucideIcon(icon: .bot, size: size >= 48 ? .xl : (size <= 28 ? .sm : .md))
                         .foregroundStyle(Color(hex: 0x38BDF8))
                 }
             }
         }
-        .frame(width: 34, height: 34)
+        .frame(width: size, height: size)
         .clipShape(Circle())
         .overlay(Circle().stroke(ADI.line, lineWidth: 1))
         .task(id: "\(node)::\(uploadPath ?? "")") {
