@@ -20,9 +20,24 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.74.0 — 2026-12-27
+
+### Added
+
+- **Customizable GIFs & emoji shortcode autocomplete in chats**: search and send customizable GIFs in chats (with a full disable option and inline Reset/Customize controls), and type Telegram-style `:shortcode:` completions directly in the message composer.
+- **Area capture mode & creating tasks from ADI Capture**: capture any rectangular region of a webpage with first-class area capture mode in the capture overlay and browser extensions, and create ADI tasks straight from a capture with retained task attachments.
+- **Multi-machine selection on Tasks and Knowledge pages**: view and work across multiple machines at once on the Tasks and Knowledge pages.
+- **Live running-agent indicator on task board cards**: task board cards now show a live indicator when an agent is actively working on them.
+
 ### Improved
 
 - **Code search shows definitions instead of imports**: `adi-mono indexer search` leaves import and use statements out of its results (`--include-imports` brings them back), and `adi-mono indexer symbols` lists the place that defines a name before the files that import it.
+- **Streamlined Chats sidebar, Recent threads pagination, and simpler topbar**: renamed Active threads to **Recent threads** with SQL keyset delta pagination, visually distinguished chat threads from agents, renamed chat starring to **pinning**, moved the sidebar resize handle to the right, and consolidated chat header actions into an options menu.
+
+### Fixed
+
+- **Session isolation, unread counts, and chat filters**: isolated per-peer human sessions by `@machine` across filters, unread counts, and the sidebar; excluded hidden, machine-launched, and unpinned runs from unread counts; and ensured pending questions respect active chat filters.
+- **Chat message previews, titles, and layout polish**: stripped Markdown formatting from chat message previews, cleaned `[[adi:...]]` tokens from conversation titles, stopped reply highlighting from tinting the entire message row, kept the sidebar scrollbar clear of row hover controls, centered circular thread avatars, and omitted `adi-mono` CLI hints for panel-internal service actions.
 
 ## 1.73.0 — 2026-12-26
 
