@@ -837,6 +837,7 @@ try {
 
   await check("renaming a paired-machine chat preserves its owning node", async () => {
     await open(remoteMain);
+    await click('[aria-label="Chat options"]');
     await click('[aria-label="Rename chat"]');
     await type('[aria-label="Chat name"]', "Remote review renamed");
     await key("Enter");

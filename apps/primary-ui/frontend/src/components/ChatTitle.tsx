@@ -1,77 +1,52 @@
-import { useEffect, useRef, useState } from "react";
-import { Check, Copy, LoaderCircle, Pencil, Pin, X } from "lucide-react";
+import { useEffect, useRef, useState, type RefObject } from "react";
+import { Check, LoaderCircle, X } from "lucide-react";
 import { useForm } from "react-hook-form";
-import { Button, cn, useStateWithDeps } from "@design-system/ui";
-import { copyAdiRef, formatAdiRef, type ChatAdiRef } from "../lib/adi-refs";
+import { Button } from "@design-system/ui";
 import type { ConversationRef } from "../lib/app-chat";
 
 export function ChatTitle({
   title,
   conversation,
   onRename,
-  starred,
-  onStar,
+  editing,
+  onEditingChange,
+  returnFocusRef,
 }: {
   title: string;
   conversation: ConversationRef | null;
-  starred: boolean;
-  onStar: (conversation: ConversationRef, starred: boolean) => Promise<void>;
   onRename: (conversation: ConversationRef, title: string) => Promise<void>;
+  editing: boolean;
+  onEditingChange: (editing: boolean) => void;
+  returnFocusRef?: RefObject<HTMLButtonElement | null>;
 }) {
-  const [editing, setEditing] = useState(false);
   const { register, handleSubmit, reset } = useForm<{ name: string }>({
     defaultValues: { name: title },
   });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const [copiedId, setCopiedId] = useStateWithDeps(
-    () => "",
-    [conversation?.agent, conversation?.runId, conversation?.source],
-  );
-  useEffect(() => {
-    if (!copiedId) return;
-    const timer = window.setTimeout(() => setCopiedId(""), 2000);
-    return () => window.clearTimeout(timer);
-  }, [copiedId]);
-  const chatRef: ChatAdiRef | null = conversation
-    ? {
-        kind: "chat",
-        agent: conversation.agent,
-        runId: conversation.runId,
-        ...(conversation.source ? { source: conversation.source } : {}),
-        ...(title ? { label: title } : {}),
-      }
-    : null;
-  async function copyId() {
-    if (!conversation || !chatRef) return;
-    setError("");
-    const ok = await copyAdiRef(chatRef);
-    if (ok) {
-      setCopiedId(conversation.runId);
-    } else {
-      setCopiedId("");
-      setError("Could not copy the chat reference. Try again.");
-    }
-  }
   const inFlight = useRef(false);
   const input = useRef<HTMLInputElement>(null);
-  const trigger = useRef<HTMLButtonElement>(null);
+
   useEffect(() => {
     if (editing) {
+      reset({ name: title });
       input.current?.focus();
       input.current?.select();
     }
+    // Only seed and focus the input when entering rename mode.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editing]);
+
   const nameField = register("name");
   function startRename() {
     if (!conversation) return;
-    reset({ name: title });
-    setEditing(true);
+    setError("");
+    onEditingChange(true);
   }
   function close() {
-    setEditing(false);
+    onEditingChange(false);
     setError("");
-    requestAnimationFrame(() => trigger.current?.focus());
+    requestAnimationFrame(() => returnFocusRef?.current?.focus());
   }
   const submit = handleSubmit(async ({ name }) => {
     if (!conversation || inFlight.current) return;
@@ -160,74 +135,10 @@ export function ChatTitle({
       >
         {title}
       </h1>
-      {conversation && (
-        <Button
-          type="button"
-          size="icon"
-          variant="ghost"
-          className={cn("size-6 shrink-0", starred ? "text-foreground" : "text-muted-foreground")}
-          aria-label={starred ? "Unpin chat" : "Pin chat"}
-          title={starred ? "Unpin chat" : "Pin chat"}
-          aria-pressed={starred}
-          disabled={saving}
-          disabledReason="The chat is being updated."
-          onClick={async () => {
-            if (inFlight.current) return;
-            inFlight.current = true;
-            setSaving(true);
-            setError("");
-            try {
-              await onStar(conversation, !starred);
-            } catch (cause) {
-              setError(
-                cause instanceof Error ? cause.message : "Could not update this chat. Try again.",
-              );
-            } finally {
-              inFlight.current = false;
-              setSaving(false);
-            }
-          }}
-        >
-          <Pin aria-hidden="true" className={cn("size-3 rotate-45", starred && "fill-current")} />
-        </Button>
-      )}
-      {conversation && chatRef && (
-        <Button
-          type="button"
-          size="icon"
-          variant="ghost"
-          className="text-muted-foreground size-6 shrink-0"
-          aria-label="Copy chat reference"
-          title={`Copy chat reference: ${formatAdiRef(chatRef)}`}
-          onClick={copyId}
-        >
-          {copiedId === conversation.runId ? (
-            <Check aria-hidden="true" className="size-3 text-emerald-500" />
-          ) : (
-            <Copy aria-hidden="true" className="size-3" />
-          )}
-        </Button>
-      )}
-      <span role="status" className="sr-only">
-        {copiedId && copiedId === conversation?.runId ? "Chat reference copied" : ""}
-      </span>
       {error && (
         <p role="alert" className="text-destructive text-xs">
           {error}
         </p>
-      )}
-      {conversation && (
-        <Button
-          ref={trigger}
-          type="button"
-          size="icon"
-          variant="ghost"
-          className="text-muted-foreground size-6 shrink-0"
-          aria-label="Rename chat"
-          onClick={startRename}
-        >
-          <Pencil aria-hidden="true" className="size-3" />
-        </Button>
       )}
     </div>
   );

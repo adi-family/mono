@@ -680,13 +680,16 @@ try {
     await open(main, "Mock main answer");
     await evaluate(`window.__copiedChatIds = []; window.__originalCopyCommand = document.execCommand; document.execCommand = (command) => { if (command === 'copy') { window.__copiedChatIds.push(document.activeElement.value); return true; } return false; }`);
     try {
+      await click('[aria-label="Chat options"]');
       await click('[aria-label="Copy chat reference"]');
       await until(() => evaluate(`document.querySelector('[role="status"]')?.textContent === 'Chat reference copied'`), "copy confirmation");
       assert.equal(await evaluate(`window.__copiedChatIds.at(-1)`), `[[adi:chat:${main.agent}/${main.runId}|Design the chat]]`);
       await open(other, "Mock other answer");
+      await click('[aria-label="Chat options"]');
       await click('[aria-label="Copy chat reference"]');
       await until(() => evaluate(`window.__copiedChatIds.at(-1) === ${JSON.stringify(`[[adi:chat:${other.agent}/${other.runId}|Another conversation]]`)}`), "current chat reference copied");
       await evaluate(`document.execCommand = () => false`);
+      await click('[aria-label="Chat options"]');
       await click('[aria-label="Copy chat reference"]');
       await until(() => evaluate(`document.querySelector('[role="alert"]')?.textContent.includes('Could not copy the chat reference')`), "copy failure is visible");
     } finally {
@@ -1886,36 +1889,43 @@ addEventListener("message", ({ data }) => {
     await open(main, "Mock main answer");
     failNextStar = true;
     holdNextEdit = true;
+    await click('[aria-label="Chat options"]');
     await click('[aria-label="Pin chat"]');
     await until(() => heldEdit !== null, "failed star request held");
-    await until(() => evaluate(`!!document.querySelector('[aria-label="Unpin chat"]')`), "optimistic header star");
+    await until(() => evaluate(`!!${q(listLink(main))}?.querySelector('[aria-label="Pinned chat"]')`), "optimistic sidebar star");
     heldEdit();
     await until(() => evaluate(`document.querySelector('[data-slot="chat-mutation-error"]')?.textContent.includes('Fixture star refused')`), "star failure notification");
-    await until(() => evaluate(`!!document.querySelector('[aria-label="Pin chat"]') && !${q(listLink(main))}?.querySelector('[aria-label="Pinned chat"]')`), "failed star rolled back");
+    await until(() => evaluate(`!${q(listLink(main))}?.querySelector('[aria-label="Pinned chat"]')`), "failed star rolled back");
+    await click('[aria-label="Chat options"]');
+    assert.equal(await evaluate(`!!document.querySelector('[aria-label="Pin chat"]')`), true);
+    await key("Escape");
     await click('[aria-label="Dismiss chat error"]');
     assert.equal(await evaluate(`!!document.querySelector('[data-slot="chat-mutation-error"]')`), false);
   });
 
   await check("chat stars persist across navigation and can be removed", async () => {
     await open(main, "Mock main answer");
+    await click('[aria-label="Chat options"]');
     await click('[aria-label="Pin chat"]');
-    await until(() => evaluate(`document.querySelector('[aria-label="Unpin chat"]')?.getAttribute('aria-pressed')==='true'`), "chat starred");
-    assert.ok(await evaluate(`${q(listLink(main))}.querySelector('[aria-label="Pinned chat"]') !== null`));
+    await until(() => evaluate(`${q(listLink(main))}.querySelector('[aria-label="Pinned chat"]') !== null`), "chat starred");
     await open(other, "Mock other answer");
     await open(main, "Mock main answer");
+    await click('[aria-label="Chat options"]');
     await click('[aria-label="Unpin chat"]');
-    await until(() => evaluate(`!!document.querySelector('[aria-label="Pin chat"]:not(:disabled)')`), "chat unstarred");
+    await until(() => evaluate(`${q(listLink(main))}.querySelector('[aria-label="Pinned chat"]') === null`), "chat unstarred");
     assert.equal(stars.size, 0);
   });
 
   await check("chat titles rename optimistically, report failures, cancel and restore the default", async () => {
     await open(main, "Mock main answer");
+    await click('[aria-label="Chat options"]');
     await click('[aria-label="Rename chat"]');
     await type('[aria-label="Chat name"]', "My design review");
     failNextRename = true;
     await key("Enter");
     await until(() => evaluate(`document.querySelector('[data-slot="chat-mutation-error"]')?.textContent.includes('Fixture rename refused')`), "header rename failure notification");
     assert.equal(await evaluate(`!!document.querySelector('[data-slot="chat-rename"]')`), false);
+    await click('[aria-label="Chat options"]');
     await click('[aria-label="Rename chat"]');
     await type('[aria-label="Chat name"]', "My design review");
     holdIndexRefresh = true;
@@ -1935,6 +1945,7 @@ addEventListener("message", ({ data }) => {
     await type('[aria-label="Chat name"]', "Discard this name");
     await key("Escape");
     assert.equal(await evaluate(`${q(chat)}.querySelector('h1').textContent`), "My design review");
+    await click('[aria-label="Chat options"]');
     await click('[aria-label="Rename chat"]');
     await type('[aria-label="Chat name"]', "");
     await key("Enter");

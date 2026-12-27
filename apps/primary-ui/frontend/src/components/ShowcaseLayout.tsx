@@ -9,7 +9,7 @@ import {
   useState,
   type RefObject,
 } from "react";
-import { ChevronRight, Crop, Search } from "lucide-react";
+import { ChevronRight, Search } from "lucide-react";
 import { Outlet, useLocation, useNavigate } from "react-router-dom";
 
 import { AppLayout, Button } from "@design-system/ui";
@@ -362,18 +362,6 @@ const ShowcaseLayoutFrame = memo(function ShowcaseLayoutFrame({
           <div className="flex shrink-0 items-center gap-1.5">
             <ExpertModeToggle />
             <NotificationsInbox />
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              aria-label="Capture element screenshot (⇧⌘E)"
-              title="Capture element (⇧⌘E)"
-              data-slot="topbar-capture-element"
-              onClick={() => void startElementCapture()}
-              className="text-muted-foreground hover:text-foreground hidden size-7 rounded-md sm:inline-flex"
-            >
-              <Crop aria-hidden="true" strokeWidth={1.5} className="size-3.5" />
-            </Button>
             <Button
               type="button"
               variant="ghost"

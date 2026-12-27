@@ -293,17 +293,12 @@ export function NotificationsInbox() {
         {!isMuted && attentionCount > 0 ? (
           <span
             data-slot="notifications-attention-badge"
-            className="text-foreground inline-flex items-center gap-1 text-[11px] font-medium tabular-nums"
-          >
-            <span
-              aria-hidden="true"
-              className={cn(
-                "size-1.5 rounded-full",
-                hasUnreadError ? "bg-destructive" : "bg-amber-500",
-              )}
-            />
-            {attentionCount}
-          </span>
+            aria-hidden="true"
+            className={cn(
+              "size-1.5 rounded-full",
+              hasUnreadError ? "bg-destructive" : "bg-amber-500",
+            )}
+          />
         ) : !isMuted && unreadCount > 0 ? (
           <span
             data-slot="notifications-unread-dot"
