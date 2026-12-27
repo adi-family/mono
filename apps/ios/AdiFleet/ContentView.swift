@@ -206,10 +206,6 @@ struct ContentView: View {
         model.nodes.filter { telemetry.byNode[$0.petname]?.online == true }.count
     }
 
-    private var liveRunsCount: Int {
-        model.nodes.reduce(0) { $0 + (telemetry.byNode[$1.petname]?.system?.liveRuns ?? 0) }
-    }
-
     private var totalPeersCount: Int {
         model.nodes.reduce(0) { $0 + (telemetry.byNode[$1.petname]?.peerCount ?? 0) }
     }
@@ -273,11 +269,6 @@ struct ContentView: View {
                     value: "\(onlineCount)/\(model.nodes.count)",
                     label: "Online",
                     dot: onlineCount == model.nodes.count ? ADI.ok : (onlineCount > 0 ? ADI.warn : ADI.err)
-                )
-                stat(
-                    value: "\(liveRunsCount)",
-                    label: "Live runs",
-                    dot: liveRunsCount > 0 ? ADI.accent : nil
                 )
                 stat(
                     value: "\(totalPeersCount)",
@@ -390,12 +381,6 @@ struct ContentView: View {
                             if info.peerCount > 0 {
                                 Text("·")
                                 Text("\(info.peerCount) peers")
-                                    .monospacedDigit()
-                            }
-                            if let runs = info.system?.liveRuns, runs > 0 {
-                                Text("·")
-                                Text("\(runs) live")
-                                    .foregroundStyle(ADI.ink2)
                                     .monospacedDigit()
                             }
                         }
