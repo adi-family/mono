@@ -19,6 +19,7 @@ import {
 import { sourceKey } from "../../lib/app-chat-sources";
 import { formatSidebarTimestamp } from "../../lib/messenger-format";
 import { formatMessengerPreview } from "../../lib/messenger-stickers";
+import { stripMarkdown } from "../../lib/strip-markdown";
 import { resolveUserDisplay, type UserProfile } from "../../lib/user-profiles";
 import type { FleetNode } from "../../lib/users";
 import { AgentAvatar } from "../AgentAvatar";
@@ -71,7 +72,7 @@ export function customChatRoomSubtitle(
 
   if (room.last_message) {
     const msg = room.last_message;
-    const snippet = formatAdiRefsAsText(formatMessengerPreview(msg.text))
+    const snippet = stripMarkdown(formatAdiRefsAsText(formatMessengerPreview(msg.text)))
       .replace(/\s+/g, " ")
       .trim();
     const attachmentSnippet = formatAttachmentsPreview(msg.attachments);

@@ -1,5 +1,6 @@
 import { formatAdiRefsAsText } from "./adi-refs";
 import type { CustomChatMessage } from "./custom-chats";
+import { stripMarkdown } from "./strip-markdown";
 
 export const MESSENGER_GROUP_WINDOW_MS = 5 * 60 * 1000;
 
@@ -171,7 +172,7 @@ export function formatSidebarTimestamp(atMs: number, nowMs = Date.now()): string
 }
 
 export function replyPreviewText(text: string, maxLength = 140): string {
-  const collapsed = formatAdiRefsAsText(text).replace(/\s+/g, " ").trim();
+  const collapsed = stripMarkdown(formatAdiRefsAsText(text)).replace(/\s+/g, " ").trim();
   if (collapsed.length <= maxLength) return collapsed;
   return `${collapsed.slice(0, maxLength - 1).trimEnd()}…`;
 }
