@@ -896,7 +896,7 @@ export function GifPickerContent({
           <button
             type="button"
             data-slot="gif-picker-customize-footer"
-            className="hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 transition-colors"
+            className="hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 transition-colors"
             onClick={onToggleQuickSettings}
           >
             <SlidersHorizontal aria-hidden="true" strokeWidth={1.5} className="size-3" />

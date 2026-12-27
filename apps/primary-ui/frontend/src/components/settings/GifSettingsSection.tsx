@@ -277,7 +277,7 @@ export function GifSettingsSection() {
                   type="button"
                   data-slot="preferences-gifs-reset"
                   onClick={() => resetGifPreferences()}
-                  className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1 text-[11px] transition-colors"
+                  className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[11px] transition-colors"
                 >
                   <RotateCcw aria-hidden="true" strokeWidth={1.5} className="size-3" />
                   <span>Reset</span>
