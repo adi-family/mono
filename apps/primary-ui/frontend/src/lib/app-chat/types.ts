@@ -153,6 +153,7 @@ export type AgentStep =
       tools: string[];
       preview: string;
       status: AgentToolStatus;
+      status_text?: string;
     }
   | {
       kind: "event";

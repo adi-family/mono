@@ -147,7 +147,8 @@ export function stepOf(value: unknown): AgentStep {
         status: toolStatus(step.status),
         output: text(step.output),
       };
-    case "calls":
+    case "calls": {
+      const statusText = text(step.status_text).trim();
       return {
         kind: "calls",
         from: number(step.from),
@@ -158,7 +159,9 @@ export function stepOf(value: unknown): AgentStep {
           : [],
         preview: text(step.preview),
         status: toolStatus(step.status),
+        ...(statusText ? { status_text: statusText } : {}),
       };
+    }
     case "event":
       return {
         kind: "event",

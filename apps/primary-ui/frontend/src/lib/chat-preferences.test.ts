@@ -53,6 +53,7 @@ describe("chat preferences", () => {
     assert.equal(defaultEventMode("agent.stopped"), "hidden");
     assert.equal(defaultEventMode("agent.updated"), "hidden");
     assert.equal(defaultEventMode("message.reaction"), "hidden");
+    assert.equal(defaultEventMode("session.status"), "hidden");
     assert.equal(defaultEventMode("task.created"), "compacted");
     assert.equal(defaultEventMode("knowledge.created"), "compacted");
     assert.equal(defaultEventMode("tool.call"), "compacted");
@@ -87,6 +88,7 @@ describe("chat preferences", () => {
       assert.ok(rules.hidden_events?.includes("agent.stopped"));
       assert.ok(rules.hidden_events?.includes("agent.updated"));
       assert.ok(rules.hidden_events?.includes("message.reaction"));
+      assert.ok(rules.hidden_events?.includes("session.status"));
       assert.ok(map.has(CHAT_PREFERENCES_STORAGE_KEY));
 
       // Hide the entire tasks category.

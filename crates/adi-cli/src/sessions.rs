@@ -1,10 +1,13 @@
-//! The `sessions` command group: letting a running agent inspect and name its own chat session.
+//! The `sessions` command group: letting a running agent inspect, name, and report status for its
+//! own chat session.
 //!
 //! Every `self` subcommand defaults to `$ADI_AGENT` and `$ADI_RUN_ID` — the environment exported
-//! into every agent turn — so a running agent can rename its own chat with:
+//! into every agent turn — so a running agent can rename its own chat or set a short status label
+//! for the current collapsed actions group:
 //!
 //! ```sh
 //! adi-mono sessions self rename "Safari login crash fix"
+//! adi-mono sessions self status "Running integration tests"
 //! ```
 //!
 //! The agent's name is stored in `agent_title`, separate from the user's custom `title` set in the
@@ -68,6 +71,27 @@ pub(crate) enum SelfSessionCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Set or clear a short "what I'm working on right now" label for the current actions group.
+    ///
+    /// Pass a short phrase (`adi-mono sessions self status "Building adi-app"`), or `--clear` (or
+    /// a blank string) to clear it back to the default actions count summary.
+    Status {
+        /// Short phrase describing what you are working on right now.
+        #[arg(conflicts_with = "clear")]
+        text: Option<String>,
+        /// Clear the current status label.
+        #[arg(long)]
+        clear: bool,
+        /// The agent whose conversation this is. Defaults to `$ADI_AGENT`.
+        #[arg(long)]
+        agent: Option<String>,
+        /// The conversation id. Defaults to `$ADI_RUN_ID`.
+        #[arg(long)]
+        session: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -77,6 +101,13 @@ struct SessionTitleReport {
     agent_title: Option<String>,
     custom_title: Option<String>,
     effective_title: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionStatusReport {
+    agent: String,
+    session: String,
+    status: Option<String>,
 }
 
 pub(crate) fn run_sessions(adi: Adi, command: SessionsCommand) -> Result<(), String> {
@@ -182,6 +213,47 @@ fn run_sessions_with(store: &Agents, command: SessionsCommand) -> Result<(), Str
                     );
                 }
             }
+            SelfSessionCommand::Status {
+                text,
+                clear,
+                agent,
+                session,
+                json,
+            } => {
+                let (agent, conv) = address(agent, session)?;
+                let next_status = if clear {
+                    None
+                } else if let Some(raw) = text {
+                    normalize_title(&raw)
+                } else {
+                    return Err(
+                        "missing status: pass a short phrase, or --clear to clear it".to_string(),
+                    );
+                };
+
+                store
+                    .push_event(
+                        &agent,
+                        &conv,
+                        next_status.clone().unwrap_or_default(),
+                        "session.status",
+                        serde_json::json!({ "status": next_status }),
+                    )
+                    .map_err(|e| e.to_string())?;
+
+                let report = SessionStatusReport {
+                    agent: agent.clone(),
+                    session: conv.clone(),
+                    status: next_status,
+                };
+                if json {
+                    print_json(&report);
+                } else if let Some(status) = report.status.as_deref() {
+                    println!("Session {agent} / {conv} status set to \"{status}\".");
+                } else {
+                    println!("Session {agent} / {conv} status cleared.");
+                }
+            }
         },
     }
     Ok(())
@@ -285,6 +357,115 @@ mod tests {
         assert!(
             Harness::try_parse_from(["sessions", "self", "rename", "Name", "--clear"]).is_err()
         );
+        assert!(matches!(
+            parse(&["self", "status", "Building adi-app", "--json"]),
+            SessionsCommand::SelfSession {
+                command: SelfSessionCommand::Status {
+                    text: Some(ref t),
+                    clear: false,
+                    json: true,
+                    ..
+                }
+            } if t == "Building adi-app"
+        ));
+        assert!(matches!(
+            parse(&["self", "status", "--clear"]),
+            SessionsCommand::SelfSession {
+                command: SelfSessionCommand::Status {
+                    text: None,
+                    clear: true,
+                    ..
+                }
+            }
+        ));
+        assert!(
+            Harness::try_parse_from(["sessions", "self", "status", "Busy", "--clear"]).is_err()
+        );
+    }
+
+    #[test]
+    fn self_status_records_and_clears_session_status_events() {
+        let (agents, sessions) = scratch("status-flow");
+        agents
+            .save(
+                "solver",
+                StoredAgentManifest {
+                    backend: Some(Backend::HarnessAdi),
+                    ..StoredAgentManifest::default()
+                },
+            )
+            .expect("save agent");
+        let created = sessions
+            .create("solver", Backend::HarnessAdi, "/tmp", "opening message")
+            .expect("create session");
+        sessions
+            .append_turn(
+                "solver",
+                &created.id,
+                serde_json::from_str(r#"{"role":"user","text":"opening message"}"#).expect("turn"),
+            )
+            .expect("append user turn");
+
+        run_sessions_with(
+            &agents,
+            parse(&[
+                "self",
+                "status",
+                "  Building\n  adi-app  ",
+                "--agent",
+                "solver",
+                "--session",
+                &created.id,
+            ]),
+        )
+        .expect("set status");
+
+        run_sessions_with(
+            &agents,
+            parse(&[
+                "self",
+                "status",
+                "--clear",
+                "--agent",
+                "solver",
+                "--session",
+                &created.id,
+            ]),
+        )
+        .expect("clear status");
+
+        let stored = agents
+            .get("solver")
+            .expect("get agent")
+            .expect("stored agent");
+        let turns = agents.transcript(&stored, &created.id);
+        let steps = serde_json::to_value(turns.last().expect("live turn")).expect("serialize turn");
+        let events: Vec<_> = steps["steps"]
+            .as_array()
+            .expect("steps array")
+            .iter()
+            .filter(|step| step["kind"] == "event" && step["type"] == "session.status")
+            .map(|step| step["name"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(events, vec!["Building adi-app", ""]);
+
+        // Missing session errors cleanly.
+        let err = run_sessions_with(
+            &agents,
+            parse(&[
+                "self",
+                "status",
+                "Nope",
+                "--agent",
+                "solver",
+                "--session",
+                "missing-session",
+            ]),
+        )
+        .expect_err("missing session should fail");
+        assert!(err.contains("no session"), "{err}");
+
+        let _ = std::fs::remove_dir_all(agents.config().root());
     }
 
     #[test]
@@ -302,6 +483,13 @@ mod tests {
         let created = sessions
             .create("solver", Backend::HarnessAdi, "/tmp", "opening message")
             .expect("create session");
+        sessions
+            .append_turn(
+                "solver",
+                &created.id,
+                serde_json::from_str(r#"{"role":"user","text":"opening message"}"#).expect("turn"),
+            )
+            .expect("append user turn");
 
         // Agent names itself.
         run_sessions_with(

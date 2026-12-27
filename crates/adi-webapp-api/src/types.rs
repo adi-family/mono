@@ -3243,6 +3243,11 @@ pub enum AgentStep {
         preview: String,
         /// That same call's status — the dot and the word on the closed line.
         status: AgentToolStatus,
+        /// Latest human-readable status label reported by the agent during this run
+        /// (`adi-mono sessions self status "<text>"`), replacing the default `"N actions · …"`
+        /// header when present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status_text: Option<String>,
     },
     /// A kind this build has no variant for, so that a newer server cannot blank a transcript.
     ///
@@ -3265,7 +3270,12 @@ pub enum EventVisibility {
 }
 
 /// Event types hidden completely from the transcript by default.
-pub const DEFAULT_HIDDEN_EVENTS: &[&str] = &["agent.stopped", "agent.updated", "message.reaction"];
+pub const DEFAULT_HIDDEN_EVENTS: &[&str] = &[
+    "agent.stopped",
+    "agent.updated",
+    "message.reaction",
+    "session.status",
+];
 
 /// Event type prefixes that stay visible outside compacted action groups by default (unless listed
 /// in [`DEFAULT_HIDDEN_EVENTS`]).
@@ -3562,9 +3572,14 @@ pub fn fold_steps_with_step_visibility(
 ) -> Vec<AgentStep> {
     let mut out: Vec<AgentStep> = Vec::new();
     let mut run: Vec<AgentStep> = Vec::new();
+    let mut run_status: Option<String> = None;
     let mut start = 0usize;
     let mut last_end = 0usize;
-    let close = |run: &mut Vec<AgentStep>, start: usize, at: usize, out: &mut Vec<AgentStep>| {
+    let close = |run: &mut Vec<AgentStep>,
+                 run_status: &mut Option<String>,
+                 start: usize,
+                 at: usize,
+                 out: &mut Vec<AgentStep>| {
         if run.is_empty() {
             return;
         }
@@ -3591,20 +3606,32 @@ pub fn fold_steps_with_step_visibility(
             tools,
             preview,
             status,
+            status_text: run_status.take(),
         });
         run.clear();
     };
     for (i, step) in steps.into_iter().enumerate() {
         match &step {
-            AgentStep::Message { .. } | AgentStep::Calls { .. } | AgentStep::Unknown => {
-                close(&mut run, start, last_end, &mut out);
+            AgentStep::Message { .. } => {
+                close(&mut run, &mut run_status, start, last_end, &mut out);
+                run_status = None;
                 out.push(step);
+            }
+            AgentStep::Calls { .. } | AgentStep::Unknown => {
+                close(&mut run, &mut run_status, start, last_end, &mut out);
+                out.push(step);
+            }
+            AgentStep::Event {
+                event_type, name, ..
+            } if event_type == "session.status" => {
+                let trimmed = name.trim();
+                run_status = (!trimmed.is_empty()).then(|| trimmed.to_string());
             }
             AgentStep::Event { .. } | AgentStep::Tool { .. } | AgentStep::Thinking { .. } => {
                 match visibility(&step) {
                     EventVisibility::Hidden => continue,
                     EventVisibility::Visible => {
-                        close(&mut run, start, last_end, &mut out);
+                        close(&mut run, &mut run_status, start, last_end, &mut out);
                         out.push(step);
                     }
                     EventVisibility::Compacted => {
@@ -3618,7 +3645,7 @@ pub fn fold_steps_with_step_visibility(
             }
         }
     }
-    close(&mut run, start, last_end, &mut out);
+    close(&mut run, &mut run_status, start, last_end, &mut out);
     out
 }
 
@@ -8961,6 +8988,7 @@ mod tests {
                 tools,
                 preview,
                 status,
+                status_text,
             },
         ] = folded.as_slice()
         else {
@@ -8975,6 +9003,7 @@ mod tests {
         // The call still running is the head, not the last one — it is what is happening now.
         assert_eq!(preview, "cargo test --all");
         assert_eq!(*status, AgentToolStatus::Running);
+        assert_eq!(*status_text, None);
     }
 
     /// Text is the divider, and always was: what the agent said mid-turn ends the run before it, so
@@ -9304,6 +9333,73 @@ mod tests {
         assert!(
             matches!(visible_tools.as_slice(), [AgentStep::Tool { name, .. }] if name == "Bash")
         );
+    }
+
+    #[test]
+    fn session_status_labels_folded_actions_without_inflating_count_and_resets_per_group() {
+        let status = |text: &str| AgentStep::Event {
+            name: text.into(),
+            event_type: "session.status".into(),
+            metadata: serde_json::Value::Null,
+        };
+        assert_eq!(
+            default_event_visibility("session.status"),
+            EventVisibility::Hidden
+        );
+
+        let steps = vec![
+            status("Читаю код"),
+            tool("Read", "{}", AgentToolStatus::Ok),
+            status("Собираю adi-app"),
+            tool("Bash", "{}", AgentToolStatus::Ok),
+            AgentStep::Message {
+                text: "Промежуточный ответ".into(),
+            },
+            tool("Bash", "{}", AgentToolStatus::Ok),
+            status("Проверяю"),
+            status(""),
+            tool("Read", "{}", AgentToolStatus::Ok),
+        ];
+
+        let folded = fold_steps(steps);
+        assert_eq!(folded.len(), 3, "unexpected folded shape: {folded:?}");
+        assert!(matches!(
+            &folded[0],
+            AgentStep::Calls {
+                from: 1,
+                to: 4,
+                count: 2,
+                tools,
+                status_text: Some(text),
+                ..
+            } if tools == &["Read", "Bash"] && text == "Собираю adi-app"
+        ));
+        assert!(matches!(&folded[1], AgentStep::Message { text } if text == "Промежуточный ответ"));
+        assert!(matches!(
+            &folded[2],
+            AgentStep::Calls {
+                from: 5,
+                to: 9,
+                count: 2,
+                tools,
+                status_text: None,
+                ..
+            } if tools == &["Bash", "Read"]
+        ));
+
+        // A status event with no preceding actions before a message does not leak past the message.
+        let isolated = fold_steps(vec![
+            status("Stale"),
+            AgentStep::Message { text: "Hi".into() },
+            tool("Bash", "{}", AgentToolStatus::Ok),
+        ]);
+        assert!(matches!(
+            &isolated[1],
+            AgentStep::Calls {
+                status_text: None,
+                ..
+            }
+        ));
     }
 
     #[test]

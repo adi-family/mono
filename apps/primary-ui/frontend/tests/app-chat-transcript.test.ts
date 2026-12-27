@@ -1,11 +1,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { AgentTurn } from "../src/lib/app-chat";
+import { stepOf } from "../src/lib/app-chat/wire";
 import {
   activityStatus,
   agentLaunches,
   conversationHref,
   eventActionLabel,
+  foldedActivityTitle,
   isVisibleEvent,
   parseWakeMessage,
   platformNote,
@@ -399,6 +401,43 @@ describe("transcript ordering", () => {
     assert.deepEqual(
       noTools.map((part) => (part.kind === "event" ? part.step.type : part.kind)),
       ["agent.started"],
+    );
+  });
+
+  it("uses status_text as the collapsed actions header and falls back to count and tools", () => {
+    assert.equal(
+      foldedActivityTitle(
+        { tools: ["mcp__adi__Bash", "thinking"], status_text: "Собираю adi-app" },
+        15,
+      ),
+      "Собираю adi-app",
+    );
+    assert.equal(
+      foldedActivityTitle({ tools: ["mcp__adi__Bash", "thinking"], status_text: "   " }, 15),
+      "15 actions · Bash, thinking",
+    );
+    assert.equal(foldedActivityTitle({ tools: ["mcp__adi__Bash"] }, 1), "1 action · Bash");
+    assert.deepEqual(
+      stepOf({
+        kind: "calls",
+        from: 0,
+        to: 3,
+        count: 2,
+        tools: ["Bash"],
+        preview: "cargo build",
+        status: "running",
+        status_text: "  Собираю adi-app  ",
+      }),
+      {
+        kind: "calls",
+        from: 0,
+        to: 3,
+        count: 2,
+        tools: ["Bash"],
+        preview: "cargo build",
+        status: "running",
+        status_text: "Собираю adi-app",
+      },
     );
   });
 });

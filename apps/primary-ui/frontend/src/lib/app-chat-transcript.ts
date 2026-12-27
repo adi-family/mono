@@ -150,6 +150,7 @@ export const DEFAULT_HIDDEN_EVENT_TYPES = [
   "agent.stopped",
   "agent.updated",
   "message.reaction",
+  "session.status",
 ] as const;
 
 /**
@@ -173,6 +174,17 @@ export function isVisibleEvent(eventType: string, visibleRules?: readonly string
   return visibleRules.some((rule) =>
     rule.endsWith(".") ? eventType.startsWith(rule) : eventType === rule,
   );
+}
+
+export function foldedActivityTitle(
+  step: { tools: readonly string[]; status_text?: string },
+  actionCount: number,
+): string {
+  const custom = step.status_text?.trim();
+  if (custom) return custom;
+  const names = [...new Set(step.tools.map(toolDisplayName))].join(", ");
+  const countLabel = `${actionCount} ${actionCount === 1 ? "action" : "actions"}`;
+  return [countLabel, names].filter(Boolean).join(" · ");
 }
 
 export function eventActionLabel(step: Pick<EventStep, "type" | "name">): string {

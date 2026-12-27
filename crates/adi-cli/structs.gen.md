@@ -4,7 +4,7 @@
 
 > The adi platform CLI — a thin argv adapter over adi-core's command surface.
 
-11 structs · 38 enums across 27 files.
+12 structs · 38 enums across 27 files.
 
 ## Index
 
@@ -29,7 +29,7 @@
 - [`src/projects.rs`](#srcprojectsrs) — `ProjectsCommand`, `WorkspaceCommand`, `HookCommand`, `WorkspaceRow`, `HookRow`
 - [`src/qr.rs`](#srcqrrs) — `Rendered`
 - [`src/secrets.rs`](#srcsecretsrs) — `SecretsCommand`, `OauthCommand`, `OauthStart`, `LocalApp`
-- [`src/sessions.rs`](#srcsessionsrs) — `SessionsCommand`, `SelfSessionCommand`, `SessionTitleReport`
+- [`src/sessions.rs`](#srcsessionsrs) — `SessionsCommand`, `SelfSessionCommand`, `SessionTitleReport`, `SessionStatusReport`
 - [`src/tasks.rs`](#srctasksrs) — `TasksCommand`
 - [`src/tools.rs`](#srctoolsrs) — `ToolsCommand`
 - [`src/triggers.rs`](#srctriggersrs) — `TriggersCommand`
@@ -2161,6 +2161,18 @@ pub(crate) enum SelfSessionCommand {
         #[arg(long)]
         json: bool,
     },
+    Status {
+        #[arg(conflicts_with = "clear")]
+        text: Option<String>,
+        #[arg(long)]
+        clear: bool,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 ```
 
@@ -2174,6 +2186,17 @@ struct SessionTitleReport {
     agent_title: Option<String>,
     custom_title: Option<String>,
     effective_title: Option<String>,
+}
+```
+
+### struct `SessionStatusReport`
+
+```rust
+#[derive(Debug, Serialize)]
+struct SessionStatusReport {
+    agent: String,
+    session: String,
+    status: Option<String>,
 }
 ```
 

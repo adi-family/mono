@@ -309,13 +309,16 @@ const INTRO_GOALS: &str = r#"adi-mono goals — what a conversation is for, and 
   or with `knowingly-give-up <ID> --why "…"`. Nothing else closes a goal.
 "#;
 
-const INTRO_SESSIONS: &str = r#"adi-mono sessions — inspect and name the current conversation.
+const INTRO_SESSIONS: &str = r#"adi-mono sessions — inspect, name, and report live status for the current conversation.
 
   Inside a run, every `self` verb finds its conversation from `$ADI_AGENT` and `$ADI_RUN_ID`,
-  so pass only the title. From a terminal, pass `--agent` and `--session`.
+  so pass only the title or status text. From a terminal, pass `--agent` and `--session`.
   `self rename "<short title>"` sets the agent's own title for this chat (`--clear` clears it).
   If a user set a custom name in the UI, their name stays visible there while your title is
   still recorded (and shown if they later clear their custom name).
+  `self status "<short phrase>"` sets the header label of the current collapsed actions group
+  (`--clear` reverts to the default action count summary). Chain with `&&` on major phase changes
+  rather than spending a separate shell turn.
   `self show` prints the effective title, agent title, and user custom title.
 "#;
 

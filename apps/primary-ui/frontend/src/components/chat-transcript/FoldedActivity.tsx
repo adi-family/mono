@@ -4,7 +4,7 @@ import { ChatToolCall, ChatToolOutput } from "@design-system/ui";
 
 import { getSteps, type AgentStep } from "../../lib/app-chat";
 import { groupErrorCount } from "../../lib/app-chat-activity";
-import { activityStatus, toolDisplayName } from "../../lib/app-chat-transcript";
+import { activityStatus, foldedActivityTitle } from "../../lib/app-chat-transcript";
 import { eventDisplayMode } from "../../lib/chat-preferences";
 import { matchMcpToolStep } from "../../lib/mcp-apps";
 import { matchAdiToolInvocation } from "../../lib/ui-snippets";
@@ -109,10 +109,8 @@ export function FoldedActivity({ step, ...props }: ActivityProps & { step: Folde
     ? tools.filter((item) => item.status === "error").length
     : groupErrorCount(props.stats, turn, from, to);
   const groupStatus = errorCount && status !== "running" ? "error" : activityStatus(status);
-  const names = [...new Set(step.tools.map(toolDisplayName))].join(", ");
   const actionCount = steps ? steps.length : step.count;
-  const countLabel = `${actionCount} ${actionCount === 1 ? "action" : "actions"}`;
-  const title = [countLabel, names].filter(Boolean).join(" · ");
+  const title = foldedActivityTitle(step, actionCount);
   const surfacedUiTools = useMemo(() => {
     if (!tools?.length) return [];
     return tools.filter((item): item is ToolStep =>

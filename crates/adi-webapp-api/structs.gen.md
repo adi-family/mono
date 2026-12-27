@@ -4686,6 +4686,8 @@ pub enum AgentStep {
         #[serde(default)]
         preview: String,
         status: AgentToolStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status_text: Option<String>,
     },
     #[serde(other)]
     Unknown,
