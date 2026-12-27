@@ -42,7 +42,11 @@ struct ChatsView: View {
                 Group {
                     if model.nodes.isEmpty {
                         unpaired
-                    } else if store.chats.isEmpty {
+                    } else if store.chats.isEmpty
+                        && store.featuredAgents.isEmpty
+                        && store.rooms.isEmpty
+                        && store.featuredUsers.isEmpty
+                    {
                         quiet
                     } else {
                         list
@@ -214,7 +218,7 @@ struct ChatsView: View {
                     id: nil,
                     icon: .layers,
                     name: "All",
-                    count: store.chats.count,
+                    count: store.featuredAgents.count + store.rooms.count + store.featuredUsers.count + store.chats.count,
                     hasAttention: store.chats.contains(where: \.asking)
                 )
                 ForEach(store.folders) { folder in
@@ -307,48 +311,7 @@ struct ChatsView: View {
                 .buttonStyle(.plain)
                 .adiRow()
             }
-            ForEach(shown) { chat in
-                NavigationLink(value: AdiDestination.chat(ChatRoute(
-                    node: chat.node, agent: chat.agent, runID: chat.runID, title: chat.title))
-                ) {
-                    ChatRow(chat: chat, showsNode: model.nodes.count > 1)
-                }
-                .accessibilityIdentifier("chat")
-                .adiRow()
-                .swipeActions {
-                    Button("Hide") {
-                        act(on: chat) { try await $0.hide(agent: chat.agent, run: chat.runID) }
-                    }
-                    .tint(ADI.bgActive)
-                }
-                .contextMenu {
-                    Button("Rename…") {
-                        title = chat.title
-                        renaming = chat
-                    }
-                    Button(chat.pinned ? "Unpin" : "Pin") {
-                        act(on: chat) {
-                            try await $0.star(agent: chat.agent, run: chat.runID, starred: !chat.pinned)
-                        }
-                    }
-                    if !store.folders.isEmpty {
-                        Menu("Folders") {
-                            ForEach(store.folders) { folder in
-                                let included = store.matchesFolder(folder, chat: chat)
-                                Button(included ? "✓ \(folder.name)" : folder.name) {
-                                    Task { await store.toggleChat(chat, in: folder, nodes: model.nodes) }
-                                }
-                            }
-                        }
-                    }
-                    Button("Copy ADI link") {
-                        Platform.copy("[[adi:chat:\(chat.agent)/\(chat.runID)|\(chat.title)]]")
-                    }
-                    Button("Hide") {
-                        act(on: chat) { try await $0.hide(agent: chat.agent, run: chat.runID) }
-                    }
-                }
-            }
+            // Top unified block (matches desktop AppChatSidebar: rooms, pinned chats, featured agents, people)
             ForEach(shownRooms) { entry in
                 NavigationLink(value: AdiDestination.app(AppRoute(
                     node: entry.node, service: "app", path: "/chats"))
@@ -380,6 +343,44 @@ struct ChatsView: View {
                     .padding(.vertical, 4)
                 }
                 .adiRow()
+            }
+            ForEach(shownPinned) { chat in
+                chatRowLink(chat)
+            }
+            ForEach(shownAgents) { agent in
+                NavigationLink(value: AdiDestination.chat(ChatRoute(
+                    node: agent.node, agent: agent.name, runID: nil, title: agent.name))
+                ) {
+                    AgentSidebarRow(
+                        agent: agent,
+                        stats: store.agentStats(for: agent),
+                        showsNode: model.nodes.count > 1
+                    )
+                }
+                .accessibilityIdentifier("agent-row")
+                .adiRow()
+                .contextMenu {
+                    Button("New chat") {
+                        path.append(AdiDestination.chat(ChatRoute(
+                            node: agent.node, agent: agent.name, runID: nil, title: agent.name)))
+                    }
+                    if !store.folders.isEmpty {
+                        Menu("Folders") {
+                            ForEach(store.folders) { folder in
+                                let included = store.matchesFolder(folder, agent: agent)
+                                Button(included ? "✓ \(folder.name)" : folder.name) {
+                                    Task { await store.toggleAgent(agent, in: folder, nodes: model.nodes) }
+                                }
+                            }
+                        }
+                    }
+                    Button(store.isFeatured(agent: agent) ? "Remove from Chats" : "Add to Chats") {
+                        Task { await store.toggleFeatured(agent: agent, nodes: model.nodes) }
+                    }
+                    Button("Copy ADI link") {
+                        Platform.copy("[[adi:agent:\(agent.name)]]")
+                    }
+                }
             }
             ForEach(shownUsers) { entry in
                 NavigationLink(value: AdiDestination.app(AppRoute(
@@ -413,55 +414,91 @@ struct ChatsView: View {
                 }
                 .adiRow()
             }
-            ForEach(shownIdleAgents) { agent in
-                NavigationLink(value: AdiDestination.chat(ChatRoute(
-                    node: agent.node, agent: agent.name, runID: nil, title: agent.name))
-                ) {
-                    HStack(spacing: 10) {
-                        LucideIcon(icon: .bot)
-                            .foregroundStyle(ADI.ink2)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(agent.name)
-                                .font(ADI.sans(15))
-                                .foregroundStyle(ADI.ink)
-                                .lineLimit(1)
-                            HStack(spacing: 6) {
-                                if let proj = agent.project, !proj.isEmpty {
-                                    Text(proj)
-                                }
-                                if model.nodes.count > 1 {
-                                    Text(agent.node)
-                                }
-                            }
-                            .font(ADI.TextStyle.label)
-                            .foregroundStyle(ADI.ink3)
-                            .lineLimit(1)
-                        }
-                        Spacer(minLength: 6)
-                        Chip(text: "Agent")
-                    }
-                    .padding(.vertical, 4)
+
+            // Active / recent threads block below the top block
+            if !shownRecent.isEmpty {
+                if hasTopBlock {
+                    Text("Recent")
+                        .font(ADI.TextStyle.label)
+                        .foregroundStyle(ADI.ink3)
+                        .padding(.top, 6)
+                        .adiRow()
                 }
-                .adiRow()
+                ForEach(shownRecent) { chat in
+                    chatRowLink(chat)
+                }
             }
-            if shown.isEmpty, shownRooms.isEmpty, shownUsers.isEmpty, shownIdleAgents.isEmpty, let folder = activeFolder {
+
+            if !hasTopBlock, shownRecent.isEmpty, let folder = activeFolder {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("No items in “\(folder.name)”.")
                         .font(ADI.TextStyle.small)
                         .foregroundStyle(ADI.ink2)
-                    Button("Show all chats") { store.activeFolderID = nil }
-                        .buttonStyle(.adi(.quiet, .small))
+                    HStack(spacing: 8) {
+                        Button("Edit folder") { editingFolder = folder }
+                            .buttonStyle(.adi(.normal, .small))
+                        Button("Show all") { store.activeFolderID = nil }
+                            .buttonStyle(.adi(.quiet, .small))
+                    }
                 }
                 .adiRow()
             }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .searchable(text: $query, prompt: "Search chats")
+        .searchable(text: $query, prompt: "Search chats & agents")
         .refreshable {
             await store.refresh(model.nodes)
             await store.refreshFolderCatalog(model.nodes)
         }
+    }
+
+    @ViewBuilder
+    private func chatRowLink(_ chat: Chat) -> some View {
+        NavigationLink(value: AdiDestination.chat(ChatRoute(
+            node: chat.node, agent: chat.agent, runID: chat.runID, title: chat.title))
+        ) {
+            ChatRow(chat: chat, showsNode: model.nodes.count > 1)
+        }
+        .accessibilityIdentifier("chat")
+        .adiRow()
+        .swipeActions {
+            Button("Hide") {
+                act(on: chat) { try await $0.hide(agent: chat.agent, run: chat.runID) }
+            }
+            .tint(ADI.bgActive)
+        }
+        .contextMenu {
+            Button("Rename…") {
+                title = chat.title
+                renaming = chat
+            }
+            Button(chat.pinned ? "Unpin" : "Pin") {
+                act(on: chat) {
+                    try await $0.star(agent: chat.agent, run: chat.runID, starred: !chat.pinned)
+                }
+            }
+            if !store.folders.isEmpty {
+                Menu("Folders") {
+                    ForEach(store.folders) { folder in
+                        let included = store.matchesFolder(folder, chat: chat)
+                        Button(included ? "✓ \(folder.name)" : folder.name) {
+                            Task { await store.toggleChat(chat, in: folder, nodes: model.nodes) }
+                        }
+                    }
+                }
+            }
+            Button("Copy ADI link") {
+                Platform.copy("[[adi:chat:\(chat.agent)/\(chat.runID)|\(chat.title)]]")
+            }
+            Button("Hide") {
+                act(on: chat) { try await $0.hide(agent: chat.agent, run: chat.runID) }
+            }
+        }
+    }
+
+    private var hasTopBlock: Bool {
+        !shownRooms.isEmpty || !shownPinned.isEmpty || !shownAgents.isEmpty || !shownUsers.isEmpty
     }
 
     private var activeFolder: ChatFolder? {
@@ -469,7 +506,7 @@ struct ChatsView: View {
         return store.folders.first { $0.id == id }
     }
 
-    private var shown: [Chat] {
+    private var shownChats: [Chat] {
         var rows = store.chats
         if let folder = activeFolder {
             rows = rows.filter { store.matchesFolder(folder, chat: $0) }
@@ -483,6 +520,9 @@ struct ChatsView: View {
         }
     }
 
+    private var shownPinned: [Chat] { shownChats.filter(\.pinned) }
+    private var shownRecent: [Chat] { shownChats.filter { !$0.pinned } }
+
     private var shownRooms: [ScopedCustomRoom] {
         let base = activeFolder.map { store.matchingRooms(for: $0) } ?? store.rooms
         let needle = query.trimmingCharacters(in: .whitespaces)
@@ -494,8 +534,7 @@ struct ChatsView: View {
     }
 
     private var shownUsers: [ScopedFleetUser] {
-        guard let folder = activeFolder else { return [] }
-        let base = store.matchingUsers(for: folder)
+        let base = store.visibleUsers(for: activeFolder)
         let needle = query.trimmingCharacters(in: .whitespaces)
         guard !needle.isEmpty else { return base }
         return base.filter {
@@ -505,10 +544,8 @@ struct ChatsView: View {
         }
     }
 
-    private var shownIdleAgents: [ChatAgent] {
-        guard let folder = activeFolder else { return [] }
-        let activeAgentIDs = Set(shown.map { "\($0.node)/\($0.agent)" })
-        let base = store.matchingAgents(for: folder).filter { !activeAgentIDs.contains($0.id) }
+    private var shownAgents: [ChatAgent] {
+        let base = store.visibleAgents(for: activeFolder)
         let needle = query.trimmingCharacters(in: .whitespaces)
         guard !needle.isEmpty else { return base }
         return base.filter {
@@ -520,6 +557,77 @@ struct ChatsView: View {
 
     private func act(on chat: Chat, _ change: @escaping (NodeAPI) async throws -> Void) {
         Task { failure = await store.apply(chat, change) }
+    }
+}
+
+/// One agent row in the Chats list (mirrors desktop `AgentCardContent`).
+private struct AgentSidebarRow: View {
+    let agent: ChatAgent
+    let stats: (asking: Int, running: Int, awaiting: Int)
+    let showsNode: Bool
+
+    private var status: (color: Color, text: String)? {
+        if stats.asking > 0 { return (ADI.warn, "Needs answer") }
+        if stats.running > 0 { return (Color(hex: 0x60A5FA), "Running") }
+        if stats.awaiting > 0 { return (ADI.ink3, "Awaiting") }
+        return nil
+    }
+
+    private var meta: String {
+        var parts: [String] = []
+        if let project = agent.project, !project.isEmpty { parts.append(project) }
+        if showsNode { parts.append(agent.node) }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            LucideIcon(icon: .bot)
+                .foregroundStyle(ADI.ink2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(agent.name)
+                    .font(ADI.sans(15, (stats.asking > 0 || stats.running > 0) ? .semibold : .regular))
+                    .foregroundStyle(ADI.ink)
+                    .lineLimit(1)
+                if let status {
+                    HStack(spacing: 6) {
+                        StatusDot(color: status.color)
+                        Text(status.text)
+                        if showsNode {
+                            Text("·")
+                            Text(agent.node)
+                        }
+                    }
+                    .font(ADI.TextStyle.label)
+                    .foregroundStyle(ADI.ink3)
+                    .lineLimit(1)
+                } else if !meta.isEmpty {
+                    Text(meta)
+                        .font(ADI.TextStyle.label)
+                        .foregroundStyle(ADI.ink3)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 6)
+            if stats.asking > 0 {
+                countBadge(stats.asking, fill: ADI.accent, fg: ADI.onAccent)
+            }
+            if stats.running > 0 {
+                countBadge(stats.running, fill: Color(hex: 0x3B82F6), fg: .white)
+            } else if stats.awaiting > 0 {
+                countBadge(stats.awaiting, fill: ADI.bgActive, fg: ADI.ink2)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func countBadge(_ count: Int, fill: Color, fg: Color) -> some View {
+        Text("\(count)")
+            .font(ADI.sans(11, .semibold).monospacedDigit())
+            .foregroundStyle(fg)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(fill, in: Capsule())
     }
 }
 
@@ -684,6 +792,11 @@ struct NewChatView: View {
         .buttonStyle(.plain)
         .adiRow()
         .accessibilityIdentifier("agent")
+        .contextMenu {
+            Button(store.isFeatured(agent: agent) ? "Remove from Chats" : "Add to Chats") {
+                Task { await store.toggleFeatured(agent: agent, nodes: nodes) }
+            }
+        }
     }
 }
 
