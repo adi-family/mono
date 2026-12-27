@@ -107,12 +107,12 @@ import {
   formatDayDivider,
   formatFullTimestamp,
   formatMessageClock,
-  messageMentionsAny,
   replyPreviewText,
   sameCalendarDay,
   senderAccent,
   senderAccentKey,
   shouldGroupWithPrevious,
+  shouldHighlightMessageRow,
 } from "../lib/messenger-format";
 import {
   formatMessengerPreview,
@@ -2020,17 +2020,12 @@ export function CustomChat() {
             const isBeingEdited = editingMessage?.id === msg.id;
             const isHighlighted =
               highlightedMessageId === msg.id || flashedMessageId === msg.id || isBeingEdited;
-            const repliesToMe = Boolean(
-              msg.reply_to &&
-              isOwnCustomChatMessage(msg.reply_to, {
-                viewerId: effectiveViewerId,
-                source,
-                askingUser,
-              }),
-            );
-            const affectsMe =
-              !isOwnUser &&
-              (repliesToMe || messageMentionsAny(msg.text, highlightedMentionHandles));
+            const affectsMe = shouldHighlightMessageRow({
+              isOwnUser,
+              isDirectUserChat,
+              text: msg.text,
+              mentionHandles: highlightedMentionHandles,
+            });
             const accent = senderAccent(senderAccentKey(msg));
             const replySenderLabel = msg.reply_to
               ? msg.reply_to.sender_kind === "user"
@@ -2080,7 +2075,7 @@ export function CustomChat() {
                   className={cn(
                     "group/msg relative flex items-start gap-3 rounded-lg px-2.5 transition-colors sm:px-3.5",
                     affectsMe
-                      ? "bg-amber-500/[0.07] hover:bg-amber-500/[0.11] shadow-[inset_3px_0_0_0_rgb(245_158_11/0.75)]"
+                      ? "bg-amber-500/[0.04] hover:bg-amber-500/[0.07] shadow-[inset_2px_0_0_0_rgb(245_158_11/0.45)]"
                       : "hover:bg-foreground/[0.035]",
                     grouped ? "py-[3px]" : "mt-2.5 pt-1.5 pb-[3px] first:mt-0",
                     isHighlighted && "bg-primary/10 ring-1 ring-primary/40",

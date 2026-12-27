@@ -51,6 +51,7 @@ import {
   senderAccent,
   senderAccentKey,
   shouldGroupWithPrevious,
+  shouldHighlightMessageRow,
 } from "./messenger-format";
 import { mergeReorderedSubset } from "../components/chat-sidebar/useAgentDrag";
 
@@ -366,6 +367,44 @@ describe("custom chat helpers", () => {
     assert.equal(messageMentionsAny("Hi (@Igor)!", ["all", "igor"]), true);
     assert.equal(messageMentionsAny("Ignore `@all` and ```\n@igor\n```", ["all", "igor"]), false);
     assert.equal(messageMentionsAny("Ask @slava-base", ["all", "igor"]), false);
+
+    // Row highlight applies only to explicit @mentions in shared rooms, never to plain replies or DMs.
+    assert.equal(
+      shouldHighlightMessageRow({
+        isOwnUser: false,
+        isDirectUserChat: false,
+        text: "Hey @igor please check",
+        mentionHandles: ["all", "igor"],
+      }),
+      true,
+    );
+    assert.equal(
+      shouldHighlightMessageRow({
+        isOwnUser: false,
+        isDirectUserChat: false,
+        text: "а, понял",
+        mentionHandles: ["all", "igor"],
+      }),
+      false,
+    );
+    assert.equal(
+      shouldHighlightMessageRow({
+        isOwnUser: false,
+        isDirectUserChat: true,
+        text: "Hey @igor please check",
+        mentionHandles: ["all", "igor"],
+      }),
+      false,
+    );
+    assert.equal(
+      shouldHighlightMessageRow({
+        isOwnUser: true,
+        isDirectUserChat: false,
+        text: "Hey @all please check",
+        mentionHandles: ["all", "igor"],
+      }),
+      false,
+    );
   });
 
   it("parses message attachments from wire and formats attachment metadata", () => {

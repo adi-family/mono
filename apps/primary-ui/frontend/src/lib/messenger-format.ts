@@ -198,3 +198,18 @@ export function messageMentionsAny(text: string, handles: readonly string[]): bo
   }
   return false;
 }
+
+/**
+ * Only explicit `@mention`s in shared rooms highlight the whole message row.
+ * Replies already render an inline quote block and 1-on-1 DMs are already addressed to the viewer,
+ * so neither should draw a row-level alert highlight.
+ */
+export function shouldHighlightMessageRow(opts: {
+  isOwnUser: boolean;
+  isDirectUserChat: boolean;
+  text: string;
+  mentionHandles: readonly string[];
+}): boolean {
+  if (opts.isOwnUser || opts.isDirectUserChat) return false;
+  return messageMentionsAny(opts.text, opts.mentionHandles);
+}
