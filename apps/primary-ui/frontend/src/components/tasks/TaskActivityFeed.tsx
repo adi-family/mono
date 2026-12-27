@@ -208,6 +208,7 @@ export function TaskActivityFeed({
           ]);
           void queryClient.invalidateQueries({ queryKey: taskDetailKey(source, row.id) });
           void queryClient.invalidateQueries({ queryKey: taskConversationsKey(source) });
+          void queryClient.invalidateQueries({ queryKey: tasksWorkspaceKey(source) });
         }}
       />
 
@@ -237,6 +238,7 @@ export function TaskActivityFeed({
                   );
                   void queryClient.invalidateQueries({ queryKey: taskDetailKey(source, row.id) });
                   void queryClient.invalidateQueries({ queryKey: taskConversationsKey(source) });
+                  void queryClient.invalidateQueries({ queryKey: tasksWorkspaceKey(source) });
                 }}
               />
             ) : item.type === "comment" ? (

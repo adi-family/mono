@@ -787,11 +787,15 @@ type TaskConversation {
 }
 
 """
-Linked conversation count for one task.
+Linked conversation summary for one task.
 """
 type TaskConversationCount {
 	taskId: String!
 	count: Int!
+	"""
+	Distinct agent names currently running a conversation linked to this task.
+	"""
+	runningAgents: [String!]!
 }
 
 """

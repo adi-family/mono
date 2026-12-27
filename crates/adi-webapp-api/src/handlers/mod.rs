@@ -687,6 +687,7 @@ mod tests {
         assert_eq!(status, 200, "{body}");
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["counts"][&parent.task.id], 1);
+        assert!(v.get("running_agents").is_none());
 
         let Response { status, body } =
             task_detail(&store, &agents_store, &events, &parent.task.id);

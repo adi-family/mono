@@ -45,6 +45,7 @@ export interface TasksState {
 export interface TasksWorkspaceState {
   tasks: TaskRow[];
   counts: Record<string, number>;
+  runningAgents: Record<string, string[]>;
   projects: SettingsProject[];
 }
 
@@ -70,6 +71,7 @@ export interface UpdateTaskInput {
 
 export interface TaskConversationsState {
   counts: Record<string, number>;
+  running_agents?: Record<string, string[]>;
 }
 
 export interface TaskConversation {
@@ -121,6 +123,7 @@ export interface EnrichedTask {
   subsLabel: string;
   hasSubs: boolean;
   chats: number;
+  runningAgents: string[];
 }
 
 export interface TaskIndex {

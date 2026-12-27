@@ -1,5 +1,5 @@
 import { useMemo, useState, type DragEvent } from "react";
-import { Folder, ListTree, MessageSquare, Plus, Tag, User } from "lucide-react";
+import { Bot, Folder, ListTree, MessageSquare, Plus, Tag, User } from "lucide-react";
 import { Button, cn } from "@design-system/ui";
 
 import {
@@ -8,6 +8,7 @@ import {
   formatFullTimestamp,
   formatRelativeAge,
   groupTasksByStatus,
+  parseAssignees,
   statusLabel,
   type EnrichedTask,
   type TaskUiStatus,
@@ -162,7 +163,25 @@ export function TaskBoardView({
                     const updatedAge = formatRelativeAge(
                       item.row.updated_at || item.row.created_at,
                     );
-                    const hasMeta = Boolean(projLabel || item.row.assignee || item.row.tag);
+                    const isRunning = item.runningAgents.length > 0;
+                    const assigneeSet = new Set(
+                      parseAssignees(item.row.assignee).map((name) => name.toLowerCase()),
+                    );
+                    const extraRunningAgents = item.runningAgents.filter(
+                      (name) => !assigneeSet.has(name.toLowerCase()),
+                    );
+                    const runningSummary =
+                      item.runningAgents.length === 1
+                        ? `${item.runningAgents[0]} is working on this task`
+                        : item.runningAgents.length > 1
+                          ? `${item.runningAgents.join(", ")} are working on this task`
+                          : "";
+                    const hasMeta = Boolean(
+                      projLabel ||
+                      item.row.assignee ||
+                      extraRunningAgents.length > 0 ||
+                      item.row.tag,
+                    );
                     const hasFooter = item.hasSubs || item.chats > 0;
 
                     return (
@@ -174,6 +193,7 @@ export function TaskBoardView({
                         data-slot="task-card"
                         data-task-id={item.row.id}
                         data-selected={isSelected ? "true" : undefined}
+                        data-running={isRunning ? "true" : undefined}
                         onDragStart={(event) => handleDragStart(event, item)}
                         onDragEnd={handleDragEnd}
                         onClick={() => onSelectTask(item.row.id)}
@@ -187,11 +207,31 @@ export function TaskBoardView({
                         )}
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-muted-foreground font-mono text-[11px]">
-                            {item.row.id}
-                          </span>
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span className="text-muted-foreground truncate font-mono text-[11px]">
+                              {item.row.id}
+                            </span>
+                            {isRunning && (
+                              <span
+                                data-slot="task-card-running"
+                                title={runningSummary}
+                                aria-label={runningSummary}
+                                className="bg-brand/12 text-brand inline-flex shrink-0 items-center gap-1.5 rounded-full px-1.5 py-0.5 text-[11px] leading-none font-medium"
+                              >
+                                <span
+                                  aria-hidden="true"
+                                  className="bg-brand size-1.5 shrink-0 rounded-full motion-safe:animate-pulse"
+                                />
+                                <span>
+                                  {item.runningAgents.length > 1
+                                    ? `${item.runningAgents.length} working`
+                                    : "Working"}
+                                </span>
+                              </span>
+                            )}
+                          </div>
                           <span
-                            className="text-muted-foreground font-mono text-[11px] tabular-nums"
+                            className="text-muted-foreground shrink-0 font-mono text-[11px] tabular-nums"
                             title={formatFullTimestamp(item.row.updated_at || item.row.created_at)}
                           >
                             {updatedAge}
@@ -231,6 +271,20 @@ export function TaskBoardView({
                                 <span className="truncate">{item.row.assignee}</span>
                               </span>
                             )}
+                            {extraRunningAgents.map((agent) => (
+                              <span
+                                key={agent}
+                                data-slot="task-card-running-agent"
+                                className="text-foreground/85 inline-flex max-w-full items-center gap-1"
+                              >
+                                <Bot
+                                  aria-hidden="true"
+                                  strokeWidth={1.5}
+                                  className="size-3 shrink-0"
+                                />
+                                <span className="truncate">{agent}</span>
+                              </span>
+                            ))}
                             {item.row.tag && (
                               <span className="bg-muted inline-flex max-w-full items-center gap-1 rounded px-1.5 py-0.5">
                                 <Tag

@@ -39,6 +39,20 @@ query TasksWorkspace {
   taskConversations {
     taskId
     count
+    runningAgents
+  }
+  projects {
+    ...ProjectFields
+  }
+}
+
+query LegacyTasksWorkspace {
+  tasks {
+    ...TaskListFields
+  }
+  taskConversations {
+    taskId
+    count
   }
   projects {
     ...ProjectFields
@@ -63,6 +77,7 @@ query TaskConversations {
   taskConversations {
     taskId
     count
+    runningAgents
   }
 }
 

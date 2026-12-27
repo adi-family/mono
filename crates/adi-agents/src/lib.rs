@@ -561,6 +561,14 @@ pub struct TaskSessionSummary {
     pub running: bool,
 }
 
+/// Linked conversation summary for one task, returned by [`Agents::task_conversation_summaries`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskConversationSummary {
+    pub count: usize,
+    /// Distinct agent names currently running a conversation linked to this task.
+    pub running_agents: Vec<String>,
+}
+
 fn collect_task_id_mentions<'a>(
     text: &str,
     known: &std::collections::HashSet<&'a str>,
@@ -1336,13 +1344,32 @@ impl Agents {
         &self,
         task_ids: &[String],
     ) -> std::collections::BTreeMap<String, usize> {
-        use std::collections::{BTreeMap, HashMap, HashSet};
+        self.task_conversation_summaries(task_ids)
+            .into_iter()
+            .map(|(task_id, summary)| (task_id, summary.count))
+            .collect()
+    }
+
+    /// Linked conversation counts and currently running agents for each known task id (via
+    /// dispatch bookkeeping or mentioning the task id in a session's title or opening message).
+    #[must_use]
+    pub fn task_conversation_summaries(
+        &self,
+        task_ids: &[String],
+    ) -> std::collections::BTreeMap<String, TaskConversationSummary> {
+        use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
         if task_ids.is_empty() {
             return BTreeMap::new();
         }
         let known: HashSet<&str> = task_ids.iter().map(String::as_str).collect();
         let store = self.sessions();
+        let live_sessions: HashSet<(String, String)> = store
+            .list_potentially_live()
+            .into_iter()
+            .filter(|record| Self::session_is_alive(&store, record))
+            .map(|record| (record.agent, record.id))
+            .collect();
         let mut linked: HashMap<String, HashSet<(String, String)>> = HashMap::new();
 
         for (task_id, agent, run_id) in store.all_dispatch_links() {
@@ -1369,7 +1396,23 @@ impl Agents {
 
         linked
             .into_iter()
-            .map(|(task_id, sessions)| (task_id, sessions.len()))
+            .map(|(task_id, sessions)| {
+                let count = sessions.len();
+                let running_agents: Vec<String> = sessions
+                    .into_iter()
+                    .filter(|key| live_sessions.contains(key))
+                    .map(|(agent, _)| agent)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                (
+                    task_id,
+                    TaskConversationSummary {
+                        count,
+                        running_agents,
+                    },
+                )
+            })
             .collect()
     }
 
@@ -14992,5 +15035,56 @@ mod tests {
                     && name == "Waiting on adi.agents.run.finished"
                     && metadata["id"] == registered.id.as_str()
         ));
+    }
+
+    #[test]
+    fn task_conversation_summaries_report_running_agents_for_linked_tasks() {
+        let store = scratch("task-conv-summaries");
+        let sessions = store.sessions();
+        let idle = sessions
+            .create("alpha", Backend::ProcessClaude, "/tmp", "Work task ADI-1")
+            .expect("idle session");
+        let active_mention = sessions
+            .create("beta", Backend::ProcessClaude, "/tmp", "Investigate ADI-1")
+            .expect("active mention");
+        sessions
+            .mark_launching("beta", &active_mention.id)
+            .expect("mark launching beta");
+        let active_dispatch = sessions
+            .create("alpha", Backend::ProcessClaude, "/tmp", "Unrelated title")
+            .expect("active dispatch");
+        sessions
+            .mark_launching("alpha", &active_dispatch.id)
+            .expect("mark launching alpha");
+        sessions
+            .save_dispatch_row(&store::DispatchRow {
+                task_id: "ADI-1".into(),
+                agent: "alpha".into(),
+                run_id: active_dispatch.id.clone(),
+                ..store::DispatchRow::default()
+            })
+            .expect("save dispatch row");
+
+        let summaries = store.task_conversation_summaries(&["ADI-1".into(), "ADI-2".into()]);
+        let s1 = summaries.get("ADI-1").expect("ADI-1 summary");
+        assert_eq!(s1.count, 3);
+        assert_eq!(
+            s1.running_agents,
+            vec!["alpha".to_string(), "beta".to_string()]
+        );
+        assert!(!summaries.contains_key("ADI-2"));
+
+        // Ensure idle session alone does not count as running once active runs clear.
+        sessions
+            .clear_launching("beta", &active_mention.id)
+            .expect("clear launching beta");
+        sessions
+            .clear_launching("alpha", &active_dispatch.id)
+            .expect("clear launching alpha");
+        let settled = store.task_conversation_summaries(&["ADI-1".into()]);
+        let s1_settled = settled.get("ADI-1").expect("ADI-1 settled");
+        assert_eq!(s1_settled.count, 3);
+        assert!(s1_settled.running_agents.is_empty());
+        let _ = idle;
     }
 }

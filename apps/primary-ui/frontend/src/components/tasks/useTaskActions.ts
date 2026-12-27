@@ -37,6 +37,7 @@ export function useTaskActions(source?: string) {
       cache.setQueryData<TasksWorkspaceState>(key, (prev) => ({
         tasks: next.tasks,
         counts: prev?.counts ?? {},
+        runningAgents: prev?.runningAgents ?? {},
         projects: prev?.projects ?? [],
       }));
       void cache.invalidateQueries({ queryKey: ["tasks-detail", source ?? ""] });

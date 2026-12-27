@@ -134,7 +134,7 @@ export function WeekTimelineView({
     initialData: () => {
       const saved = timelineTasksStore.read(viewId);
       if (!saved) return undefined;
-      return { tasks: saved.data, counts: {}, projects: projects ?? [] };
+      return { tasks: saved.data, counts: {}, runningAgents: {}, projects: projects ?? [] };
     },
     initialDataUpdatedAt: () => timelineTasksStore.read(viewId)?.savedAt,
   });

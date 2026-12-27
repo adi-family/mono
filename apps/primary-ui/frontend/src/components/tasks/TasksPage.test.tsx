@@ -20,9 +20,16 @@ interface StoredTask {
   id: string;
   title: string;
   details?: string;
+  assignee?: string;
   result?: unknown;
   status?: "open" | "done";
   updatedAt?: number;
+}
+
+interface StoredTaskConversationCount {
+  taskId: string;
+  count: number;
+  runningAgents: string[];
 }
 
 /** A node's task store behind `/api/graphql`, which answers with the fields it is asked for. */
@@ -31,8 +38,9 @@ class FakeServer {
   private asked = 0;
   private readonly held = new Map<string, Promise<string | undefined>>();
   private readonly tasks: { id: string; updatedAt: number }[];
+  private readonly conversationCounts: StoredTaskConversationCount[];
 
-  constructor(tasks: StoredTask[]) {
+  constructor(tasks: StoredTask[], conversationCounts: StoredTaskConversationCount[] = []) {
     this.tasks = tasks.map((task) => ({
       status: "open",
       effective: task.status === "done" ? "done" : "ready",
@@ -42,6 +50,7 @@ class FakeServer {
       updatedAt: 1_700_000_000,
       ...task,
     }));
+    this.conversationCounts = conversationCounts;
   }
 
   /** Keeps the answers to `operation` back until the returned function is called. */
@@ -69,7 +78,7 @@ class FakeServer {
   private readonly root = {
     agents: () => [],
     projects: () => [],
-    taskConversations: () => [],
+    taskConversations: () => this.conversationCounts,
     taskDetail: ({ id }: { id: string }) => ({
       id,
       conversations: [],
@@ -267,6 +276,13 @@ async function openTasks(context: TestContext, server: FakeServer, address = "/t
       page
         .findAll((node) => node.attributes["data-slot"] === "task-row")
         .map((node) => node.attributes["data-task-id"]),
+    /** Board cards indexed by task id. */
+    card: (id: string) =>
+      get(
+        `a board card ${id}`,
+        (node) =>
+          node.attributes["data-slot"] === "task-card" && node.attributes["data-task-id"] === id,
+      ),
     /** What the pane of the selected task says. */
     detail: () =>
       get("a pane", (node) => node.attributes["data-region"] === "task-detail").textContent,
@@ -496,3 +512,46 @@ for (const { how, click } of [
     await page.click("Write");
     assert.equal(page.details(), typed);
   });
+
+test("board cards show a working indicator when an agent is running on the task", async (context) => {
+  const server = new FakeServer(
+    [
+      { id: "T-1", title: "Assigned and running", assignee: "adi-dev" },
+      { id: "T-2", title: "Idle task", assignee: "adi-dev" },
+      { id: "T-3", title: "Two agents running" },
+    ],
+    [
+      { taskId: "T-1", count: 1, runningAgents: ["adi-dev"] },
+      { taskId: "T-2", count: 2, runningAgents: [] },
+      { taskId: "T-3", count: 2, runningAgents: ["adi-dev", "reviewer"] },
+    ],
+  );
+  const page = await openTasks(context, server);
+  await page.click("Board");
+
+  const card1 = page.card("T-1");
+  assert.equal(card1.attributes["data-running"], "true");
+  const [badge1] = card1.findAll((n) => n.attributes["data-slot"] === "task-card-running");
+  assert.ok(badge1);
+  assert.equal(badge1.textContent, "Working");
+  assert.equal(badge1.attributes["aria-label"], "adi-dev is working on this task");
+  assert.equal(
+    card1.findAll((n) => n.attributes["data-slot"] === "task-card-running-agent").length,
+    0,
+  );
+
+  const card2 = page.card("T-2");
+  assert.equal(card2.attributes["data-running"], undefined);
+  assert.equal(card2.findAll((n) => n.attributes["data-slot"] === "task-card-running").length, 0);
+
+  const card3 = page.card("T-3");
+  assert.equal(card3.attributes["data-running"], "true");
+  const [badge3] = card3.findAll((n) => n.attributes["data-slot"] === "task-card-running");
+  assert.ok(badge3);
+  assert.equal(badge3.textContent, "2 working");
+  assert.equal(badge3.attributes["aria-label"], "adi-dev, reviewer are working on this task");
+  const extraAgents3 = card3
+    .findAll((n) => n.attributes["data-slot"] === "task-card-running-agent")
+    .map((n) => n.textContent);
+  assert.deepEqual(extraAgents3, ["adi-dev", "reviewer"]);
+});

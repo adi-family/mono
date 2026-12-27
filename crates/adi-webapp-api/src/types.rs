@@ -1230,10 +1230,13 @@ pub struct UpdateTask {
     pub parent: Option<String>,
 }
 
-/// `GET /api/tasks/conversations` — count of linked agent conversations per task id.
+/// `GET /api/tasks/conversations` — count of linked agent conversations per task id, plus the
+/// names of any agents currently running a conversation linked to that task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskConversationsState {
     pub counts: std::collections::BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub running_agents: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// One conversation linked to a task, for `GET /api/tasks/detail`.

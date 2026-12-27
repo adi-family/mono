@@ -87,7 +87,7 @@ pub fn task_conversations(store: &Tasks, agents: &Agents) -> Response {
     }
 }
 
-/// Linked conversation counts per task id as data, shared by REST and GraphQL.
+/// Linked conversation counts and running agents per task id as data, shared by REST and GraphQL.
 ///
 /// # Errors
 /// Whatever [`Tasks::list`] returns.
@@ -97,8 +97,19 @@ pub fn task_conversations_state(
 ) -> Result<TaskConversationsState, TaskStoreError> {
     let views = store.list(None, None, None, None)?;
     let ids: Vec<String> = views.into_iter().map(|v| v.task.id).collect();
-    let counts = agents.task_conversation_counts(&ids);
-    Ok(TaskConversationsState { counts })
+    let summaries = agents.task_conversation_summaries(&ids);
+    let mut counts = std::collections::BTreeMap::new();
+    let mut running_agents = std::collections::BTreeMap::new();
+    for (task_id, summary) in summaries {
+        counts.insert(task_id.clone(), summary.count);
+        if !summary.running_agents.is_empty() {
+            running_agents.insert(task_id, summary.running_agents);
+        }
+    }
+    Ok(TaskConversationsState {
+        counts,
+        running_agents,
+    })
 }
 
 /// `GET /api/tasks/detail?id=<id>` — linked conversations and activity timeline for one task.

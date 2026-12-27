@@ -6,6 +6,7 @@ import {
   DeleteTaskCommentDocument,
   DeleteTaskDocument,
   GiveUpTaskDocument,
+  LegacyTasksWorkspaceDocument,
   ProjectsDocument,
   ReopenTaskDocument,
   TaskBodiesDocument,
@@ -15,6 +16,7 @@ import {
   TasksDocument,
   TasksWorkspaceDocument,
   UpdateTaskDocument,
+  type LegacyTasksWorkspaceQuery,
   type ProjectFieldsFragment,
   type TaskByIdQuery,
   type TaskDetailQuery,
@@ -23,7 +25,7 @@ import {
 } from "../../graphql/generated/graphql";
 import { formatAdiRefsAsText } from "../adi-refs";
 import { appApiBase } from "../app-api";
-import { graphqlRequest, isRemoteGraphqlUnavailable } from "../graphql-client";
+import { GraphqlApiError, graphqlRequest, isRemoteGraphqlUnavailable } from "../graphql-client";
 import { loadSettingsProjects, type SettingsProject } from "../settings-api";
 import type {
   NewTaskInput,
@@ -121,15 +123,30 @@ function mapProjectFragment(project: ProjectFieldsFragment): SettingsProject {
   };
 }
 
+function isUnknownRunningAgentsField(cause: unknown): boolean {
+  return (
+    cause instanceof GraphqlApiError &&
+    /unknown field.*runningAgents|cannot query field.*runningAgents/i.test(cause.message)
+  );
+}
+
 /** Map a `TasksWorkspace` GraphQL response into the UI workspace state. */
-export function mapTasksWorkspace(data: TasksWorkspaceQuery): TasksWorkspaceState {
+export function mapTasksWorkspace(
+  data: TasksWorkspaceQuery | LegacyTasksWorkspaceQuery,
+): TasksWorkspaceState {
   const counts: Record<string, number> = {};
+  const runningAgents: Record<string, string[]> = {};
   for (const entry of data.taskConversations) {
     counts[entry.taskId] = entry.count;
+    const running = "runningAgents" in entry ? entry.runningAgents : undefined;
+    if (Array.isArray(running) && running.length > 0) {
+      runningAgents[entry.taskId] = running;
+    }
   }
   return {
     tasks: data.tasks.map(mapTaskFragment),
     counts,
+    runningAgents,
     projects: data.projects.map(mapProjectFragment),
   };
 }
@@ -185,6 +202,10 @@ export const loadTasksWorkspace =
       const data = await graphqlRequest(source, TasksWorkspaceDocument, undefined, signal);
       return mapTasksWorkspace(data);
     } catch (cause) {
+      if (isUnknownRunningAgentsField(cause)) {
+        const data = await graphqlRequest(source, LegacyTasksWorkspaceDocument, undefined, signal);
+        return mapTasksWorkspace(data);
+      }
       if (isRemoteGraphqlUnavailable(source, cause)) {
         const [tasksRes, conversationsRes, projects] = await Promise.all([
           tasksRequest<TasksState>(source, "/tasks", undefined, signal),
@@ -194,6 +215,7 @@ export const loadTasksWorkspace =
         return {
           tasks: tasksRes.tasks,
           counts: conversationsRes.counts,
+          runningAgents: conversationsRes.running_agents ?? {},
           projects,
         };
       }
@@ -254,10 +276,14 @@ export const loadTaskConversations =
     try {
       const data = await graphqlRequest(source, TaskConversationsDocument, undefined, signal);
       const counts: Record<string, number> = {};
+      const running_agents: Record<string, string[]> = {};
       for (const entry of data.taskConversations) {
         counts[entry.taskId] = entry.count;
+        if (entry.runningAgents.length > 0) {
+          running_agents[entry.taskId] = entry.runningAgents;
+        }
       }
-      return { counts };
+      return { counts, running_agents };
     } catch (cause) {
       if (isRemoteGraphqlUnavailable(source, cause)) {
         try {

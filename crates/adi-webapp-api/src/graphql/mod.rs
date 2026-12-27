@@ -582,12 +582,14 @@ impl From<TaskRow> for TaskGql {
     }
 }
 
-/// Linked conversation count for one task.
+/// Linked conversation summary for one task.
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(name = "TaskConversationCount")]
 pub struct TaskConversationCountGql {
     pub task_id: String,
     pub count: usize,
+    /// Distinct agent names currently running a conversation linked to this task.
+    pub running_agents: Vec<String>,
 }
 
 /// An agent conversation linked to a task.
@@ -798,11 +800,18 @@ impl CoreQuery {
         let app = app_ctx(ctx)?;
         let tasks = app.tasks.clone();
         let agents = app.agents.clone();
-        let state = run_blocking(move || task_conversations_state(&tasks, &agents)).await?;
+        let mut state = run_blocking(move || task_conversations_state(&tasks, &agents)).await?;
         let mut counts: Vec<TaskConversationCountGql> = state
             .counts
             .into_iter()
-            .map(|(task_id, count)| TaskConversationCountGql { task_id, count })
+            .map(|(task_id, count)| {
+                let running_agents = state.running_agents.remove(&task_id).unwrap_or_default();
+                TaskConversationCountGql {
+                    task_id,
+                    count,
+                    running_agents,
+                }
+            })
             .collect();
         counts.sort_by(|a, b| a.task_id.cmp(&b.task_id));
         Ok(counts)

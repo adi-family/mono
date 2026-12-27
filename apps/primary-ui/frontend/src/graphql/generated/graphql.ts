@@ -1568,6 +1568,38 @@ export type TasksWorkspaceQuery = {
     giveUpReason: string | null;
     workflowRun: string | null;
   }>;
+  taskConversations: Array<{ taskId: string; count: number; runningAgents: Array<string> }>;
+  projects: Array<{
+    id: string;
+    name: string;
+    description: string | null;
+    parent: string | null;
+    createdAt: number;
+    archivedAt: number | null;
+  }>;
+};
+
+export type LegacyTasksWorkspaceQueryVariables = Exact<{ [key: string]: never }>;
+
+export type LegacyTasksWorkspaceQuery = {
+  tasks: Array<{
+    id: string;
+    title: string;
+    status: string;
+    effective: string;
+    project: string | null;
+    cwd: string | null;
+    parent: string | null;
+    tag: string | null;
+    assignee: string | null;
+    childrenTotal: number;
+    childrenOpen: number;
+    createdAt: number;
+    updatedAt: number;
+    outputSchema: unknown;
+    giveUpReason: string | null;
+    workflowRun: string | null;
+  }>;
   taskConversations: Array<{ taskId: string; count: number }>;
   projects: Array<{
     id: string;
@@ -1614,7 +1646,7 @@ export type TaskBodiesQuery = { tasks: Array<{ id: string; details: string | nul
 export type TaskConversationsQueryVariables = Exact<{ [key: string]: never }>;
 
 export type TaskConversationsQuery = {
-  taskConversations: Array<{ taskId: string; count: number }>;
+  taskConversations: Array<{ taskId: string; count: number; runningAgents: Array<string> }>;
 };
 
 export type TaskDetailQueryVariables = Exact<{
@@ -3419,6 +3451,7 @@ export const TasksWorkspaceDocument = new TypedDocumentString(`
   taskConversations {
     taskId
     count
+    runningAgents
   }
   projects {
     ...ProjectFields
@@ -3450,6 +3483,48 @@ fragment TaskListFields on Task {
   giveUpReason
   workflowRun
 }`) as unknown as TypedDocumentString<TasksWorkspaceQuery, TasksWorkspaceQueryVariables>;
+export const LegacyTasksWorkspaceDocument = new TypedDocumentString(`
+    query LegacyTasksWorkspace {
+  tasks {
+    ...TaskListFields
+  }
+  taskConversations {
+    taskId
+    count
+  }
+  projects {
+    ...ProjectFields
+  }
+}
+    fragment ProjectFields on Project {
+  id
+  name
+  description
+  parent
+  createdAt
+  archivedAt
+}
+fragment TaskListFields on Task {
+  id
+  title
+  status
+  effective
+  project
+  cwd
+  parent
+  tag
+  assignee
+  childrenTotal
+  childrenOpen
+  createdAt
+  updatedAt
+  outputSchema
+  giveUpReason
+  workflowRun
+}`) as unknown as TypedDocumentString<
+  LegacyTasksWorkspaceQuery,
+  LegacyTasksWorkspaceQueryVariables
+>;
 export const TaskByIdDocument = new TypedDocumentString(`
     query TaskById($id: String!) {
   task(id: $id) {
@@ -3493,6 +3568,7 @@ export const TaskConversationsDocument = new TypedDocumentString(`
   taskConversations {
     taskId
     count
+    runningAgents
   }
 }
     `) as unknown as TypedDocumentString<TaskConversationsQuery, TaskConversationsQueryVariables>;

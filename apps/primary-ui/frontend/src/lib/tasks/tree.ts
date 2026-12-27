@@ -13,6 +13,7 @@ import {
 export function buildTaskIndex(
   tasks: readonly TaskRow[],
   chatCounts: Record<string, number> = {},
+  runningAgents: Record<string, readonly string[]> = {},
 ): TaskIndex {
   const byId = new Map<string, TaskRow>();
   for (const task of tasks) {
@@ -49,6 +50,7 @@ export function buildTaskIndex(
       subsLabel: subsTotal > 0 ? `${subsDone}/${subsTotal}` : "",
       hasSubs: subsTotal > 0,
       chats: chatCounts[task.id] ?? 0,
+      runningAgents: [...(runningAgents[task.id] ?? [])],
     });
   }
 

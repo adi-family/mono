@@ -59,7 +59,7 @@ test("builds tree rollups, chat counts, and handles orphan parents", () => {
     makeTask({ id: "T-3", title: "Sub 2", parent: "T-1", status: "open", effective: "ready" }),
     makeTask({ id: "T-4", title: "Orphan", parent: "DELETED-9" }),
   ];
-  const index = buildTaskIndex(tasks, { "T-1": 4, "T-3": 1 });
+  const index = buildTaskIndex(tasks, { "T-1": 4, "T-3": 1 }, { "T-3": ["solver"] });
 
   const parent = index.enrichedById.get("T-1")!;
   assert.equal(parent.hasSubs, true);
@@ -69,6 +69,8 @@ test("builds tree rollups, chat counts, and handles orphan parents", () => {
   assert.equal(parent.subsPct, 50);
   assert.equal(parent.subsLabel, "1/2");
   assert.equal(parent.chats, 4);
+  assert.deepEqual(parent.runningAgents, []);
+  assert.deepEqual(index.enrichedById.get("T-3")!.runningAgents, ["solver"]);
 
   const roots = index.childrenByParent.get(null) ?? [];
   assert.deepEqual(
@@ -425,7 +427,7 @@ test("loadTasksWorkspace fetches tasks, conversation counts, and projects in one
               workflowRun: null,
             },
           ],
-          taskConversations: [{ taskId: "T-1", count: 2 }],
+          taskConversations: [{ taskId: "T-1", count: 2, runningAgents: ["adi-dev"] }],
           projects: [
             {
               id: "adi",
@@ -450,7 +452,45 @@ test("loadTasksWorkspace fetches tasks, conversation counts, and projects in one
   assert.equal(state.tasks.length, 1);
   assert.equal(state.tasks[0]?.id, "T-1");
   assert.deepEqual(state.counts, { "T-1": 2 });
+  assert.deepEqual(state.runningAgents, { "T-1": ["adi-dev"] });
   assert.equal(state.projects[0]?.id, "adi");
+});
+
+test("loadTasksWorkspace falls back to LegacyTasksWorkspace when a node lacks runningAgents", async (context) => {
+  const originalFetch = globalThis.fetch;
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  const queries: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (!url.endsWith("/graphql")) {
+      return Response.json({ version: "2026.99.0" });
+    }
+    const body = JSON.parse(String(init?.body ?? "{}")) as { query: string };
+    queries.push(body.query);
+    if (body.query.includes("runningAgents")) {
+      return Response.json({
+        errors: [{ message: 'Unknown field "runningAgents" on type "TaskConversationCount".' }],
+      });
+    }
+    return Response.json({
+      data: {
+        tasks: [],
+        taskConversations: [{ taskId: "T-1", count: 3 }],
+        projects: [],
+      },
+    });
+  }) as typeof fetch;
+
+  const state = await loadTasksWorkspace(undefined)({
+    signal: new AbortController().signal,
+  });
+  assert.equal(queries.length, 2);
+  assert.match(queries[0]!, /query TasksWorkspace/);
+  assert.match(queries[1]!, /query LegacyTasksWorkspace/);
+  assert.deepEqual(state.counts, { "T-1": 3 });
+  assert.deepEqual(state.runningAgents, {});
 });
 
 test("a document that answers with a list of tasks leaves out what each of them holds", () => {
@@ -486,6 +526,7 @@ test("a document that answers with a list of tasks leaves out what each of them 
   assert.deepEqual(asked, {
     Tasks: [],
     TasksWorkspace: [],
+    LegacyTasksWorkspace: [],
     TaskBodies: ["details"],
     CreateTask: [],
     UpdateTask: [],

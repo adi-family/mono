@@ -120,6 +120,7 @@ function TasksWorkspace({ source }: { source?: string }) {
 
   const rawTasks = tasksQuery.data?.tasks ?? [];
   const chatCounts = tasksQuery.data?.counts ?? {};
+  const runningAgents = tasksQuery.data?.runningAgents ?? {};
   const projects = tasksQuery.data?.projects ?? [];
 
   const projectOptions = useMemo(
@@ -136,7 +137,10 @@ function TasksWorkspace({ source }: { source?: string }) {
     return map;
   }, [projectOptions]);
 
-  const index = useMemo(() => buildTaskIndex(rawTasks, chatCounts), [rawTasks, chatCounts]);
+  const index = useMemo(
+    () => buildTaskIndex(rawTasks, chatCounts, runningAgents),
+    [rawTasks, chatCounts, runningAgents],
+  );
 
   // Drop focus if the focused task was deleted or belongs to a different machine.
   const activeFocusId = focusId && index.byId.has(focusId) ? focusId : null;
