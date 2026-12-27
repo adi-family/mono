@@ -8,9 +8,12 @@ struct RootView: View {
     }
 
     @State private var model = FleetModel()
+    @State private var telemetry = FleetTelemetryStore()
     @State private var chats = ChatStore()
     @State private var tasks = TaskStore()
     @State private var knowledge = KnowledgeStore()
+    @State private var siblingBusy = false
+    @State private var dismissedSiblingAlerts: Set<String> = []
     #if os(macOS)
     @State private var tab = Tab.chats
     #else
@@ -51,7 +54,17 @@ struct RootView: View {
 
     var body: some View {
         shell
+            .overlay(alignment: .top) {
+                incomingSiblingBanner
+            }
             .task { await model.start() }
+            .task(id: TelemetryPoll(front: scenePhase == .active, nodes: model.nodes.map(\.petname))) {
+                guard scenePhase == .active, !model.nodes.isEmpty else { return }
+                while !Task.isCancelled {
+                    await telemetry.refresh(model.nodes)
+                    try? await Task.sleep(for: .seconds(10))
+                }
+            }
             .onChange(of: scenePhase) { _, phase in
                 switch phase {
                 case .background:
@@ -121,7 +134,7 @@ struct RootView: View {
                 }
                 .tag(Tab.knowledge)
 
-            ContentView(model: model, chats: chats, tasks: tasks, knowledge: knowledge, pending: $link)
+            ContentView(model: model, telemetry: telemetry, chats: chats, tasks: tasks, knowledge: knowledge, pending: $link)
                 .tabItem {
                     Image(uiImage: Lucide.network.tabImage)
                     Text("Fleet")
@@ -271,10 +284,110 @@ struct RootView: View {
         case .knowledge:
             KnowledgeView(model: model, chats: chats, tasks: tasks, store: knowledge)
         case .fleet:
-            ContentView(model: model, chats: chats, tasks: tasks, knowledge: knowledge, pending: $link)
+            ContentView(model: model, telemetry: telemetry, chats: chats, tasks: tasks, knowledge: knowledge, pending: $link)
         }
     }
     #endif
+
+    private struct PendingSiblingAlert: Identifiable {
+        let node: String
+        let localNickname: String
+        let request: SiblingRequestDTO
+        var id: String { "\(node):\(request.id)" }
+    }
+
+    private var pendingSiblingAlerts: [PendingSiblingAlert] {
+        var out: [PendingSiblingAlert] = []
+        for node in model.nodes {
+            guard let sib = telemetry.byNode[node.petname]?.siblings else { continue }
+            for req in sib.incoming {
+                let alert = PendingSiblingAlert(
+                    node: node.petname,
+                    localNickname: sib.localNickname,
+                    request: req
+                )
+                if !dismissedSiblingAlerts.contains(alert.id) {
+                    out.append(alert)
+                }
+            }
+        }
+        return out
+    }
+
+    @ViewBuilder
+    private var incomingSiblingBanner: some View {
+        if let first = pendingSiblingAlerts.first {
+            let fromLabel = first.request.from == "local"
+                ? (first.localNickname.isEmpty ? "This machine" : first.localNickname)
+                : first.request.from
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
+                    StatusDot(color: ADI.warn)
+                        .padding(.top, 5)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Sibling account confirmation")
+                            .font(ADI.sans(13.5, .semibold))
+                            .foregroundStyle(ADI.ink)
+                        Text("\(fromLabel) on \(first.node) wants to link as your sibling account.")
+                            .font(ADI.TextStyle.label)
+                            .foregroundStyle(ADI.ink2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        dismissedSiblingAlerts.insert(first.id)
+                    } label: {
+                        LucideIcon(icon: .x, size: .sm, label: "Dismiss")
+                            .foregroundStyle(ADI.ink3)
+                    }
+                    .buttonStyle(.plain)
+                }
+                HStack(spacing: 8) {
+                    Button("Confirm") {
+                        respondSibling(first, confirm: true)
+                    }
+                    .buttonStyle(.adi(.accent, .small))
+                    .disabled(siblingBusy)
+                    Button("Decline") {
+                        respondSibling(first, confirm: false)
+                    }
+                    .buttonStyle(.adi(.quiet, .small))
+                    .disabled(siblingBusy)
+                    Spacer()
+                }
+            }
+            .padding(12)
+            .background(ADI.bgRaise, in: RoundedRectangle(cornerRadius: ADI.Radius.lg))
+            .overlay(
+                RoundedRectangle(cornerRadius: ADI.Radius.lg)
+                    .stroke(ADI.lineStrong, lineWidth: 1)
+            )
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .frame(maxWidth: 420)
+        }
+    }
+
+    private func respondSibling(_ alert: PendingSiblingAlert, confirm: Bool) {
+        guard !siblingBusy else { return }
+        siblingBusy = true
+        Task {
+            defer { siblingBusy = false }
+            let api = NodeAPI(node: alert.node)
+            if let updated = try? (confirm
+                ? await api.confirmSibling(from: alert.request.from)
+                : await api.cancelSibling(other: alert.request.from))
+            {
+                telemetry.setSiblings(updated, for: alert.node)
+                await chats.refresh(alert.node)
+            }
+        }
+    }
+}
+
+private struct TelemetryPoll: Equatable {
+    let front: Bool
+    let nodes: [String]
 }
 
 /// What the retry of unreachable machines hangs on: restarted whenever either half changes.

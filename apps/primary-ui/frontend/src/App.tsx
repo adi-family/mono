@@ -5,6 +5,7 @@ import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { Suspense } from "react";
 
 import { ChatMutationNotice } from "./components/ChatMutationNotice";
+import { SiblingRequestNotice } from "./components/SiblingRequestNotice";
 import { FloatingCallBar } from "./components/call/FloatingCallBar";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { PageLoader } from "./components/PageLoader";
@@ -236,6 +237,7 @@ export default function App() {
               </Suspense>
               <FloatingCallBar />
               <ChatMutationNotice />
+              <SiblingRequestNotice />
             </CallProvider>
           </NotificationsProvider>
         </ChatUnreadProvider>

@@ -12,14 +12,13 @@ import AppKit
 /// every machine this device is paired with — without duplicating the Apps grid.
 struct ContentView: View {
     let model: FleetModel
+    let telemetry: FleetTelemetryStore
     let chats: ChatStore
     let tasks: TaskStore
     let knowledge: KnowledgeStore
     /// A Home Screen shortcut or `adi://` deep link waiting for the fleet to load.
     @Binding var pending: PendingLink?
 
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var telemetry = FleetTelemetryStore()
     @State private var pairing = false
     @State private var path = NavigationPath()
     @State private var showingLog = false
@@ -149,13 +148,6 @@ struct ContentView: View {
                 Text(actionFailure ?? model.failure ?? "")
             }
         }
-        .task(id: WatchKey(nodes: model.nodes.map(\.petname), active: scenePhase == .active)) {
-            guard scenePhase == .active, !model.nodes.isEmpty else { return }
-            while !Task.isCancelled {
-                await telemetry.refresh(model.nodes)
-                try? await Task.sleep(for: .seconds(10))
-            }
-        }
         .onAppear { if let link = pending { open(link) } }
         .onChange(of: pending) { _, link in
             if let link { open(link) }
@@ -163,11 +155,6 @@ struct ContentView: View {
         .onChange(of: model.nodes) { _, _ in
             if let link = pending { open(link) }
         }
-    }
-
-    private struct WatchKey: Equatable {
-        let nodes: [String]
-        let active: Bool
     }
 
     // MARK: - Deep links
