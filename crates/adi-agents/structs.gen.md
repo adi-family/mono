@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-216 structs · 65 enums · 9 type aliases across 75 files.
+228 structs · 65 enums · 10 type aliases across 76 files.
 
 ## Index
 
@@ -41,7 +41,7 @@
 - [`src/knowledge.rs`](#srcknowledgers) — `RunKnowledge`
 - [`src/launcher.rs`](#srclauncherrs) — `HumanCaller`, `OwnedHumanCaller`
 - [`src/lease.rs`](#srcleasers) — `LeaseRef`, `LeaseCapability`, `Readiness`
-- [`src/lib.rs`](#srclibrs) — `TurnGuard`, `Started`, `Advanced`, `Agents`, `AgentsStatusSnapshot`, `Pending`, `TaskSessionSummary`, `TaskConversationSummary`, `SimBlock`, `SimResult`, `SimTurn`
+- [`src/lib.rs`](#srclibrs) — `TurnGuard`, `Started`, `Advanced`, `Agents`, `AgentsStatusSnapshot`, `Pending`, `TaskSessionSummary`, `TaskConversationSummary`, `SimBlock`, `SimResult`, `SimTurn`, `PreparedLaunch`, `AsyncLaunchJob`
 - [`src/limits.rs`](#srclimitsrs) — `RunLimits`, `SpawnPolicy`, `RunLoad`
 - [`src/llm/backend.rs`](#srcllmbackendrs) — `LimitClass`, `HoldScope`, `Resume`, `LimitRule`, `Probe`, `BackendKind`, `LlmBackendManifest`, `LlmBackend`, `Renamed`, `LlmBackends`, `Find`, `Users`
 - [`src/llm/chain.rs`](#srcllmchainrs) — `AgentBackendEntry`, `StartAt`, `ResolvedBackend`, `ResolvedChain`, `PinnedChain`
@@ -82,7 +82,8 @@
 - [`src/store/record.rs`](#srcstorerecordrs) — `SessionRecord`, `RunOutcome`
 - [`src/store/session.rs`](#srcstoresessionrs) — `SessionRef`, `StateSource`, `LaunchSession`, `StoredState`
 - [`src/store/transcript.rs`](#srcstoretranscriptrs) — `TurnReaction`, `Turn`, `TranscriptPage`
-- [`src/trace.rs`](#srctracers) — `TraceOptions`, `TraceStatus`, `TraceSpanKind`, `RunTrace`, `TraceSummary`, `TraceNode`, `TraceSpan`, `TraceTool`, `TraceEvent`, `TraceLink`, `TraceProblem`, `ConvKey`, `LoadedConv`
+- [`src/tests.rs`](#srctestsrs) — `CloudManifest`, `TestArguments`, `PartialArguments`, `FakeLease`, `DeadRunner`, `OpenPane`
+- [`src/trace.rs`](#srctracers) — `TraceOptions`, `TraceStatus`, `TraceSpanKind`, `RunTrace`, `TraceSummary`, `TraceNode`, `TraceSpan`, `TraceTool`, `TraceEvent`, `TraceLink`, `TraceProblem`, `ConvKey`, `LoadedConv`, `NodeBuildInput`, `TurnPassStats`, `NodeBuilder`, `TurnPair`, `ProblemSpec`
 
 ---
 
@@ -2387,6 +2388,35 @@ pub struct SimTurn {
 }
 ```
 
+### struct `PreparedLaunch`
+
+```rust
+struct PreparedLaunch {
+    agent: StoredAgent,
+    chain: Option<llm::PinnedChain>,
+    runner: Box<dyn Runner>,
+    spawn_refusal: Option<String>,
+}
+```
+
+### struct `AsyncLaunchJob`
+
+```rust
+struct AsyncLaunchJob {
+    agent: StoredAgent,
+    chain: Option<llm::PinnedChain>,
+    runner: Box<dyn Runner>,
+    cwd: PathBuf,
+    run_id: String,
+    message: String,
+    images: Vec<store::Attachment>,
+    pre_run: Vec<String>,
+    markers: Vec<Marker>,
+    lease: Option<lease::LeaseRef>,
+    caller: Option<awaits::Caller>,
+}
+```
+
 ---
 
 ## `src/limits.rs`
@@ -4604,6 +4634,78 @@ pub struct TranscriptPage {
 
 ---
 
+## `src/tests.rs`
+
+### struct `CloudManifest`
+
+```rust
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct CloudManifest {
+    region: String,
+    replicas: u32,
+}
+```
+
+### struct `TestArguments`
+
+```rust
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+struct TestArguments {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permission_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloud_manifest: Option<CloudManifest>,
+}
+```
+
+### struct `PartialArguments`
+
+```rust
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct PartialArguments {
+    system_prompt: String,
+    max_turns: u64,
+    provider: String,
+}
+```
+
+### struct `FakeLease`
+
+An in-memory stand-in for `adi-app`'s own `Lease` table (phase 2) — the same fixture `lease::tests::FakeLease` and `llm::ondemand::tests::FakeLease` use, repeated here because none of the three test modules may depend on another's `#[cfg(test)]` items.
+
+```rust
+#[derive(Debug, Default)]
+struct FakeLease(std::collections::BTreeMap<(String, String), String>);
+```
+
+### struct `DeadRunner`
+
+An engine that cannot be started — the failed spawn, without a spawn.
+
+```rust
+#[derive(Debug)]
+struct DeadRunner;
+```
+
+### struct `OpenPane`
+
+A terminal that was open already. Typing into it is all there is to a send, and leaves no state behind.
+
+```rust
+#[derive(Debug)]
+struct OpenPane;
+```
+
+---
+
 ## `src/trace.rs`
 
 ### struct `TraceOptions`
@@ -4903,6 +5005,71 @@ struct LoadedConv {
     active_awaits: Vec<Await>,
     retired_awaits: Vec<Retired>,
     asks: Vec<Ask>,
+}
+```
+
+### struct `NodeBuildInput`
+
+```rust
+struct NodeBuildInput<'a> {
+    conv: &'a LoadedConv,
+    parent_id: Option<String>,
+    depth: usize,
+    is_focus: bool,
+    child_count: usize,
+    now: u64,
+    start_by_node_id: &'a HashMap<String, u64>,
+}
+```
+
+### struct `TurnPassStats`
+
+```rust
+#[derive(Default)]
+struct TurnPassStats {
+    prev_turn_end_ms: Option<u64>,
+    total_tool_count: usize,
+    turn_cost_sum: u64,
+    has_turn_cost: bool,
+    in_tokens_sum: u64,
+    has_in_tokens: bool,
+    out_tokens_sum: u64,
+    has_out_tokens: bool,
+    turn_active_sum: u64,
+}
+```
+
+### struct `NodeBuilder`
+
+```rust
+struct NodeBuilder<'a> {
+    input: NodeBuildInput<'a>,
+    node_id: String,
+    spans: Vec<TraceSpan>,
+    problems: &'a mut Vec<TraceProblem>,
+    node_error_count: usize,
+    await_reg_at: HashMap<String, u64>,
+    completed_await_ids: HashSet<String>,
+}
+```
+
+### type `TurnPair`
+
+```rust
+type TurnPair<'a> = (Option<&'a Turn>, Option<&'a Turn>);
+```
+
+### struct `ProblemSpec`
+
+```rust
+struct ProblemSpec<'a> {
+    id: String,
+    severity: &'a str,
+    kind: String,
+    span_id: Option<String>,
+    at_ms: u64,
+    title: String,
+    detail: String,
 }
 ```
 

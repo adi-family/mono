@@ -380,14 +380,20 @@ pub(crate) fn run_secrets(adi: Adi, command: SecretsCommand) -> Result<(), Strin
             json,
         } => run_policy(
             &adi.secrets(),
-            user,
-            node,
-            enable,
-            disable,
-            overridable,
-            missing,
-            max_lease,
-            json,
+            PolicyArgs {
+                scope: if user {
+                    PolicyScope::User
+                } else {
+                    PolicyScope::Local
+                },
+                node,
+                enable,
+                disable,
+                overridable,
+                missing,
+                max_lease,
+                json,
+            },
         )?,
         SecretsCommand::Leases { node, json } => run_leases(node, json)?,
         SecretsCommand::Oauth(command) => run_oauth(&store, command)?,
@@ -786,11 +792,18 @@ pub(crate) fn require_node(node: Option<&str>) -> Result<String, String> {
     })
 }
 
-/// `secrets policy`, local and `--user --node` both.
-#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
-fn run_policy(
-    store: &Secrets,
-    user: bool,
+/// Whether `secrets policy` targets the local store or a remote user's settings.
+#[derive(Default)]
+enum PolicyScope {
+    #[default]
+    Local,
+    User,
+}
+
+/// Options for `secrets policy`, local and `--user --node` both.
+#[derive(Default)]
+struct PolicyArgs {
+    scope: PolicyScope,
     node: Option<String>,
     enable: bool,
     disable: bool,
@@ -798,8 +811,21 @@ fn run_policy(
     missing: Option<String>,
     max_lease: Option<String>,
     json: bool,
-) -> Result<(), String> {
-    if user {
+}
+
+/// `secrets policy`, local and `--user --node` both.
+fn run_policy(store: &Secrets, args: PolicyArgs) -> Result<(), String> {
+    let PolicyArgs {
+        scope,
+        node,
+        enable,
+        disable,
+        overridable,
+        missing,
+        max_lease,
+        json,
+    } = args;
+    if matches!(scope, PolicyScope::User) {
         let node = require_node(node.as_deref())?;
         if let Some(missing) = missing {
             let answer = node_request(
@@ -1728,7 +1754,14 @@ pub(crate) mod tests {
     #[test]
     fn policy_with_no_edit_flags_only_reads() {
         let store = scratch("read-only");
-        run_policy(&store, false, None, false, false, None, None, None, true).expect("read");
+        run_policy(
+            &store,
+            PolicyArgs {
+                json: true,
+                ..PolicyArgs::default()
+            },
+        )
+        .expect("read");
         assert!(!UserSecretsPolicy::load(store.config()).enabled);
     }
 
@@ -1739,17 +1772,17 @@ pub(crate) mod tests {
         let store = scratch("edit-round-trip");
         run_policy(
             &store,
-            false,
-            None,
-            true,
-            false,
-            Some(vec![
-                "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
-                "  ".to_string(),
-            ]),
-            Some("fail".to_string()),
-            Some("72h".to_string()),
-            true,
+            PolicyArgs {
+                enable: true,
+                overridable: Some(vec![
+                    "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+                    "  ".to_string(),
+                ]),
+                missing: Some("fail".to_string()),
+                max_lease: Some("72h".to_string()),
+                json: true,
+                ..PolicyArgs::default()
+            },
         )
         .expect("edit");
 
@@ -1763,7 +1796,15 @@ pub(crate) mod tests {
         assert_eq!(policy.max_lease, Some("72h".to_string()));
 
         // `--disable` turns it back off without touching the rest.
-        run_policy(&store, false, None, false, true, None, None, None, true).expect("disable");
+        run_policy(
+            &store,
+            PolicyArgs {
+                disable: true,
+                json: true,
+                ..PolicyArgs::default()
+            },
+        )
+        .expect("disable");
         let policy = UserSecretsPolicy::load(store.config());
         assert!(!policy.enabled);
         assert_eq!(
@@ -1778,14 +1819,12 @@ pub(crate) mod tests {
         let store = scratch("edit-unreadable");
         run_policy(
             &store,
-            false,
-            None,
-            true,
-            false,
-            Some(vec!["ANTHROPIC_API_KEY".to_string()]),
-            None,
-            None,
-            true,
+            PolicyArgs {
+                enable: true,
+                overridable: Some(vec!["ANTHROPIC_API_KEY".to_string()]),
+                json: true,
+                ..PolicyArgs::default()
+            },
         )
         .expect("edit");
         let path = store.config().root().join("secrets/settings.toml");
@@ -1793,8 +1832,15 @@ pub(crate) mod tests {
         typo.push_str("max_lease = 72h\n");
         std::fs::write(&path, &typo).expect("write the typo");
 
-        let err = run_policy(&store, false, None, false, true, None, None, None, true)
-            .expect_err("a file that does not parse");
+        let err = run_policy(
+            &store,
+            PolicyArgs {
+                disable: true,
+                json: true,
+                ..PolicyArgs::default()
+            },
+        )
+        .expect_err("a file that does not parse");
 
         assert!(err.contains("settings.toml"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).expect("still there"), typo);
@@ -1803,14 +1849,30 @@ pub(crate) mod tests {
     #[test]
     fn policy_refuses_enable_and_disable_together() {
         let store = scratch("enable-disable-conflict");
-        assert!(run_policy(&store, false, None, true, true, None, None, None, false).is_err());
+        assert!(
+            run_policy(
+                &store,
+                PolicyArgs {
+                    enable: true,
+                    disable: true,
+                    ..PolicyArgs::default()
+                },
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn policy_user_without_node_is_refused_before_any_network_call() {
         let store = scratch("user-no-node");
-        let err = run_policy(&store, true, None, false, false, None, None, None, false)
-            .expect_err("refused");
+        let err = run_policy(
+            &store,
+            PolicyArgs {
+                scope: PolicyScope::User,
+                ..PolicyArgs::default()
+            },
+        )
+        .expect_err("refused");
         assert!(err.contains("--node"), "{err}");
     }
 }

@@ -386,9 +386,22 @@ pub(crate) fn run_mesh(command: MeshCommand) -> Result<(), String> {
             preset,
             allow,
             deny,
-        } => invite(
-            ttl, qr, no_qr, json, petname, user, grants, labels, role, preset, allow, deny,
-        ),
+        } => invite(InviteArgs {
+            ttl_minutes: ttl,
+            qr,
+            no_qr,
+            json,
+            spec: InviteSpecArgs {
+                petname,
+                user,
+                grants,
+                labels,
+                role,
+                preset,
+                allow,
+                deny,
+            },
+        }),
         MeshCommand::Join {
             token,
             json,
@@ -527,6 +540,26 @@ fn print_siblings_state(registry: &FleetRegistry, as_json: bool) {
 
 // -- pairing ---------------------------------------------------------------------------------
 
+#[derive(Default)]
+struct InviteSpecArgs {
+    petname: Option<String>,
+    user: Option<String>,
+    grants: Vec<String>,
+    labels: Vec<String>,
+    role: Option<String>,
+    preset: Option<String>,
+    allow: Vec<String>,
+    deny: Vec<String>,
+}
+
+struct InviteArgs {
+    ttl_minutes: u64,
+    qr: bool,
+    no_qr: bool,
+    json: bool,
+    spec: InviteSpecArgs,
+}
+
 /// Mint an invite and print it with the one instruction the operator needs next.
 ///
 /// The QR code is on by default at a terminal and off everywhere else, because the flow it exists
@@ -538,24 +571,17 @@ fn print_siblings_state(registry: &FleetRegistry, as_json: bool) {
 ///
 /// The token is always printed as text as well. A code the camera cannot read is a dead end unless
 /// there is something to copy, and some terminals render half-blocks with seams.
-#[allow(clippy::too_many_arguments)]
-fn invite(
-    ttl_minutes: u64,
-    qr: bool,
-    no_qr: bool,
-    json: bool,
-    petname: Option<String>,
-    user: Option<String>,
-    grants: Vec<String>,
-    labels: Vec<String>,
-    role: Option<String>,
-    preset: Option<String>,
-    allow: Vec<String>,
-    deny: Vec<String>,
-) -> Result<(), String> {
+fn invite(args: InviteArgs) -> Result<(), String> {
     use std::io::IsTerminal as _;
 
-    let spec = invite_spec(petname, user, grants, labels, role, preset, allow, deny)?;
+    let InviteArgs {
+        ttl_minutes,
+        qr,
+        no_qr,
+        json,
+        spec,
+    } = args;
+    let spec = invite_spec(spec)?;
     let token = join::mint_invite_with(Duration::from_secs(ttl_minutes.saturating_mul(60)), spec)
         .map_err(|e| e.to_string())?;
     // Read the expiry back out of the token we just minted rather than recomputing it, so what is
@@ -612,17 +638,17 @@ fn invite(
 /// # Errors
 /// If a `--grant` does not parse as a [`Grant`], a `--label` is not `key=value`, or `--role` is
 /// neither `admin` nor `member`.
-#[allow(clippy::too_many_arguments)]
-fn invite_spec(
-    petname: Option<String>,
-    user: Option<String>,
-    grants: Vec<String>,
-    labels: Vec<String>,
-    role: Option<String>,
-    preset: Option<String>,
-    allow: Vec<String>,
-    deny: Vec<String>,
-) -> Result<join::InviteSpec, String> {
+fn invite_spec(args: InviteSpecArgs) -> Result<join::InviteSpec, String> {
+    let InviteSpecArgs {
+        petname,
+        user,
+        grants,
+        labels,
+        role,
+        preset,
+        allow,
+        deny,
+    } = args;
     let grants = grants
         .iter()
         .map(|g| g.parse::<Grant>().map_err(|e| e.to_string()))
@@ -1622,16 +1648,16 @@ mod tests {
 
     #[test]
     fn invite_spec_parses_grants_labels_and_role_or_says_which_one_is_bad() {
-        let spec = invite_spec(
-            Some("p42-device".to_string()),
-            Some("p42".to_string()),
-            vec!["http:app".to_string(), "http:hub".to_string()],
-            vec!["principal=p42".to_string()],
-            Some("member".to_string()),
-            Some("operator".to_string()),
-            vec!["update:run".to_string()],
-            vec!["secrets:reveal".to_string()],
-        )
+        let spec = invite_spec(InviteSpecArgs {
+            petname: Some("p42-device".to_string()),
+            user: Some("p42".to_string()),
+            grants: vec!["http:app".to_string(), "http:hub".to_string()],
+            labels: vec!["principal=p42".to_string()],
+            role: Some("member".to_string()),
+            preset: Some("operator".to_string()),
+            allow: vec!["update:run".to_string()],
+            deny: vec!["secrets:reveal".to_string()],
+        })
         .expect("a valid spec");
         assert_eq!(spec.petname.as_deref(), Some("p42-device"));
         assert_eq!(spec.username.as_deref(), Some("p42"));
@@ -1649,61 +1675,37 @@ mod tests {
         );
 
         assert!(
-            invite_spec(
-                None,
-                None,
-                vec!["ftp:*".to_string()],
-                vec![],
-                None,
-                None,
-                vec![],
-                vec![]
-            )
+            invite_spec(InviteSpecArgs {
+                grants: vec!["ftp:*".to_string()],
+                ..InviteSpecArgs::default()
+            })
             .is_err()
         );
         assert!(
-            invite_spec(
-                None,
-                None,
-                vec![],
-                vec!["no-equals-sign".to_string()],
-                None,
-                None,
-                vec![],
-                vec![]
-            )
+            invite_spec(InviteSpecArgs {
+                labels: vec!["no-equals-sign".to_string()],
+                ..InviteSpecArgs::default()
+            })
             .is_err()
         );
         assert!(
-            invite_spec(
-                None,
-                None,
-                vec![],
-                vec![],
-                Some("owner".to_string()),
-                None,
-                vec![],
-                vec![]
-            )
+            invite_spec(InviteSpecArgs {
+                role: Some("owner".to_string()),
+                ..InviteSpecArgs::default()
+            })
             .is_err()
         );
         assert!(
-            invite_spec(
-                None,
-                None,
-                vec![],
-                vec![],
-                None,
-                None,
-                vec!["bogus:perm".to_string()],
-                vec![]
-            )
+            invite_spec(InviteSpecArgs {
+                allow: vec!["bogus:perm".to_string()],
+                ..InviteSpecArgs::default()
+            })
             .is_err()
         );
 
         // No flags at all is the empty spec — the no-flags call's whole contract.
         assert_eq!(
-            invite_spec(None, None, vec![], vec![], None, None, vec![], vec![]).expect("default"),
+            invite_spec(InviteSpecArgs::default()).expect("default"),
             join::InviteSpec::default()
         );
     }

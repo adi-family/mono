@@ -206,6 +206,49 @@ pub struct TraceSpan {
     pub events: Vec<TraceEvent>,
 }
 
+impl TraceSpan {
+    fn new(
+        id: String,
+        kind: TraceSpanKind,
+        label: String,
+        status: TraceStatus,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> Self {
+        Self {
+            id,
+            kind,
+            label,
+            detail: None,
+            status,
+            start_ms,
+            end_ms,
+            duration_ms: end_ms.saturating_sub(start_ms),
+            engine_duration_ms: None,
+            trigger: None,
+            turn_index: None,
+            num_rounds: None,
+            input_tokens: None,
+            output_tokens: None,
+            cost_micro_usd: None,
+            terminal_reason: None,
+            error: None,
+            prompt_preview: None,
+            answer_preview: None,
+            target_node_id: None,
+            await_id: None,
+            await_cause: None,
+            await_event: None,
+            check_fails: None,
+            check_broken: None,
+            ask_id: None,
+            answered_by: None,
+            tools: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+}
+
 /// One tool call inside a turn span.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceTool {
@@ -454,13 +497,15 @@ pub(crate) fn build_trace(
         let parent_id = parent_map.get(key).map(ConvKey::node_id);
         let child_count = children_map.get(key).map_or(0, Vec::len);
         let node = build_node(
-            conv,
-            parent_id,
-            *depth,
-            *key == focus_key,
-            child_count,
-            now,
-            &start_by_node_id,
+            NodeBuildInput {
+                conv,
+                parent_id,
+                depth: *depth,
+                is_focus: *key == focus_key,
+                child_count,
+                now,
+                start_by_node_id: &start_by_node_id,
+            },
             &mut problems,
         );
         nodes.push(node);
@@ -802,41 +847,79 @@ fn flatten_dfs(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn build_node(
-    conv: &LoadedConv,
+struct NodeBuildInput<'a> {
+    conv: &'a LoadedConv,
     parent_id: Option<String>,
     depth: usize,
     is_focus: bool,
     child_count: usize,
     now: u64,
-    start_by_node_id: &HashMap<String, u64>,
-    problems: &mut Vec<TraceProblem>,
-) -> TraceNode {
-    let record = &conv.record;
+    start_by_node_id: &'a HashMap<String, u64>,
+}
+
+#[derive(Default)]
+struct TurnPassStats {
+    prev_turn_end_ms: Option<u64>,
+    total_tool_count: usize,
+    turn_cost_sum: u64,
+    has_turn_cost: bool,
+    in_tokens_sum: u64,
+    has_in_tokens: bool,
+    out_tokens_sum: u64,
+    has_out_tokens: bool,
+    turn_active_sum: u64,
+}
+
+struct NodeBuilder<'a> {
+    input: NodeBuildInput<'a>,
+    node_id: String,
+    spans: Vec<TraceSpan>,
+    problems: &'a mut Vec<TraceProblem>,
+    node_error_count: usize,
+    await_reg_at: HashMap<String, u64>,
+    completed_await_ids: HashSet<String>,
+}
+
+fn build_node(input: NodeBuildInput<'_>, problems: &mut Vec<TraceProblem>) -> TraceNode {
+    let record = &input.conv.record;
     let node_id = format!("{}/{}", record.agent, record.id);
-    let title = conversation_title(record);
-    let mut spans: Vec<TraceSpan> = Vec::new();
-    let mut node_error_count: usize = 0;
+    NodeBuilder {
+        input,
+        node_id,
+        spans: Vec::new(),
+        problems,
+        node_error_count: 0,
+        await_reg_at: HashMap::new(),
+        completed_await_ids: HashSet::new(),
+    }
+    .build()
+}
 
-    // Collect `await.registered` metadata timestamps/turn-ends by await ID so completed awaits can
-    // find when they started.
-    let mut await_reg_at: HashMap<String, u64> = HashMap::new();
-    let mut completed_await_ids: HashSet<String> = HashSet::new();
+type TurnPair<'a> = (Option<&'a Turn>, Option<&'a Turn>);
 
-    // First pass over transcript turns: build Turn spans (and QueueWait / completed Await spans).
-    let mut turn_pairs: Vec<(Option<&Turn>, Option<&Turn>)> = Vec::new();
-    let mut queued_turns: Vec<&Turn> = Vec::new();
+struct ProblemSpec<'a> {
+    id: String,
+    severity: &'a str,
+    kind: String,
+    span_id: Option<String>,
+    at_ms: u64,
+    title: String,
+    detail: String,
+}
+
+fn pair_turns(turns: &[Turn]) -> (Vec<TurnPair<'_>>, Vec<&Turn>) {
+    let mut turn_pairs = Vec::new();
+    let mut queued_turns = Vec::new();
     let mut i = 0;
-    while i < conv.turns.len() {
-        let t = &conv.turns[i];
+    while i < turns.len() {
+        let t = &turns[i];
         if t.queued {
             queued_turns.push(t);
             i += 1;
             continue;
         }
         if t.role == ROLE_USER {
-            if let Some(next) = conv.turns.get(i + 1)
+            if let Some(next) = turns.get(i + 1)
                 && !next.queued
                 && next.role == ROLE_ASSISTANT
             {
@@ -851,30 +934,160 @@ fn build_node(
             i += 1;
         }
     }
+    (turn_pairs, queued_turns)
+}
 
-    let mut prev_turn_end_ms: Option<u64> = None;
-    let mut total_tool_count: usize = 0;
-    let mut turn_cost_sum: u64 = 0;
-    let mut has_turn_cost = false;
-    let mut in_tokens_sum: u64 = 0;
-    let mut has_in_tokens = false;
-    let mut out_tokens_sum: u64 = 0;
-    let mut has_out_tokens = false;
-    let mut turn_active_sum: u64 = 0;
-
-    for (turn_idx, (user_opt, assistant_opt)) in turn_pairs.iter().enumerate() {
-        let (markers, clean_user_text) = match user_opt {
-            Some(u) => {
-                if u.markers.is_empty() {
-                    let (parsed, body) = split_markers(&u.text);
-                    (parsed, body.to_string())
-                } else {
-                    (u.markers.clone(), u.text.clone())
-                }
+fn extract_user_markers(user_opt: Option<&Turn>) -> (Vec<Marker>, String) {
+    match user_opt {
+        Some(u) => {
+            if u.markers.is_empty() {
+                let (parsed, body) = split_markers(&u.text);
+                (parsed, body.to_string())
+            } else {
+                (u.markers.clone(), u.text.clone())
             }
-            None => (Vec::new(), String::new()),
+        }
+        None => (Vec::new(), String::new()),
+    }
+}
+
+impl<'a> NodeBuilder<'a> {
+    fn record(&self) -> &'a SessionRecord {
+        &self.input.conv.record
+    }
+
+    fn push_problem(&mut self, spec: ProblemSpec<'_>) {
+        if spec.severity == "error" {
+            self.node_error_count += 1;
+        }
+        let record = self.record();
+        self.problems.push(TraceProblem {
+            id: spec.id,
+            severity: spec.severity.to_string(),
+            kind: spec.kind,
+            node_id: self.node_id.clone(),
+            span_id: spec.span_id,
+            agent: record.agent.clone(),
+            run_id: record.id.clone(),
+            at_ms: spec.at_ms,
+            title: spec.title,
+            detail: spec.detail,
+        });
+    }
+
+    fn build(mut self) -> TraceNode {
+        let conv = self.input.conv;
+        let record = &conv.record;
+        let title = conversation_title(record);
+        let (turn_pairs, queued_turns) = pair_turns(&conv.turns);
+
+        let turn_totals = self.build_turn_spans(&turn_pairs);
+        self.push_active_await_spans();
+        self.push_retired_await_spans();
+        self.push_ask_spans();
+        self.push_queued_turn_spans(&queued_turns, turn_totals.prev_turn_end_ms);
+        self.push_idle_gap_spans();
+
+        // Sort spans chronologically (turns before coincident waits/idle on tie).
+        self.spans.sort_by(|a, b| {
+            a.start_ms
+                .cmp(&b.start_ms)
+                .then_with(|| span_kind_order(a.kind).cmp(&span_kind_order(b.kind)))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let has_pending_wait = !conv.active_awaits.is_empty()
+            || conv.asks.iter().any(Ask::pending)
+            || !queued_turns.is_empty();
+        let max_span_end = self.spans.iter().map(|s| s.end_ms).max().unwrap_or(0);
+        let outcome_end = record.outcome.as_ref().map_or(0, |o| o.noted_at);
+        let start_ms = record.started_at;
+        let end_ms = if conv.running || has_pending_wait {
+            self.input
+                .now
+                .max(max_span_end)
+                .max(record.last_activity)
+                .max(start_ms)
+        } else {
+            max_span_end
+                .max(outcome_end)
+                .max(record.last_activity)
+                .max(start_ms)
+        };
+        let duration_ms = end_ms.saturating_sub(start_ms);
+
+        let outcome_is_error = record.outcome.as_ref().is_some_and(|o| o.is_error);
+        self.maybe_record_run_error(outcome_is_error, end_ms);
+
+        let status = self.resolve_status(has_pending_wait, outcome_is_error);
+        let (active_ms, wait_ms, idle_ms) =
+            self.compute_time_totals(turn_totals.turn_active_sum, duration_ms);
+        let cost_micro_usd = if turn_totals.has_turn_cost {
+            Some(turn_totals.turn_cost_sum)
+        } else {
+            record.outcome.as_ref().and_then(|o| o.cost_micro_usd)
         };
 
+        TraceNode {
+            id: self.node_id,
+            agent: record.agent.clone(),
+            run_id: record.id.clone(),
+            title,
+            backend: record.backend.to_string(),
+            launched_by: record.launched_by.clone(),
+            parent_id: self.input.parent_id,
+            depth: self.input.depth,
+            is_focus: self.input.is_focus,
+            start_ms,
+            end_ms,
+            duration_ms,
+            active_ms,
+            wait_ms,
+            idle_ms,
+            status,
+            running: conv.running,
+            terminal_reason: record
+                .outcome
+                .as_ref()
+                .and_then(|o| o.terminal_reason.clone()),
+            result_head: record
+                .outcome
+                .as_ref()
+                .map(|o| head_text(&o.result_head, 240))
+                .filter(|s| !s.is_empty()),
+            cost_micro_usd,
+            input_tokens: turn_totals
+                .has_in_tokens
+                .then_some(turn_totals.in_tokens_sum),
+            output_tokens: turn_totals
+                .has_out_tokens
+                .then_some(turn_totals.out_tokens_sum),
+            turn_count: turn_pairs.len(),
+            tool_count: turn_totals.total_tool_count,
+            error_count: self.node_error_count,
+            child_count: self.input.child_count,
+            spans: self.spans,
+        }
+    }
+
+    fn build_turn_spans(&mut self, turn_pairs: &[TurnPair<'_>]) -> TurnPassStats {
+        let mut stats = TurnPassStats::default();
+        let total_turns = turn_pairs.len();
+        for (turn_idx, &pair) in turn_pairs.iter().enumerate() {
+            self.build_single_turn_span(turn_idx, total_turns, pair, &mut stats);
+        }
+        stats
+    }
+
+    fn build_single_turn_span(
+        &mut self,
+        turn_idx: usize,
+        total_turns: usize,
+        (user_opt, assistant_opt): TurnPair<'_>,
+        stats: &mut TurnPassStats,
+    ) {
+        let record = self.record();
+        let (markers, clean_user_text) = extract_user_markers(user_opt);
         let trigger = classify_trigger(turn_idx, &markers, &record.launched_by);
         let user_at = user_opt
             .map(|u| u.at)
@@ -882,20 +1095,147 @@ fn build_node(
             .unwrap_or(if turn_idx == 0 {
                 record.started_at
             } else {
-                prev_turn_end_ms.unwrap_or(record.started_at)
+                stats.prev_turn_end_ms.unwrap_or(record.started_at)
             });
 
         let is_live_turn = assistant_opt.is_some_and(|a| a.pending)
-            || (assistant_opt.is_none() && conv.running && turn_idx + 1 == turn_pairs.len());
-
+            || (assistant_opt.is_none() && self.input.conv.running && turn_idx + 1 == total_turns);
         let metrics = assistant_opt.and_then(|a| a.metrics.as_ref());
         let engine_duration_ms = metrics.and_then(|m| m.duration_ms);
-
-        // Determine turn start & end timestamps.
         let turn_started_event_ms = assistant_opt.and_then(|a| find_turn_started_ms(&a.steps));
 
-        let mut turn_end_ms = if is_live_turn {
-            now.max(user_at)
+        let mut turn_end_ms =
+            self.resolve_turn_end_ms(is_live_turn, assistant_opt, user_at, engine_duration_ms);
+        let turn_start_ms =
+            self.maybe_push_queue_wait_span(turn_idx, user_at, turn_end_ms, turn_started_event_ms);
+        if turn_end_ms < turn_start_ms {
+            turn_end_ms = turn_start_ms;
+        }
+
+        if let Some(await_marker) = markers
+            .iter()
+            .find(|m| matches!(m, Marker::AwaitWoken { .. }))
+        {
+            self.push_completed_await_span(
+                turn_idx,
+                await_marker,
+                &clean_user_text,
+                user_at,
+                stats.prev_turn_end_ms,
+            );
+        }
+
+        let turn_span_id = format!("{}:turn:{turn_idx}", self.node_id);
+        let (tools, turn_has_tool_error, events) = match assistant_opt {
+            Some(a) => {
+                let (tools, has_err) =
+                    self.extract_turn_tools(&turn_span_id, a, turn_start_ms, turn_end_ms);
+                stats.total_tool_count += tools.len();
+                let events = self.extract_turn_events(a, turn_start_ms, turn_end_ms);
+                (tools, has_err, events)
+            }
+            None => (Vec::new(), false, Vec::new()),
+        };
+
+        let is_turn_error = metrics.is_some_and(|m| m.is_error);
+        let terminal_reason = metrics.and_then(|m| m.terminal_reason.clone());
+        let has_permission_denials = metrics.is_some_and(|m| !m.permission_denials.is_empty());
+
+        self.record_turn_problems(turn_idx, &turn_span_id, turn_end_ms, assistant_opt, metrics);
+
+        let turn_status = if is_live_turn {
+            TraceStatus::Running
+        } else if is_turn_error {
+            TraceStatus::Error
+        } else if turn_has_tool_error || has_permission_denials {
+            TraceStatus::Warning
+        } else {
+            TraceStatus::Completed
+        };
+
+        stats.turn_active_sum = stats
+            .turn_active_sum
+            .saturating_add(turn_end_ms.saturating_sub(turn_start_ms));
+        Self::accumulate_metrics(stats, metrics);
+
+        let prompt_preview =
+            (!clean_user_text.trim().is_empty()).then(|| head_text(&clean_user_text, 240));
+        let answer_preview = assistant_opt
+            .map(|a| head_text(&a.text, 240))
+            .filter(|s| !s.is_empty());
+
+        let mut span = TraceSpan::new(
+            turn_span_id,
+            TraceSpanKind::Turn,
+            turn_label(&trigger, turn_idx),
+            turn_status,
+            turn_start_ms,
+            turn_end_ms,
+        );
+        span.detail.clone_from(&prompt_preview);
+        span.engine_duration_ms = engine_duration_ms;
+        span.trigger = Some(trigger);
+        span.turn_index = Some(turn_idx);
+        span.num_rounds = metrics.and_then(|m| m.num_turns);
+        span.input_tokens = metrics.and_then(|m| m.input_tokens);
+        span.output_tokens = metrics.and_then(|m| m.output_tokens);
+        span.cost_micro_usd = metrics.and_then(|m| m.cost_micro_usd);
+        span.terminal_reason.clone_from(&terminal_reason);
+        span.error = if is_turn_error {
+            terminal_reason.or_else(|| answer_preview.clone())
+        } else {
+            None
+        };
+        span.prompt_preview = prompt_preview;
+        span.answer_preview = answer_preview;
+        span.tools = tools;
+        span.events = events;
+        self.spans.push(span);
+
+        stats.prev_turn_end_ms = Some(turn_end_ms);
+    }
+
+    fn maybe_push_queue_wait_span(
+        &mut self,
+        turn_idx: usize,
+        user_at: u64,
+        turn_end_ms: u64,
+        turn_started_event_ms: Option<u64>,
+    ) -> u64 {
+        let Some(ev_ms) = turn_started_event_ms else {
+            return user_at;
+        };
+        if ev_ms < user_at.saturating_add(QUEUE_WAIT_THRESHOLD_MS) || ev_ms > turn_end_ms {
+            return user_at;
+        }
+        let mut qspan = TraceSpan::new(
+            format!("{}:queue:{turn_idx}", self.node_id),
+            TraceSpanKind::QueueWait,
+            "Queued before start".to_string(),
+            TraceStatus::Waiting,
+            user_at,
+            ev_ms,
+        );
+        qspan.detail = Some(format!(
+            "Message waited {} before execution started",
+            format_ms(ev_ms.saturating_sub(user_at))
+        ));
+        qspan.trigger = Some("queued".to_string());
+        qspan.turn_index = Some(turn_idx);
+        self.spans.push(qspan);
+        ev_ms
+    }
+
+    fn resolve_turn_end_ms(
+        &self,
+        is_live_turn: bool,
+        assistant_opt: Option<&Turn>,
+        user_at: u64,
+        engine_duration_ms: Option<u64>,
+    ) -> u64 {
+        let record = self.record();
+        if is_live_turn {
+            self.input.now.max(user_at)
         } else if let Some(a) = assistant_opt {
             if a.at > 0 {
                 a.at
@@ -908,370 +1248,318 @@ fn build_node(
             outcome.noted_at.max(user_at)
         } else {
             record.last_activity.max(user_at)
-        };
-
-        let mut turn_start_ms = user_at;
-        if let Some(ev_ms) = turn_started_event_ms
-            && ev_ms >= user_at.saturating_add(QUEUE_WAIT_THRESHOLD_MS)
-            && ev_ms <= turn_end_ms
-        {
-            // Emit explicit queue wait span before this turn actually started executing.
-            spans.push(TraceSpan {
-                id: format!("{node_id}:queue:{turn_idx}"),
-                kind: TraceSpanKind::QueueWait,
-                label: "Queued before start".to_string(),
-                detail: Some(format!(
-                    "Message waited {} before execution started",
-                    format_ms(ev_ms.saturating_sub(user_at))
-                )),
-                status: TraceStatus::Waiting,
-                start_ms: user_at,
-                end_ms: ev_ms,
-                duration_ms: ev_ms.saturating_sub(user_at),
-                engine_duration_ms: None,
-                trigger: Some("queued".to_string()),
-                turn_index: Some(turn_idx),
-                num_rounds: None,
-                input_tokens: None,
-                output_tokens: None,
-                cost_micro_usd: None,
-                terminal_reason: None,
-                error: None,
-                prompt_preview: None,
-                answer_preview: None,
-                target_node_id: None,
-                await_id: None,
-                await_cause: None,
-                await_event: None,
-                check_fails: None,
-                check_broken: None,
-                ask_id: None,
-                answered_by: None,
-                tools: Vec::new(),
-                events: Vec::new(),
-            });
-            turn_start_ms = ev_ms;
         }
-        if turn_end_ms < turn_start_ms {
-            turn_end_ms = turn_start_ms;
-        }
+    }
 
-        // If this turn was woken by an await, emit the completed Await span leading into it!
-        if let Some(Marker::AwaitWoken {
+    fn accumulate_metrics(stats: &mut TurnPassStats, metrics: Option<&crate::TurnMetrics>) {
+        let Some(m) = metrics else { return };
+        if let Some(c) = m.cost_micro_usd {
+            stats.turn_cost_sum = stats.turn_cost_sum.saturating_add(c);
+            stats.has_turn_cost = true;
+        }
+        if let Some(t) = m.input_tokens {
+            stats.in_tokens_sum = stats.in_tokens_sum.saturating_add(t);
+            stats.has_in_tokens = true;
+        }
+        if let Some(t) = m.output_tokens {
+            stats.out_tokens_sum = stats.out_tokens_sum.saturating_add(t);
+            stats.has_out_tokens = true;
+        }
+    }
+
+    fn push_completed_await_span(
+        &mut self,
+        turn_idx: usize,
+        marker: &Marker,
+        clean_user_text: &str,
+        user_at: u64,
+        prev_turn_end_ms: Option<u64>,
+    ) {
+        let Marker::AwaitWoken {
             id: await_id,
             cause,
             event,
             check,
-        }) = markers
-            .iter()
-            .find(|m| matches!(m, Marker::AwaitWoken { .. }))
-        {
-            completed_await_ids.insert(await_id.clone());
-            let target_ref = parse_started_agent_ref(&clean_user_text);
-            let target_node_id = target_ref.as_ref().map(|(a, r)| format!("{a}/{r}"));
+        } = marker
+        else {
+            return;
+        };
 
-            let reg_ms = await_reg_at
-                .get(await_id)
-                .copied()
-                .or_else(|| {
-                    target_node_id
-                        .as_deref()
-                        .and_then(|tid| start_by_node_id.get(tid).copied())
-                })
-                .or(prev_turn_end_ms)
-                .unwrap_or(record.started_at);
+        self.completed_await_ids.insert(await_id.clone());
+        let target_ref = parse_started_agent_ref(clean_user_text);
+        let target_node_id = target_ref.as_ref().map(|(a, r)| format!("{a}/{r}"));
 
-            // Start the wait visually when the parent stopped working (or when the await was
-            // registered, whichever is later — clamped to <= user_at).
-            let wait_start = prev_turn_end_ms
-                .map_or(reg_ms, |prev| prev.max(reg_ms))
-                .min(user_at);
-            let wait_end = user_at.max(wait_start);
-            let wait_dur = wait_end.saturating_sub(wait_start);
+        let reg_ms = self
+            .await_reg_at
+            .get(await_id)
+            .copied()
+            .or_else(|| {
+                target_node_id
+                    .as_deref()
+                    .and_then(|tid| self.input.start_by_node_id.get(tid).copied())
+            })
+            .or(prev_turn_end_ms)
+            .unwrap_or(self.record().started_at);
 
-            let (await_status, cause_str) = match cause {
-                Woke::Event => (TraceStatus::Completed, "event"),
-                Woke::Timer => (TraceStatus::Completed, "timer"),
-                Woke::Expired => (TraceStatus::Error, "expired"),
-                Woke::Dead => (TraceStatus::Warning, "dead"),
-                Woke::Broken => (TraceStatus::Error, "broken"),
-            };
+        // Start the wait visually when the parent stopped working (or when the await was
+        // registered, whichever is later — clamped to <= user_at).
+        let wait_start = prev_turn_end_ms
+            .map_or(reg_ms, |prev| prev.max(reg_ms))
+            .min(user_at);
+        let wait_end = user_at.max(wait_start);
 
-            let label = if let Some((target_agent, _)) = &target_ref {
-                format!("Wait for {target_agent}")
-            } else if !event.is_empty() {
-                format!("Await {event}")
+        let (await_status, cause_str) = match cause {
+            Woke::Event => (TraceStatus::Completed, "event"),
+            Woke::Timer => (TraceStatus::Completed, "timer"),
+            Woke::Expired => (TraceStatus::Error, "expired"),
+            Woke::Dead => (TraceStatus::Warning, "dead"),
+            Woke::Broken => (TraceStatus::Error, "broken"),
+        };
+
+        let label = if let Some((target_agent, _)) = &target_ref {
+            format!("Wait for {target_agent}")
+        } else if !event.is_empty() {
+            format!("Await {event}")
+        } else {
+            format!("Await ({cause_str})")
+        };
+
+        let mut detail_parts = vec![format!("Cause: {cause_str}")];
+        if !event.is_empty() {
+            detail_parts.push(format!("event: {event}"));
+        }
+        if *check {
+            detail_parts.push("check passed".to_string());
+        }
+        let note_head = head_text(clean_user_text, 200);
+        if !note_head.is_empty() {
+            detail_parts.push(note_head.clone());
+        }
+
+        let span_id = format!("{}:await:{await_id}", self.node_id);
+        if matches!(cause, Woke::Expired | Woke::Broken | Woke::Dead) {
+            let sev = if matches!(cause, Woke::Dead) {
+                "warning"
             } else {
-                format!("Await ({cause_str})")
+                "error"
             };
-
-            let mut detail_parts = Vec::new();
-            detail_parts.push(format!("Cause: {cause_str}"));
-            if !event.is_empty() {
-                detail_parts.push(format!("event: {event}"));
-            }
-            if *check {
-                detail_parts.push("check passed".to_string());
-            }
-            let note_head = head_text(&clean_user_text, 200);
-            if !note_head.is_empty() {
-                detail_parts.push(note_head.clone());
-            }
-
-            let span_id = format!("{node_id}:await:{await_id}");
-            if matches!(cause, Woke::Expired | Woke::Broken | Woke::Dead) {
-                let sev = if matches!(cause, Woke::Dead) {
-                    "warning"
+            self.push_problem(ProblemSpec {
+                id: format!("prob:{span_id}"),
+                severity: sev,
+                kind: format!("await_{cause_str}"),
+                span_id: Some(span_id.clone()),
+                at_ms: wait_end,
+                title: format!("Await {cause_str}: {label}"),
+                detail: if note_head.is_empty() {
+                    format!("Await {await_id} ended with cause '{cause_str}'")
                 } else {
-                    "error"
-                };
-                if sev == "error" {
-                    node_error_count += 1;
-                }
-                problems.push(TraceProblem {
-                    id: format!("prob:{span_id}"),
-                    severity: sev.to_string(),
-                    kind: format!("await_{cause_str}"),
-                    node_id: node_id.clone(),
-                    span_id: Some(span_id.clone()),
-                    agent: record.agent.clone(),
-                    run_id: record.id.clone(),
-                    at_ms: wait_end,
-                    title: format!("Await {cause_str}: {label}"),
-                    detail: if note_head.is_empty() {
-                        format!("Await {await_id} ended with cause '{cause_str}'")
-                    } else {
-                        note_head
-                    },
-                });
-            }
-
-            spans.push(TraceSpan {
-                id: span_id,
-                kind: TraceSpanKind::Await,
-                label,
-                detail: Some(detail_parts.join(" · ")),
-                status: await_status,
-                start_ms: wait_start,
-                end_ms: wait_end,
-                duration_ms: wait_dur,
-                engine_duration_ms: None,
-                trigger: None,
-                turn_index: Some(turn_idx),
-                num_rounds: None,
-                input_tokens: None,
-                output_tokens: None,
-                cost_micro_usd: None,
-                terminal_reason: None,
-                error: if matches!(cause, Woke::Expired | Woke::Broken) {
-                    Some(format!("Await ended as {cause_str}"))
-                } else {
-                    None
+                    note_head
                 },
-                prompt_preview: None,
-                answer_preview: None,
-                target_node_id,
-                await_id: Some(await_id.clone()),
-                await_cause: Some(cause_str.to_string()),
-                await_event: if event.is_empty() {
-                    None
-                } else {
-                    Some(event.clone())
-                },
-                check_fails: None,
-                check_broken: None,
-                ask_id: None,
-                answered_by: None,
-                tools: Vec::new(),
-                events: Vec::new(),
             });
         }
 
-        // Extract tools & platform events from this assistant turn.
-        let turn_span_id = format!("{node_id}:turn:{turn_idx}");
-        let mut tools: Vec<TraceTool> = Vec::new();
-        let mut events: Vec<TraceEvent> = Vec::new();
-        let mut turn_has_tool_error = false;
+        let mut span = TraceSpan::new(
+            span_id,
+            TraceSpanKind::Await,
+            label,
+            await_status,
+            wait_start,
+            wait_end,
+        );
+        span.detail = Some(detail_parts.join(" · "));
+        span.turn_index = Some(turn_idx);
+        span.error = if matches!(cause, Woke::Expired | Woke::Broken) {
+            Some(format!("Await ended as {cause_str}"))
+        } else {
+            None
+        };
+        span.target_node_id = target_node_id;
+        span.await_id = Some(await_id.clone());
+        span.await_cause = Some(cause_str.to_string());
+        span.await_event = (!event.is_empty()).then(|| event.clone());
+        self.spans.push(span);
+    }
 
-        if let Some(a) = assistant_opt {
-            let tool_steps: Vec<(usize, &str, &str, ToolStatus, &str)> = a
-                .steps
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, s)| match s {
-                    Step::Tool {
-                        name,
-                        input,
-                        status,
-                        output,
-                    } => Some((idx, name.as_str(), input.as_str(), *status, output.as_str())),
-                    _ => None,
-                })
-                .collect();
+    fn extract_turn_tools(
+        &mut self,
+        turn_span_id: &str,
+        assistant: &Turn,
+        turn_start_ms: u64,
+        turn_end_ms: u64,
+    ) -> (Vec<TraceTool>, bool) {
+        let tool_steps: Vec<(&str, &str, ToolStatus, &str)> = assistant
+            .steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Tool {
+                    name,
+                    input,
+                    status,
+                    output,
+                } => Some((name.as_str(), input.as_str(), *status, output.as_str())),
+                _ => None,
+            })
+            .collect();
 
-            let turn_dur = turn_end_ms.saturating_sub(turn_start_ms);
-            let total_tools_in_turn = tool_steps.len();
+        let turn_dur = turn_end_ms.saturating_sub(turn_start_ms);
+        let total_tools = tool_steps.len();
+        let mut tools = Vec::with_capacity(total_tools);
+        let mut has_tool_error = false;
 
-            for (slot_idx, (_, name, input, status, output)) in tool_steps.into_iter().enumerate() {
-                total_tool_count += 1;
-                let (t_start, t_end) = if total_tools_in_turn > 0 && turn_dur > 0 {
-                    let s = turn_start_ms.saturating_add(
-                        turn_dur.saturating_mul(slot_idx as u64) / total_tools_in_turn as u64,
-                    );
-                    let e = turn_start_ms.saturating_add(
-                        turn_dur.saturating_mul((slot_idx + 1) as u64) / total_tools_in_turn as u64,
-                    );
-                    (s, e.max(s))
-                } else {
-                    (turn_start_ms, turn_end_ms)
-                };
+        for (slot_idx, (name, input, status, output)) in tool_steps.into_iter().enumerate() {
+            let (t_start, t_end) = if total_tools > 0 && turn_dur > 0 {
+                let s = turn_start_ms
+                    .saturating_add(turn_dur.saturating_mul(slot_idx as u64) / total_tools as u64);
+                let e = turn_start_ms.saturating_add(
+                    turn_dur.saturating_mul((slot_idx + 1) as u64) / total_tools as u64,
+                );
+                (s, e.max(s))
+            } else {
+                (turn_start_ms, turn_end_ms)
+            };
 
-                let status_str = match status {
-                    ToolStatus::Running => "running",
-                    ToolStatus::Ok => "ok",
-                    ToolStatus::Error => "error",
-                    ToolStatus::Unanswered => "unanswered",
-                };
-                let tool_id = format!("{turn_span_id}:tool:{slot_idx}");
-                let output_preview = if output.trim().is_empty() {
-                    None
-                } else {
-                    Some(head_text(output, 320))
-                };
+            let status_str = match status {
+                ToolStatus::Running => "running",
+                ToolStatus::Ok => "ok",
+                ToolStatus::Error => "error",
+                ToolStatus::Unanswered => "unanswered",
+            };
+            let tool_id = format!("{turn_span_id}:tool:{slot_idx}");
+            let output_preview = (!output.trim().is_empty()).then(|| head_text(output, 320));
 
-                if matches!(status, ToolStatus::Error) {
-                    turn_has_tool_error = true;
-                    node_error_count += 1;
-                    problems.push(TraceProblem {
-                        id: format!("prob:{tool_id}"),
-                        severity: "error".to_string(),
-                        kind: "tool_error".to_string(),
-                        node_id: node_id.clone(),
-                        span_id: Some(turn_span_id.clone()),
-                        agent: record.agent.clone(),
-                        run_id: record.id.clone(),
-                        at_ms: t_end,
-                        title: format!("Tool failed: {name}"),
-                        detail: output_preview
-                            .clone()
-                            .unwrap_or_else(|| format!("Tool `{name}` returned an error")),
-                    });
-                } else if matches!(status, ToolStatus::Unanswered) {
-                    problems.push(TraceProblem {
-                        id: format!("prob:{tool_id}"),
-                        severity: "warning".to_string(),
-                        kind: "tool_unanswered".to_string(),
-                        node_id: node_id.clone(),
-                        span_id: Some(turn_span_id.clone()),
-                        agent: record.agent.clone(),
-                        run_id: record.id.clone(),
-                        at_ms: t_end,
-                        title: format!("Interrupted tool: {name}"),
-                        detail: format!(
-                            "Run stopped while tool `{name}` was still in flight ({})",
-                            head_text(input, 120)
-                        ),
-                    });
-                }
-
-                tools.push(TraceTool {
-                    id: tool_id,
-                    index: slot_idx,
-                    name: name.to_string(),
-                    input: head_text(input, 200),
-                    status: status_str.to_string(),
-                    output_preview,
-                    start_ms: t_start,
-                    end_ms: t_end,
-                    estimated: true,
+            if matches!(status, ToolStatus::Error) {
+                has_tool_error = true;
+                self.push_problem(ProblemSpec {
+                    id: format!("prob:{tool_id}"),
+                    severity: "error",
+                    kind: "tool_error".to_string(),
+                    span_id: Some(turn_span_id.to_string()),
+                    at_ms: t_end,
+                    title: format!("Tool failed: {name}"),
+                    detail: output_preview
+                        .clone()
+                        .unwrap_or_else(|| format!("Tool `{name}` returned an error")),
+                });
+            } else if matches!(status, ToolStatus::Unanswered) {
+                self.push_problem(ProblemSpec {
+                    id: format!("prob:{tool_id}"),
+                    severity: "warning",
+                    kind: "tool_unanswered".to_string(),
+                    span_id: Some(turn_span_id.to_string()),
+                    at_ms: t_end,
+                    title: format!("Interrupted tool: {name}"),
+                    detail: format!(
+                        "Run stopped while tool `{name}` was still in flight ({})",
+                        head_text(input, 120)
+                    ),
                 });
             }
 
-            // Platform events inside this turn.
-            let step_total = a.steps.len().max(1);
-            for (step_idx, step) in a.steps.iter().enumerate() {
-                if let Step::Event {
-                    name,
-                    event_type,
-                    metadata,
-                } = step
-                {
-                    if event_type == "turn.started" {
-                        continue;
-                    }
-                    let target_node = if event_type == "agent.started" {
-                        match (
-                            metadata.get("agent").and_then(Value::as_str),
-                            metadata.get("run_id").and_then(Value::as_str),
-                        ) {
-                            (Some(ca), Some(cr)) => Some(format!("{ca}/{cr}")),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-
-                    let exact_at = metadata.get("at").and_then(Value::as_u64).or_else(|| {
-                        target_node
-                            .as_deref()
-                            .and_then(|tid| start_by_node_id.get(tid).copied())
-                    });
-                    let (at_ms, estimated) = match exact_at {
-                        Some(ts) => (ts, false),
-                        None => {
-                            let est = turn_start_ms.saturating_add(
-                                turn_dur.saturating_mul(step_idx as u64) / step_total as u64,
-                            );
-                            (est, true)
-                        }
-                    };
-
-                    if event_type == "await.registered"
-                        && let Some(aw_id) = metadata.get("id").and_then(Value::as_str)
-                    {
-                        await_reg_at.insert(aw_id.to_string(), at_ms);
-                    }
-
-                    events.push(TraceEvent {
-                        name: name.clone(),
-                        event_type: event_type.clone(),
-                        at_ms,
-                        estimated,
-                        target_node_id: target_node,
-                        detail: if metadata.is_null() {
-                            None
-                        } else {
-                            Some(head_text(&metadata.to_string(), 180))
-                        },
-                    });
-                }
-            }
+            tools.push(TraceTool {
+                id: tool_id,
+                index: slot_idx,
+                name: name.to_string(),
+                input: head_text(input, 200),
+                status: status_str.to_string(),
+                output_preview,
+                start_ms: t_start,
+                end_ms: t_end,
+                estimated: true,
+            });
         }
 
-        let is_turn_error = metrics.is_some_and(|m| m.is_error);
-        let terminal_reason = metrics.and_then(|m| m.terminal_reason.clone());
-        let permission_denials = metrics
-            .map(|m| m.permission_denials.as_slice())
-            .unwrap_or(&[]);
+        (tools, has_tool_error)
+    }
 
-        if is_turn_error {
-            node_error_count += 1;
+    fn extract_turn_events(
+        &mut self,
+        assistant: &Turn,
+        turn_start_ms: u64,
+        turn_end_ms: u64,
+    ) -> Vec<TraceEvent> {
+        let turn_dur = turn_end_ms.saturating_sub(turn_start_ms);
+        let step_total = assistant.steps.len().max(1);
+        let mut events = Vec::new();
+
+        for (step_idx, step) in assistant.steps.iter().enumerate() {
+            let Step::Event {
+                name,
+                event_type,
+                metadata,
+            } = step
+            else {
+                continue;
+            };
+            if event_type == "turn.started" {
+                continue;
+            }
+            let target_node = if event_type == "agent.started" {
+                match (
+                    metadata.get("agent").and_then(Value::as_str),
+                    metadata.get("run_id").and_then(Value::as_str),
+                ) {
+                    (Some(ca), Some(cr)) => Some(format!("{ca}/{cr}")),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            let exact_at = metadata.get("at").and_then(Value::as_u64).or_else(|| {
+                target_node
+                    .as_deref()
+                    .and_then(|tid| self.input.start_by_node_id.get(tid).copied())
+            });
+            let (at_ms, estimated) = if let Some(ts) = exact_at {
+                (ts, false)
+            } else {
+                let est = turn_start_ms
+                    .saturating_add(turn_dur.saturating_mul(step_idx as u64) / step_total as u64);
+                (est, true)
+            };
+
+            if event_type == "await.registered"
+                && let Some(aw_id) = metadata.get("id").and_then(Value::as_str)
+            {
+                self.await_reg_at.insert(aw_id.to_string(), at_ms);
+            }
+
+            events.push(TraceEvent {
+                name: name.clone(),
+                event_type: event_type.clone(),
+                at_ms,
+                estimated,
+                target_node_id: target_node,
+                detail: (!metadata.is_null()).then(|| head_text(&metadata.to_string(), 180)),
+            });
+        }
+
+        events
+    }
+
+    fn record_turn_problems(
+        &mut self,
+        turn_idx: usize,
+        turn_span_id: &str,
+        turn_end_ms: u64,
+        assistant_opt: Option<&Turn>,
+        metrics: Option<&crate::TurnMetrics>,
+    ) {
+        let Some(m) = metrics else { return };
+        if m.is_error {
             let answer_head = assistant_opt
                 .map(|a| head_text(&a.text, 240))
                 .unwrap_or_default();
-            problems.push(TraceProblem {
+            self.push_problem(ProblemSpec {
                 id: format!("prob:{turn_span_id}:err"),
-                severity: "error".to_string(),
+                severity: "error",
                 kind: "turn_error".to_string(),
-                node_id: node_id.clone(),
-                span_id: Some(turn_span_id.clone()),
-                agent: record.agent.clone(),
-                run_id: record.id.clone(),
+                span_id: Some(turn_span_id.to_string()),
                 at_ms: turn_end_ms,
                 title: format!(
                     "Turn {} failed{}",
                     turn_idx + 1,
-                    terminal_reason
+                    m.terminal_reason
                         .as_deref()
                         .map(|r| format!(" ({r})"))
                         .unwrap_or_default()
@@ -1283,487 +1571,288 @@ fn build_node(
                 },
             });
         }
-        if !permission_denials.is_empty() {
-            problems.push(TraceProblem {
+        if !m.permission_denials.is_empty() {
+            self.push_problem(ProblemSpec {
                 id: format!("prob:{turn_span_id}:perm"),
-                severity: "warning".to_string(),
+                severity: "warning",
                 kind: "permission_denied".to_string(),
-                node_id: node_id.clone(),
-                span_id: Some(turn_span_id.clone()),
-                agent: record.agent.clone(),
-                run_id: record.id.clone(),
+                span_id: Some(turn_span_id.to_string()),
                 at_ms: turn_end_ms,
-                title: format!("Permission denied ({})", permission_denials.join(", ")),
+                title: format!("Permission denied ({})", m.permission_denials.join(", ")),
                 detail: format!(
                     "Blocked tools on turn {}: {}",
                     turn_idx + 1,
-                    permission_denials.join(", ")
+                    m.permission_denials.join(", ")
                 ),
             });
         }
+    }
 
-        let turn_status = if is_live_turn {
-            TraceStatus::Running
-        } else if is_turn_error {
-            TraceStatus::Error
-        } else if turn_has_tool_error || !permission_denials.is_empty() {
-            TraceStatus::Warning
-        } else {
-            TraceStatus::Completed
-        };
+    fn push_active_await_spans(&mut self) {
+        let started_at = self.record().started_at;
+        let now = self.input.now;
 
-        let turn_dur_ms = turn_end_ms.saturating_sub(turn_start_ms);
-        turn_active_sum = turn_active_sum.saturating_add(turn_dur_ms);
-
-        if let Some(m) = metrics {
-            if let Some(c) = m.cost_micro_usd {
-                turn_cost_sum = turn_cost_sum.saturating_add(c);
-                has_turn_cost = true;
+        for aw in &self.input.conv.active_awaits {
+            if self.completed_await_ids.contains(&aw.id) {
+                continue;
             }
-            if let Some(t) = m.input_tokens {
-                in_tokens_sum = in_tokens_sum.saturating_add(t);
-                has_in_tokens = true;
-            }
-            if let Some(t) = m.output_tokens {
-                out_tokens_sum = out_tokens_sum.saturating_add(t);
-                has_out_tokens = true;
-            }
-        }
-
-        let prompt_preview = if clean_user_text.trim().is_empty() {
-            None
-        } else {
-            Some(head_text(&clean_user_text, 240))
-        };
-        let answer_preview = assistant_opt
-            .map(|a| head_text(&a.text, 240))
-            .filter(|s| !s.is_empty());
-
-        let turn_label = match trigger.as_str() {
-            "launch" => format!("Turn {} · Launch", turn_idx + 1),
-            "await" => format!("Turn {} · Woken by await", turn_idx + 1),
-            "answer" => format!("Turn {} · After answer", turn_idx + 1),
-            "goal_check" => format!("Turn {} · Goal check", turn_idx + 1),
-            _ => format!("Turn {}", turn_idx + 1),
-        };
-
-        spans.push(TraceSpan {
-            id: turn_span_id,
-            kind: TraceSpanKind::Turn,
-            label: turn_label,
-            detail: prompt_preview.clone(),
-            status: turn_status,
-            start_ms: turn_start_ms,
-            end_ms: turn_end_ms,
-            duration_ms: turn_dur_ms,
-            engine_duration_ms,
-            trigger: Some(trigger),
-            turn_index: Some(turn_idx),
-            num_rounds: metrics.and_then(|m| m.num_turns),
-            input_tokens: metrics.and_then(|m| m.input_tokens),
-            output_tokens: metrics.and_then(|m| m.output_tokens),
-            cost_micro_usd: metrics.and_then(|m| m.cost_micro_usd),
-            terminal_reason: terminal_reason.clone(),
-            error: if is_turn_error {
-                terminal_reason.or_else(|| answer_preview.clone())
+            let target_ref = await_target_agent(aw);
+            let target_node_id = target_ref.as_ref().map(|(a, r)| format!("{a}/{r}"));
+            let start_ms = aw.created_at.saturating_mul(1_000).max(started_at);
+            let end_ms = now.max(start_ms);
+            let label = if let Some((target_agent, _)) = &target_ref {
+                format!("Waiting for {target_agent}")
             } else {
-                None
-            },
-            prompt_preview,
-            answer_preview,
-            target_node_id: None,
-            await_id: None,
-            await_cause: None,
-            await_event: None,
-            check_fails: None,
-            check_broken: None,
-            ask_id: None,
-            answered_by: None,
-            tools,
-            events,
-        });
+                format!("Waiting: {}", head_text(&aw.describe(), 80))
+            };
 
-        prev_turn_end_ms = Some(turn_end_ms);
-    }
-
-    // Add active (still pending) awaits.
-    for aw in &conv.active_awaits {
-        if completed_await_ids.contains(&aw.id) {
-            continue;
-        }
-        let target_ref = await_target_agent(aw);
-        let target_node_id = target_ref.as_ref().map(|(a, r)| format!("{a}/{r}"));
-        let start_ms = aw.created_at.saturating_mul(1_000).max(record.started_at);
-        let end_ms = now.max(start_ms);
-        let dur = end_ms.saturating_sub(start_ms);
-        let label = if let Some((target_agent, _)) = &target_ref {
-            format!("Waiting for {target_agent}")
-        } else {
-            format!("Waiting: {}", head_text(&aw.describe(), 80))
-        };
-
-        let is_broken = aw.broken > 0;
-        let is_failing = aw.fails >= FAILING_AWAIT_WARN_THRESHOLD;
-        let status = if is_broken {
-            TraceStatus::Error
-        } else if is_failing {
-            TraceStatus::Warning
-        } else {
-            TraceStatus::Waiting
-        };
-
-        let span_id = format!("{node_id}:await:{}", aw.id);
-        let mut detail_parts = vec![aw.describe()];
-        if !aw.note.trim().is_empty() {
-            detail_parts.push(head_text(&aw.note, 200));
-        }
-        if let Some(last) = &aw.last_check
-            && !last.output.trim().is_empty()
-        {
-            detail_parts.push(format!("Last check: {}", head_text(&last.output, 160)));
-        }
-
-        if is_broken {
-            node_error_count += 1;
-            problems.push(TraceProblem {
-                id: format!("prob:{span_id}"),
-                severity: "error".to_string(),
-                kind: "await_broken".to_string(),
-                node_id: node_id.clone(),
-                span_id: Some(span_id.clone()),
-                agent: record.agent.clone(),
-                run_id: record.id.clone(),
-                at_ms: end_ms,
-                title: format!("Await check broken ({}x): {label}", aw.broken),
-                detail: detail_parts.join(" · "),
-            });
-        } else if is_failing {
-            problems.push(TraceProblem {
-                id: format!("prob:{span_id}"),
-                severity: "warning".to_string(),
-                kind: "await_failing".to_string(),
-                node_id: node_id.clone(),
-                span_id: Some(span_id.clone()),
-                agent: record.agent.clone(),
-                run_id: record.id.clone(),
-                at_ms: end_ms,
-                title: format!("Await check failing ({}x): {label}", aw.fails),
-                detail: detail_parts.join(" · "),
-            });
-        }
-
-        spans.push(TraceSpan {
-            id: span_id,
-            kind: TraceSpanKind::Await,
-            label,
-            detail: Some(detail_parts.join(" · ")),
-            status,
-            start_ms,
-            end_ms,
-            duration_ms: dur,
-            engine_duration_ms: None,
-            trigger: None,
-            turn_index: None,
-            num_rounds: None,
-            input_tokens: None,
-            output_tokens: None,
-            cost_micro_usd: None,
-            terminal_reason: None,
-            error: if is_broken {
-                aw.last_check.as_ref().map(|c| head_text(&c.output, 200))
+            let is_broken = aw.broken > 0;
+            let is_failing = aw.fails >= FAILING_AWAIT_WARN_THRESHOLD;
+            let status = if is_broken {
+                TraceStatus::Error
+            } else if is_failing {
+                TraceStatus::Warning
             } else {
-                None
-            },
-            prompt_preview: None,
-            answer_preview: None,
-            target_node_id,
-            await_id: Some(aw.id.clone()),
-            await_cause: Some("pending".to_string()),
-            await_event: if aw.events.is_empty() {
-                None
-            } else {
-                Some(aw.events.join(", "))
-            },
-            check_fails: (aw.fails > 0).then_some(aw.fails),
-            check_broken: (aw.broken > 0).then_some(aw.broken),
-            ask_id: None,
-            answered_by: None,
-            tools: Vec::new(),
-            events: Vec::new(),
-        });
-    }
+                TraceStatus::Waiting
+            };
 
-    // Add retired awaits (retired without waking).
-    for ret in &conv.retired_awaits {
-        if completed_await_ids.contains(&ret.id) {
-            continue;
-        }
-        let end_ms = ret.at.saturating_mul(1_000).max(record.started_at);
-        let start_ms = await_reg_at
-            .get(&ret.id)
-            .copied()
-            .unwrap_or(end_ms)
-            .min(end_ms);
-        spans.push(TraceSpan {
-            id: format!("{node_id}:await-retired:{}", ret.id),
-            kind: TraceSpanKind::Await,
-            label: "Await retired".to_string(),
-            detail: Some(head_text(&ret.reason, 220)),
-            status: TraceStatus::Warning,
-            start_ms,
-            end_ms,
-            duration_ms: end_ms.saturating_sub(start_ms),
-            engine_duration_ms: None,
-            trigger: None,
-            turn_index: None,
-            num_rounds: None,
-            input_tokens: None,
-            output_tokens: None,
-            cost_micro_usd: None,
-            terminal_reason: None,
-            error: None,
-            prompt_preview: None,
-            answer_preview: None,
-            target_node_id: None,
-            await_id: Some(ret.id.clone()),
-            await_cause: Some("retired".to_string()),
-            await_event: None,
-            check_fails: None,
-            check_broken: None,
-            ask_id: None,
-            answered_by: None,
-            tools: Vec::new(),
-            events: Vec::new(),
-        });
-    }
-
-    // Add human asks (both settled & pending).
-    for ask in &conv.asks {
-        let start_ms = ask.asked_at.max(record.started_at);
-        let (end_ms, status, answered_by) = match &ask.answer {
-            Some(ans) => {
-                let by = match ans.by {
-                    AnsweredBy::Human => "human",
-                    AnsweredBy::Default => "default",
-                };
-                let st = if matches!(ans.by, AnsweredBy::Default) {
-                    TraceStatus::Warning
-                } else {
-                    TraceStatus::Completed
-                };
-                (ans.at.max(start_ms), st, by)
+            let span_id = format!("{}:await:{}", self.node_id, aw.id);
+            let mut detail_parts = vec![aw.describe()];
+            if !aw.note.trim().is_empty() {
+                detail_parts.push(head_text(&aw.note, 200));
             }
-            None => (now.max(start_ms), TraceStatus::Waiting, "pending"),
-        };
-        let span_id = format!("{node_id}:ask:{}", ask.id);
-        let headline = ask.headline();
-        let mut detail_parts = Vec::new();
-        if !ask.note.trim().is_empty() {
-            detail_parts.push(head_text(&ask.note, 180));
-        }
-        if let Some(ans) = &ask.answer {
-            detail_parts.push(format!(
-                "Answered by {answered_by}: {}",
-                head_text(&ans.replies.join(" / "), 160)
-            ));
-        } else {
-            detail_parts.push("Waiting for human answer".to_string());
-            problems.push(TraceProblem {
-                id: format!("prob:{span_id}"),
-                severity: "warning".to_string(),
-                kind: "ask_pending".to_string(),
-                node_id: node_id.clone(),
-                span_id: Some(span_id.clone()),
-                agent: record.agent.clone(),
-                run_id: record.id.clone(),
-                at_ms: start_ms,
-                title: format!("Waiting for answer: {}", head_text(&headline, 80)),
-                detail: if ask.note.trim().is_empty() {
-                    headline.clone()
-                } else {
-                    head_text(&ask.note, 200)
-                },
-            });
-        }
+            if let Some(last) = &aw.last_check
+                && !last.output.trim().is_empty()
+            {
+                detail_parts.push(format!("Last check: {}", head_text(&last.output, 160)));
+            }
+            let detail = detail_parts.join(" · ");
 
-        spans.push(TraceSpan {
-            id: span_id,
-            kind: TraceSpanKind::Ask,
-            label: format!("Ask: {}", head_text(&headline, 72)),
-            detail: Some(detail_parts.join(" · ")),
-            status,
-            start_ms,
-            end_ms,
-            duration_ms: end_ms.saturating_sub(start_ms),
-            engine_duration_ms: None,
-            trigger: None,
-            turn_index: None,
-            num_rounds: None,
-            input_tokens: None,
-            output_tokens: None,
-            cost_micro_usd: None,
-            terminal_reason: None,
-            error: None,
-            prompt_preview: None,
-            answer_preview: None,
-            target_node_id: None,
-            await_id: None,
-            await_cause: None,
-            await_event: None,
-            check_fails: None,
-            check_broken: None,
-            ask_id: Some(ask.id.clone()),
-            answered_by: Some(answered_by.to_string()),
-            tools: Vec::new(),
-            events: Vec::new(),
-        });
+            if is_broken {
+                self.push_problem(ProblemSpec {
+                    id: format!("prob:{span_id}"),
+                    severity: "error",
+                    kind: "await_broken".to_string(),
+                    span_id: Some(span_id.clone()),
+                    at_ms: end_ms,
+                    title: format!("Await check broken ({}x): {label}", aw.broken),
+                    detail: detail.clone(),
+                });
+            } else if is_failing {
+                self.push_problem(ProblemSpec {
+                    id: format!("prob:{span_id}"),
+                    severity: "warning",
+                    kind: "await_failing".to_string(),
+                    span_id: Some(span_id.clone()),
+                    at_ms: end_ms,
+                    title: format!("Await check failing ({}x): {label}", aw.fails),
+                    detail: detail.clone(),
+                });
+            }
+
+            let mut span = TraceSpan::new(
+                span_id,
+                TraceSpanKind::Await,
+                label,
+                status,
+                start_ms,
+                end_ms,
+            );
+            span.detail = Some(detail);
+            span.error = is_broken
+                .then(|| aw.last_check.as_ref().map(|c| head_text(&c.output, 200)))
+                .flatten();
+            span.target_node_id = target_node_id;
+            span.await_id = Some(aw.id.clone());
+            span.await_cause = Some("pending".to_string());
+            span.await_event = (!aw.events.is_empty()).then(|| aw.events.join(", "));
+            span.check_fails = (aw.fails > 0).then_some(aw.fails);
+            span.check_broken = (aw.broken > 0).then_some(aw.broken);
+            self.spans.push(span);
+        }
     }
 
-    // Add currently queued user messages as waiting spans.
-    for (q_idx, q) in queued_turns.iter().enumerate() {
-        let start_ms = q.at.max(prev_turn_end_ms.unwrap_or(record.started_at));
-        let end_ms = now.max(start_ms);
-        spans.push(TraceSpan {
-            id: format!("{node_id}:queued:{q_idx}"),
-            kind: TraceSpanKind::QueueWait,
-            label: "Queued message".to_string(),
-            detail: Some(head_text(&q.text, 180)),
-            status: TraceStatus::Waiting,
-            start_ms,
-            end_ms,
-            duration_ms: end_ms.saturating_sub(start_ms),
-            engine_duration_ms: None,
-            trigger: Some("queued".to_string()),
-            turn_index: None,
-            num_rounds: None,
-            input_tokens: None,
-            output_tokens: None,
-            cost_micro_usd: None,
-            terminal_reason: None,
-            error: None,
-            prompt_preview: Some(head_text(&q.text, 180)),
-            answer_preview: None,
-            target_node_id: None,
-            await_id: None,
-            await_cause: None,
-            await_event: None,
-            check_fails: None,
-            check_broken: None,
-            ask_id: None,
-            answered_by: None,
-            tools: Vec::new(),
-            events: Vec::new(),
-        });
+    fn push_retired_await_spans(&mut self) {
+        let started_at = self.record().started_at;
+        for ret in &self.input.conv.retired_awaits {
+            if self.completed_await_ids.contains(&ret.id) {
+                continue;
+            }
+            let end_ms = ret.at.saturating_mul(1_000).max(started_at);
+            let start_ms = self
+                .await_reg_at
+                .get(&ret.id)
+                .copied()
+                .unwrap_or(end_ms)
+                .min(end_ms);
+            let mut span = TraceSpan::new(
+                format!("{}:await-retired:{}", self.node_id, ret.id),
+                TraceSpanKind::Await,
+                "Await retired".to_string(),
+                TraceStatus::Warning,
+                start_ms,
+                end_ms,
+            );
+            span.detail = Some(head_text(&ret.reason, 220));
+            span.await_id = Some(ret.id.clone());
+            span.await_cause = Some("retired".to_string());
+            self.spans.push(span);
+        }
     }
 
-    // Fill unexplained gaps between consecutive turns with `Idle` spans when no Await/Ask/QueueWait
-    // already covers that gap.
-    let turn_windows: Vec<(u64, u64, Option<String>)> = spans
-        .iter()
-        .filter(|s| s.kind == TraceSpanKind::Turn)
-        .map(|s| (s.start_ms, s.end_ms, s.trigger.clone()))
-        .collect();
-    let explicit_waits: Vec<(u64, u64)> = spans
-        .iter()
-        .filter(|s| {
-            matches!(
-                s.kind,
-                TraceSpanKind::Await | TraceSpanKind::Ask | TraceSpanKind::QueueWait
-            )
-        })
-        .map(|s| (s.start_ms, s.end_ms))
-        .collect();
+    fn push_ask_spans(&mut self) {
+        let started_at = self.record().started_at;
+        let now = self.input.now;
 
-    let mut idle_spans = Vec::new();
-    for pair in turn_windows.windows(2) {
-        let gap_start = pair[0].1;
-        let gap_end = pair[1].0;
-        if gap_end <= gap_start.saturating_add(MIN_GAP_MS) {
-            continue;
+        for ask in &self.input.conv.asks {
+            let start_ms = ask.asked_at.max(started_at);
+            let (end_ms, status, answered_by) = match &ask.answer {
+                Some(ans) => {
+                    let by = match ans.by {
+                        AnsweredBy::Human => "human",
+                        AnsweredBy::Default => "default",
+                    };
+                    let st = if matches!(ans.by, AnsweredBy::Default) {
+                        TraceStatus::Warning
+                    } else {
+                        TraceStatus::Completed
+                    };
+                    (ans.at.max(start_ms), st, by)
+                }
+                None => (now.max(start_ms), TraceStatus::Waiting, "pending"),
+            };
+
+            let span_id = format!("{}:ask:{}", self.node_id, ask.id);
+            let headline = ask.headline();
+            let mut detail_parts = Vec::new();
+            if !ask.note.trim().is_empty() {
+                detail_parts.push(head_text(&ask.note, 180));
+            }
+            if let Some(ans) = &ask.answer {
+                detail_parts.push(format!(
+                    "Answered by {answered_by}: {}",
+                    head_text(&ans.replies.join(" / "), 160)
+                ));
+            } else {
+                detail_parts.push("Waiting for human answer".to_string());
+                self.push_problem(ProblemSpec {
+                    id: format!("prob:{span_id}"),
+                    severity: "warning",
+                    kind: "ask_pending".to_string(),
+                    span_id: Some(span_id.clone()),
+                    at_ms: start_ms,
+                    title: format!("Waiting for answer: {}", head_text(&headline, 80)),
+                    detail: if ask.note.trim().is_empty() {
+                        headline.clone()
+                    } else {
+                        head_text(&ask.note, 200)
+                    },
+                });
+            }
+
+            let mut span = TraceSpan::new(
+                span_id,
+                TraceSpanKind::Ask,
+                format!("Ask: {}", head_text(&headline, 72)),
+                status,
+                start_ms,
+                end_ms,
+            );
+            span.detail = Some(detail_parts.join(" · "));
+            span.ask_id = Some(ask.id.clone());
+            span.answered_by = Some(answered_by.to_string());
+            self.spans.push(span);
         }
-        let covered = explicit_waits
+    }
+
+    fn push_queued_turn_spans(&mut self, queued_turns: &[&Turn], prev_turn_end_ms: Option<u64>) {
+        let base_start = prev_turn_end_ms.unwrap_or(self.record().started_at);
+        let now = self.input.now;
+
+        for (q_idx, q) in queued_turns.iter().enumerate() {
+            let start_ms = q.at.max(base_start);
+            let end_ms = now.max(start_ms);
+            let preview = head_text(&q.text, 180);
+            let mut span = TraceSpan::new(
+                format!("{}:queued:{q_idx}", self.node_id),
+                TraceSpanKind::QueueWait,
+                "Queued message".to_string(),
+                TraceStatus::Waiting,
+                start_ms,
+                end_ms,
+            );
+            span.detail = Some(preview.clone());
+            span.trigger = Some("queued".to_string());
+            span.prompt_preview = Some(preview);
+            self.spans.push(span);
+        }
+    }
+
+    fn push_idle_gap_spans(&mut self) {
+        let turn_windows: Vec<(u64, u64, Option<String>)> = self
+            .spans
             .iter()
-            .any(|&(ws, we)| ws <= gap_end && we >= gap_start);
-        if covered {
-            continue;
-        }
-        let next_trigger = pair[1].2.as_deref().unwrap_or("user");
-        let label = match next_trigger {
-            "goal_check" => "Idle before goal check",
-            "user" => "Idle (waiting for reply)",
-            _ => "Idle between turns",
-        };
-        idle_spans.push(TraceSpan {
-            id: format!("{node_id}:idle:{gap_start}"),
-            kind: TraceSpanKind::Idle,
-            label: label.to_string(),
-            detail: Some(format!(
+            .filter(|s| s.kind == TraceSpanKind::Turn)
+            .map(|s| (s.start_ms, s.end_ms, s.trigger.clone()))
+            .collect();
+        let explicit_waits: Vec<(u64, u64)> = self
+            .spans
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    TraceSpanKind::Await | TraceSpanKind::Ask | TraceSpanKind::QueueWait
+                )
+            })
+            .map(|s| (s.start_ms, s.end_ms))
+            .collect();
+
+        let mut idle_spans = Vec::new();
+        for pair in turn_windows.windows(2) {
+            let gap_start = pair[0].1;
+            let gap_end = pair[1].0;
+            if gap_end <= gap_start.saturating_add(MIN_GAP_MS) {
+                continue;
+            }
+            let covered = explicit_waits
+                .iter()
+                .any(|&(ws, we)| ws <= gap_end && we >= gap_start);
+            if covered {
+                continue;
+            }
+            let next_trigger = pair[1].2.as_deref().unwrap_or("user");
+            let label = match next_trigger {
+                "goal_check" => "Idle before goal check",
+                "user" => "Idle (waiting for reply)",
+                _ => "Idle between turns",
+            };
+            let mut span = TraceSpan::new(
+                format!("{}:idle:{gap_start}", self.node_id),
+                TraceSpanKind::Idle,
+                label.to_string(),
+                TraceStatus::Completed,
+                gap_start,
+                gap_end,
+            );
+            span.detail = Some(format!(
                 "No active execution for {}",
                 format_ms(gap_end.saturating_sub(gap_start))
-            )),
-            status: TraceStatus::Completed,
-            start_ms: gap_start,
-            end_ms: gap_end,
-            duration_ms: gap_end.saturating_sub(gap_start),
-            engine_duration_ms: None,
-            trigger: None,
-            turn_index: None,
-            num_rounds: None,
-            input_tokens: None,
-            output_tokens: None,
-            cost_micro_usd: None,
-            terminal_reason: None,
-            error: None,
-            prompt_preview: None,
-            answer_preview: None,
-            target_node_id: None,
-            await_id: None,
-            await_cause: None,
-            await_event: None,
-            check_fails: None,
-            check_broken: None,
-            ask_id: None,
-            answered_by: None,
-            tools: Vec::new(),
-            events: Vec::new(),
-        });
+            ));
+            idle_spans.push(span);
+        }
+        self.spans.extend(idle_spans);
     }
-    spans.extend(idle_spans);
 
-    // Sort spans chronologically (turns before coincident waits/idle on tie).
-    spans.sort_by(|a, b| {
-        a.start_ms
-            .cmp(&b.start_ms)
-            .then_with(|| span_kind_order(a.kind).cmp(&span_kind_order(b.kind)))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-
-    // Compute node bounds & status.
-    let has_pending_wait = !conv.active_awaits.is_empty()
-        || conv.asks.iter().any(Ask::pending)
-        || !queued_turns.is_empty();
-    let max_span_end = spans.iter().map(|s| s.end_ms).max().unwrap_or(0);
-    let outcome_end = record.outcome.as_ref().map_or(0, |o| o.noted_at);
-    let start_ms = record.started_at;
-    let end_ms = if conv.running || has_pending_wait {
-        now.max(max_span_end)
-            .max(record.last_activity)
-            .max(start_ms)
-    } else {
-        max_span_end
-            .max(outcome_end)
-            .max(record.last_activity)
-            .max(start_ms)
-    };
-    let duration_ms = end_ms.saturating_sub(start_ms);
-
-    let outcome_is_error = record.outcome.as_ref().is_some_and(|o| o.is_error);
-    if outcome_is_error
-        && !problems
-            .iter()
-            .any(|p| p.node_id == node_id && p.kind == "turn_error")
-    {
-        node_error_count += 1;
+    fn maybe_record_run_error(&mut self, outcome_is_error: bool, end_ms: u64) {
+        if !outcome_is_error
+            || self
+                .problems
+                .iter()
+                .any(|p| p.node_id == self.node_id && p.kind == "turn_error")
+        {
+            return;
+        }
+        let record = self.record();
         let reason = record
             .outcome
             .as_ref()
@@ -1774,14 +1863,11 @@ fn build_node(
             .map(|o| head_text(&o.result_head, 240))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Conversation ended in an error.".to_string());
-        problems.push(TraceProblem {
-            id: format!("prob:{node_id}:run_error"),
-            severity: "error".to_string(),
+        self.push_problem(ProblemSpec {
+            id: format!("prob:{}:run_error", self.node_id),
+            severity: "error",
             kind: "run_error".to_string(),
-            node_id: node_id.clone(),
             span_id: None,
-            agent: record.agent.clone(),
-            run_id: record.id.clone(),
             at_ms: end_ms,
             title: format!(
                 "Agent {} failed{}",
@@ -1795,102 +1881,74 @@ fn build_node(
         });
     }
 
-    let status = if conv.running {
-        TraceStatus::Running
-    } else if has_pending_wait {
-        if node_error_count > 0 {
+    fn resolve_status(&self, has_pending_wait: bool, outcome_is_error: bool) -> TraceStatus {
+        let record = self.record();
+        if self.input.conv.running {
+            TraceStatus::Running
+        } else if has_pending_wait {
+            if self.node_error_count > 0 {
+                TraceStatus::Error
+            } else {
+                TraceStatus::Waiting
+            }
+        } else if outcome_is_error || self.node_error_count > 0 {
             TraceStatus::Error
+        } else if record
+            .outcome
+            .as_ref()
+            .and_then(|o| o.terminal_reason.as_deref())
+            .is_some_and(|r| r == "stopped" || r == "aborted" || r == "interrupted")
+        {
+            TraceStatus::Stopped
         } else {
-            TraceStatus::Waiting
+            TraceStatus::Completed
         }
-    } else if outcome_is_error || node_error_count > 0 {
-        TraceStatus::Error
-    } else if record
-        .outcome
-        .as_ref()
-        .and_then(|o| o.terminal_reason.as_deref())
-        .is_some_and(|r| r == "stopped" || r == "aborted" || r == "interrupted")
-    {
-        TraceStatus::Stopped
-    } else {
-        TraceStatus::Completed
-    };
+    }
 
-    // Active / wait / idle totals for this node (non-overlapping interval unions).
-    let active_ms = if turn_active_sum > 0 {
-        union_duration_ms(
-            spans
+    fn compute_time_totals(&self, turn_active_sum: u64, duration_ms: u64) -> (u64, u64, u64) {
+        let active_ms = if turn_active_sum > 0 {
+            union_duration_ms(
+                self.spans
+                    .iter()
+                    .filter(|s| s.kind == TraceSpanKind::Turn)
+                    .map(|s| (s.start_ms, s.end_ms)),
+            )
+        } else {
+            self.record()
+                .outcome
+                .as_ref()
+                .and_then(|o| o.active_ms)
+                .unwrap_or(0)
+                .min(duration_ms)
+        };
+        let wait_ms = union_duration_ms(
+            self.spans
                 .iter()
-                .filter(|s| s.kind == TraceSpanKind::Turn)
+                .filter(|s| {
+                    matches!(
+                        s.kind,
+                        TraceSpanKind::Await | TraceSpanKind::Ask | TraceSpanKind::QueueWait
+                    )
+                })
                 .map(|s| (s.start_ms, s.end_ms)),
-        )
-    } else {
-        record
-            .outcome
-            .as_ref()
-            .and_then(|o| o.active_ms)
-            .unwrap_or(0)
-            .min(duration_ms)
-    };
-    let wait_ms = union_duration_ms(
-        spans
-            .iter()
-            .filter(|s| {
-                matches!(
-                    s.kind,
-                    TraceSpanKind::Await | TraceSpanKind::Ask | TraceSpanKind::QueueWait
-                )
-            })
-            .map(|s| (s.start_ms, s.end_ms)),
-    );
-    let idle_ms = union_duration_ms(
-        spans
-            .iter()
-            .filter(|s| s.kind == TraceSpanKind::Idle)
-            .map(|s| (s.start_ms, s.end_ms)),
-    );
+        );
+        let idle_ms = union_duration_ms(
+            self.spans
+                .iter()
+                .filter(|s| s.kind == TraceSpanKind::Idle)
+                .map(|s| (s.start_ms, s.end_ms)),
+        );
+        (active_ms, wait_ms, idle_ms)
+    }
+}
 
-    let cost_micro_usd = if has_turn_cost {
-        Some(turn_cost_sum)
-    } else {
-        record.outcome.as_ref().and_then(|o| o.cost_micro_usd)
-    };
-
-    TraceNode {
-        id: node_id,
-        agent: record.agent.clone(),
-        run_id: record.id.clone(),
-        title,
-        backend: record.backend.to_string(),
-        launched_by: record.launched_by.clone(),
-        parent_id,
-        depth,
-        is_focus,
-        start_ms,
-        end_ms,
-        duration_ms,
-        active_ms,
-        wait_ms,
-        idle_ms,
-        status,
-        running: conv.running,
-        terminal_reason: record
-            .outcome
-            .as_ref()
-            .and_then(|o| o.terminal_reason.clone()),
-        result_head: record
-            .outcome
-            .as_ref()
-            .map(|o| head_text(&o.result_head, 240))
-            .filter(|s| !s.is_empty()),
-        cost_micro_usd,
-        input_tokens: has_in_tokens.then_some(in_tokens_sum),
-        output_tokens: has_out_tokens.then_some(out_tokens_sum),
-        turn_count: turn_pairs.len(),
-        tool_count: total_tool_count,
-        error_count: node_error_count,
-        child_count,
-        spans,
+fn turn_label(trigger: &str, turn_idx: usize) -> String {
+    match trigger {
+        "launch" => format!("Turn {} · Launch", turn_idx + 1),
+        "await" => format!("Turn {} · Woken by await", turn_idx + 1),
+        "answer" => format!("Turn {} · After answer", turn_idx + 1),
+        "goal_check" => format!("Turn {} · Goal check", turn_idx + 1),
+        _ => format!("Turn {}", turn_idx + 1),
     }
 }
 
