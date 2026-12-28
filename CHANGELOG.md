@@ -20,6 +20,10 @@ extraction script cares about.
 
 ## Unreleased
 
+### Fixed
+
+- **An agent run parked on a polling await no longer sits `waiting` forever if nothing is ever going to wake it**: `agents stop --run-id` on such a run now reconciles it to a terminal state instead of only answering "wasn't running", and a run whose own await has sat overdue far longer than a healthy scheduler would ever leave it is now declared dead automatically, so a parent's own wait on `adi.agents.run.finished` resolves instead of hanging forever (ADI-55). `agents runs` also now shows what a `waiting` row is actually waiting on, and whether the await scheduler itself has gone quiet.
+
 ## 1.75.0 — 2026-12-28
 
 ### Added
