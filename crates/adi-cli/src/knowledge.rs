@@ -40,6 +40,11 @@ pub(crate) enum KnowledgeCommand {
         /// Only this agent's bases.
         #[arg(long)]
         agent: Option<String>,
+        /// Also show how many notes in each base are not currently searchable by meaning
+        /// (ADI-52) — one extra read per base (no embedder load), so off by default on a store
+        /// with many bases.
+        #[arg(long)]
+        stale: bool,
         #[arg(long)]
         json: bool,
     },
@@ -204,6 +209,10 @@ pub(crate) enum KnowledgeCommand {
         json: bool,
     },
     /// Embed everything in a base that needs it — after an import, or a model change.
+    ///
+    /// Exits 1 for an ordinary failure (printed to stderr), or 75 when another write is using
+    /// this base right now — recoverable by retrying, unlike 1, so a caller sweeping many bases
+    /// can tell the two apart without parsing the message.
     Reembed {
         base: String,
         /// Re-embed every note, current or not.
@@ -248,15 +257,49 @@ pub(crate) enum BaseCommand {
     },
 }
 
-/// Dispatch a `knowledge` subcommand, surfacing any store error as a `String` like the other
-/// command groups so error families print uniformly.
+/// What a `knowledge` subcommand failed with.
+///
+/// Every command but `reembed` only ever produces [`Self::Failed`] — the uniform "something
+/// broke, exit 1" every other `adi-mono` command group already prints. `reembed` needs a second
+/// case: a base another write is using right now is not broken, and a caller sweeping many bases
+/// must be able to tell "busy, try again" from "this one will never embed" without parsing the
+/// message (ADI-52, see [`KnowledgeCommand::Reembed`]'s own `--help`).
+pub(crate) enum KnowledgeCliError {
+    Failed(String),
+    Busy(String),
+}
+
+impl std::fmt::Display for KnowledgeCliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(e) | Self::Busy(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// So every existing `.map_err(err)?` in this file (and `run_base`'s own `String` error) keeps
+/// working unchanged — only `reembed` needs to reach for [`KnowledgeCliError::Busy`] itself.
+impl From<String> for KnowledgeCliError {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
+    }
+}
+
+/// `reembed`'s exit code for "another write is using this base right now" (sysexits'
+/// `EX_TEMPFAIL`) — distinct from the `1` every other `adi-mono` failure exits with, so a caller
+/// sweeping many bases can retry this one instead of giving up on it (ADI-52).
+pub(crate) const EXIT_BUSY: i32 = 75;
+
+/// Dispatch a `knowledge` subcommand, surfacing any store error as a [`KnowledgeCliError`] like
+/// the other command groups surface a `String`, so error families print uniformly — `reembed`
+/// aside, which needs its own exit code for a base that is merely busy.
 pub(crate) fn run_knowledge(
     adi: Adi,
     as_agent: Option<String>,
     as_project: Option<String>,
     root: bool,
     command: KnowledgeCommand,
-) -> Result<(), String> {
+) -> Result<(), KnowledgeCliError> {
     let store = reader_store(adi.knowledge(), as_agent, as_project, root);
     match command {
         KnowledgeCommand::Llm(_) => unreachable!("`llm` is answered in main"),
@@ -284,7 +327,9 @@ pub(crate) fn run_knowledge(
                 }
             }
         }
-        KnowledgeCommand::Base { command } => return run_base(&adi, &store, command),
+        KnowledgeCommand::Base { command } => {
+            return run_base(&adi, &store, command).map_err(KnowledgeCliError::Failed);
+        }
         KnowledgeCommand::Providers { json } => {
             let providers = store.providers();
             if json {
@@ -670,7 +715,15 @@ pub(crate) fn run_knowledge(
         }
         KnowledgeCommand::Reembed { base, force, json } => {
             let base_id = parse_base(&base)?;
-            let report = store.reembed(&base_id, force).map_err(err)?;
+            let report = match store.reembed(&base_id, force) {
+                Ok(report) => report,
+                Err(adi_knowledge::Error::Busy(cause)) => {
+                    return Err(KnowledgeCliError::Busy(format!(
+                        "{base_id}: {cause} — try again"
+                    )));
+                }
+                Err(e) => return Err(KnowledgeCliError::Failed(format!("{base_id}: {e}"))),
+            };
             if json {
                 print_json(&report);
             } else {

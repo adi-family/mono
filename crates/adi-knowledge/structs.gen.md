@@ -262,6 +262,8 @@ pub enum Error {
     Embed(String),
     #[error("knowledge backend: {0}")]
     Backend(String),
+    #[error("another write is using this base right now: {0}")]
+    Busy(String),
     #[error(transparent)]
     Config(adi_config::Error),
     #[error(transparent)]

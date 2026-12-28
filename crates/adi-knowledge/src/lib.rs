@@ -81,6 +81,7 @@ pub mod similarity;
 mod tests;
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -829,13 +830,24 @@ impl KnowledgeStore {
     ///
     /// # Errors
     /// [`Error::NoSuchBase`], [`Error::Denied`] without write access, [`Error::Embed`] when no
-    /// embedder can be built at all, or a backend error. A *single* note that fails to embed is
-    /// recorded in the report rather than abandoning the pass.
+    /// embedder can be built at all (including a panic while loading one — a corrupt model
+    /// download, say), or a backend error. [`Error::Busy`] when another write is using this
+    /// base's backend right now; recoverable by retrying, unlike every other error this returns.
+    /// A *single* note that fails to embed, or panics while embedding, is recorded in the report
+    /// rather than abandoning the pass — nothing here ends the process without saying why
+    /// (ADI-52).
     pub fn reembed(&self, base: &BaseId, force: bool) -> Result<ReembedReport> {
         let stored = self.require_base(base)?;
         self.reader.require_write(base)?;
         let backend = self.open_backend(&stored)?;
-        let embedder = self.embedder.get()?;
+        let embedder = match catch_panic(AssertUnwindSafe(|| self.embedder.get())) {
+            Ok(built) => built?,
+            Err(message) => {
+                return Err(Error::Embed(format!(
+                    "the embedder panicked while loading: {message}"
+                )));
+            }
+        };
         let model = embedder.model_name().to_string();
 
         let mut report = ReembedReport {
@@ -848,16 +860,25 @@ impl KnowledgeStore {
                 report.unchanged += 1;
                 continue;
             }
-            match embed_chunks(&*embedder, &note) {
-                Ok((state, vectors)) => {
+            let outcome = catch_panic(AssertUnwindSafe(|| {
+                embed_chunks(&*embedder, &note).and_then(|(state, vectors)| {
                     let chunks = vectors.len();
                     backend.set_vectors(&note.id, &state, &vectors)?;
+                    Ok(chunks)
+                })
+            }));
+            match outcome {
+                Ok(Ok(chunks)) => {
                     report.embedded += 1;
                     report.chunks += chunks;
                 }
-                Err(e) => report.failed.push(EmbedFailure {
+                Ok(Err(e)) => report.failed.push(EmbedFailure {
                     id: note.id.clone(),
                     error: e.to_string(),
+                }),
+                Err(message) => report.failed.push(EmbedFailure {
+                    id: note.id.clone(),
+                    error: format!("panicked while embedding: {message}"),
                 }),
             }
         }
@@ -1170,6 +1191,26 @@ fn keep_best(hits: &mut Vec<Hit>, limit: usize) {
             .then_with(|| a.knowledge.id.cmp(&b.knowledge.id))
     });
     hits.truncate(limit);
+}
+
+/// Run `f`, turning a panic into `Err(message)` instead of ending the process.
+///
+/// [`reembed`](KnowledgeStore::reembed) is a sweep over many notes (or many bases, run one at a
+/// time by a caller), so a bug three crates down — a corrupt model download, a malformed row — must
+/// cost the one note it happened on, not the whole pass with nothing said about why (ADI-52).
+/// Nothing unwound past here still needs the lock it was holding: the SQLite backend's own
+/// connection guard (`backend/sqlite.rs`) already turns a panic-while-locked into an ordinary
+/// "poisoned" error for whoever calls it next, rather than trusting the data behind it.
+fn catch_panic<T>(
+    f: impl FnOnce() -> T + std::panic::UnwindSafe,
+) -> std::result::Result<T, String> {
+    catch_unwind(f).map_err(|payload| {
+        payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panicked with a non-string payload".to_string())
+    })
 }
 
 /// Embed every chunk of `note`, and describe what came back.
