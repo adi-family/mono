@@ -460,7 +460,7 @@ fn dispatch(
                 agents,
                 &agent.name,
                 &run_id,
-                &format!("task {} is done", task.id),
+                &crate::goals::task_done_text(&task.id),
                 SetBy::Automation,
             );
             Some(Dispatched {

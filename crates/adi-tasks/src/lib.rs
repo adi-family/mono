@@ -545,6 +545,27 @@ impl Tasks {
         self.with_doc_readonly(|doc| view_of(doc, id))
     }
 
+    /// The stored status of one task by id, or `None` when no task has that id.
+    ///
+    /// One primary-key lookup rather than loading the whole table the way [`get`](Self::get) does,
+    /// for callers on a once-a-second sweep (`adi-agents::goals::tick`) that only need to know
+    /// whether a task is done.
+    ///
+    /// # Errors
+    /// [`Error::Store`] on a read failure.
+    pub fn status_of(&self, id: &str) -> Result<Option<TaskStatus>> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn()?;
+        self.migrate(&conn)?;
+        let status: Option<String> = conn
+            .prepare_cached("SELECT status FROM tasks WHERE id = ?1")
+            .map_err(|e| db::sql_err("read a task's status in", e))?
+            .query_row([id], |row| row.get(0))
+            .optional()
+            .map_err(|e| db::sql_err("read a task's status in", e))?;
+        Ok(status.as_deref().map(TaskStatus::parse))
+    }
+
     /// The task whose `workflow_run`/`step_key` together form this stepId, if one has been
     /// created yet — what a workflow engine's `ctx.task`/`ctx.run`/`ctx.ask` checkpoint asks
     /// before deciding whether to create one: a cache miss in its own journal does not by itself
@@ -2934,5 +2955,36 @@ mod tests {
         // Deleting the task removes its remaining comments too.
         store.delete(id).expect("delete task");
         assert!(matches!(store.list_comments(id), Err(Error::NotFound(_))));
+    }
+
+    #[test]
+    fn status_of_tracks_each_lifecycle_state_and_returns_none_for_missing_tasks() {
+        let store = scratch("status-of");
+        assert_eq!(store.status_of("t999").expect("missing"), None);
+
+        let task = mk(&store, "ship it", None);
+        let id = &task.task.id;
+        assert_eq!(store.status_of(id).expect("open"), Some(TaskStatus::Open));
+
+        store.give_up(id, "blocked").expect("give up");
+        assert_eq!(
+            store.status_of(id).expect("given up"),
+            Some(TaskStatus::Open)
+        );
+
+        store.complete(id, None).expect("complete");
+        assert_eq!(store.status_of(id).expect("done"), Some(TaskStatus::Done));
+
+        store.reopen(id).expect("reopen");
+        assert_eq!(
+            store.status_of(id).expect("reopened"),
+            Some(TaskStatus::Open)
+        );
+
+        store.archive(id, false).expect("archive");
+        assert_eq!(
+            store.status_of(id).expect("archived"),
+            Some(TaskStatus::Archived)
+        );
     }
 }
