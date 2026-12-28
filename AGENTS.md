@@ -27,24 +27,35 @@ fresh binary:**
    `cp ~/Library/LaunchAgents/family.adi.app.control-panel.plist <scratch>/cp.plist.bak`
 2. Edit `ProgramArguments[0]` in that plist from the bundle path to
    `/Users/<you>/adi-family/target/release/adi-app` (keep the `8000` arg).
-3. Reload: `launchctl bootout gui/$(id -u)/family.adi.app.control-panel 2>/dev/null;
-   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/family.adi.app.control-panel.plist`
-   — `bootout` also kills the old process; `RunAtLoad` starts the new one.
+3. Reload, because the plist changed: `launchctl bootout gui/$(id -u)/family.adi.app.control-panel
+   2>/dev/null; sleep 2; launchctl bootstrap gui/$(id -u)
+   ~/Library/LaunchAgents/family.adi.app.control-panel.plist` — `bootout` also kills the old
+   process; `RunAtLoad` starts the new one. The `sleep` matters: `bootstrap` straight after
+   `bootout` fails with `Bootstrap failed: 5: Input/output error` and leaves `app.adi` on 502
+   until you bootstrap again.
 4. **Verify through the front door**, not just the port:
-   `curl -s http://app.adi/api/health` and confirm a *new* endpoint your change added
-   returns `200` (e.g. `curl -o /dev/null -w '%{http_code}' http://app.adi/api/<new>`).
+   `curl -sk https://app.adi/api/health` and confirm a *new* endpoint your change added
+   returns `200` (e.g. `curl -o /dev/null -w '%{http_code}' -k https://app.adi/api/<new>`).
 
 Caveat: this runs the **repo dev binary**, not the bundle. It survives reboots and
 app relaunches (`adi up` won't rewrite the plist while the service is loaded), but an
 explicit `adi enable` / disable→enable (or `cargo clean` removing the path) reverts to
 the old bundle binary. To revert deliberately: restore the backed-up plist + reload.
 
-**Surgical restart pattern.** To kill only the app-service so launchd respawns it:
-`pkill -9 -f 'Resources/adi-app '` (or `'target/release/adi-app 8000'` after a
-repoint). Use a pattern that includes the trailing arg — the old
-`'…/adi-app$'` anchor **never matches**, because the live command ends in ` 8000`.
-`pgrep -af '<pattern>'` first to confirm it hits exactly the app-service and never
-`adi-hive`.
+**Build:** `(export ADI_VERSION="$(scripts/version.sh)"; scripts/build-app.sh && cargo build
+--release -p adi-cli)`, in a subshell because `version.sh` trusts an `ADI_VERSION` left over
+from an earlier build. `build-app.sh` builds the React UI, then `adi-app`, `adi-channelsd` and
+`adi-mcpd`; the last command builds the `adi-mono` CLI. Do not replace it with a bare
+`cargo build --release -p adi-app`: that stamps the binary `0.1.0` and leaves the two daemons,
+one of which launches agent runs, on old code.
+
+**Restarting after a rebuild.** The plist already points at `target/release/adi-app`, so
+nothing needs reloading:
+`launchctl kickstart -k gui/$(id -u)/family.adi.app.control-panel`. It is one request that
+launchd completes by itself, and it cannot hit `adi-hive` the way a `pkill` pattern can. Then
+compare the version in `https://app.adi/api/health` with `scripts/version.sh`: `0.1.0` means the
+binary was built without `ADI_VERSION`. (`http://app.adi` only redirects, so plain `curl` on it
+prints nothing.)
 
 **The one exception is ADI DNS (`adi.hive`)** — never restart it (see the hard rule
 above). Everything here is about the `app` / front-door services.
