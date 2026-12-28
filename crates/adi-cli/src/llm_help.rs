@@ -351,12 +351,9 @@ the index lives in that directory's `.adi/tree`.
   `search "<what the code does>"` finds code by meaning, `symbols` by name, `files` by path.
 "#;
 
-const INTRO_MESH: &str = r"adi-mono mesh — the fleet: other adi machines paired with this one.
-
-  Pairing runs on two machines. `invite` on the viewer (the machine you sit at) prints a
-  one-time token; `join <TOKEN>` on the node completes it. The node never listens.
-  A node reaches only what it is granted (`grant <PETNAME> http:<name>`); `revoke` takes a
-  grant back, `unpair` forgets the node both ways.
+const INTRO_MESH: &str = r"adi-mono mesh — paired fleet machines.
+  `invite` on the viewer prints a one-time token; `join <TOKEN>` on the node pairs it.
+  `grant <PETNAME> http:<name>` / `revoke` manage access; `unpair` forgets a node.
 ";
 
 const INTRO_ACL: &str = r"adi-mono acl — role- and rule-based access control for paired peers.

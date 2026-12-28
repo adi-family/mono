@@ -74,7 +74,7 @@ fn record_front_door(petname: &str, present: bool) {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum MeshCommand {
-    /// Mint a one-time invite for a node to join this fleet (run this on the viewer).
+    /// Mint a one-time invite token (run on the viewer).
     Invite {
         /// Minutes the invite stays valid. One machine may spend it, once, within this window.
         #[arg(long, default_value_t = join::DEFAULT_TTL.as_secs() / 60)]
@@ -115,7 +115,7 @@ pub(crate) enum MeshCommand {
         #[arg(long = "deny")]
         deny: Vec<String>,
     },
-    /// Join a fleet with an invite token (run this on the node). Dials out; opens nothing.
+    /// Join a fleet with an invite token (run on the node). Dials out; opens nothing.
     Join {
         /// The `adi-invite:…` token printed by `mesh invite` on the viewer.
         token: String,
@@ -129,23 +129,22 @@ pub(crate) enum MeshCommand {
         #[arg(long)]
         no_grant_back: bool,
     },
-    /// Turn the mesh on for this machine — the opt-in a fresh install needs before it dials
-    /// anywhere or answers anything (`mesh.toml`'s `enabled`).
+    /// Enable mesh on this machine (`mesh.toml`'s `enabled`).
     Enable {
         #[arg(long)]
         json: bool,
     },
-    /// Turn the mesh off for this machine.
+    /// Disable mesh on this machine.
     Disable {
         #[arg(long)]
         json: bool,
     },
-    /// Whether the mesh is enabled here, and whether a daemon is currently running.
+    /// Show whether mesh is enabled and its daemon is running.
     Status {
         #[arg(long)]
         json: bool,
     },
-    /// List the paired nodes: petname, key, grants, whether a password is set.
+    /// List paired nodes (petname, key, grants, password status).
     Fleet {
         #[arg(long)]
         json: bool,
@@ -162,12 +161,12 @@ pub(crate) enum MeshCommand {
         /// The petname to give it here.
         to: String,
     },
-    /// Forget a node: it can no longer be reached, and it can no longer reach this machine.
+    /// Forget a node both ways.
     Unpair {
         /// The node's petname.
         petname: String,
     },
-    /// Let a node reach one more thing here (`http:nosh`, `http:app.nosh`, `http:*`).
+    /// Grant a node access to a service (`http:nosh`, `http:*`).
     ///
     /// `http:` is the only family anything enforces. A `tcp:<ip>:<port>` or `ctl:<scope>` grant
     /// still parses, so an existing `fleet.toml` loads, but it opens nothing — see
@@ -185,13 +184,12 @@ pub(crate) enum MeshCommand {
         /// The grant to remove.
         grant: String,
     },
-    /// Adopt the nickname a node has started calling itself, moving its petname to match.
+    /// Adopt a node's self-reported nickname as its petname.
     AcceptName {
         /// The node's current petname.
         petname: String,
     },
-    /// Set the password a paired peer must present to reach this machine's services, and print it
-    /// once.
+    /// Set and print a new password for a paired peer.
     ///
     /// Pairing prints the password once and stores only a verifier, which is the right default and
     /// a dead end when the password is lost: the only way back used to be re-pairing. This sets a
@@ -206,16 +204,14 @@ pub(crate) enum MeshCommand {
         #[arg(long)]
         username: Option<String>,
     },
-    /// Show — or set — the name this machine offers when it is the one being paired.
+    /// Show or set this machine's pairing nickname.
     Name {
         /// The new nickname (one lowercase DNS label). Omit to just show the current one.
         nickname: Option<String>,
         #[arg(long)]
         json: bool,
     },
-    /// Edit this device's own BYO-credentials settings for one server connection
-    /// (ADI-MONO-180 P2.5) — writes `connections.toml` only;
-    /// nothing is sent until the next `mesh unlock`.
+    /// Configure BYO-credentials shared with a server (writes `connections.toml` only).
     Share {
         /// The paired server this applies to.
         server: String,
@@ -233,17 +229,15 @@ pub(crate) enum MeshCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Unlock this device's shared values on `server` now:
-    /// unwraps each shared value with this device's own key, reseals it to the server's session,
-    /// and uploads it.
+    /// Reseal and upload this device's shared values to `server`.
     Unlock {
         server: String,
         #[arg(long)]
         json: bool,
     },
-    /// Revoke this device's lease on `server` now: drops the
-    /// lease there and voids its capability. Leaves `connections.toml` alone, so the next connect
-    /// re-unlocks under `auto_unlock`.
+    /// Revoke this device's credential lease on `server`.
+    ///
+    /// Leaves `connections.toml` alone, so the next connect re-unlocks under `auto_unlock`.
     Lock {
         server: String,
         #[arg(long)]
@@ -262,30 +256,30 @@ pub(crate) enum MeshCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum SiblingsCommand {
-    /// List confirmed sibling groups and pending confirmation requests.
+    /// List confirmed sibling groups and pending requests.
     List {
         #[arg(long)]
         json: bool,
     },
-    /// Request a sibling link from `local` to `<target>` (confirms immediately if `<target>` already requested `local`).
+    /// Request a sibling link to `<target>`.
     Request {
         target: String,
         #[arg(long)]
         json: bool,
     },
-    /// Confirm an incoming sibling link request sent by `<from>` to `local`.
+    /// Confirm an incoming sibling request from `<from>`.
     Confirm {
         from: String,
         #[arg(long)]
         json: bool,
     },
-    /// Cancel an outgoing request or decline an incoming request with `<other>`.
+    /// Cancel or decline a sibling request with `<other>`.
     Cancel {
         other: String,
         #[arg(long)]
         json: bool,
     },
-    /// Remove `local` (or `<member>`) from its confirmed sibling group.
+    /// Remove `local` (or `<member>`) from its sibling group.
     Unlink {
         member: Option<String>,
         #[arg(long)]
