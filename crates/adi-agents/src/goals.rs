@@ -38,6 +38,13 @@
 //! limit on the run — it is a limit on this sweep, so an engine that dies on startup cannot be
 //! respawned as fast as `send` returns.
 //!
+//! There is one platform-owned goal that *does* close itself: when [`crate::dispatch`] launches a
+//! task, it plants a [`SetBy::Automation`] goal worded `"task <id> is done"`. Once the turn has
+//! ended and that task is [`adi_tasks::TaskStatus::Done`], [`tick`] closes that automation goal as
+//! [`GoalState::Met`] without waking the conversation for an extra turn. Goals set by a person or
+//! an agent — and automation goals whose task was given up, reopened, archived, or whose wording
+//! was edited — are never auto-closed.
+//!
 //! # A run can set its own goal
 //!
 //! `goals create` with no `--agent`/`--session` reads `ADI_AGENT` and `ADI_RUN_ID` out of the
@@ -117,6 +124,7 @@ pub fn tick(agents: &Agents) -> Vec<Nudged> {
             .push(goal);
     }
 
+    let mut tasks: Option<adi_tasks::Tasks> = None;
     let mut nudged = Vec::new();
     for ((agent, conv), goals) in by_conversation {
         // No conversation to re-ask at all (deleted out from under the goal) — nothing to nudge,
@@ -126,6 +134,20 @@ pub fn tick(agents: &Agents) -> Vec<Nudged> {
         let Some(record) = store.get(&agent, &conv) else {
             continue;
         };
+        // Wait until the turn is no longer live before auto-closing a completed task's automation
+        // goal: while it is still running it may record its own `goals met --evidence …` or reopen
+        // the task before stopping, and an alive conversation is never nudged anyway.
+        let goals = if goals.iter().any(|g| dispatched_task_id(g).is_some()) {
+            if Agents::session_is_alive(&store, &record) {
+                continue;
+            }
+            close_completed_task_goals(agents, &mut tasks, goals)
+        } else {
+            goals
+        };
+        if goals.is_empty() {
+            continue;
+        }
         // ADI-TIKTOK-168: a run that never started cannot be nudged back to life, and retrying it
         // is not patience — see the module doc. Give the goal up right here, instead of stamping a
         // nudge that would only fail the exact same way every floor from now on.
@@ -188,6 +210,52 @@ pub fn tick(agents: &Agents) -> Vec<Nudged> {
         });
     }
     nudged
+}
+
+/// The goal text [`crate::dispatch`] attaches to a dispatched task's conversation. Kept beside
+/// [`dispatched_task_id`] so the producer and matcher cannot drift apart.
+pub(crate) fn task_done_text(task_id: &str) -> String {
+    format!("task {task_id} is done")
+}
+
+/// The task id an automation goal stands for, or `None` for any goal set by a person or agent, or
+/// any automation goal whose wording has been edited away from [`task_done_text`].
+fn dispatched_task_id(goal: &Goal) -> Option<&str> {
+    if goal.set_by != SetBy::Automation {
+        return None;
+    }
+    let id = goal.text.strip_prefix("task ")?.strip_suffix(" is done")?;
+    (!id.is_empty() && !id.chars().any(char::is_whitespace)).then_some(id)
+}
+
+/// Close every open automation goal whose task is now [`adi_tasks::TaskStatus::Done`], returning
+/// the goals that remain open for the rest of [`tick`].
+///
+/// Only `TaskStatus::Done` counts — a task that is open, given up (still open with a
+/// `give_up_reason`), reopened, archived, or missing leaves its goal open.
+fn close_completed_task_goals(
+    agents: &Agents,
+    tasks: &mut Option<adi_tasks::Tasks>,
+    goals: Vec<Goal>,
+) -> Vec<Goal> {
+    let mut remaining = Vec::with_capacity(goals.len());
+    for goal in goals {
+        let Some(task_id) = dispatched_task_id(&goal) else {
+            remaining.push(goal);
+            continue;
+        };
+        let tasks_store =
+            tasks.get_or_insert_with(|| adi_tasks::Tasks::with_config(agents.config().clone()));
+        let is_done = matches!(
+            tasks_store.status_of(task_id),
+            Ok(Some(adi_tasks::TaskStatus::Done))
+        );
+        if is_done && met(agents, &goal.id, &format!("task {task_id} was completed")).is_ok() {
+            continue;
+        }
+        remaining.push(goal);
+    }
+    remaining
 }
 
 /// Why this conversation's own run can never be nudged back to life, or `None` if it still can be
@@ -836,6 +904,344 @@ mod tests {
             "the cap-th consecutive failure gives up automatically"
         );
         assert!(closed.note.contains("failed"), "{}", closed.note);
+
+        let _ = std::fs::remove_dir_all(agents.config().root());
+    }
+
+    #[test]
+    fn a_completed_task_closes_its_automation_goal_without_nudging() {
+        let agents = scratch("task-done");
+        let tasks = adi_tasks::Tasks::with_config(agents.config().clone());
+        let task = tasks
+            .create("ship fix".into(), None, None, None, None, None)
+            .expect("create task")
+            .task;
+        tasks.complete(&task.id, None).expect("complete task");
+
+        let conv = quiet_conversation(&agents, "worker");
+        let before_turns = said_to(&agents, "worker", &conv).len();
+        let goal = create(
+            &agents,
+            "worker",
+            &conv,
+            &task_done_text(&task.id),
+            SetBy::Automation,
+        )
+        .expect("create goal");
+
+        let nudged = tick(&agents);
+
+        assert!(
+            nudged.is_empty(),
+            "must not wake the conversation: {nudged:?}"
+        );
+        assert_eq!(said_to(&agents, "worker", &conv).len(), before_turns);
+        let closed = by_id(&agents, &goal.id).expect("read").expect("there");
+        assert_eq!(closed.state, GoalState::Met);
+        assert_eq!(closed.nudges, 0);
+        assert!(closed.note.contains(&task.id), "{}", closed.note);
+        assert!(all_open(&agents).is_empty());
+
+        let _ = std::fs::remove_dir_all(agents.config().root());
+    }
+
+    #[test]
+    fn a_completed_task_does_not_close_goals_set_by_a_person_or_agent() {
+        let agents = scratch("task-done-human");
+        let tasks = adi_tasks::Tasks::with_config(agents.config().clone());
+        let task = tasks
+            .create("ship fix".into(), None, None, None, None, None)
+            .expect("create task")
+            .task;
+        tasks.complete(&task.id, None).expect("complete task");
+
+        let conv = quiet_conversation(&agents, "worker");
+        let human = create(
+            &agents,
+            "worker",
+            &conv,
+            &task_done_text(&task.id),
+            SetBy::Human,
+        )
+        .expect("human goal");
+        let agent = create(
+            &agents,
+            "worker",
+            &conv,
+            &task_done_text(&task.id),
+            SetBy::Agent,
+        )
+        .expect("agent goal");
+
+        let nudged = tick(&agents);
+
+        assert_eq!(nudged.len(), 1);
+        assert_eq!(nudged[0].goals, [human.id.clone(), agent.id.clone()]);
+        assert!(
+            by_id(&agents, &human.id)
+                .expect("read")
+                .expect("there")
+                .open()
+        );
+        assert!(
+            by_id(&agents, &agent.id)
+                .expect("read")
+                .expect("there")
+                .open()
+        );
+
+        let _ = std::fs::remove_dir_all(agents.config().root());
+    }
+
+    #[test]
+    fn a_given_up_reopened_or_archived_task_does_not_close_its_automation_goal() {
+        let agents = scratch("task-not-done");
+        let tasks = adi_tasks::Tasks::with_config(agents.config().clone());
+
+        let given_up = tasks
+            .create("blocked".into(), None, None, None, None, None)
+            .expect("create")
+            .task;
+        tasks
+            .give_up(&given_up.id, "missing creds")
+            .expect("give up");
+
+        let reopened = tasks
+            .create("reopened".into(), None, None, None, None, None)
+            .expect("create")
+            .task;
+        tasks.complete(&reopened.id, None).expect("complete");
+        tasks.reopen(&reopened.id).expect("reopen");
+
+        let archived = tasks
+            .create("dropped".into(), None, None, None, None, None)
+            .expect("create")
+            .task;
+        tasks.archive(&archived.id, false).expect("archive");
+
+        let conv = quiet_conversation(&agents, "worker");
+        let g_given_up = create(
+            &agents,
+            "worker",
+            &conv,
+            &task_done_text(&given_up.id),
+            SetBy::Automation,
+        )
+        .expect("goal");
+        let g_reopened = create(
+            &agents,
+            "worker",
+            &conv,
+            &task_done_text(&reopened.id),
+            SetBy::Automation,
+        )
+        .expect("goal");
+        let g_archived = create(
+            &agents,
+            "worker",
+            &conv,
+            &task_done_text(&archived.id),
+            SetBy::Automation,
+        )
+        .expect("goal");
+
+        let nudged = tick(&agents);
+
+        assert_eq!(nudged.len(), 1);
+        assert_eq!(
+            nudged[0].goals,
+            [
+                g_given_up.id.clone(),
+                g_reopened.id.clone(),
+                g_archived.id.clone()
+            ]
+        );
+        for id in [&g_given_up.id, &g_reopened.id, &g_archived.id] {
+            assert!(by_id(&agents, id).expect("read").expect("there").open());
+        }
+
+        let _ = std::fs::remove_dir_all(agents.config().root());
+    }
+
+    #[test]
+    fn a_completed_task_closes_only_its_automation_goal_and_still_nudges_a_human_goal() {
+        let agents = scratch("task-done-mixed");
+        let tasks = adi_tasks::Tasks::with_config(agents.config().clone());
+        let task = tasks
+            .create("ship fix".into(), None, None, None, None, None)
+            .expect("create task")
+            .task;
+        tasks.complete(&task.id, None).expect("complete task");
+
+        let conv = quiet_conversation(&agents, "worker");
+        let auto = create(
+            &agents,
+            "worker",
+            &conv,
+            &task_done_text(&task.id),
+            SetBy::Automation,
+        )
+        .expect("auto goal");
+        let human = create(
+            &agents,
+            "worker",
+            &conv,
+            "also post a summary in the thread",
+            SetBy::Human,
+        )
+        .expect("human goal");
+
+        let nudged = tick(&agents);
+
+        assert_eq!(nudged.len(), 1);
+        assert_eq!(nudged[0].goals, std::slice::from_ref(&human.id));
+        assert_eq!(
+            by_id(&agents, &auto.id)
+                .expect("read")
+                .expect("there")
+                .state,
+            GoalState::Met
+        );
+        assert!(
+            by_id(&agents, &human.id)
+                .expect("read")
+                .expect("there")
+                .open()
+        );
+
+        let _ = std::fs::remove_dir_all(agents.config().root());
+    }
+
+    #[test]
+    fn a_completed_task_waits_for_the_turn_to_end_before_auto_closing() {
+        let agents = scratch("task-done-midturn");
+        let tasks = adi_tasks::Tasks::with_config(agents.config().clone());
+        let task = tasks
+            .create("ship fix".into(), None, None, None, None, None)
+            .expect("create task")
+            .task;
+        agents
+            .save(
+                "worker",
+                AgentManifest::<serde_json::Value> {
+                    backend: Some("harness:adi".into()),
+                    arguments: serde_json::json!({}),
+                    ..AgentManifest::default()
+                },
+            )
+            .expect("save");
+        let Launch::Process { run_id: conv, .. } =
+            agents.simulate("worker", "work").expect("simulate")
+        else {
+            panic!("expected a headless run");
+        };
+        let goal = create(
+            &agents,
+            "worker",
+            &conv,
+            &task_done_text(&task.id),
+            SetBy::Automation,
+        )
+        .expect("goal");
+
+        tasks.complete(&task.id, None).expect("complete task");
+        assert!(tick(&agents).is_empty());
+        assert!(
+            by_id(&agents, &goal.id)
+                .expect("read")
+                .expect("there")
+                .open(),
+            "still open while the turn is running"
+        );
+
+        agents
+            .simulate_turn("worker", &conv, &[SimBlock::Text("done".into())])
+            .expect("end turn");
+        assert!(tick(&agents).is_empty(), "closed without nudging");
+        assert_eq!(
+            by_id(&agents, &goal.id)
+                .expect("read")
+                .expect("there")
+                .state,
+            GoalState::Met
+        );
+
+        let _ = std::fs::remove_dir_all(agents.config().root());
+    }
+
+    #[test]
+    fn a_completed_task_closes_its_automation_goal_even_inside_the_nudge_floor() {
+        let agents = scratch("task-done-floor");
+        let tasks = adi_tasks::Tasks::with_config(agents.config().clone());
+        let task = tasks
+            .create("ship fix".into(), None, None, None, None, None)
+            .expect("create task")
+            .task;
+        let conv = quiet_conversation(&agents, "worker");
+        let goal = create(
+            &agents,
+            "worker",
+            &conv,
+            &task_done_text(&task.id),
+            SetBy::Automation,
+        )
+        .expect("goal");
+
+        // First tick nudges while the task is still open, stamping `last_nudge_at` to now and
+        // starting a new turn on the simulated conversation.
+        assert_eq!(tick(&agents).len(), 1);
+        tasks.complete(&task.id, None).expect("complete task");
+        agents
+            .simulate_turn("worker", &conv, &[SimBlock::Text("done".into())])
+            .expect("end turn");
+
+        // Immediately inside `NUDGE_FLOOR_MS`, the next tick still closes the goal as met.
+        assert!(tick(&agents).is_empty());
+        assert_eq!(
+            by_id(&agents, &goal.id)
+                .expect("read")
+                .expect("there")
+                .state,
+            GoalState::Met
+        );
+
+        let _ = std::fs::remove_dir_all(agents.config().root());
+    }
+
+    #[test]
+    fn an_edited_automation_goal_is_not_auto_closed_by_task_completion() {
+        let agents = scratch("task-done-edited");
+        let tasks = adi_tasks::Tasks::with_config(agents.config().clone());
+        let task = tasks
+            .create("ship fix".into(), None, None, None, None, None)
+            .expect("create task")
+            .task;
+        let conv = quiet_conversation(&agents, "worker");
+        let goal = create(
+            &agents,
+            "worker",
+            &conv,
+            &task_done_text(&task.id),
+            SetBy::Automation,
+        )
+        .expect("goal");
+        edit(
+            &agents,
+            &goal.id,
+            &format!("task {} is done and verified on staging", task.id),
+        )
+        .expect("edit");
+        tasks.complete(&task.id, None).expect("complete task");
+
+        let nudged = tick(&agents);
+
+        assert_eq!(nudged.len(), 1);
+        assert!(
+            by_id(&agents, &goal.id)
+                .expect("read")
+                .expect("there")
+                .open()
+        );
 
         let _ = std::fs::remove_dir_all(agents.config().root());
     }
