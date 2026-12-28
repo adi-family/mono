@@ -1,19 +1,17 @@
 /**
  * Settings interactions against isolated Chrome. Every API request is intercepted and answered
  * from an in-memory machine, so no real trigger or secret is read, saved, fired or deleted.
- * Run: bun frontend/tests/settings.browser.mjs
- * Optional: SHOWCASE_URL (default http://design-system.adi), CHROME_BIN, BROWSER_SCREENSHOTS_DIR.
- * The app build can be checked before it is installed: `bun run build:primary`, serve it with
- * `bun x vite preview --outDir dist-primary --port 4179`, and run this with
- * SHOWCASE_URL=http://127.0.0.1:4179 PREVIEW_BUILD=1 — that is where revealing a value and a
- * returning sign-in are exercised, since the showcase offers neither.
+ * Run: bun run test:settings:browser  (builds and serves this checkout by default)
+ * Optional: SHOWCASE_URL=<origin>, PREVIEW_BUILD=1, CHROME_BIN, BROWSER_SCREENSHOTS_DIR.
  */
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import { resolveBrowserTarget } from "./local-checkout.mjs";
 
-const origin = new URL(process.env.SHOWCASE_URL ?? "http://design-system.adi").origin;
+const target = await resolveBrowserTarget();
+const { origin } = target;
 const chromePath = process.env.CHROME_BIN ?? (process.platform === "darwin"
   ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "google-chrome");
 const profile = await mkdtemp(resolve(tmpdir(), "adi-settings-smoke-"));
@@ -26,7 +24,7 @@ const chrome = Bun.spawn([
 // own empty one (SchemaFieldControl.tsx). React reports the shared key, which ends the message: "".
 const twoEmptyOptions = /^Encountered two children with the same key, .* version\. $/;
 // A bare preview of the build has no web manifest; the ADI app serves its own.
-const previewBuild = process.env.PREVIEW_BUILD === "1";
+const previewBuild = process.env.PREVIEW_BUILD === "1" || target.isLocalBuild;
 const errors = [];
 const blocked = [];
 const interceptionErrors = [];
@@ -477,6 +475,10 @@ async function intercept({ requestId, request }) {
   else if (embeddingReply) { status = embeddingReply.status; data = embeddingReply.data; }
   else if (softwareReply) { status = softwareReply.status; data = softwareReply.data; }
   else if (request.method === "GET" && path === "/api/fleet/nodes") data = fleet;
+  else if (request.method === "GET" && path === "/api/siblings") data = { self_id: "local", local_nickname: "this-machine", siblings: [], outgoing: [], incoming: [], candidates: [], groups: [] };
+  else if (request.method === "GET" && path === "/api/chats/unread") data = { initialized: true, rooms: {}, conversations: {}, total: 0, server_now: now };
+  else if (request.method === "GET" && path === "/api/user/profile") data = { id: "local", updated_at: 0 };
+  else if (request.method === "GET" && path === "/api/user/me/config") data = { featured_agents: [], featured_users: [], seen_find_agent: true, chat_folders: [] };
   // The machine's owner: every section and control is offered.
   else if (request.method === "GET" && path === "/api/acl/me") data = { local: true, role: "admin", preset: "admin", is_full_admin: true, policy: {}, permissions: {}, permissions_any: {} };
   else if (request.method === "GET" && path === "/api/triggers") {
@@ -633,7 +635,7 @@ try {
     const setup = await evaluate(`(() => {const a=${q('[data-slot="settings-setup-wizard"]')};return {tag:a.tagName,href:a.href,text:a.textContent.trim()};})()`);
     assert.deepEqual([setup.tag, setup.text], ["A", "Setup wizard"]);
     assert.equal(new URL(setup.href).pathname, "/setup", "the setup wizard stays one click away");
-    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current'),item.getAttribute('href')])`), [["Triggers", "page", "/settings/triggers"], ["Projects", null, "/settings/projects"], ["Agents", null, "/settings/agents"], ["Workflows", null, "/settings/workflows"], ["Tools", null, "/settings/tools"], ["Secrets", null, "/settings/secrets"], ["Database", null, "/settings/database"], ["LLM backends", null, "/settings/llm-backends"], ["Embedding backends", null, "/settings/embedding-backends"], ["Hive", null, "/settings/hive"], ["Ports manager", null, "/settings/ports"], ["Mesh", null, "/settings/mesh"], ["Users & Fleet", null, "/settings/users"], ["Profile", null, "/settings/profile"], ["Installed software", null, "/settings/software"], ["ChatGPT & MCP", null, "/settings/mcp-access"], ["Preferences", null, "/settings/preferences"], ["Home desktop", null, "/settings/home"], ["Usage events", null, "/settings/usage-events"], ["Control panel", null, "/settings/control-panel"]]);
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current'),item.getAttribute('href')])`), [["Triggers", "page", "/settings/triggers"], ["Projects", null, "/settings/projects"], ["Agents", null, "/settings/agents"], ["Workflows", null, "/settings/workflows"], ["Tools", null, "/settings/tools"], ["Secrets", null, "/settings/secrets"], ["Database", null, "/settings/database"], ["LLM backends", null, "/settings/llm-backends"], ["Embedding backends", null, "/settings/embedding-backends"], ["Hive", null, "/settings/hive"], ["Ports manager", null, "/settings/ports"], ["Mesh", null, "/settings/mesh"], ["Users & Fleet", null, "/settings/users"], ["Profile", null, "/settings/profile"], ["Installed software", null, "/settings/software"], ["ChatGPT & MCP", null, "/settings/mcp-access"], ["Notifications", null, "/settings/notifications"], ["Preferences", null, "/settings/preferences"], ["Home desktop", null, "/settings/home"], ["Usage events", null, "/settings/usage-events"], ["Control panel", null, "/settings/control-panel"]]);
     assert.deepEqual(await rowNames(), ["deploy-hook", "rewards-watch", "task-events"]);
     assert.equal((await text('[data-slot="triggers-count"]')).trim(), "3 triggers · 1 running");
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="trigger-status"]'),badge=>[badge.dataset.status,badge.textContent])`), [["listening", "Listening"], ["running", "Running"], ["disabled", "Disabled"]]);
@@ -971,7 +973,7 @@ try {
   await check("Secrets lists names, scopes and sign-ins, and never a value", async () => {
     await navigate("/settings/secrets", secretRow("OPENAI_API_KEY"));
     assert.equal(await evaluate("document.title"), "Secrets — Settings — ADI");
-    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current')])`), [["Triggers", null], ["Projects", null], ["Agents", null], ["Workflows", null], ["Tools", null], ["Secrets", "page"], ["Database", null], ["LLM backends", null], ["Embedding backends", null], ["Hive", null], ["Ports manager", null], ["Mesh", null], ["Users & Fleet", null], ["Profile", null], ["Installed software", null], ["ChatGPT & MCP", null], ["Preferences", null], ["Home desktop", null], ["Usage events", null], ["Control panel", null]]);
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current')])`), [["Triggers", null], ["Projects", null], ["Agents", null], ["Workflows", null], ["Tools", null], ["Secrets", "page"], ["Database", null], ["LLM backends", null], ["Embedding backends", null], ["Hive", null], ["Ports manager", null], ["Mesh", null], ["Users & Fleet", null], ["Profile", null], ["Installed software", null], ["ChatGPT & MCP", null], ["Notifications", null], ["Preferences", null], ["Home desktop", null], ["Usage events", null], ["Control panel", null]]);
     // Global first, then project by project, each by name.
     assert.deepEqual(await secretRows(), ["global/API_KEY", "global/GMAIL_TOKEN", "global/OPENAI_API_KEY", "project-one/DEPLOY_KEY", "project-two/API_KEY"]);
     assert.equal((await text('[data-slot="secrets-count"]')).trim(), "5 secrets");
@@ -1795,4 +1797,5 @@ try {
   chrome.kill();
   await chrome.exited;
   await rm(profile, { recursive: true, force: true });
+  await target.close();
 }
