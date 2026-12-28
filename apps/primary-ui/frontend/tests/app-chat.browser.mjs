@@ -1,20 +1,21 @@
 /**
  * End-to-end checks of the live React app chat, using isolated Chrome and intercepted API fixtures.
  * Every API request is fulfilled locally; this script never forwards a chat mutation.
- * Run: bun frontend/tests/app-chat.browser.mjs
- * Against the primary app: APP_API_BASE=/api SHOWCASE_URL=<a server started with VITE_APP_API_BASE=/api>
- * Optional: SHOWCASE_URL=http://design-system.adi CHROME_BIN=/path/to/chrome
+ * Run: bun run test:chat:browser  (builds and serves this checkout by default)
+ * Optional: SHOWCASE_URL=<origin> APP_API_BASE=/api|/api/app CHROME_BIN=/path/to/chrome
  * Optional: BROWSER_SCREENSHOTS_DIR=/tmp/chat-screenshots, MOBILE_ONLY=1
  */
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import { resolveBrowserTarget } from "./local-checkout.mjs";
 
+const target = await resolveBrowserTarget();
 const chromePath = process.env.CHROME_BIN ?? (process.platform === "darwin"
   ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "google-chrome");
-const origin = new URL(process.env.SHOWCASE_URL ?? "http://design-system.adi").origin;
-const apiBase = process.env.APP_API_BASE ?? "/api/app";
+const { origin } = target;
+const apiBase = process.env.APP_API_BASE ?? (target.isLocalBuild ? "/api" : "/api/app");
 const fixturePath = (pathname) => apiBase === "/api" && pathname.startsWith("/api/") ? `/api/app${pathname.slice(4)}` : pathname;
 const profile = await mkdtemp(resolve(tmpdir(), "design-system-app-chat-tests-"));
 const chrome = Bun.spawn([
@@ -131,7 +132,9 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const idOf = (ref) => `${ref.agent}:${ref.runId}`;
 const copy = (value) => structuredClone(value);
 const conversationUrl = (ref) => `${origin}/chats/${encodeURIComponent(ref.runId)}`;
-const listLink = (ref) => `[data-slot="app-conversation-link"][data-agent="${ref.agent}"][data-run="${ref.runId}"]`;
+const threadLinks = '[data-slot="app-active-thread-link"], [data-slot="app-pinned-chat-link"]';
+const pinnedLink = (ref) => `[data-slot="app-pinned-chat-link"][data-agent="${ref.agent}"][data-run="${ref.runId}"]`;
+const listLink = (ref) => `[data-slot="app-active-thread-link"][data-agent="${ref.agent}"][data-run="${ref.runId}"], [data-slot="app-pinned-chat-link"][data-agent="${ref.agent}"][data-run="${ref.runId}"]`;
 const composer = '[data-slot="app-chat"] [data-slot="chat-composer-input"]';
 const chat = '[data-slot="app-chat"]';
 const agentList = () => ({ agents: ["design-assistant", "layout-reviewer"].map((name) => ({ name, starred: name === "design-assistant", running: false, runnable: true, backend: "process:fixture", caps: capabilities })) });
@@ -284,11 +287,12 @@ async function intercept({ requestId, request }) {
     let { method } = request;
     let query = url.searchParams;
     let body = request.postData && path !== "/api/app/voice/transcribe" ? JSON.parse(request.postData) : {};
+    let graphqlOperation = null;
     if (path === "/api/app/graphql") {
-      const operation = body.query.match(/(?:query|mutation) (\w+)/)[1];
-      if (!graphqlOperations[operation]) throw new Error(`Unimplemented GraphQL operation: ${operation}`);
+      graphqlOperation = body.query.match(/(?:query|mutation) (\w+)/)[1];
+      if (!graphqlOperations[graphqlOperation]) throw new Error(`Unimplemented GraphQL operation: ${graphqlOperation}`);
       let answer;
-      ({ method = "POST", path, query = new URLSearchParams(), body = {}, answer } = graphqlOperations[operation](body.variables ?? {}));
+      ({ method = "POST", path, query = new URLSearchParams(), body = {}, answer } = graphqlOperations[graphqlOperation](body.variables ?? {}));
       path = `/api/app${path}`;
       graphqlAnswers.set(requestId, answer);
     }
@@ -329,10 +333,23 @@ async function intercept({ requestId, request }) {
       return;
     }
     // Rooms, people, calls and tools share the chat page and Home's setup panel sits beside it; this machine has none.
-    const nothing = { "/custom-chats": { rooms: [] }, "/calls": { rooms: [] }, "/user/profiles": { profiles: [] }, "/tools": { tools: [], bin_dir: "" },
-      "/meta": { name: "adi-agent", default_prompt: "", agent: { name: "adi-agent" }, form: { backends: [], fields: [] } } }[path.slice("/api/app".length)];
+    const nothing = {
+      "/custom-chats": { rooms: [] },
+      "/calls": { rooms: [] },
+      "/user/profiles": { profiles: [] },
+      "/user/profile": { id: "local", updated_at: 0 },
+      "/acl/me": { local: true, role: "admin", preset: "admin", is_full_admin: true, policy: {}, permissions: {}, permissions_any: {} },
+      "/siblings": { self_id: "local", local_nickname: "this-machine", siblings: [], outgoing: [], incoming: [], candidates: [], groups: [] },
+      "/chats/unread": { initialized: true, rooms: {}, conversations: {}, total: 0, server_now: 0 },
+      "/tools": { tools: [], bin_dir: "" },
+      "/meta": { name: "adi-agent", default_prompt: "", agent: { name: "adi-agent" }, form: { backends: [], fields: [] } },
+    }[path.slice("/api/app".length)];
     if (method === "GET" && nothing) {
       await fulfill(requestId, nothing);
+      return;
+    }
+    if (method === "POST" && (path === "/api/app/chats/read" || path === "/api/app/chats/read-all")) {
+      await fulfill(requestId, { initialized: true, rooms: {}, conversations: {}, total: 0, server_now: 0 });
       return;
     }
     if (method === "POST" && path === "/api/app/mcp/app/agent-catalog") {
@@ -345,7 +362,13 @@ async function intercept({ requestId, request }) {
     }
     if (method === "GET" && path === "/api/app/agents/runs/all") {
       assert.equal(query.get("hidden"), "false");
-      if (failNextIndex || failEveryIndex) { failNextIndex = false; await fulfill(requestId, { ok: false, error: "Fixture index refused" }); return; }
+      // Only the Conversations index poll reports background failures to the event log; let
+      // single-shot `failNextIndex` target it rather than being consumed by `ActiveThreads`.
+      if (failEveryIndex || (failNextIndex && graphqlOperation !== "ActiveThreads")) {
+        if (graphqlOperation !== "ActiveThreads") failNextIndex = false;
+        await fulfill(requestId, { ok: false, error: "Fixture index refused" });
+        return;
+      }
       if (holdIndexRefresh) { heldIndexes.push(() => fulfill(requestId, allRuns())); return; }
       await fulfill(requestId, allRuns());
       return;
@@ -560,8 +583,6 @@ try {
       await click('[aria-label="Back to chats"]');
       await until(() => evaluate(`!!document.querySelector('[data-mobile-screen="chats"]')`), "mobile inbox");
     }
-    // A machine shows five chats at first.
-    if (!await evaluate(`!!${q(listLink(ref))}`)) await click('[data-slot="app-conversation-group-more"]');
     await until(() => evaluate(`!!${q(listLink(ref))}`), "conversation is listed");
     await click(listLink(ref));
     await until(() => activeIs(ref), "selected conversation route");
@@ -592,8 +613,8 @@ try {
   async function sidebarStatus(ref, label) {
     return until(() => evaluate(`(() => {
       const link=${q(listLink(ref))};
-      if(link?.querySelector('.sr-only')?.textContent!==${JSON.stringify(label)})return null;
-      const dot=link.querySelector('span[aria-hidden="true"]');
+      if(!link?.textContent?.includes('· ' + ${JSON.stringify(label)}))return null;
+      const dot=link.querySelector('span[aria-hidden="true"].size-2');
       if(!dot)return null;
       const context=document.createElement('canvas').getContext('2d', {willReadFrequently:true});
       context.fillStyle=getComputedStyle(dot).backgroundColor;
@@ -635,7 +656,7 @@ try {
       if (side || main) {
         const thread = main?.querySelector('[data-slot="chat-thread"]')?.textContent ?? '';
         const frame = {
-          rows: side ? side.querySelectorAll('[data-slot="app-conversation-link"]').length : null,
+          rows: side ? side.querySelectorAll('[data-slot="app-active-thread-link"], [data-slot="app-pinned-chat-link"]').length : null,
           loading: [...document.querySelectorAll('[data-slot="app-chat-sidebar"] [role="status"], [data-slot="app-chat"] [role="status"]')].filter((el) => el.checkVisibility()).map((el) => el.textContent).filter((text) => text.startsWith('Loading')).join('|'),
           path: location.pathname,
           title: main ? main.querySelector('header h1')?.textContent ?? '' : null,
@@ -653,23 +674,16 @@ try {
   await send("Page.navigate", { url: conversationUrl(main) });
   await until(() => contains("Mock main answer"), "connected chat renders fixtures", 15000);
   await setTheme(false);
-  // The list opens grouped by agent; the scenarios below are about the chats of one machine.
-  for (const choice of ["Machine", "All sessions"]) {
-    await click('[aria-label="Filter conversations"]');
-    await option("menuitemradio", choice);
-  }
 
   await check("conversation sidebar lists, searches and navigates the actual API contract", async () => {
-    assert.equal(await evaluate(`document.querySelectorAll('[data-slot="app-conversation-link"]').length`), 5);
-    await click('[data-slot="app-conversation-group-more"]');
-    await until(() => evaluate(`document.querySelectorAll('[data-slot="app-conversation-link"]').length===6`), "machine pagination reveals remaining chat");
-    assert.equal(await evaluate(`document.querySelectorAll('[data-slot="app-conversation-link"]').length`), 6);
+    await until(() => evaluate(`document.querySelectorAll(${JSON.stringify(threadLinks)}).length === 5`), "sidebar lists all five featured-agent conversations");
+    assert.equal(await evaluate(`document.querySelectorAll(${JSON.stringify(threadLinks)}).length`), 5);
     assert.equal(await evaluate(`${q(listLink(main))}.getAttribute('aria-current')`), "page");
     assert.equal(await evaluate(`${q(listLink(other))}.getAttribute('href')`), `/chats/${encodeURIComponent(other.runId)}`);
-    await type('[aria-label="Search conversations"]', "layout-reviewer");
-    assert.equal(await evaluate(`document.querySelectorAll('[data-slot="app-conversation-link"]').length`), 1);
+    await type('[aria-label="Search conversations"]', "Another conversation");
+    assert.equal(await evaluate(`document.querySelectorAll(${JSON.stringify(threadLinks)}).length`), 1);
     await type('[aria-label="Search conversations"]', "does-not-exist");
-    assert.equal(await evaluate(`document.querySelectorAll('[data-slot="app-conversation-link"]').length`), 0);
+    assert.equal(await evaluate(`document.querySelectorAll(${JSON.stringify(threadLinks)}).length`), 0);
     await type('[aria-label="Search conversations"]', "");
     await open(other, "Mock other answer");
     assert.equal(await contains("Mock main answer"), false);
@@ -1508,22 +1522,21 @@ addEventListener("message", ({ data }) => {
   });
 
   await check("new chat offers starred agents without inheriting the last viewed agent", async () => {
-    await open(child, "Mock child answer");
-    await click('[data-slot="app-chat-sidebar"] [aria-label="New conversation"]');
-    await until(() => evaluate(`!!document.querySelector('[data-slot="new-chat-starred-agent"]')`), "starred agents shown");
-    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-app-chat-agent] option')).filter(o=>o.value).map(o=>o.value)`), ['design-assistant', 'layout-reviewer']);
-    assert.equal(await evaluate(`document.querySelector('[data-slot="new-chat-starred-agent"]').textContent.includes('design-assistant')`), true);
-    await click('[data-slot="new-chat-starred-agent"]');
-    await until(() => evaluate(`new URLSearchParams(location.search).get('agent')==='design-assistant'`), "starred selection changes destination");
+    await evaluate(`history.pushState({}, '', ${JSON.stringify(`/chats/${encodeURIComponent(child.runId)}`)}); dispatchEvent(new PopStateEvent('popstate'))`);
+    await until(() => contains("Mock child answer"), "child conversation opens");
+    assert.ok(await evaluate(`Array.from(document.querySelectorAll('[data-slot="app-conversation-group"][data-agent]'), el => el.dataset.agent).includes("design-assistant")`), "starred agent is offered in the sidebar");
+    await click('[data-slot="app-conversation-group"][data-agent="design-assistant"] [data-slot="app-agent-open"]');
+    await until(() => evaluate(`location.pathname === '/chats' && new URLSearchParams(location.search).get('agent') === 'design-assistant' && ${q(`${chat} [data-slot="app-chat-agent"] h2`)}?.textContent === 'design-assistant'`), "starred agent card opens new thread for design-assistant");
     assert.equal(await evaluate("location.pathname"), "/chats", "the choice opens no conversation");
-    await open(child, "Mock child answer");
+    await evaluate(`history.pushState({}, '', ${JSON.stringify(`/chats/${encodeURIComponent(child.runId)}`)}); dispatchEvent(new PopStateEvent('popstate'))`);
+    await until(() => contains("Mock child answer"), "child conversation reopens");
   });
 
   await check("new chat starts the selected agent and opens the run returned by the server", async () => {
-    await click('[data-slot="app-chat-sidebar"] [aria-label="New conversation"]');
-    await until(() => evaluate(`location.pathname==='/chats' && new URLSearchParams(location.search).get('agent')==='design-assistant'`), "new chat starts with a browser-local default");
+    await click('[data-slot="app-conversation-group"][data-agent="design-assistant"] [data-slot="app-agent-open"]');
+    await until(() => evaluate(`location.pathname==='/chats' && new URLSearchParams(location.search).get('agent')==='design-assistant'`), "new chat starts with the chosen agent");
     await evaluate(`history.pushState({},'', '/chats?agent=layout-reviewer'); dispatchEvent(new PopStateEvent('popstate'))`);
-    await until(() => evaluate(`document.querySelector('[data-app-chat-agent]')?.value==='layout-reviewer'`), "explicit unstarred agent selected");
+    await until(() => evaluate(`${q(`${chat} [data-slot="app-chat-agent"] h2`)}?.textContent==='layout-reviewer'`), "explicit unstarred agent selected");
     // Router history updates before React necessarily remounts the conversation-keyed composer.
     await until(() => evaluate(`${q(`${chat} [data-slot="app-chat-agent"]`)} !== null && ${q(composer)}?.isContentEditable === true && ${q(`${chat} [data-slot="chat-thread"]`)} === null`), "new-chat form has rendered before typing");
     await type(composer, "New fixture request");
@@ -1557,7 +1570,7 @@ addEventListener("message", ({ data }) => {
   });
 
   await check("a late new-chat response does not pull the user back from Home", async () => {
-    await click('[data-slot="app-chat-sidebar"] [aria-label="New conversation"]');
+    await click('[data-slot="app-conversation-group"][data-agent="design-assistant"] [data-slot="app-agent-open"]');
     await until(() => evaluate(`${q(`${chat} [data-slot="app-chat-agent"]`)} !== null && ${q(composer)}?.isContentEditable === true && ${q(`${chat} [data-slot="chat-thread"]`)} === null`), "new-chat form has rendered before typing");
     await type(composer, "Start then go Home");
     assert.equal(await draft(), "Start then go Home");
@@ -1694,7 +1707,7 @@ addEventListener("message", ({ data }) => {
   await check("pending questions submit the current ask id and ordered replies", async () => {
     await open(question, "Mock question context");
     await until(() => evaluate(`!!document.querySelector('[data-slot="app-chat-question"]')`), "pending question form");
-    const questionDot = await sidebarStatus(question, "Needs your answer");
+    const questionDot = await sidebarStatus(question, "Waiting for answer");
     assert.ok(questionDot[3] > 0 && questionDot[0] > questionDot[1] && questionDot[1] > questionDot[2], "question chat has a visible amber dot in the selected theme");
     await type('[data-slot="app-chat-answer-input"]', "Use the compact label");
     await click('[data-slot="app-chat-answer-submit"]');
@@ -1764,7 +1777,7 @@ addEventListener("message", ({ data }) => {
     holdNextEdit = true;
     await option("menuitem", "Pin");
     await until(() => heldEdit !== null, "star request held");
-    await until(() => evaluate(`${q(listLink(other))}?.querySelector('[aria-label="Pinned chat"]') !== null`), "star updates before response");
+    await until(() => evaluate(`!!${q(pinnedLink(other))}`), "star updates before response");
     const indexReadsBeforeStar = requests.filter((request) => request.method === "GET" && request.path === "/api/app/agents/runs/all").length;
     heldEdit();
     await until(() => evaluate(`!document.querySelector('${menu}')`), "star saved");
@@ -1890,10 +1903,10 @@ addEventListener("message", ({ data }) => {
     await click('[aria-label="Chat options"]');
     await click('[aria-label="Pin chat"]');
     await until(() => heldEdit !== null, "failed star request held");
-    await until(() => evaluate(`!!${q(listLink(main))}?.querySelector('[aria-label="Pinned chat"]')`), "optimistic sidebar star");
+    await until(() => evaluate(`!!${q(pinnedLink(main))}`), "optimistic sidebar star");
     heldEdit();
     await until(() => evaluate(`document.querySelector('[data-slot="chat-mutation-error"]')?.textContent.includes('Fixture star refused')`), "star failure notification");
-    await until(() => evaluate(`!${q(listLink(main))}?.querySelector('[aria-label="Pinned chat"]')`), "failed star rolled back");
+    await until(() => evaluate(`!${q(pinnedLink(main))}`), "failed star rolled back");
     await click('[aria-label="Chat options"]');
     assert.equal(await evaluate(`!!document.querySelector('[aria-label="Pin chat"]')`), true);
     await key("Escape");
@@ -1905,12 +1918,12 @@ addEventListener("message", ({ data }) => {
     await open(main, "Mock main answer");
     await click('[aria-label="Chat options"]');
     await click('[aria-label="Pin chat"]');
-    await until(() => evaluate(`${q(listLink(main))}.querySelector('[aria-label="Pinned chat"]') !== null`), "chat starred");
+    await until(() => evaluate(`!!${q(pinnedLink(main))}`), "chat starred");
     await open(other, "Mock other answer");
     await open(main, "Mock main answer");
     await click('[aria-label="Chat options"]');
     await click('[aria-label="Unpin chat"]');
-    await until(() => evaluate(`${q(listLink(main))}.querySelector('[aria-label="Pinned chat"]') === null`), "chat unstarred");
+    await until(() => evaluate(`!${q(pinnedLink(main))}`), "chat unstarred");
     assert.equal(stars.size, 0);
   });
 
@@ -1948,7 +1961,7 @@ addEventListener("message", ({ data }) => {
     await type('[aria-label="Chat name"]', "");
     await key("Enter");
     await until(() => evaluate(`${q(chat)}.querySelector('h1')?.textContent==='Default fixture title'`), "default title restored");
-    await click('[aria-label="New conversation"]');
+    await click('[data-slot="app-conversation-group"][data-agent="design-assistant"] [data-slot="app-agent-open"]');
     await until(() => evaluate(`location.pathname === '/chats' && ${q(chat)}.querySelector('header h1')?.textContent === new URLSearchParams(location.search).get('agent')`), "a new chat is titled with its agent");
     await doubleClick(`${chat} header h1`);
     assert.equal(await evaluate(`!!document.querySelector('[data-slot="chat-rename"]')`), false, "double-clicking a new chat's title does not enter rename mode");
@@ -2006,8 +2019,8 @@ addEventListener("message", ({ data }) => {
 
   await check("a return visit opens the chat page with what it last showed and catches up in the background", async () => {
     await open(main, "Mock main answer");
-    // However many this visit has loaded, the next one starts with a machine's first five.
-    const rows = 5;
+    const rows = await evaluate(`document.querySelectorAll(${JSON.stringify(threadLinks)}).length`);
+    assert.ok(rows >= 5, `expected at least 5 saved rows, got ${rows}`);
     const title = titles.get(idOf(main));
     await until(() => evaluate(`['fleet','agents','index','thread','voice'].every(kind => Object.keys(localStorage).some(key => key.startsWith('adi.chat.' + kind + '.v1')))`), "every read the page opens with has a saved copy");
     assert.equal(await evaluate(`Object.keys(localStorage).filter(key => key.startsWith('adi.chat.')).some(key => /tool_steps|history/.test(localStorage.getItem(key)) && !key.startsWith('adi.chat.thread.') && !key.startsWith('adi.chat.agents.'))`), false, "the saved list keeps only the capabilities it reads");
@@ -2078,7 +2091,7 @@ addEventListener("message", ({ data }) => {
     await type(composer, "");
 
     // Nor is a reader who has already gone to a conversation of their own choosing.
-    await until(() => evaluate(`document.querySelector('[data-slot="app-conversation-link"]')?.dataset.run === ${JSON.stringify(main.runId)}`), "the list is the machine's again, the main conversation first");
+    await until(() => evaluate(`document.querySelector(${JSON.stringify(threadLinks)})?.dataset.run === ${JSON.stringify(main.runId)}`), "the list is the machine's again, the main conversation first");
     activity.set(idOf(other), 9000);
     release = holdReads();
     since = requests.length;
@@ -2092,7 +2105,7 @@ addEventListener("message", ({ data }) => {
     activity.clear();
     await open(main, "Mock main answer");
     // Rows that are still moving back would put the next scenario's click on the wrong one.
-    await until(() => evaluate(`[...document.querySelectorAll('[data-slot="app-conversation-link"]')].findIndex(link => link.dataset.run === ${JSON.stringify(other.runId)}) > 1`), "the list is back in the machine's order");
+    await until(() => evaluate(`[...document.querySelectorAll(${JSON.stringify(threadLinks)})].findIndex(link => link.dataset.run === ${JSON.stringify(other.runId)}) > 0`), "the list is back in the machine's order");
   });
 
   await check("a failed background poll goes to the event log, not into the page", async () => {
@@ -2116,7 +2129,7 @@ addEventListener("message", ({ data }) => {
     assert.equal(await evaluate(`!!document.querySelector('[data-slot="app-chat-sidebar"] [role="alert"]')`), false, "the sidebar shows no banner");
     assert.equal(await evaluate(`!!document.querySelector('${chat} > [role="alert"]')`), false, "the chat header shows no banner");
     assert.ok(await contains("Mock main answer"), "the transcript is untouched");
-    assert.ok(await evaluate(`document.querySelectorAll('[data-slot="app-conversation-link"]').length > 0`), "the list keeps its rows");
+    assert.ok(await evaluate(`document.querySelectorAll(${JSON.stringify(threadLinks)}).length > 0`), "the list keeps its rows");
     await until(() => evaluate(`${q(button)}.dataset.unread === '2'`), "the next good poll logs a recovery too", 9000);
     await click(button);
     await until(() => evaluate(`location.pathname === '/events' && !!document.querySelector('${page}')`), "the event log page opens with new entries");
@@ -2146,7 +2159,7 @@ addEventListener("message", ({ data }) => {
   await check("a return visit whose list cannot be read keeps the saved list and conversation on screen", async () => {
     // Placed after the scenario that counts the event log's rows: this failure and recovery repeat its events.
     await open(main, "Mock main answer");
-    const rows = await evaluate(`document.querySelectorAll('[data-slot="app-conversation-link"]').length`);
+    const rows = await evaluate(`document.querySelectorAll(${JSON.stringify(threadLinks)}).length`);
     const logged = (message, since) => evaluate(`JSON.parse(sessionStorage.getItem('adi.event-log.v1') ?? '{"events":[]}').events.some(event => event.message === ${JSON.stringify(message)} && event.lastSeen >= ${since})`);
     const since = await evaluate("Date.now()");
     await evaluate("window.__beforeFailedVisit = true");
@@ -2155,7 +2168,7 @@ addEventListener("message", ({ data }) => {
     failEveryIndex = true;
     await until(async () => await evaluate("!window.__beforeFailedVisit") && await contains("Mock main answer"), "the saved conversation is on screen");
     await until(() => logged("Fixture index refused", since), "the failed list read is in the event log", 9000);
-    assert.equal(await evaluate(`document.querySelectorAll('[data-slot="app-conversation-link"]').length`), rows, "the saved rows stay listed");
+    assert.equal(await evaluate(`document.querySelectorAll(${JSON.stringify(threadLinks)}).length`), rows, "the saved rows stay listed");
     assert.equal(await evaluate(`!!document.querySelector('[data-slot="app-chat-sidebar"] [role="alert"]')`), false, "the list shows no banner");
     assert.equal(await evaluate(`${q('nav[aria-label="Conversations"]')}.textContent.includes('unavailable')`), false);
     assert.ok(await contains("Mock main answer"));
@@ -2186,9 +2199,10 @@ addEventListener("message", ({ data }) => {
         const tabs = await evaluate(`Array.from(document.querySelectorAll('[data-slot="global-navigation"] a, [data-slot="global-navigation"] button')).map(a => { const r = a.getBoundingClientRect(); return { href: a.getAttribute('href'), width: r.width, bottom: r.bottom }; })`);
         assert.deepEqual(["/", "/chats", "/marketplace", "/events", "/settings"].filter((href) => !tabs.some((tab) => tab.href === href)), [], "Home, Chats, Marketplace, Events and Settings share the tab bar");
         assert.ok(tabs.every(tab => tab.width >= 64 && Math.abs(tab.bottom - 900) < 1), JSON.stringify(tabs));
-        await click('[aria-label="Filter conversations"]');
+        await click('[aria-label="Chat folders"]');
+        await until(() => evaluate(`!!document.querySelector('[role="dialog"][aria-label="Chat folders"]')`), "folders dialog opens on mobile");
         await key("Escape");
-        assert.equal(await evaluate(`document.querySelector('[data-slot="app-chat-menu"]') === null`), true);
+        await until(() => evaluate(`document.querySelector('[role="dialog"][aria-label="Chat folders"]') === null`), "Escape closes folders dialog");
         await open(other, "Mock other answer");
       }
       // Colors fade when the theme changes.
@@ -2263,7 +2277,7 @@ addEventListener("message", ({ data }) => {
       const shot = await send("Page.captureScreenshot", {format:"png",captureBeyondViewport:false});
       await writeFile(resolve(process.env.BROWSER_SCREENSHOTS_DIR,"mobile-inbox.png"),Buffer.from(shot.data,"base64"));
     }
-    await click('[aria-label="New conversation"]');
+    await click('[data-slot="app-conversation-group"][data-agent="design-assistant"] [data-slot="app-agent-open"]');
     await until(() => evaluate(`new URLSearchParams(location.search).has('agent') && !!document.querySelector('[data-mobile-screen="conversation"]')`), "new conversation opens full screen");
     await click('[aria-label="Back to chats"]');
     await until(() => evaluate(`location.search === ''`), "new conversation returns to inbox");
@@ -2302,4 +2316,5 @@ addEventListener("message", ({ data }) => {
   chrome.kill();
   await chrome.exited;
   await rm(profile, { recursive: true, force: true });
+  await target.close();
 }

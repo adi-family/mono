@@ -179,7 +179,7 @@ export function appChatTranscriptEntries({
             reactions={turn.reactions}
             placement={index < 2 ? "bottom" : "top"}
             onToggle={(emoji) => onReactMessage(turn, emoji)}
-            className="absolute top-0 right-0"
+            className="absolute top-full left-0"
           />
         )}
       </ChatMessage>,
