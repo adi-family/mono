@@ -1,0 +1,3 @@
+# Generated from the GraphQL schema: every query repeated as text, which drowns a search of the
+# panel. Only ripgrep reads this file; `rg --no-ignore` still searches them.
+apps/primary-ui/frontend/src/graphql/generated/
