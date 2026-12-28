@@ -84,6 +84,9 @@ pub struct Evidence<'a> {
     /// Tools in the store this agent has *not* been given — the shortest path from "it did that by
     /// hand" to "it could have run one command".
     pub tools_off: &'a [(String, String)],
+    /// Existing raw log files for this session on disk (`<run_id>.log` and any archived
+    /// `<run_id>.*.log` files), so a reviewer can inspect turns or outputs omitted to fit.
+    pub raw_logs: &'a [PathBuf],
 }
 
 /// What an agent looks like beyond the one conversation: which of its tools actually work, what it
@@ -170,6 +173,7 @@ struct Totals {
     queued: usize,
     tools: usize,
     failed: usize,
+    nonzero_exits: usize,
     thinking: usize,
     errored: usize,
     blocked: usize,
@@ -208,9 +212,20 @@ fn totals(turns: &[Turn]) -> Totals {
         for step in &turn.steps {
             match step {
                 Step::Thinking { .. } => t.thinking += 1,
-                Step::Tool { status, .. } => {
+                Step::Tool {
+                    name,
+                    status,
+                    output,
+                    ..
+                } => {
                     t.tools += 1;
-                    t.failed += usize::from(*status == ToolStatus::Error);
+                    if *status == ToolStatus::Error {
+                        t.failed += 1;
+                    } else if *status == ToolStatus::Ok
+                        && nonzero_exit_for_step(name, output).is_some()
+                    {
+                        t.nonzero_exits += 1;
+                    }
                 }
                 Step::Message { .. } | Step::Event { .. } | Step::Unknown => {}
             }
@@ -257,6 +272,12 @@ pub fn brief(evidence: &Evidence<'_>, path: &Path, focus: Option<&str>) -> Strin
     counts.push(plural(t.tools, "tool call", "tool calls"));
     if t.failed > 0 {
         counts.push(format!("{} of them failed", t.failed));
+    }
+    if t.nonzero_exits > 0 {
+        counts.push(format!(
+            "{} exited non-zero",
+            plural(t.nonzero_exits, "command", "commands")
+        ));
     }
     if t.blocked > 0 {
         counts.push(format!("{} blocked by permission", t.blocked));
@@ -406,14 +427,19 @@ pub fn document(evidence: &Evidence<'_>, opts: Options) -> String {
     );
 
     configuration(&mut out, evidence);
-    conversation(&mut out, &t);
+    conversation(&mut out, &t, evidence);
     failures(&mut out, evidence);
     context_waste(&mut out, evidence);
     across_sessions(&mut out, evidence);
     unused_tools(&mut out, evidence);
 
     let room = opts.budget.saturating_sub(out.len());
-    out.push_str(&trace(evidence.turns, room));
+    out.push_str(&trace(
+        evidence.turns,
+        evidence.raw_logs,
+        evidence.run_id,
+        room,
+    ));
     out
 }
 
@@ -507,7 +533,7 @@ fn configuration(out: &mut String, e: &Evidence<'_>) {
     }
 }
 
-fn conversation(out: &mut String, t: &Totals) {
+fn conversation(out: &mut String, t: &Totals, e: &Evidence<'_>) {
     let _ = writeln!(out, "## 2. The conversation in numbers\n");
     let _ = writeln!(
         out,
@@ -521,9 +547,17 @@ fn conversation(out: &mut String, t: &Totals) {
             String::new()
         }
     );
+    let nonzero = if t.nonzero_exits > 0 {
+        format!(
+            ", {} exited non-zero",
+            plural(t.nonzero_exits, "command", "commands")
+        )
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "- {}, {} failed, {} thinking blocks",
+        "- {}, {} failed{nonzero}, {} thinking blocks",
         plural(t.tools, "tool call", "tool calls"),
         t.failed,
         t.thinking
@@ -540,6 +574,9 @@ fn conversation(out: &mut String, t: &Totals) {
     if t.last_at > t.first_at {
         let _ = writeln!(out, "- wall clock: {}", duration(t.last_at - t.first_at));
     }
+    if let Some(summary) = raw_logs_summary(e.raw_logs, e.run_id) {
+        let _ = writeln!(out, "- raw logs: {summary}");
+    }
     out.push('\n');
 }
 
@@ -547,6 +584,7 @@ fn conversation(out: &mut String, t: &Totals) {
 /// rather than by scanning for it. The trace below shows each in its context.
 fn failures(out: &mut String, e: &Evidence<'_>) {
     let mut failed: Vec<(usize, &str, &str, &str)> = Vec::new();
+    let mut nonzero: Vec<(usize, &str, ExitSignal, &str, &str)> = Vec::new();
     let mut errored: Vec<usize> = Vec::new();
     let mut blocked: Vec<(String, usize)> = Vec::new();
 
@@ -563,19 +601,28 @@ fn failures(out: &mut String, e: &Evidence<'_>) {
             if let Step::Tool {
                 name,
                 input,
-                status: ToolStatus::Error,
+                status,
                 output,
             } = step
             {
-                failed.push((n + 1, name, input, output));
+                match status {
+                    ToolStatus::Error => failed.push((n + 1, name, input, output)),
+                    ToolStatus::Ok => {
+                        if let Some(signal) = nonzero_exit_for_step(name, output) {
+                            nonzero.push((n + 1, name, signal, input, output));
+                        }
+                    }
+                    ToolStatus::Running | ToolStatus::Unanswered => {}
+                }
             }
         }
     }
 
-    if failed.is_empty() && errored.is_empty() && blocked.is_empty() {
+    if failed.is_empty() && nonzero.is_empty() && errored.is_empty() && blocked.is_empty() {
         let _ = writeln!(
             out,
-            "## 3. What went wrong\n\nNothing failed, nothing was blocked, and no turn errored.\n"
+            "## 3. What went wrong\n\nNothing failed, no command exited non-zero, nothing was \
+             blocked, and no turn errored.\n"
         );
         return;
     }
@@ -593,6 +640,31 @@ fn failures(out: &mut String, e: &Evidence<'_>) {
         }
         if failed.len() > 20 {
             let _ = writeln!(out, "- … and {} more.", failed.len() - 20);
+        }
+        out.push('\n');
+    }
+    if !nonzero.is_empty() {
+        let _ = writeln!(
+            out,
+            "**Commands that exited non-zero** ({}) — distinct from tool errors; a search that \
+             found nothing also exits 1:\n",
+            nonzero.len()
+        );
+        for (turn, name, signal, input, output) in nonzero.iter().take(20) {
+            let cmd = clip(&shell_command(input), 140);
+            let snippet = nonzero_output_snippet(output, signal);
+            if snippet.is_empty() {
+                let _ = writeln!(out, "- turn {turn} · `{name}` ({signal}) · {cmd}");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "- turn {turn} · `{name}` ({signal}) · {cmd}\n  - output: {}",
+                    clip(&snippet, 200)
+                );
+            }
+        }
+        if nonzero.len() > 20 {
+            let _ = writeln!(out, "- … and {} more.", nonzero.len() - 20);
         }
         out.push('\n');
     }
@@ -793,9 +865,16 @@ fn unused_tools(out: &mut String, e: &Evidence<'_>) {
 /// Tool *output* is left out except where a call failed. It is what dominates a transcript by
 /// weight, and it is the least of what a workflow review needs: the question is which calls were
 /// made, in what order, and which of them came back wrong.
-fn trace(turns: &[Turn], budget: usize) -> String {
-    let head = "## 7. What it actually did, turn by turn\n\nOne line per tool call. Outputs are \
-                omitted except where a call failed — the order and the arguments are the workflow.\n\n";
+fn trace(turns: &[Turn], raw_logs: &[PathBuf], run_id: &str, budget: usize) -> String {
+    let logs_summary = raw_logs_summary(raw_logs, run_id);
+    let mut head = String::from(
+        "## 7. What it actually did, turn by turn\n\nOne line per tool call. Outputs are \
+         omitted except where a call failed or a command exited non-zero — the order and the \
+         arguments are the workflow.\n\n",
+    );
+    if let Some(summary) = &logs_summary {
+        let _ = writeln!(head, "Raw logs: {summary}.\n");
+    }
     let mut blocks: Vec<String> = turns
         .iter()
         .enumerate()
@@ -803,9 +882,23 @@ fn trace(turns: &[Turn], budget: usize) -> String {
         .map(|(n, t)| turn_block(n + 1, t))
         .collect();
 
+    let omission_marker = |dropped: usize| -> String {
+        match &logs_summary {
+            Some(summary) => format!(
+                "*[{dropped} turns in the middle omitted to fit — full turn logs are in \
+                 {summary}.]*\n\n"
+            ),
+            None => format!(
+                "*[{dropped} turns in the middle omitted to fit — ask for them by turn number if \
+                 the shape here doesn't explain itself.]*\n\n"
+            ),
+        }
+    };
+
     // Give up the middle, not the tail. The opening is the ask and the end is what it settled on;
     // the grind between them is the part a reader can lose most of and still follow the shape.
-    let mut room = budget.saturating_sub(head.len() + 120);
+    let marker_reserve = omission_marker(turns.len()).len();
+    let mut room = budget.saturating_sub(head.len() + 32);
     let mut dropped = 0usize;
     let mut total: usize = blocks.iter().map(String::len).sum();
     while total > room && blocks.len() > 4 {
@@ -815,7 +908,7 @@ fn trace(turns: &[Turn], budget: usize) -> String {
         dropped += 1;
         if dropped == 1 {
             // The marker is written once and costs room of its own.
-            room = room.saturating_sub(80);
+            room = room.saturating_sub(marker_reserve);
         }
     }
 
@@ -831,14 +924,10 @@ fn trace(turns: &[Turn], budget: usize) -> String {
         }
     }
 
-    let mut out = String::from(head);
+    let mut out = head;
     for (i, block) in blocks.iter().enumerate() {
         if dropped > 0 && i == blocks.len() / 2 {
-            let _ = writeln!(
-                out,
-                "*[{dropped} turns in the middle omitted to fit — ask for them by turn number if the \
-                 shape here doesn't explain itself.]*\n"
-            );
+            out.push_str(&omission_marker(dropped));
         }
         out.push_str(block);
     }
@@ -954,7 +1043,17 @@ fn turn_block(n: usize, turn: &Turn) -> String {
                 output,
             } => {
                 let tail = match status {
-                    ToolStatus::Ok => String::new(),
+                    ToolStatus::Ok => match nonzero_exit_for_step(name, output) {
+                        Some(signal) => {
+                            let snippet = nonzero_output_snippet(output, &signal);
+                            if snippet.is_empty() {
+                                format!(" → **{signal}**")
+                            } else {
+                                format!(" → **{signal}**: {}", clip(&snippet, 160))
+                            }
+                        }
+                        None => String::new(),
+                    },
                     ToolStatus::Running => " → still running".to_string(),
                     ToolStatus::Unanswered => {
                         " → *never returned* (the run ended first)".to_string()
@@ -1088,6 +1187,168 @@ fn quote_block(text: &str, max: usize) -> String {
         .join("\n")
 }
 
+/// How a shell command signaled a non-zero exit while still returning a normal (`Ok`) tool result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExitSignal {
+    /// Result started with `(exit N)` (or `(exit signal)`), where `N != 0`.
+    Exit(String),
+    /// Result contained a line `rc=N` where `N != 0`.
+    Rc(i32),
+}
+
+impl std::fmt::Display for ExitSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exit(code) => write!(f, "exit {code}"),
+            Self::Rc(code) => write!(f, "rc={code}"),
+        }
+    }
+}
+
+/// Only command-execution tools can report shell exit statuses. File readers (`Read`, `read_file`,
+/// `Grep`) routinely return source files or logs that happen to contain `rc=1` or `(exit 1)`.
+fn is_shell_tool(name: &str) -> bool {
+    let tail = name.rsplit_once("__").map_or(name, |(_, t)| t);
+    let base = tail.rsplit_once('.').map_or(tail, |(_, t)| t);
+    matches!(
+        base,
+        "Bash" | "bash" | "PyCode" | "TsCode" | "shell" | "run_command"
+    )
+}
+
+fn nonzero_exit_for_step(name: &str, output: &str) -> Option<ExitSignal> {
+    if !is_shell_tool(name) {
+        return None;
+    }
+    nonzero_exit(output)
+}
+
+fn nonzero_exit(output: &str) -> Option<ExitSignal> {
+    if let Some(first_line) = output.lines().next()
+        && let Some(rest) = first_line.strip_prefix("(exit ")
+        && let Some((code, after)) = rest.split_once(')')
+        && (after.is_empty() || after.starts_with(char::is_whitespace))
+    {
+        let code = code.trim();
+        if code == "signal" {
+            return Some(ExitSignal::Exit("signal".to_string()));
+        }
+        if let Ok(n) = code.parse::<i32>()
+            && n != 0
+        {
+            return Some(ExitSignal::Exit(n.to_string()));
+        }
+    }
+
+    for line in output.lines() {
+        if let Some(rest) = line.trim().strip_prefix("rc=")
+            && let Ok(n) = rest.parse::<i32>()
+            && n != 0
+        {
+            return Some(ExitSignal::Rc(n));
+        }
+    }
+    None
+}
+
+/// Unwrap JSON-encoded tool parameters (`{"command":"..."}`, `{"CommandLine":"..."}`,
+/// `{"code":"..."}`) so section 3 shows the command itself rather than a JSON envelope.
+fn shell_command(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.starts_with('{')
+        && let Ok(serde_json::Value::Object(map)) = serde_json::from_str(trimmed)
+    {
+        for key in ["command", "CommandLine", "cmd", "code"] {
+            if let Some(serde_json::Value::String(s)) = map.get(key) {
+                return one_line(s);
+            }
+        }
+    }
+    one_line(input)
+}
+
+/// The informative portion of a non-zero shell output, stripped of the status prefix/line that is
+/// already shown beside the turn.
+fn nonzero_output_snippet(output: &str, signal: &ExitSignal) -> String {
+    match signal {
+        ExitSignal::Exit(_) => {
+            let rest = output.split_once('\n').map_or("", |(_, tail)| tail);
+            one_line(rest)
+        }
+        ExitSignal::Rc(code) => {
+            let marker = format!("rc={code}");
+            let kept: Vec<&str> = output
+                .lines()
+                .filter(|line| line.trim() != marker)
+                .collect();
+            one_line(&kept.join(" "))
+        }
+    }
+}
+
+/// Compact description of a session's raw logs on disk.
+///
+/// A long multi-turn session accumulates one archived `.log` per turn plus job logs; naming the
+/// primary `<id>.log` alongside the `<id>.*.log` glob keeps the dossier inside budget while giving
+/// the reviewer exact paths it can inspect directly.
+fn raw_logs_summary(raw_logs: &[PathBuf], run_id: &str) -> Option<String> {
+    if raw_logs.is_empty() {
+        return None;
+    }
+    if raw_logs.len() == 1 {
+        return Some(format!("`{}`", raw_logs[0].display()));
+    }
+
+    let main_name = format!("{run_id}.log");
+    let prefix = format!("{run_id}.");
+    let first_dir = raw_logs[0].parent();
+    let all_standard = first_dir.is_some()
+        && raw_logs.iter().all(|p| {
+            p.parent() == first_dir
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n == main_name || (n.starts_with(&prefix) && n.ends_with(".log"))
+                })
+        });
+
+    if let Some(dir) = first_dir.filter(|_| all_standard) {
+        let has_main = raw_logs
+            .iter()
+            .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(main_name.as_str()));
+        let extra = raw_logs.len() - usize::from(has_main);
+        if has_main && extra > 0 {
+            return Some(format!(
+                "`{}` and `{}` ({} files total)",
+                dir.join(&main_name).display(),
+                dir.join(format!("{run_id}.*.log")).display(),
+                raw_logs.len()
+            ));
+        }
+        if extra > 0 {
+            return Some(format!(
+                "`{}` ({} files)",
+                dir.join(format!("{run_id}.*.log")).display(),
+                raw_logs.len()
+            ));
+        }
+        return Some(format!("`{}`", dir.join(&main_name).display()));
+    }
+
+    let shown: Vec<String> = raw_logs
+        .iter()
+        .take(4)
+        .map(|p| format!("`{}`", p.display()))
+        .collect();
+    if raw_logs.len() > 4 {
+        Some(format!(
+            "{}, +{} more",
+            shown.join(", "),
+            raw_logs.len() - 4
+        ))
+    } else {
+        Some(shown.join(", "))
+    }
+}
+
 fn duration(ms: u64) -> String {
     match ms {
         0 => "0s".to_string(),
@@ -1209,6 +1470,7 @@ mod tests {
             history,
             tools_on: &[],
             tools_off: off,
+            raw_logs: &[],
         }
     }
 
@@ -1633,5 +1895,252 @@ mod tests {
         assert_eq!(history.sessions_seen, 3);
         assert_eq!(history.by_tool[0], ("Bash".to_string(), 3, 3));
         assert_eq!(history.blocked[0], ("WebFetch".to_string(), 3));
+    }
+
+    #[test]
+    fn section_three_lists_nonzero_shell_exits_separately_from_tool_errors() {
+        let (agent, record) = (agent(), record());
+        let turns = vec![
+            Turn {
+                role: "user".to_string(),
+                text: "run checks".to_string(),
+                at: 1_000,
+                pending: false,
+                queued: false,
+                mode: QueueMode::Regular,
+                images: Vec::new(),
+                steps: Vec::new(),
+                metrics: None,
+                markers: Vec::new(),
+                reactions: Vec::new(),
+            },
+            Turn {
+                role: "assistant".to_string(),
+                text: "Done.".to_string(),
+                at: 2_000,
+                pending: false,
+                queued: false,
+                mode: QueueMode::Regular,
+                images: Vec::new(),
+                steps: vec![
+                    tool(
+                        "Bash",
+                        r#"{"command":"rg -n needle crates/"}"#,
+                        ToolStatus::Ok,
+                        "(exit 1)\n",
+                    ),
+                    tool(
+                        "mcp__adi__Bash",
+                        r#"{"command":"curl -sk https://app.adi/api/health"}"#,
+                        ToolStatus::Ok,
+                        "(exit 5)\nBootstrap failed: 5: Input/output error\n",
+                    ),
+                    tool(
+                        "Bash",
+                        r#"{"command":"cargo test > /tmp/check.log 2>&1\nrc=$?\necho \"rc=$rc\""}"#,
+                        ToolStatus::Ok,
+                        "Session status set.\nrc=101\nerror[E0308]: mismatched types\n",
+                    ),
+                    tool(
+                        "Bash",
+                        r#"{"command":"cargo test && echo rc=0"}"#,
+                        ToolStatus::Ok,
+                        "rc=0\ntest result: ok.\n",
+                    ),
+                    tool("Bash", "echo ok", ToolStatus::Ok, "(exit 0)\nok\n"),
+                    tool(
+                        "Read",
+                        "crates/adi-agents/src/review.rs",
+                        ToolStatus::Ok,
+                        "(exit 1)\nrc=101\n",
+                    ),
+                    tool(
+                        "Bash",
+                        "bad-tool-error",
+                        ToolStatus::Error,
+                        "(exit 1)\npermission denied",
+                    ),
+                ],
+                metrics: None,
+                markers: Vec::new(),
+                reactions: Vec::new(),
+            },
+        ];
+
+        let report = TokenReport::default();
+        let history = History::default();
+        let ev = evidence(&agent, &record, &turns, &report, &history, &[]);
+        let doc = document(&ev, Options::default());
+        let msg = brief(&ev, Path::new("/tmp/x.review.md"), None);
+
+        assert!(!doc.contains("Nothing failed"), "{doc}");
+        assert!(
+            doc.contains("**Tool calls that failed** (1):"),
+            "tool error stays in tool errors: {doc}"
+        );
+        assert!(
+            doc.contains("**Commands that exited non-zero** (3)"),
+            "only the three Ok shell non-zero exits belong here: {doc}"
+        );
+        assert!(
+            doc.contains("- turn 2 · `Bash` (exit 1) · rg -n needle crates/\n"),
+            "empty (exit 1) body should not emit an empty output line: {doc}"
+        );
+        assert!(
+            doc.contains(
+                "- turn 2 · `mcp__adi__Bash` (exit 5) · curl -sk https://app.adi/api/health"
+            ),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("Bootstrap failed: 5: Input/output error"),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("- turn 2 · `Bash` (rc=101) · cargo test > /tmp/check.log"),
+            "{doc}"
+        );
+        assert!(doc.contains("error[E0308]: mismatched types"), "{doc}");
+        assert!(
+            !doc.contains("crates/adi-agents/src/review.rs\n  - output:"),
+            "non-shell Read output must not be flagged as a non-zero command: {doc}"
+        );
+        assert!(
+            doc.contains("7 tool calls, 1 failed, 3 commands exited non-zero"),
+            "{doc}"
+        );
+        assert!(
+            msg.contains("1 of them failed, 3 commands exited non-zero"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn nonzero_shell_exit_without_tool_errors_does_not_say_nothing_failed() {
+        let (agent, record) = (agent(), record());
+        let turns = vec![Turn {
+            role: "assistant".to_string(),
+            text: "checked".to_string(),
+            at: 1_000,
+            pending: false,
+            queued: false,
+            mode: QueueMode::Regular,
+            images: Vec::new(),
+            steps: vec![tool(
+                "PyCode",
+                r#"{"code":"import sys; sys.exit(2)"}"#,
+                ToolStatus::Ok,
+                "(exit 2)\nboom",
+            )],
+            metrics: None,
+            markers: Vec::new(),
+            reactions: Vec::new(),
+        }];
+
+        let report = TokenReport::default();
+        let history = History::default();
+        let ev = evidence(&agent, &record, &turns, &report, &history, &[]);
+        let doc = document(&ev, Options::default());
+
+        assert!(!doc.contains("Nothing failed"), "{doc}");
+        assert!(!doc.contains("**Tool calls that failed**"), "{doc}");
+        assert!(
+            doc.contains("**Commands that exited non-zero** (1)"),
+            "{doc}"
+        );
+        assert!(doc.contains("`PyCode` (exit 2)"), "{doc}");
+        assert!(doc.contains("→ **exit 2**: boom"), "{doc}");
+    }
+
+    #[test]
+    fn nonzero_exit_parser_handles_signal_and_rejects_noise() {
+        assert_eq!(
+            nonzero_exit("(exit 1)\n"),
+            Some(ExitSignal::Exit("1".to_string()))
+        );
+        assert_eq!(
+            nonzero_exit("(exit signal)\nkilled"),
+            Some(ExitSignal::Exit("signal".to_string()))
+        );
+        assert_eq!(nonzero_exit("(exit 0)\nok"), None);
+        assert_eq!(nonzero_exit("(exit nope)\n"), None);
+        assert_eq!(nonzero_exit("ok\n  rc=127  \n"), Some(ExitSignal::Rc(127)));
+        assert_eq!(nonzero_exit("rc=0\nok"), None);
+        assert_eq!(nonzero_exit("src=1\necho rc=1\nrc=$?"), None);
+        assert!(is_shell_tool("Bash"));
+        assert!(is_shell_tool("mcp__adi__Bash"));
+        assert!(is_shell_tool("adi.PyCode"));
+        assert!(is_shell_tool("TsCode"));
+        assert!(is_shell_tool("shell"));
+        assert!(is_shell_tool("run_command"));
+        assert!(!is_shell_tool("Read"));
+        assert!(!is_shell_tool("read_file"));
+        assert!(!is_shell_tool("Grep"));
+    }
+
+    #[test]
+    fn raw_log_paths_appear_in_the_dossier_and_omission_marker_within_budget() {
+        let (agent, record) = (agent(), record());
+        let mut turns = Vec::new();
+        for i in 0..400 {
+            turns.push(Turn {
+                role: "assistant".to_string(),
+                text: format!("step {i}"),
+                at: 1_000 + i,
+                pending: false,
+                queued: false,
+                mode: QueueMode::Regular,
+                images: Vec::new(),
+                steps: vec![tool(
+                    "Bash",
+                    &format!("cargo test --test really_quite_a_long_test_name_{i}"),
+                    ToolStatus::Ok,
+                    "",
+                )],
+                metrics: None,
+                markers: Vec::new(),
+                reactions: Vec::new(),
+            });
+        }
+        let raw_logs = vec![
+            PathBuf::from("/tmp/sessions/solver/0000000000000-0001.1000.log"),
+            PathBuf::from("/tmp/sessions/solver/0000000000000-0001.2000.log"),
+            PathBuf::from("/tmp/sessions/solver/0000000000000-0001.log"),
+        ];
+        let report = TokenReport::default();
+        let history = History::default();
+        let ev = Evidence {
+            agent: &agent,
+            run_id: "0000000000000-0001",
+            record: &record,
+            turns: &turns,
+            report: &report,
+            history: &history,
+            tools_on: &[],
+            tools_off: &[],
+            raw_logs: &raw_logs,
+        };
+        let doc = document(&ev, Options::default());
+
+        assert!(
+            doc.len() <= Options::default().budget,
+            "{} bytes exceeds budget",
+            doc.len()
+        );
+        assert!(
+            doc.contains(
+                "- raw logs: `/tmp/sessions/solver/0000000000000-0001.log` and \
+                 `/tmp/sessions/solver/0000000000000-0001.*.log` (3 files total)"
+            ),
+            "{doc}"
+        );
+        assert!(
+            doc.contains(
+                "turns in the middle omitted to fit — full turn logs are in \
+                 `/tmp/sessions/solver/0000000000000-0001.log` and \
+                 `/tmp/sessions/solver/0000000000000-0001.*.log` (3 files total)."
+            ),
+            "{doc}"
+        );
     }
 }

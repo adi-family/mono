@@ -428,6 +428,30 @@ impl SessionStore {
         record::log_path(&self.agent_dir(agent), id)
     }
 
+    /// Every existing raw log file for a session (`<id>.log`, archived `<id>.<ts>.log`, and any
+    /// background job logs `<id>.job-*.log`), sorted by path.
+    #[must_use]
+    pub fn raw_logs(&self, agent: &str, id: &str) -> Vec<PathBuf> {
+        let dir = self.agent_dir(agent);
+        let prefix = format!("{id}.");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut logs: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                if name.starts_with(&prefix) && name.ends_with(".log") {
+                    Some(entry.path())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        logs.sort();
+        logs
+    }
+
     /// A borrowed [`Session`](crate::runner::Session) view of one session, for handing to a runner.
     ///
     /// Every question it answers is a fresh read — which is what a runner about to *write* needs,
@@ -4778,5 +4802,32 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    #[test]
+    fn raw_logs_lists_only_this_sessions_log_files() {
+        let root = std::env::temp_dir().join(format!("adi-store-raw-logs-{}", record::new_id()));
+        let store = SessionStore::new(&root);
+        let dir = store.agent_dir("solver");
+        std::fs::create_dir_all(&dir).expect("agent dir");
+
+        let keep_main = dir.join("run-1.log");
+        let keep_arch = dir.join("run-1.1000.log");
+        let keep_job = dir.join("run-1.job-1.log");
+        for path in [
+            &keep_main,
+            &keep_arch,
+            &keep_job,
+            &dir.join("run-1.review.md"),
+            &dir.join("run-1.shell-cwd"),
+            &dir.join("run-2.log"),
+        ] {
+            std::fs::write(path, "x").expect("write sidecar");
+        }
+
+        let found = store.raw_logs("solver", "run-1");
+        assert_eq!(found, vec![keep_arch, keep_job, keep_main]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

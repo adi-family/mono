@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-228 structs · 65 enums · 10 type aliases across 76 files.
+228 structs · 66 enums · 10 type aliases across 76 files.
 
 ## Index
 
@@ -62,7 +62,7 @@
 - [`src/prelude.rs`](#srcpreluders) — `Ran`
 - [`src/progress.rs`](#srcprogressrs) — `Step`, `ToolStatus`, `TurnMetrics`, `TurnContent`, `BackendCapabilities`
 - [`src/questions.rs`](#srcquestionsrs) — `Settled`
-- [`src/review.rs`](#srcreviewrs) — `Options`, `Review`, `Evidence`, `History`, `Totals`
+- [`src/review.rs`](#srcreviewrs) — `Options`, `Review`, `Evidence`, `History`, `Totals`, `ExitSignal`
 - [`src/run.rs`](#srcrunrs) — `Launch`, `LaunchOptions`, `Sent`, `RunLifecycle`, `Peek`, `RunInfo`, `Pane`
 - [`src/runner/detached.rs`](#srcrunnerdetachedrs) — `DetachedRunner`, `CodexTurnAnchor`, `State`, `CodexIdentity`, `CodexProviderAuth`, `CodexConfigSnapshot`, `CodexManagedPreferences`, `CodexConfigLayer`, `AuthFileFingerprint`, `ChatgptIdClaims`, `Cursor`
 - [`src/runner/event.rs`](#srcrunnereventrs) — `RunEvent`, `EventKinds`, `EventBatch`
@@ -3595,6 +3595,7 @@ pub struct Evidence<'a> {
     pub history: &'a History,
     pub tools_on: &'a [(String, String)],
     pub tools_off: &'a [(String, String)],
+    pub raw_logs: &'a [PathBuf],
 }
 ```
 
@@ -3629,6 +3630,7 @@ struct Totals {
     queued: usize,
     tools: usize,
     failed: usize,
+    nonzero_exits: usize,
     thinking: usize,
     errored: usize,
     blocked: usize,
@@ -3637,6 +3639,18 @@ struct Totals {
     work_ms: u64,
     first_at: u64,
     last_at: u64,
+}
+```
+
+### enum `ExitSignal`
+
+How a shell command signaled a non-zero exit while still returning a normal (`Ok`) tool result.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExitSignal {
+    Exit(String),
+    Rc(i32),
 }
 ```
 

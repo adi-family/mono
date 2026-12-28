@@ -3391,6 +3391,7 @@ impl Agents {
         history.settle();
 
         let (tools_on, tools_off) = self.tool_split(agent);
+        let raw_logs = store.raw_logs(&agent.name, conv_id);
 
         let evidence = review::Evidence {
             agent,
@@ -3401,6 +3402,7 @@ impl Agents {
             history: &history,
             tools_on: &tools_on,
             tools_off: &tools_off,
+            raw_logs: &raw_logs,
         };
 
         let dir = store.agent_dir(&agent.name);
