@@ -598,7 +598,9 @@ impl From<&KnowledgeStoreError> for Response {
             KnowledgeStoreError::NoSuchBase(_)
             | KnowledgeStoreError::NoSuchKnowledge(_)
             | KnowledgeStoreError::NoSuchProvider(_) => 404,
-            KnowledgeStoreError::BaseExists(_) => 409,
+            // Another write holding the base right now is a conflict, not a fault — the same
+            // code `BaseExists` already uses, and recoverable the same way: ask again.
+            KnowledgeStoreError::BaseExists(_) | KnowledgeStoreError::Busy(_) => 409,
             KnowledgeStoreError::Denied { .. } => 403,
             // An embedder that will not load is a machine problem, and the message says which —
             // no model on disk, no network on a first run. A 503 rather than a 500 because it is
@@ -864,6 +866,15 @@ mod tests {
             .status,
             404
         );
+    }
+
+    /// ADI-52: a base another write is using right now is a conflict, not a server fault — the
+    /// same 409 `BaseExists` already answers with, and for the same reason: retrying is the
+    /// right response, not giving up.
+    #[test]
+    fn a_busy_base_answers_409_not_500() {
+        let resp: Response = (&KnowledgeStoreError::Busy("database is locked".into())).into();
+        assert_eq!(resp.status, 409);
     }
 
     #[test]

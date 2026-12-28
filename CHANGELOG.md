@@ -22,7 +22,7 @@ extraction script cares about.
 
 ### Fixed
 
-- **An agent run parked on a polling await no longer sits `waiting` forever if nothing is ever going to wake it**: `agents stop --run-id` on such a run now reconciles it to a terminal state instead of only answering "wasn't running", and a run whose own await has sat overdue far longer than a healthy scheduler would ever leave it is now declared dead automatically, so a parent's own wait on `adi.agents.run.finished` resolves instead of hanging forever (ADI-55). `agents runs` also now shows what a `waiting` row is actually waiting on, and whether the await scheduler itself has gone quiet.
+- **`knowledge reembed` no longer fails silently**: a base that could not be re-embedded used to exit 1 with no output at all, leaving its notes permanently unsearchable with no way to tell why; it now always prints the cause, and a base another write is using right now exits with its own code (75) instead of looking identical to a base that is actually broken (ADI-52).
 
 ## 1.75.0 — 2026-12-28
 

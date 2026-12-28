@@ -730,6 +730,42 @@ mod tests {
         );
     }
 
+    /// `knowledge reembed` on a base a second process is mid-write on, past the point where
+    /// SQLite will keep waiting — exactly what two reembeds of the same base running at once hit
+    /// (ADI-52). This must come back as [`Error::Busy`], not [`Error::Backend`]: a caller sweeping
+    /// many bases needs to tell "busy, try again" from "this one is broken" without parsing text.
+    #[test]
+    fn a_write_against_a_lock_nobody_yields_is_reported_as_busy_not_broken() {
+        let (dir, backend) = backend();
+        backend.put(&note("a", "A", "text", &[])).expect("put");
+
+        let other = Connection::open(dir.path().join(DB_FILE)).expect("second connection");
+        other
+            .execute_batch("begin immediate")
+            .expect("hold the write lock");
+
+        // A handler that declines to wait at all: SQLite answers `SQLITE_BUSY` on the spot
+        // instead of retrying for `busy_timeout`'s 5s, which is what "nobody yields" means here.
+        backend
+            .conn()
+            .expect("conn")
+            .busy_handler(Some(|_| false))
+            .expect("busy handler");
+
+        let state = EmbeddingState {
+            model: Some("m".into()),
+            hash: Some("h".into()),
+            chunks: 1,
+            dimensions: 2,
+        };
+        let err = backend
+            .set_vectors("a", &state, &[vec![1.0, 0.0]])
+            .expect_err("another connection holds the write lock");
+        assert!(matches!(err, Error::Busy(_)), "{err:?}");
+
+        drop(other);
+    }
+
     #[test]
     fn vector_search_ranks_by_closeness_and_counts_a_note_once() {
         let (_dir, backend) = backend();

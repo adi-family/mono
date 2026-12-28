@@ -307,6 +307,7 @@ pub(crate) fn run_knowledge(
             global,
             project,
             agent,
+            stale,
             json,
         } => {
             let scope = scope_filter(global, project, agent)?;
@@ -318,8 +319,20 @@ pub(crate) fn run_knowledge(
             } else {
                 for base in &bases {
                     let description = base.manifest.description.as_deref().unwrap_or("");
+                    // `base_status` opens the base's own backend, so it's worth the extra read
+                    // only when asked (ADI-52) — a store with hundreds of bases must stay a
+                    // cheap manifest listing by default. `--json` already has `base status` for
+                    // a machine-readable per-base answer, so this column is text-only.
+                    let stale_column = if stale {
+                        match store.base_status(&base.id) {
+                            Ok(status) => format!("{:<8}", status.stale),
+                            Err(_) => format!("{:<8}", "?"),
+                        }
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "{:<34} {:<8} {:<8} {description}",
+                        "{:<34} {:<8} {:<8} {stale_column}{description}",
                         base.id.to_string(),
                         base.level(),
                         base.manifest.provider
@@ -455,11 +468,11 @@ pub(crate) fn run_knowledge(
                 source.as_deref(),
                 no_source,
             ) {
-                return Err(
+                return Err(KnowledgeCliError::Failed(
                     "edit needs at least one of -t/--title, -b/--body, --tag, --no-tag, \
                      --source, --no-source"
                         .to_string(),
-                );
+                ));
             }
             let base_id = parse_base(&base)?;
             // `-` is the convention for "the body is on stdin"; anything else is the body, and
@@ -715,15 +728,7 @@ pub(crate) fn run_knowledge(
         }
         KnowledgeCommand::Reembed { base, force, json } => {
             let base_id = parse_base(&base)?;
-            let report = match store.reembed(&base_id, force) {
-                Ok(report) => report,
-                Err(adi_knowledge::Error::Busy(cause)) => {
-                    return Err(KnowledgeCliError::Busy(format!(
-                        "{base_id}: {cause} — try again"
-                    )));
-                }
-                Err(e) => return Err(KnowledgeCliError::Failed(format!("{base_id}: {e}"))),
-            };
+            let report = reembed(&store, &base_id, force)?;
             if json {
                 print_json(&report);
             } else {
@@ -738,6 +743,33 @@ pub(crate) fn run_knowledge(
         }
     }
     Ok(())
+}
+
+/// Re-embed one base, translating [`adi_knowledge::Error::Busy`] into its own
+/// [`KnowledgeCliError`] case — the one `reembed` failure a caller sweeping many bases should
+/// retry instead of giving up on (ADI-52).
+fn reembed(
+    store: &KnowledgeStore,
+    base_id: &BaseId,
+    force: bool,
+) -> Result<adi_knowledge::ReembedReport, KnowledgeCliError> {
+    reembed_outcome(base_id, store.reembed(base_id, force))
+}
+
+/// The pure half of [`reembed`]: split out so a test can drive it straight off a hand-built
+/// [`adi_knowledge::Error::Busy`] instead of reproducing real SQLite lock contention — that
+/// mechanism already has its own fast, deterministic test in `adi-knowledge`.
+fn reembed_outcome(
+    base_id: &BaseId,
+    result: adi_knowledge::Result<adi_knowledge::ReembedReport>,
+) -> Result<adi_knowledge::ReembedReport, KnowledgeCliError> {
+    match result {
+        Ok(report) => Ok(report),
+        Err(adi_knowledge::Error::Busy(cause)) => Err(KnowledgeCliError::Busy(format!(
+            "{base_id}: {cause} — try again"
+        ))),
+        Err(e) => Err(KnowledgeCliError::Failed(format!("{base_id}: {e}"))),
+    }
 }
 
 /// What a search found, and a warning for every base that it had to leave out.
@@ -1168,6 +1200,37 @@ mod tests {
                 search(&store, "deploy the panel", &named, 10, text).expect("search");
             assert_eq!((hits.len(), warnings.len()), (1, 0), "text: {text}");
         }
+    }
+
+    /// ADI-52: `knowledge reembed` used to print nothing at all and exit 1 on a base another
+    /// write was using — indistinguishable from a base that will never embed. This pins the CLI's
+    /// own half of the fix: a [`adi_knowledge::Error::Busy`] becomes [`KnowledgeCliError::Busy`],
+    /// not [`KnowledgeCliError::Failed`], and the message still names the base.
+    #[test]
+    fn reembed_tells_busy_apart_from_broken() {
+        let id = parse_base("global/notes").expect("base id");
+
+        let busy = reembed_outcome(
+            &id,
+            Err(adi_knowledge::Error::Busy("database is locked".into())),
+        )
+        .expect_err("busy is still an error");
+        assert!(matches!(busy, KnowledgeCliError::Busy(_)), "{busy}");
+        assert!(busy.to_string().contains("global/notes"), "{busy}");
+        assert!(busy.to_string().contains("database is locked"), "{busy}");
+
+        let broken = reembed_outcome(&id, Err(adi_knowledge::Error::NoSuchBase(id.to_string())))
+            .expect_err("a real failure is still an error");
+        assert!(matches!(broken, KnowledgeCliError::Failed(_)), "{broken}");
+    }
+
+    #[test]
+    fn bases_accepts_the_stale_flag() {
+        let KnowledgeCommand::Bases { stale, json, .. } = parse(&["bases", "--stale"]) else {
+            panic!("expected bases");
+        };
+        assert!(stale);
+        assert!(!json);
     }
 
     /// ADI-MONO-132: `adi-facts search` already spells this `--top`, and the two search CLIs ought
