@@ -20,9 +20,23 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.75.0 — 2026-12-28
+
+### Added
+
+- **Confirmed sibling accounts with two-machine confirmation**: link sibling user accounts across paired fleet machines with two-machine confirmation (**Settings → Users → Siblings** and `adi-mono mesh`), plus a global confirmation popup for incoming sibling requests in the control panel and AdiFleet iOS/macOS apps.
+- **Agent emoji reactions on messages**: agents can react to messages in chats and custom chat rooms with live reaction updates over WebSocket and GraphQL.
+- **Live progress status for agent runs**: agents can publish short real-time progress phrases (`adi-mono sessions self status "<phrase>"`) shown directly in the collapsed actions header, with default prompt guidance included for every agent.
+- **AdiFleet iOS & macOS (`1.1.0`) desktop parity**: redesigned Fleet control panel with ACL-gated QR pairing, desktop-parity Chats (agent cards with bundled preset avatars, pinned chats, rooms, people, chat folders, swipe-to-pin), Telegram-style chat bubbles with timestamps and image uploads, native SVG/raster dashboard app icons with drag-to-reorder and app folders, and GraphQL-only API migration.
+
+### Changed
+
+- **Single collapsed actions group in chats**: timeline events now compact into one collapsed actions group by default for cleaner chat transcripts.
+
 ### Fixed
 
 - **`knowledge edit`, `tasks edit`, and `awaits update` refuse to no-op silently**: calling any of them without naming a single field to change used to succeed and print as if something had been updated; it is now refused with an error naming the flags available (ADI-56).
+- **AdiFleet iOS & macOS layout and API polish**: removed the phantom top gap above lists, tinted pull-to-refresh spinners, fixed compact SVG arc flag parsing, gated `/api/system`, `/api/mesh`, and Files behind `/api/acl/me` with `/api/health` probing, filtered Chats and Awaits to sessions started by you by default, and refined Tasks and Knowledge toolbars.
 
 ## 1.74.0 — 2026-12-27
 
