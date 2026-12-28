@@ -1950,6 +1950,24 @@ fn run_awaits(store: &Agents, command: AwaitsCommand) -> Result<(), String> {
             agent,
             session,
         } => {
+            // Every field but `id` is optional, so clap accepts a call naming none of them — and
+            // `awaits::update` resets `fails`/`broken`/`last_check` unconditionally, so that would
+            // be a real mutation, not just a misleading message.
+            if awaits_update_names_nothing(
+                note.as_deref(),
+                &events,
+                &when,
+                after,
+                every,
+                check.as_deref(),
+                expires_in,
+            ) {
+                return Err(
+                    "update needs at least one of --note, --event, --when, --after, --every, \
+                     --check, --expires-in"
+                        .to_string(),
+                );
+            }
             let (agent, conv) = awaits_address(agent, session)?;
             let change = awaits::Change {
                 note,
@@ -1970,6 +1988,27 @@ fn run_awaits(store: &Agents, command: AwaitsCommand) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Whether an `awaits update` call named not one field to change — the hole that let it succeed
+/// as a no-op (ADI-56; see the same check in `knowledge::edit_names_nothing`).
+#[allow(clippy::too_many_arguments)]
+fn awaits_update_names_nothing(
+    note: Option<&str>,
+    events: &[String],
+    when: &[String],
+    after: Option<u64>,
+    every: Option<u64>,
+    check: Option<&str>,
+    expires_in: Option<u64>,
+) -> bool {
+    note.is_none()
+        && events.is_empty()
+        && when.is_empty()
+        && after.is_none()
+        && every.is_none()
+        && check.is_none()
+        && expires_in.is_none()
 }
 
 /// The conversation a wake belongs to: what was named, or what the environment says.
@@ -2185,6 +2224,65 @@ pub(crate) mod tests {
             "giving both the positional task and -m is a mistake worth refusing, not guessing \
              between"
         );
+    }
+
+    /// ADI-56: a call naming no field at all parses (every field but `id` on `awaits update` is
+    /// optional), but must not be mistaken for an update that actually changed something.
+    #[test]
+    fn awaits_update_naming_no_field_is_recognized_as_empty() {
+        let AgentsCommand::Awaits { command } = parse(&["awaits", "update", "wk_1"]) else {
+            panic!("expected awaits");
+        };
+        let AwaitsCommand::Update {
+            note,
+            events,
+            when,
+            after,
+            every,
+            check,
+            expires_in,
+            ..
+        } = command
+        else {
+            panic!("expected update");
+        };
+        assert!(awaits_update_names_nothing(
+            note.as_deref(),
+            &events,
+            &when,
+            after,
+            every,
+            check.as_deref(),
+            expires_in
+        ));
+
+        let AgentsCommand::Awaits { command } =
+            parse(&["awaits", "update", "wk_1", "--note", "new note"])
+        else {
+            panic!("expected awaits");
+        };
+        let AwaitsCommand::Update {
+            note,
+            events,
+            when,
+            after,
+            every,
+            check,
+            expires_in,
+            ..
+        } = command
+        else {
+            panic!("expected update");
+        };
+        assert!(!awaits_update_names_nothing(
+            note.as_deref(),
+            &events,
+            &when,
+            after,
+            every,
+            check.as_deref(),
+            expires_in
+        ));
     }
 
     /// ADI-MONO-182 P3.3, settling §15 Q3: when `adi-app` can't be reached, `run_leased` refuses

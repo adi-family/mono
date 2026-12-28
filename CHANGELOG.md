@@ -20,6 +20,10 @@ extraction script cares about.
 
 ## Unreleased
 
+### Fixed
+
+- **`knowledge edit`, `tasks edit`, and `awaits update` refuse to no-op silently**: calling any of them without naming a single field to change used to succeed and print as if something had been updated; it is now refused with an error naming the flags available (ADI-56).
+
 ## 1.74.0 — 2026-12-27
 
 ### Added
