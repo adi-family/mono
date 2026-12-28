@@ -4,11 +4,12 @@
 
 > The wire contract and server handlers for the adi webapp: serde DTO types (compiled everywhere, incl. wasm) plus the /api/* logic over adi-ports-manager behind the `server` feature.
 
-559 structs · 28 enums · 3 type aliases across 39 files.
+562 structs · 30 enums · 3 type aliases across 40 files.
 
 ## Index
 
 - [`src/graphql/agents.rs`](#srcgraphqlagentsrs) — `AgentGql`, `AgentsStateGql`, `ConversationPageGql`, `ChatSummaryGql`, `MessageGql`, `ConversationGql`, `StartedConversationGql`, `ConversationViewInput`, `StartConversationInput`, `SendMessageInput`, `AgentsQuery`, `AgentsMutation`
+- [`src/graphql/compat.rs`](#srcgraphqlcompatrs) — `InputTypeShape`, `FieldInfo`, `SchemaCatalog`, `RemoteUnknownField`, `RemoteFieldDenylist`
 - [`src/graphql/knowledge.rs`](#srcgraphqlknowledgers) — `KnowledgeBaseGql`, `KnowledgeProviderGql`, `KnowledgeStateGql`, `KnowledgeNoteGql`, `KnowledgeNotesGql`, `KnowledgeHitGql`, `KnowledgeResultsGql`, `KnowledgeSavedGql`, `KnowledgeReembedGql`, `KnowledgeSimilarResponseGql`, `KnowledgeSimilarPairGql`, `KnowledgeSimilarPairsResponseGql`, `KnowledgeSimilarityPointGql`, `KnowledgeSimilarityEdgeGql`, `KnowledgeSimilarityMapResponseGql`, `CreateKnowledgeBaseInput`, `AddKnowledgeNoteInput`, `EditKnowledgeNoteInput`, `SearchKnowledgeInput`, `SimilarKnowledgeNotesInput`, `SimilarKnowledgePairsInput`, `KnowledgeSimilarityMapInput`, `KnowledgeQuery`, `KnowledgeMutation`
 - [`src/graphql/mod.rs`](#srcgraphqlmodrs) — `AppSchema`, `QueryRoot`, `MutationRoot`, `GraphqlContext`, `GraphqlCaller`, `LiveQueryCadence`, `HealthGql`, `ProjectGql`, `TaskGql`, `TaskConversationCountGql`, `TaskConversationGql`, `TaskActivityGql`, `TaskCommentGql`, `TaskDetailGql`, `CreateProjectInput`, `CreateTaskInput`, `UpdateTaskInput`, `CoreQuery`, `CoreMutation`
 - [`src/handlers/agents.rs`](#srchandlersagentsrs) — `FleetSender`, `RunCaps`, `Counted`, `RunFilter`, `ActiveThreadCursor`, `ActiveThreadRun`, `ActiveThreadRunsResult`, `RunGroupKind`, `ProjectGrouping`, `Waiting`, `Awaiting`
@@ -297,6 +298,78 @@ Agents, conversations, and messages GraphQL mutations.
 ```rust
 #[derive(Debug, Default)]
 pub struct AgentsMutation;
+```
+
+---
+
+## `src/graphql/compat.rs`
+
+### enum `InputTypeShape`
+
+Unwrapped shape of a GraphQL input type (ignoring nullability).
+
+```rust
+#[derive(Debug, Clone)]
+enum InputTypeShape {
+    Named(String),
+    List(Box<InputTypeShape>),
+}
+```
+
+### struct `FieldInfo`
+
+```rust
+#[derive(Debug, Clone)]
+struct FieldInfo {
+    return_type: String,
+    args: HashMap<String, InputTypeShape>,
+}
+```
+
+### struct `SchemaCatalog`
+
+Indexed view of a GraphQL schema's object, interface, union, and input object types.
+
+```rust
+#[derive(Debug)]
+struct SchemaCatalog {
+    query_type: String,
+    mutation_type: Option<String>,
+    objects: HashMap<String, HashMap<String, FieldInfo>>,
+    inputs: HashMap<String, HashMap<String, InputTypeShape>>,
+    unions: HashMap<String, HashSet<String>>,
+}
+```
+
+### enum `RemoteUnknownField`
+
+An unknown-field validation error returned by a remote GraphQL server.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteUnknownField {
+    Output {
+        type_name: String,
+        field: String,
+        locations: Vec<(usize, usize)>,
+    },
+    Input {
+        type_name: String,
+        field: String,
+    },
+}
+```
+
+### struct `RemoteFieldDenylist`
+
+Set of output and input fields known to be absent on a remote node.
+
+```rust
+#[derive(Debug, Clone, Default)]
+pub struct RemoteFieldDenylist {
+    pub output_fields: HashMap<String, HashSet<String>>,
+    pub input_fields: HashMap<String, HashSet<String>>,
+}
 ```
 
 ---

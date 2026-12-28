@@ -4,7 +4,7 @@
 
 > The adi platform CLI — a thin argv adapter over adi-core's command surface.
 
-16 structs · 40 enums across 27 files.
+16 structs · 41 enums across 27 files.
 
 ## Index
 
@@ -18,7 +18,7 @@
 - [`src/facts.rs`](#srcfactsrs) — `FactsCommand`, `TxCommand`
 - [`src/goals.rs`](#srcgoalsrs) — `GoalsCommand`
 - [`src/indexer.rs`](#srcindexerrs) — `IndexerCommand`
-- [`src/knowledge.rs`](#srcknowledgers) — `KnowledgeCommand`, `BaseCommand`
+- [`src/knowledge.rs`](#srcknowledgers) — `KnowledgeCommand`, `BaseCommand`, `KnowledgeCliError`
 - [`src/llm.rs`](#srcllmrs) — `LlmCommand`
 - [`src/llm_help.rs`](#srcllm_helprs) — `LlmHelp`, `LlmHelpCommand`, `Text`, `Group`, `Verb`
 - [`src/logs.rs`](#srclogsrs) — `LogsCommand`
@@ -889,6 +889,8 @@ pub(crate) enum KnowledgeCommand {
         #[arg(long)]
         agent: Option<String>,
         #[arg(long)]
+        stale: bool,
+        #[arg(long)]
         json: bool,
     },
     Base {
@@ -1044,6 +1046,17 @@ pub(crate) enum BaseCommand {
         #[arg(long)]
         json: bool,
     },
+}
+```
+
+### enum `KnowledgeCliError`
+
+What a `knowledge` subcommand failed with.
+
+```rust
+pub(crate) enum KnowledgeCliError {
+    Failed(String),
+    Busy(String),
 }
 ```
 

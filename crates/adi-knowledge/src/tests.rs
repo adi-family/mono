@@ -957,6 +957,67 @@ fn edit_embeds_before_touching_storage_so_interruption_leaves_prior_note_intact(
     assert_eq!(store.search(&[id], "alpha", 5).expect("search").len(), 1);
 }
 
+/// Panics on any text containing `poison`, so a test can make exactly one note's embedding blow
+/// up while the rest embed normally — unlike [`BrokenEmbedder`], which fails every note the same
+/// clean way.
+#[derive(Debug)]
+struct SelectivelyPanickingEmbedder {
+    poison: &'static str,
+}
+
+impl Embedder for SelectivelyPanickingEmbedder {
+    fn embed(&self, texts: &[&str]) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+        assert!(
+            !texts.iter().any(|t| t.contains(self.poison)),
+            "simulated panic: a corrupt model would never return cleanly here"
+        );
+        HashEmbedder.embed(texts)
+    }
+
+    fn dimensions(&self) -> u32 {
+        HashEmbedder.dimensions()
+    }
+
+    fn model_name(&self) -> &str {
+        "selectively-panicking"
+    }
+}
+
+/// `adi-mono knowledge reembed` used to exit 1 with completely empty output whenever embedding a
+/// note panicked three crates down — a corrupt model download, say (ADI-52). A panic must cost
+/// the one note it happened on, exactly like an ordinary [`EmbedError`], and the rest of the base
+/// must still get embedded.
+#[test]
+fn reembed_turns_a_panicking_note_into_a_reported_failure_instead_of_crashing() {
+    let (dir, _) = store();
+    let id = base("global/notes");
+    let seed = KnowledgeStore::with_config(Config::with_root(dir.path()))
+        .with_embedder(Arc::new(HashEmbedder));
+    seed.ensure_base(&id).expect("ensure");
+    seed.add(&id, NewKnowledge::new("Fine", "alpha alpha"))
+        .expect("add fine");
+    seed.add(&id, NewKnowledge::new("Trouble", "boom boom"))
+        .expect("add trouble");
+
+    // A different model name than `HashEmbedder`'s, so both notes are stale and `reembed` tries
+    // both without needing `--force`.
+    let poisoned = KnowledgeStore::with_config(Config::with_root(dir.path()))
+        .with_embedder(Arc::new(SelectivelyPanickingEmbedder { poison: "boom" }));
+    let report = poisoned
+        .reembed(&id, false)
+        .expect("reembed itself must not propagate a panic");
+
+    assert_eq!(report.scanned, 2);
+    assert_eq!(report.embedded, 1, "the clean note still embeds");
+    assert_eq!(report.failed.len(), 1, "only the poisoned note fails");
+    assert_eq!(report.failed[0].id, "trouble");
+    assert!(
+        report.failed[0].error.contains("panicked"),
+        "{:?}",
+        report.failed[0]
+    );
+}
+
 #[test]
 fn re_embedding_an_up_to_date_base_embeds_nothing() {
     let (dir, _) = store();
