@@ -5,6 +5,7 @@
 //! running blocking disk I/O via `tokio::task::spawn_blocking`.
 
 mod agents;
+mod compat;
 mod knowledge;
 
 use std::fmt;
@@ -38,6 +39,10 @@ pub use agents::{
     AgentGql, AgentsMutation, AgentsQuery, AgentsStateGql, ChatSummaryGql, ConversationGql,
     ConversationPageGql, ConversationViewInput, MessageGql, SendMessageInput,
     StartConversationInput, StartedConversationGql,
+};
+pub use compat::{
+    RemoteFieldDenylist, RemoteUnknownField, extract_remote_unknown_fields,
+    sanitize_request_for_local_schema, strip_denied_fields_from_body,
 };
 pub use knowledge::{
     AddKnowledgeNoteInput, CreateKnowledgeBaseInput, EditKnowledgeNoteInput, KnowledgeBaseGql,
@@ -336,6 +341,7 @@ pub async fn execute_http(
     if let Some(caller) = caller {
         request = request.data(caller);
     }
+    compat::sanitize_request_for_local_schema(&mut request);
     let response = schema.execute(request).await;
     ok_json(&response)
 }
@@ -389,6 +395,7 @@ pub async fn execute_get_query(
     if let Some(caller) = caller {
         request = request.data(caller);
     }
+    compat::sanitize_request_for_local_schema(&mut request);
     let response = schema.execute(request).await;
     ok_json(&response)
 }

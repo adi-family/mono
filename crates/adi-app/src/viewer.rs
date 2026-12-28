@@ -6,11 +6,17 @@
 //!
 //! Credentials are encrypted by [`adi_secrets`] and never returned to the browser.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use adi_mesh::fleet::{FleetRegistry, Grant, Target};
 use adi_projects::Projects;
 use adi_secrets::Secrets;
+use adi_webapp_api::graphql::{
+    RemoteFieldDenylist, RemoteUnknownField, extract_remote_unknown_fields,
+    strip_denied_fields_from_body,
+};
 use adi_webapp_api::handlers::{self, Response};
 use adi_webapp_api::types::{
     Dashboard, DashboardsState, FleetDashboards, FleetGrantRef, FleetNodeAccess, FleetNodes,
@@ -407,6 +413,18 @@ pub(crate) async fn proxy(
             )
             .await
         }
+        "POST" if route == "/api/graphql" => {
+            post_graphql_with_compat(
+                remote_graphql_cache(),
+                adi_mesh::gateway::configured_addr(),
+                node,
+                path,
+                &auth,
+                body,
+                post_timeout,
+            )
+            .await
+        }
         "POST" => node::post(node, path, &auth, body.to_vec(), post_timeout).await,
         other => {
             return handlers::error(
@@ -419,6 +437,142 @@ pub(crate) async fn proxy(
         Ok(body) => Response { status: 200, body },
         Err(e) => handlers::error(e.status, &e.message),
     }
+}
+
+/// How long to remember that a paired node lacks a GraphQL field before probing it again.
+const REMOTE_GRAPHQL_DENYLIST_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// Maximum strip-and-retry rounds for one proxied GraphQL request.
+const MAX_GRAPHQL_COMPAT_RETRIES: usize = 4;
+
+#[derive(Default)]
+struct RemoteGraphqlCache {
+    /// `node -> { (is_input, type_name, field_name) -> recorded_at }`
+    entries: HashMap<String, HashMap<(bool, String, String), Instant>>,
+}
+
+impl RemoteGraphqlCache {
+    fn denylist_for(&mut self, node: &str, now: Instant) -> RemoteFieldDenylist {
+        let mut denylist = RemoteFieldDenylist::default();
+        let Some(node_entries) = self.entries.get_mut(node) else {
+            return denylist;
+        };
+        node_entries.retain(|_, recorded_at| {
+            now.saturating_duration_since(*recorded_at) <= REMOTE_GRAPHQL_DENYLIST_TTL
+        });
+        for (is_input, type_name, field) in node_entries.keys() {
+            if *is_input {
+                denylist
+                    .input_fields
+                    .entry(type_name.clone())
+                    .or_default()
+                    .insert(field.clone());
+            } else {
+                denylist
+                    .output_fields
+                    .entry(type_name.clone())
+                    .or_default()
+                    .insert(field.clone());
+            }
+        }
+        if node_entries.is_empty() {
+            self.entries.remove(node);
+        }
+        denylist
+    }
+
+    fn record(&mut self, node: &str, items: &[RemoteUnknownField], now: Instant) {
+        let node_entries = self.entries.entry(node.to_string()).or_default();
+        for item in items {
+            match item {
+                RemoteUnknownField::Output {
+                    type_name, field, ..
+                } => {
+                    node_entries.insert((false, type_name.clone(), field.clone()), now);
+                }
+                RemoteUnknownField::Input { type_name, field } => {
+                    node_entries.insert((true, type_name.clone(), field.clone()), now);
+                }
+            }
+        }
+    }
+}
+
+fn remote_graphql_cache() -> &'static Mutex<RemoteGraphqlCache> {
+    static CACHE: OnceLock<Mutex<RemoteGraphqlCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(RemoteGraphqlCache::default()))
+}
+
+/// Forward `POST /api/graphql` to a paired node, stripping fields that an older node rejects
+/// during GraphQL validation (`data: null`) and caching them so follow-up calls avoid extra
+/// round trips.
+async fn post_graphql_with_compat(
+    cache: &Mutex<RemoteGraphqlCache>,
+    gateway: std::net::SocketAddr,
+    node: &str,
+    path: &str,
+    auth: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<String, node::CallError> {
+    let initial_denylist = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .denylist_for(node, Instant::now());
+    let mut current_body = strip_denied_fields_from_body(body, &initial_denylist, &[])
+        .unwrap_or_else(|| body.to_vec());
+
+    for attempt in 0..=MAX_GRAPHQL_COMPAT_RETRIES {
+        let response =
+            node::post_at(gateway, node, path, auth, current_body.clone(), timeout).await?;
+        let unknown = extract_remote_unknown_fields(&response);
+        if unknown.is_empty() || attempt == MAX_GRAPHQL_COMPAT_RETRIES {
+            return Ok(response);
+        }
+
+        let location_hints: Vec<(String, usize, usize)> = unknown
+            .iter()
+            .flat_map(|item| match item {
+                RemoteUnknownField::Output {
+                    field, locations, ..
+                } => locations
+                    .iter()
+                    .map(|&(line, col)| (field.clone(), line, col))
+                    .collect::<Vec<_>>(),
+                RemoteUnknownField::Input { .. } => Vec::new(),
+            })
+            .collect();
+
+        let mut denylist = {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            guard.record(node, &unknown, now);
+            guard.denylist_for(node, now)
+        };
+        for item in &unknown {
+            denylist.insert(item);
+        }
+
+        let Some(rewritten) =
+            strip_denied_fields_from_body(&current_body, &denylist, &location_hints)
+        else {
+            return Ok(response);
+        };
+        if rewritten == current_body {
+            return Ok(response);
+        }
+        debug!(
+            %node,
+            stripped = unknown.len(),
+            attempt = attempt + 1,
+            "viewer: retrying GraphQL without fields unknown to remote node"
+        );
+        current_body = rewritten;
+    }
+
+    unreachable!("loop returns on the final attempt")
 }
 
 /// POST JSON to a paired node, for a caller that acts on a refusal instead of relaying it: the
@@ -1130,5 +1284,191 @@ mod tests {
             );
             assert!(!env.contains_key(CREDENTIAL_SECRET), "{env:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn post_graphql_strips_unknown_output_field_and_caches_for_subsequent_calls() {
+        let fake = node::fake::Node::start(|req| {
+            let payload: serde_json::Value = serde_json::from_slice(&req.body).expect("json");
+            let query = payload["query"].as_str().unwrap_or("");
+            if query.contains("reactions") {
+                return Response {
+                    status: 200,
+                    body: serde_json::json!({
+                        "data": null,
+                        "errors": [{
+                            "message": "Unknown field \"reactions\" on type \"Message\".",
+                            "locations": [{ "line": 4, "column": 5 }]
+                        }]
+                    })
+                    .to_string(),
+                };
+            }
+            Response {
+                status: 200,
+                body: serde_json::json!({
+                    "data": {
+                        "answerQuestion": {
+                            "id": "r-1",
+                            "messages": [{ "role": "user", "text": "yes" }]
+                        }
+                    }
+                })
+                .to_string(),
+            }
+        })
+        .await;
+
+        let cache = Mutex::new(RemoteGraphqlCache::default());
+        let answer_body = serde_json::to_vec(&serde_json::json!({
+            "query": "fragment MessageFields on Message {\n  role\n  text\n  reactions\n}\nmutation AnswerQuestion($agent: String!, $runId: String!, $ask: String!, $replies: [String!]!) {\n  answerQuestion(agent: $agent, runId: $runId, ask: $ask, replies: $replies) {\n    id\n    messages { ...MessageFields }\n  }\n}",
+            "variables": { "agent": "solver", "runId": "r-1", "ask": "a-1", "replies": ["yes"] }
+        }))
+        .unwrap();
+
+        let first = post_graphql_with_compat(
+            &cache,
+            fake.gateway,
+            "hetzner-nosh",
+            "/api/graphql",
+            "Basic dGVzdDp0ZXN0",
+            &answer_body,
+            CONTROL_TIMEOUT,
+        )
+        .await
+        .expect("retry succeeds");
+        let parsed: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(parsed["data"]["answerQuestion"]["id"], "r-1");
+        assert_eq!(fake.served().len(), 2, "first call discovers and retries");
+
+        // Second call to the same node pre-strips `reactions` before hitting the wire.
+        let second = post_graphql_with_compat(
+            &cache,
+            fake.gateway,
+            "hetzner-nosh",
+            "/api/graphql",
+            "Basic dGVzdDp0ZXN0",
+            &answer_body,
+            CONTROL_TIMEOUT,
+        )
+        .await
+        .expect("cached strip succeeds");
+        let parsed2: serde_json::Value = serde_json::from_str(&second).unwrap();
+        assert_eq!(parsed2["data"]["answerQuestion"]["id"], "r-1");
+        assert_eq!(
+            fake.served().len(),
+            1,
+            "subsequent call uses cached denylist without an extra round trip"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_graphql_strips_unknown_input_object_field_on_retry() {
+        let fake = node::fake::Node::start(|req| {
+            let payload: serde_json::Value = serde_json::from_slice(&req.body).expect("json");
+            if payload["variables"]["input"].get("extraFlag").is_some() {
+                return Response {
+                    status: 200,
+                    body: serde_json::json!({
+                        "data": null,
+                        "errors": [{
+                            "message": "Invalid value for argument \"input\", unknown field \"extraFlag\" of type \"SendMessageInput\""
+                        }]
+                    })
+                    .to_string(),
+                };
+            }
+            Response {
+                status: 200,
+                body: serde_json::json!({ "data": { "sendMessage": { "id": "r-1" } } }).to_string(),
+            }
+        })
+        .await;
+
+        let cache = Mutex::new(RemoteGraphqlCache::default());
+        let body = serde_json::to_vec(&serde_json::json!({
+            "query": "mutation Send($input: SendMessageInput!) { sendMessage(input: $input) { id } }",
+            "variables": { "input": { "agent": "solver", "runId": "r-1", "message": "hi", "extraFlag": true } }
+        }))
+        .unwrap();
+
+        let resp = post_graphql_with_compat(
+            &cache,
+            fake.gateway,
+            "hetzner-nosh",
+            "/api/graphql",
+            "Basic dGVzdDp0ZXN0",
+            &body,
+            CONTROL_TIMEOUT,
+        )
+        .await
+        .expect("input field stripped and retried");
+        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(parsed["data"]["sendMessage"]["id"], "r-1");
+        assert_eq!(fake.served().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn post_graphql_does_not_retry_unknown_root_or_non_null_data() {
+        let fake = node::fake::Node::start(|req| {
+            let payload: serde_json::Value = serde_json::from_slice(&req.body).expect("json");
+            let query = payload["query"].as_str().unwrap_or("");
+            if query.contains("brandNewMutation") {
+                return Response {
+                    status: 200,
+                    body: serde_json::json!({
+                        "data": null,
+                        "errors": [{ "message": "Unknown field \"brandNewMutation\" on type \"MutationRoot\"." }]
+                    })
+                    .to_string(),
+                };
+            }
+            Response {
+                status: 200,
+                body: serde_json::json!({
+                    "data": { "health": { "ok": true } },
+                    "errors": [{ "message": "Unknown field \"extra\" on type \"Health\"." }]
+                })
+                .to_string(),
+            }
+        })
+        .await;
+
+        let cache = Mutex::new(RemoteGraphqlCache::default());
+        let root_body = serde_json::to_vec(&serde_json::json!({
+            "query": "mutation { brandNewMutation { id } }"
+        }))
+        .unwrap();
+        let resp = post_graphql_with_compat(
+            &cache,
+            fake.gateway,
+            "hetzner-nosh",
+            "/api/graphql",
+            "Basic dGVzdDp0ZXN0",
+            &root_body,
+            CONTROL_TIMEOUT,
+        )
+        .await
+        .expect("returns original error");
+        assert!(resp.contains("brandNewMutation"), "{resp}");
+        assert_eq!(fake.served().len(), 1, "unknown root must not retry");
+
+        let partial_body = serde_json::to_vec(&serde_json::json!({
+            "query": "query { health { ok extra } }"
+        }))
+        .unwrap();
+        let resp2 = post_graphql_with_compat(
+            &cache,
+            fake.gateway,
+            "hetzner-nosh",
+            "/api/graphql",
+            "Basic dGVzdDp0ZXN0",
+            &partial_body,
+            CONTROL_TIMEOUT,
+        )
+        .await
+        .expect("returns partial response without retry");
+        assert!(resp2.contains("health"), "{resp2}");
+        assert_eq!(fake.served().len(), 1, "non-null data must never retry");
     }
 }

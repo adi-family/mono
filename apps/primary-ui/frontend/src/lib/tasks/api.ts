@@ -279,7 +279,7 @@ export const loadTaskConversations =
       const running_agents: Record<string, string[]> = {};
       for (const entry of data.taskConversations) {
         counts[entry.taskId] = entry.count;
-        if (entry.runningAgents.length > 0) {
+        if (Array.isArray(entry.runningAgents) && entry.runningAgents.length > 0) {
           running_agents[entry.taskId] = entry.runningAgents;
         }
       }

@@ -17,6 +17,7 @@ default = []
 server = [
     "dep:anyhow",
     "dep:async-graphql",
+    "dep:async-graphql-value",
     "dep:tokio",
     "dep:adi-config",
     "dep:adi-templates",
@@ -97,6 +98,7 @@ server = [
 [dependencies]
 anyhow = { workspace = true, optional = true }
 async-graphql = { workspace = true, optional = true }
+async-graphql-value = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["net", "io-util", "time"], optional = true }
 serde = { workspace = true }
 
