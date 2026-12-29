@@ -9,8 +9,10 @@
 /* Begin PBXBuildFile section */
 		003B9B808104BA31F79B7DFB /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = DFFC9DFE6A1F324BE4E0428C /* WebKit.framework */; };
 		0439ACDF3C814C25FDFB2D56 /* KnowledgeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B03BF5E1F77986CEF92AA47 /* KnowledgeView.swift */; };
+		044A58AD3A73DC09E50939D5 /* ImageEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08E77D495E44EC0843A81079 /* ImageEditorView.swift */; };
 		052C8D741D0496D1B4620FEA /* AppRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6C6B4CB32886D7E9D190C1B /* AppRoute.swift */; };
 		060FC297C72073A05484A82A /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 74AB47C0B6791E8F7657B6C8 /* SystemConfiguration.framework */; };
+		06B2227AFA85C50926D2176E /* ImageEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08E77D495E44EC0843A81079 /* ImageEditorView.swift */; };
 		083FB0056026DA34FCDEDC51 /* KnowledgeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B03BF5E1F77986CEF92AA47 /* KnowledgeView.swift */; };
 		08ED8D1EC416D227CCBC2EEC /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC93220237C7671FE362AFB6 /* Keychain.swift */; };
 		0976FE606622E4266C65EACF /* Geist[wght].ttf in Resources */ = {isa = PBXBuildFile; fileRef = B08E124653CDC54E36FC7FEB /* Geist[wght].ttf */; };
@@ -106,6 +108,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		08E77D495E44EC0843A81079 /* ImageEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageEditorView.swift; sourceTree = "<group>"; };
 		0B93F8F3C67CBED3D04F4E07 /* AwaitsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AwaitsView.swift; sourceTree = "<group>"; };
 		0EFA7F7106A7E1830AA49041 /* AdiFleetUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = AdiFleetUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		0FE5E4124908EE0786E73BA6 /* AdiFleetApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdiFleetApp.swift; sourceTree = "<group>"; };
@@ -286,6 +289,7 @@
 				FC91F490874DF5627036000E /* FilesView.swift */,
 				9B455AF868E08BF351E128AE /* FleetModel.swift */,
 				1A0BAF7E8CB2491D979742BC /* HomeScreenLink.swift */,
+				08E77D495E44EC0843A81079 /* ImageEditorView.swift */,
 				44262FFE6FE69FE791F924BD /* Info.plist */,
 				32C2801B30AB7ABF0CA3CE23 /* InlineSnippetView.swift */,
 				AC93220237C7671FE362AFB6 /* Keychain.swift */,
@@ -471,6 +475,7 @@
 				D48E55A627560B894351019C /* FilesView.swift in Sources */,
 				C811A4995BB1ABDCE2AA4A82 /* FleetModel.swift in Sources */,
 				4B5A721FD92A11AA1B718B41 /* HomeScreenLink.swift in Sources */,
+				06B2227AFA85C50926D2176E /* ImageEditorView.swift in Sources */,
 				3F136FA85EA0CC3E895AD97F /* InlineSnippetView.swift in Sources */,
 				A43BB4C535DC5ED9898C2BBA /* Keychain.swift in Sources */,
 				0439ACDF3C814C25FDFB2D56 /* KnowledgeView.swift in Sources */,
@@ -522,6 +527,7 @@
 				88A3A02C0BE274C612FC2286 /* FilesView.swift in Sources */,
 				50BC8F40F07AFD20F158BD09 /* FleetModel.swift in Sources */,
 				776D182A229FF0BF846EC2CE /* HomeScreenLink.swift in Sources */,
+				044A58AD3A73DC09E50939D5 /* ImageEditorView.swift in Sources */,
 				90E3705BB2275DDA5F6E59F7 /* InlineSnippetView.swift in Sources */,
 				08ED8D1EC416D227CCBC2EEC /* Keychain.swift in Sources */,
 				083FB0056026DA34FCDEDC51 /* KnowledgeView.swift in Sources */,

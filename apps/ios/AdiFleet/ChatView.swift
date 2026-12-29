@@ -15,13 +15,23 @@ struct ChatView: View {
     @State private var pendingUploads: [PendingAttachment] = []
     @State private var uploadError: String?
     @State private var previewImage: PreviewedImage?
+    @State private var editingAttachment: EditingAttachment?
     @FocusState private var typing: Bool
 
     struct PendingAttachment: Identifiable {
         let id = UUID()
-        let preview: ChatPlatformImage
+        let original: ChatPlatformImage
+        var preview: ChatPlatformImage
+        var editState = ImageEditState()
         var uploaded: ChatAttachment?
         var uploading: Bool
+        var uploadGeneration: Int = 0
+    }
+
+    struct EditingAttachment: Identifiable {
+        let id: UUID
+        let original: ChatPlatformImage
+        let initialState: ImageEditState
     }
 
     struct PreviewedImage: Identifiable {
@@ -218,6 +228,16 @@ struct ChatView: View {
                 }
             }
         }
+        .modifier(ImageEditorPresenter(
+            item: $editingAttachment,
+            onSave: { id, newState, rendered, jpegData in
+                editingAttachment = nil
+                handleEditedAttachment(id: id, newState: newState, rendered: rendered, jpegData: jpegData)
+            },
+            onCancel: {
+                editingAttachment = nil
+            }
+        ))
     }
 
     private static let end = "end"
@@ -244,37 +264,93 @@ struct ChatView: View {
                 uploadError = "Could not load selected image."
                 continue
             }
-            let entry = PendingAttachment(preview: prepared.image, uploaded: nil, uploading: true)
+            let entry = PendingAttachment(
+                original: prepared.image,
+                preview: prepared.image,
+                uploaded: nil,
+                uploading: true,
+                uploadGeneration: 0
+            )
             pendingUploads.append(entry)
-            let entryID = entry.id
-            do {
-                let uploaded = try await thread.uploadImage(
-                    prepared.data,
-                    filename: "photo-\(Int(Date().timeIntervalSince1970)).jpg",
-                    mediaType: "image/jpeg"
-                )
-                if let idx = pendingUploads.firstIndex(where: { $0.id == entryID }) {
-                    pendingUploads[idx].uploaded = uploaded
-                    pendingUploads[idx].uploading = false
-                }
-            } catch {
-                pendingUploads.removeAll { $0.id == entryID }
-                uploadError = error.localizedDescription
-            }
+            await uploadPendingAttachment(
+                id: entry.id,
+                data: prepared.data,
+                generation: 0,
+                filenamePrefix: "photo"
+            )
         }
     }
 
-    /// Resize down to max 2048px and JPEG-encode so uploads stay fast and well under 5 MB.
+    private func handleEditedAttachment(
+        id: UUID,
+        newState: ImageEditState,
+        rendered: ChatPlatformImage,
+        jpegData: Data
+    ) {
+        guard let idx = pendingUploads.firstIndex(where: { $0.id == id }) else { return }
+        if pendingUploads[idx].editState == newState, pendingUploads[idx].uploaded != nil {
+            return
+        }
+        uploadError = nil
+        let nextGen = pendingUploads[idx].uploadGeneration + 1
+        pendingUploads[idx].editState = newState
+        pendingUploads[idx].preview = rendered
+        pendingUploads[idx].uploaded = nil
+        pendingUploads[idx].uploading = true
+        pendingUploads[idx].uploadGeneration = nextGen
+        Task {
+            await uploadPendingAttachment(
+                id: id,
+                data: jpegData,
+                generation: nextGen,
+                filenamePrefix: "photo-edited"
+            )
+        }
+    }
+
+    private func uploadPendingAttachment(
+        id: UUID,
+        data: Data,
+        generation: Int,
+        filenamePrefix: String
+    ) async {
+        do {
+            let uploaded = try await thread.uploadImage(
+                data,
+                filename: "\(filenamePrefix)-\(Int(Date().timeIntervalSince1970)).jpg",
+                mediaType: "image/jpeg"
+            )
+            if let idx = pendingUploads.firstIndex(where: { $0.id == id }),
+               pendingUploads[idx].uploadGeneration == generation
+            {
+                pendingUploads[idx].uploaded = uploaded
+                pendingUploads[idx].uploading = false
+            }
+        } catch {
+            if let idx = pendingUploads.firstIndex(where: { $0.id == id }),
+               pendingUploads[idx].uploadGeneration == generation
+            {
+                pendingUploads[idx].uploading = false
+            }
+            uploadError = error.localizedDescription
+        }
+    }
+
+    /// Resize down to max 2048px, normalize orientation to `.up`, and JPEG-encode so uploads stay fast.
     private static func prepareImageUpload(_ raw: Data) -> (data: Data, image: ChatPlatformImage)? {
         #if os(iOS)
-        guard let original = UIImage(data: raw) else { return nil }
+        guard let rawImage = UIImage(data: raw) else { return nil }
+        let original = rawImage.normalizedUpForEditor()
         let maxSide: CGFloat = 2048
-        let size = original.size
+        let size = original.editorPixelSize
         let scale = min(1, maxSide / max(size.width, size.height, 1))
         let target: UIImage
         if scale < 1 {
-            let newSize = CGSize(width: floor(size.width * scale), height: floor(size.height * scale))
-            let renderer = UIGraphicsImageRenderer(size: newSize)
+            let newSize = CGSize(width: max(1, floor(size.width * scale)), height: max(1, floor(size.height * scale)))
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = true
+            let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
             target = renderer.image { _ in original.draw(in: CGRect(origin: .zero, size: newSize)) }
         } else {
             target = original
@@ -355,32 +431,56 @@ struct ChatView: View {
                         HStack(spacing: 8) {
                             ForEach(pendingUploads) { item in
                                 ZStack(alignment: .topTrailing) {
-                                    Group {
-                                        #if os(iOS)
-                                        Image(uiImage: item.preview)
-                                            .resizable()
-                                            .scaledToFill()
-                                        #else
-                                        Image(nsImage: item.preview)
-                                            .resizable()
-                                            .scaledToFill()
-                                        #endif
-                                    }
-                                    .frame(width: 60, height: 60)
-                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .stroke(ADI.line, lineWidth: 1)
-                                    )
-                                    .overlay {
-                                        if item.uploading {
-                                            ZStack {
-                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                    .fill(Color.black.opacity(0.45))
-                                                ProgressView().controlSize(.small)
+                                    Button {
+                                        typing = false
+                                        editingAttachment = EditingAttachment(
+                                            id: item.id,
+                                            original: item.original,
+                                            initialState: item.editState
+                                        )
+                                    } label: {
+                                        Group {
+                                            #if os(iOS)
+                                            Image(uiImage: item.preview)
+                                                .resizable()
+                                                .scaledToFill()
+                                            #else
+                                            Image(nsImage: item.preview)
+                                                .resizable()
+                                                .scaledToFill()
+                                            #endif
+                                        }
+                                        .frame(width: 60, height: 60)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .stroke(
+                                                    item.uploaded == nil && !item.uploading ? ADI.err : ADI.line,
+                                                    lineWidth: 1
+                                                )
+                                        )
+                                        .overlay {
+                                            if item.uploading {
+                                                ZStack {
+                                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                        .fill(Color.black.opacity(0.45))
+                                                    ProgressView().controlSize(.small)
+                                                }
+                                            }
+                                        }
+                                        .overlay(alignment: .bottomTrailing) {
+                                            if !item.uploading {
+                                                LucideIcon(icon: .pencil, size: .sm)
+                                                    .foregroundStyle(.white)
+                                                    .scaleEffect(0.78)
+                                                    .frame(width: 20, height: 20)
+                                                    .background(Color.black.opacity(0.68), in: Circle())
+                                                    .padding(3)
                                             }
                                         }
                                     }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Edit image")
                                     Button {
                                         pendingUploads.removeAll { $0.id == item.id }
                                     } label: {
@@ -937,5 +1037,39 @@ private struct AskCard: View {
             if !extra.isEmpty { parts.append(extra) }
             return parts.joined(separator: ", ")
         }
+    }
+}
+
+/// Presents `ImageEditorView` full-screen on iOS (Telegram-style) and as a sizable sheet on macOS.
+private struct ImageEditorPresenter: ViewModifier {
+    @Binding var item: ChatView.EditingAttachment?
+    let onSave: (UUID, ImageEditState, ChatPlatformImage, Data) -> Void
+    let onCancel: () -> Void
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        content.fullScreenCover(item: $item) { target in
+            ImageEditorView(
+                original: target.original,
+                initialState: target.initialState,
+                onSave: { newState, rendered, jpeg in
+                    onSave(target.id, newState, rendered, jpeg)
+                },
+                onCancel: onCancel
+            )
+        }
+        #else
+        content.sheet(item: $item) { target in
+            ImageEditorView(
+                original: target.original,
+                initialState: target.initialState,
+                onSave: { newState, rendered, jpeg in
+                    onSave(target.id, newState, rendered, jpeg)
+                },
+                onCancel: onCancel
+            )
+            .frame(minWidth: 680, minHeight: 560)
+        }
+        #endif
     }
 }
