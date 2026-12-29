@@ -52,8 +52,10 @@ test("buildGanttRows flattens hierarchy, respects collapse state, and avoids dup
   const index = buildTaskIndex(tasks);
   const roots = [index.enrichedById.get("P-1")!, index.enrichedById.get("R-2")!];
 
+  const nowSec = 1_767_000_000;
+
   // Expanded by default
-  const expanded = buildGanttRows(roots, index, new Set(), ALL_STATUS_FILTERS);
+  const expanded = buildGanttRows(roots, index, new Set(), ALL_STATUS_FILTERS, { nowSec });
   assert.deepEqual(
     expanded.map((r) => [r.task.row.id, r.depth, r.hasChildren, r.expanded]),
     [
@@ -66,7 +68,7 @@ test("buildGanttRows flattens hierarchy, respects collapse state, and avoids dup
   );
 
   // Collapsing P-1 hides all its descendants
-  const collapsed = buildGanttRows(roots, index, new Set(["P-1"]), ALL_STATUS_FILTERS);
+  const collapsed = buildGanttRows(roots, index, new Set(["P-1"]), ALL_STATUS_FILTERS, { nowSec });
   assert.deepEqual(
     collapsed.map((r) => [r.task.row.id, r.depth, r.expanded]),
     [
@@ -76,10 +78,16 @@ test("buildGanttRows flattens hierarchy, respects collapse state, and avoids dup
   );
 
   // Status filter applies to children as well
-  const openOnly = buildGanttRows(roots, index, new Set(), {
-    ...defaultTaskFilters,
-    statuses: ["open", "blocked"],
-  });
+  const openOnly = buildGanttRows(
+    roots,
+    index,
+    new Set(),
+    {
+      ...defaultTaskFilters,
+      statuses: ["open", "blocked"],
+    },
+    { nowSec },
+  );
   assert.deepEqual(
     openOnly.map((r) => r.task.row.id),
     ["P-1", "C-1", "G-1", "R-2"],
@@ -312,4 +320,97 @@ test("computeGanttEdgePath routes both forward and wrap-around connectors cleanl
   assert.match(wrapAround.d, /^M 220 20 /);
   assert.match(wrapAround.d, /L 120 60$/);
   assert.equal(wrapAround.midY, 40);
+});
+
+test("buildGanttRows and computeGanttLayout hide old done (>30d) and archived (>7d) subtasks by default", () => {
+  const nowSec = 1_800_000_000;
+  const day0 = startOfLocalDaySec(nowSec);
+  const tasks: TaskRow[] = [
+    makeTask({
+      id: "EPIC",
+      title: "Active epic",
+      effective: "blocked",
+      created_at: nowSec - 90 * DAY_SECONDS,
+      updated_at: nowSec - DAY_SECONDS,
+    }),
+    makeTask({
+      id: "SUB-OPEN-OLD",
+      title: "Old open subtask",
+      parent: "EPIC",
+      start_at: day0,
+      due_at: day0 + 2 * DAY_SECONDS,
+      created_at: nowSec - 120 * DAY_SECONDS,
+      updated_at: nowSec - 120 * DAY_SECONDS,
+    }),
+    makeTask({
+      id: "SUB-DONE-RECENT",
+      title: "Recent done subtask (10d)",
+      parent: "EPIC",
+      status: "done",
+      effective: "done",
+      updated_at: nowSec - 10 * DAY_SECONDS,
+    }),
+    makeTask({
+      id: "SUB-DONE-OLD",
+      title: "Old done subtask (45d)",
+      parent: "EPIC",
+      status: "done",
+      effective: "done",
+      start_at: day0 - 50 * DAY_SECONDS,
+      due_at: day0 - 45 * DAY_SECONDS,
+      updated_at: nowSec - 45 * DAY_SECONDS,
+    }),
+    makeTask({
+      id: "SUB-ARCH-RECENT",
+      title: "Recent archived subtask (3d)",
+      parent: "EPIC",
+      status: "archived",
+      effective: "archived",
+      updated_at: nowSec - 3 * DAY_SECONDS,
+    }),
+    makeTask({
+      id: "SUB-ARCH-OLD",
+      title: "Old archived subtask (10d)",
+      parent: "EPIC",
+      status: "archived",
+      effective: "archived",
+      updated_at: nowSec - 10 * DAY_SECONDS,
+    }),
+  ];
+
+  const index = buildTaskIndex(tasks);
+  const roots = [index.enrichedById.get("EPIC")!];
+
+  // Default: old done (>30d) and old archived (>7d) subtasks are excluded from the tree
+  const defaultRows = buildGanttRows(roots, index, new Set(), ALL_STATUS_FILTERS, { nowSec });
+  assert.deepEqual(
+    defaultRows.map((r) => r.task.row.id),
+    ["EPIC", "SUB-OPEN-OLD", "SUB-ARCH-RECENT", "SUB-DONE-RECENT"],
+  );
+
+  // Parent summary rollup ignores the hidden 45d-old subtask when filters are passed
+  const defaultLayout = computeGanttLayout(defaultRows, index, "week", {
+    nowSec,
+    filters: ALL_STATUS_FILTERS,
+  });
+  const epicBarDefault = defaultLayout.barsByKey.get("EPIC")!;
+  assert.ok(epicBarDefault.startSec > day0 - 20 * DAY_SECONDS);
+
+  // Opt-in override reveals both old subtasks
+  const revealedFilters = { ...ALL_STATUS_FILTERS, showOlderClosed: true };
+  const revealedRows = buildGanttRows(roots, index, new Set(), revealedFilters, { nowSec });
+  assert.deepEqual(revealedRows.map((r) => r.task.row.id).sort(), [
+    "EPIC",
+    "SUB-ARCH-OLD",
+    "SUB-ARCH-RECENT",
+    "SUB-DONE-OLD",
+    "SUB-DONE-RECENT",
+    "SUB-OPEN-OLD",
+  ]);
+  const revealedLayout = computeGanttLayout(revealedRows, index, "week", {
+    nowSec,
+    filters: revealedFilters,
+  });
+  const epicBarRevealed = revealedLayout.barsByKey.get("EPIC")!;
+  assert.equal(epicBarRevealed.startSec, day0 - 50 * DAY_SECONDS);
 });

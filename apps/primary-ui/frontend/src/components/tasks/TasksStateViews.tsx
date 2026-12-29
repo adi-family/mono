@@ -127,6 +127,8 @@ export function TasksEmptyState({
   hasAnyTasks,
   searchPending,
   filters,
+  hiddenOlderCount = 0,
+  onShowOlderClosed,
   onResetFilters,
   onShowAllStatuses,
   onNewTask,
@@ -136,10 +138,14 @@ export function TasksEmptyState({
   /** The details are still being read, so a task can yet turn up. */
   searchPending: boolean;
   filters: TaskFilterState;
+  hiddenOlderCount?: number;
+  onShowOlderClosed?: () => void;
   onResetFilters: () => void;
   onShowAllStatuses: () => void;
   onNewTask: () => void;
 }) {
+  const canRevealOlder =
+    !filters.showOlderClosed && hiddenOlderCount > 0 && Boolean(onShowOlderClosed);
   return (
     <div
       data-slot="tasks-empty"
@@ -153,24 +159,43 @@ export function TasksEmptyState({
             : "No tasks match these filters"}
       </p>
       {hasActiveExtraFilters(filters) ? (
-        <Button type="button" variant="outline" size="sm" onClick={onResetFilters}>
-          Reset filters
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={onResetFilters}>
+            Reset filters
+          </Button>
+          {canRevealOlder && (
+            <Button type="button" variant="outline" size="sm" onClick={onShowOlderClosed}>
+              Show older tasks ({hiddenOlderCount.toLocaleString()})
+            </Button>
+          )}
+        </div>
       ) : hasAnyTasks && filters.statuses.length > 0 ? (
         <div className="flex flex-wrap items-center gap-2">
           <Button type="button" variant="outline" size="sm" onClick={onShowAllStatuses}>
             Show all statuses
           </Button>
+          {canRevealOlder && (
+            <Button type="button" variant="outline" size="sm" onClick={onShowOlderClosed}>
+              Show older tasks ({hiddenOlderCount.toLocaleString()})
+            </Button>
+          )}
           <Button type="button" size="sm" onClick={onNewTask}>
             <Plus aria-hidden="true" className="size-3.5" />
             New task
           </Button>
         </div>
       ) : (
-        <Button type="button" size="sm" onClick={onNewTask}>
-          <Plus aria-hidden="true" className="size-3.5" />
-          New task
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {canRevealOlder && (
+            <Button type="button" variant="outline" size="sm" onClick={onShowOlderClosed}>
+              Show older tasks ({hiddenOlderCount.toLocaleString()})
+            </Button>
+          )}
+          <Button type="button" size="sm" onClick={onNewTask}>
+            <Plus aria-hidden="true" className="size-3.5" />
+            New task
+          </Button>
+        </div>
       )}
     </div>
   );

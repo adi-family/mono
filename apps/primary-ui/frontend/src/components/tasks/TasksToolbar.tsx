@@ -1,8 +1,10 @@
 import {
   ChartGantt,
+  Check,
   Circle,
   Clock,
   Columns3,
+  History,
   List,
   ListFilter,
   ListTree,
@@ -18,6 +20,8 @@ import {
 import { Button, cn } from "@design-system/ui";
 
 import {
+  DEFAULT_ARCHIVED_MAX_AGE_DAYS,
+  DEFAULT_DONE_MAX_AGE_DAYS,
   type ExtraFilter,
   type FilteredTasksResult,
   type OptionalTaskFilterKey,
@@ -39,6 +43,7 @@ import {
 export function TasksToolbar({
   filters,
   counts,
+  hiddenOlderCounts,
   viewMode,
   projectOptions,
   assigneeOptions,
@@ -50,6 +55,7 @@ export function TasksToolbar({
   onProjectChange,
   onToggleStatus,
   onClearStatuses,
+  onToggleShowOlderClosed,
   onUpdateFilter,
   onAddOptionalFilter,
   onRemoveOptionalFilter,
@@ -60,6 +66,7 @@ export function TasksToolbar({
 }: {
   filters: TaskFilterState;
   counts: FilteredTasksResult["counts"];
+  hiddenOlderCounts: FilteredTasksResult["hiddenOlderCounts"];
   viewMode: TaskViewMode;
   projectOptions: ProjectOption[];
   assigneeOptions: { value: string; label: string }[];
@@ -71,6 +78,7 @@ export function TasksToolbar({
   onProjectChange: (project: string) => void;
   onToggleStatus: (status: TaskUiStatus) => void;
   onClearStatuses: () => void;
+  onToggleShowOlderClosed: () => void;
   onUpdateFilter: <K extends keyof TaskFilterState>(key: K, value: TaskFilterState[K]) => void;
   onAddOptionalFilter: (key: OptionalTaskFilterKey) => void;
   onRemoveOptionalFilter: (key: OptionalTaskFilterKey) => void;
@@ -132,7 +140,9 @@ export function TasksToolbar({
       count: counts.done,
       icon: <TaskStatusIcon status="done" size="sm" />,
     },
-    ...(counts.archived > 0 || filters.statuses.includes("archived")
+    ...(counts.archived > 0 ||
+    hiddenOlderCounts.archived > 0 ||
+    filters.statuses.includes("archived")
       ? [
           {
             value: "archived" as TaskUiStatus,
@@ -143,6 +153,48 @@ export function TasksToolbar({
         ]
       : []),
   ];
+
+  const relevantHiddenOlderCount = filters.showOlderClosed
+    ? 0
+    : filters.statuses.length === 0
+      ? hiddenOlderCounts.all
+      : (filters.statuses.includes("done") ? hiddenOlderCounts.done : 0) +
+        (filters.statuses.includes("archived") ? hiddenOlderCounts.archived : 0);
+
+  const olderClosedHint = `Done > ${DEFAULT_DONE_MAX_AGE_DAYS}d and archived > ${DEFAULT_ARCHIVED_MAX_AGE_DAYS}d hidden by default`;
+
+  const statusMenuFooter =
+    hiddenOlderCounts.all > 0 || filters.showOlderClosed ? (
+      <div className="flex flex-col gap-0.5">
+        <button
+          type="button"
+          role="menuitemcheckbox"
+          aria-checked={filters.showOlderClosed}
+          data-slot="filter-older-closed-option"
+          onClick={onToggleShowOlderClosed}
+          className="hover:bg-accent focus:bg-accent flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs outline-none"
+        >
+          <Check
+            aria-hidden="true"
+            className={cn("size-3.5 shrink-0", !filters.showOlderClosed && "invisible")}
+          />
+          <History
+            aria-hidden="true"
+            strokeWidth={1.5}
+            className="text-muted-foreground size-3.5 shrink-0"
+          />
+          <span className="min-w-0 flex-1 truncate">Include older closed</span>
+          {!filters.showOlderClosed && hiddenOlderCounts.all > 0 && (
+            <span className="text-muted-foreground shrink-0 text-[11px] tabular-nums">
+              +{hiddenOlderCounts.all.toLocaleString()}
+            </span>
+          )}
+        </button>
+        <p className="text-muted-foreground px-2 pb-1 text-[11px] leading-tight tabular-nums">
+          {olderClosedHint}
+        </p>
+      </div>
+    ) : undefined;
 
   return (
     <div
@@ -170,6 +222,7 @@ export function TasksToolbar({
           options={statusOptions}
           onToggle={(value) => onToggleStatus(value as TaskUiStatus)}
           onClear={onClearStatuses}
+          footer={statusMenuFooter}
         />
         <FilterDropdown
           label="Assignee"
@@ -311,6 +364,36 @@ export function TasksToolbar({
           options={availableOptionalFilters}
           onAdd={(key) => onAddOptionalFilter(key as OptionalTaskFilterKey)}
         />
+
+        {(filters.showOlderClosed || relevantHiddenOlderCount > 0) && (
+          <button
+            type="button"
+            data-slot="tasks-older-closed-toggle"
+            aria-pressed={filters.showOlderClosed}
+            title={
+              filters.showOlderClosed
+                ? "Showing older done and archived tasks. Click to hide them again."
+                : `${olderClosedHint}. Click to include them.`
+            }
+            onClick={onToggleShowOlderClosed}
+            className={cn(
+              "focus-visible:ring-ring inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[13px] tabular-nums outline-none transition-colors focus-visible:ring-2",
+              filters.showOlderClosed
+                ? "border-foreground/20 bg-muted text-foreground border font-medium"
+                : "text-muted-foreground hover:text-foreground hover:bg-muted/50",
+            )}
+          >
+            <History aria-hidden="true" strokeWidth={1.5} className="size-3.5 shrink-0" />
+            <span>
+              {filters.showOlderClosed
+                ? "Older closed"
+                : `${relevantHiddenOlderCount.toLocaleString()} older hidden`}
+            </span>
+            {filters.showOlderClosed && (
+              <X aria-hidden="true" strokeWidth={1.75} className="size-3" />
+            )}
+          </button>
+        )}
 
         {hasFiltersToClear && (
           <button

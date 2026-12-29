@@ -186,6 +186,7 @@ export function TaskGanttView({
   hasAnyTasks,
   searchPending,
   filters,
+  hiddenOlderCount,
   searchingAllLevels,
   roots,
   index,
@@ -199,6 +200,7 @@ export function TaskGanttView({
   onUpdateSchedule,
   onAddBlocker,
   onRemoveBlocker,
+  onShowOlderClosed,
   onResetFilters,
   onShowAllStatuses,
   onNewTask,
@@ -208,6 +210,7 @@ export function TaskGanttView({
   hasAnyTasks: boolean;
   searchPending: boolean;
   filters: TaskFilterState;
+  hiddenOlderCount?: number;
   searchingAllLevels: boolean;
   roots: readonly EnrichedTask[];
   index: TaskIndex;
@@ -224,6 +227,7 @@ export function TaskGanttView({
   ) => Promise<boolean>;
   onAddBlocker: (source: string | undefined, id: string, blockerId: string) => Promise<boolean>;
   onRemoveBlocker: (source: string | undefined, id: string, blockerId: string) => Promise<boolean>;
+  onShowOlderClosed?: () => void;
   onResetFilters: () => void;
   onShowAllStatuses: () => void;
   onNewTask: () => void;
@@ -254,8 +258,8 @@ export function TaskGanttView({
   }, [dragState]);
 
   const layout = useMemo(
-    () => computeGanttLayout(rows, index, zoom, { overrides }),
-    [rows, index, zoom, overrides],
+    () => computeGanttLayout(rows, index, zoom, { overrides, filters }),
+    [rows, index, zoom, overrides, filters],
   );
 
   const allCollapsibleKeys = useMemo(() => {
@@ -744,6 +748,8 @@ export function TaskGanttView({
           hasAnyTasks={hasAnyTasks}
           searchPending={searchPending}
           filters={filters}
+          hiddenOlderCount={hiddenOlderCount}
+          onShowOlderClosed={onShowOlderClosed}
           onResetFilters={onResetFilters}
           onShowAllStatuses={onShowAllStatuses}
           onNewTask={onNewTask}

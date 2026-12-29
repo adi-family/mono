@@ -16,6 +16,7 @@ export function TasksGanttPane({
   hasAnyTasks,
   searchPending,
   filters,
+  hiddenOlderCount,
   searchingAllLevels,
   activeFocusId,
   crumbs,
@@ -36,6 +37,7 @@ export function TasksGanttPane({
   onUpdateSchedule,
   onAddBlocker,
   onRemoveBlocker,
+  onShowOlderClosed,
   onResetFilters,
   onShowAllStatuses,
   onNewTask,
@@ -45,6 +47,7 @@ export function TasksGanttPane({
   hasAnyTasks: boolean;
   searchPending: boolean;
   filters: TaskFilterState;
+  hiddenOlderCount?: number;
   searchingAllLevels: boolean;
   activeFocusId: string | null;
   crumbs: TaskRow[];
@@ -68,6 +71,7 @@ export function TasksGanttPane({
   ) => Promise<boolean>;
   onAddBlocker: (source: string | undefined, id: string, blockerId: string) => Promise<boolean>;
   onRemoveBlocker: (source: string | undefined, id: string, blockerId: string) => Promise<boolean>;
+  onShowOlderClosed?: () => void;
   onResetFilters: () => void;
   onShowAllStatuses: () => void;
   onNewTask: () => void;
@@ -96,6 +100,7 @@ export function TasksGanttPane({
         hasAnyTasks={hasAnyTasks}
         searchPending={searchPending}
         filters={filters}
+        hiddenOlderCount={hiddenOlderCount}
         searchingAllLevels={searchingAllLevels}
         roots={tasks}
         index={index}
@@ -109,6 +114,7 @@ export function TasksGanttPane({
         onUpdateSchedule={onUpdateSchedule}
         onAddBlocker={onAddBlocker}
         onRemoveBlocker={onRemoveBlocker}
+        onShowOlderClosed={onShowOlderClosed}
         onResetFilters={onResetFilters}
         onShowAllStatuses={onShowAllStatuses}
         onNewTask={onNewTask}

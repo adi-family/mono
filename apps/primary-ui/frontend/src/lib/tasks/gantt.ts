@@ -1,3 +1,4 @@
+import { isHiddenByDefaultAge, taskLastActivitySec } from "./filters";
 import { parseAssignees, taskKey } from "./tree";
 import {
   UNASSIGNED_VALUE,
@@ -185,6 +186,9 @@ function childMatchesFilters(
   nowSec: number,
 ): boolean {
   const { row } = item;
+  if (!filters.showOlderClosed && isHiddenByDefaultAge(row, nowSec, item.uiStatus)) {
+    return false;
+  }
   if (filters.statuses.length > 0 && !filters.statuses.includes(item.uiStatus)) {
     return false;
   }
@@ -203,7 +207,7 @@ function childMatchesFilters(
       "7d": 7 * 86400,
       "30d": 30 * 86400,
     };
-    const updated = row.updated_at || row.created_at;
+    const updated = taskLastActivitySec(row);
     if (updated <= 0 || nowSec - updated > windowSecs[filters.updated]) return false;
   }
   if (filters.hasSubtasks === "yes" && !item.hasSubs) return false;
@@ -502,12 +506,14 @@ export function computeGanttLayout(
   options: {
     nowSec?: number;
     overrides?: ReadonlyMap<string, GanttIntervalOverride>;
+    filters?: TaskFilterState;
   } = {},
 ): GanttLayout {
   const config = GANTT_ZOOM_CONFIGS[zoom];
   const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
   const todayDayStartSec = startOfLocalDaySec(nowSec);
   const overrides = options.overrides;
+  const hideOlderClosed = options.filters ? !options.filters.showOlderClosed : false;
 
   const baseMemo = new Map<string, RawInterval>();
   const visiting = new Set<string>();
@@ -651,6 +657,7 @@ export function computeGanttLayout(
     let maxEnd = Number.NEGATIVE_INFINITY;
 
     for (const child of kids) {
+      if (hideOlderClosed && isHiddenByDefaultAge(child, nowSec)) continue;
       const childKey = taskKey(child.source, child.id);
       const override = overrides?.get(childKey);
       const childRollup = resolveRollup(childKey);

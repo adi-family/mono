@@ -185,6 +185,11 @@ export interface TaskFilterState {
   tag: string;
   extra: ExtraFilter;
   search: string;
+  /**
+   * When false (default), done tasks older than 30 days and archived tasks older than 7 days
+   * are hidden. When true, older done and archived tasks are included.
+   */
+  showOlderClosed: boolean;
 }
 
 export interface FilteredTasksResult {
@@ -193,6 +198,12 @@ export interface FilteredTasksResult {
     all: number;
     open: number;
     blocked: number;
+    done: number;
+    archived: number;
+  };
+  /** Count of done (>30d) and archived (>7d) tasks hidden by the default age rule in the current scope. */
+  hiddenOlderCounts: {
+    all: number;
     done: number;
     archived: number;
   };

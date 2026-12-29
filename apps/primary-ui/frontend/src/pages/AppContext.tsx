@@ -12,6 +12,7 @@ import {
   Copy,
   ExternalLink,
   FolderCode,
+  History,
   LayoutGrid,
   ListTree,
   LoaderCircle,
@@ -77,6 +78,9 @@ import { knowledgeKey, loadKnowledge } from "../lib/knowledge";
 import { setKnowledgeSource } from "../lib/knowledge-source";
 import { loadUsers, usersKey } from "../lib/users";
 import {
+  DEFAULT_ARCHIVED_MAX_AGE_DAYS,
+  DEFAULT_DONE_MAX_AGE_DAYS,
+  filterTasksByDefaultAge,
   formatFullTimestamp,
   formatRelativeAge,
   formatTimelineStamp,
@@ -84,6 +88,7 @@ import {
   taskBodiesKey,
   tasksWorkspaceKey,
   uiStatusOf,
+  type TaskRow,
 } from "../lib/tasks";
 import { setTasksSource } from "../lib/tasks-source";
 
@@ -1273,6 +1278,7 @@ function AppContextWorkspace({
     useAllCatalogApps(source);
   const [copiedRef, setCopiedRef] = useState(false);
   const [taskFilter, setTaskFilter] = useState<"open" | "all" | "done">("open");
+  const [showOlderTasks, setShowOlderTasks] = useState(false);
   const [recentLimit, setRecentLimit] = useState(RECENT_CONVS_PAGE_SIZE);
   const [tasksLimit, setTasksLimit] = useState(TASKS_PAGE_SIZE);
   const [optimisticConvs, setOptimisticConvs] = useState<EntityConversationSummary[]>([]);
@@ -1287,6 +1293,7 @@ function AppContextWorkspace({
   useEffect(() => {
     setOptimisticConvs([]);
     setCopiedRef(false);
+    setShowOlderTasks(false);
     setRecentLimit(RECENT_CONVS_PAGE_SIZE);
     setTasksLimit(TASKS_PAGE_SIZE);
     setLifecycleNotice("");
@@ -1298,7 +1305,7 @@ function AppContextWorkspace({
 
   useEffect(() => {
     setTasksLimit(TASKS_PAGE_SIZE);
-  }, [taskFilter]);
+  }, [taskFilter, showOlderTasks]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -1439,17 +1446,22 @@ function AppContextWorkspace({
       .map(toSummary);
   }, [ctx, runningSummaries]);
 
-  const filteredTasks = useMemo(() => {
-    if (!ctx) return [];
-    if (taskFilter === "all") return ctx.tasks.tasks;
-    if (taskFilter === "done") {
-      return ctx.tasks.tasks.filter((t) => uiStatusOf(t) === "done");
-    }
-    return ctx.tasks.tasks.filter((t) => {
-      const s = uiStatusOf(t);
-      return s === "open" || s === "blocked";
+  const { filteredTasks, hiddenOlderTasksCount } = useMemo(() => {
+    if (!ctx) return { filteredTasks: [] as TaskRow[], hiddenOlderTasksCount: 0 };
+    const byTab =
+      taskFilter === "all"
+        ? ctx.tasks.tasks
+        : taskFilter === "done"
+          ? ctx.tasks.tasks.filter((t) => uiStatusOf(t) === "done")
+          : ctx.tasks.tasks.filter((t) => {
+              const s = uiStatusOf(t);
+              return s === "open" || s === "blocked";
+            });
+    const { visible, hiddenCount } = filterTasksByDefaultAge(byTab, {
+      showOlderClosed: showOlderTasks,
     });
-  }, [ctx, taskFilter]);
+    return { filteredTasks: visible, hiddenOlderTasksCount: hiddenCount };
+  }, [ctx, taskFilter, showOlderTasks]);
 
   if (!matchedApp) {
     if (isLoading) {
@@ -2145,7 +2157,7 @@ function AppContextWorkspace({
                 </Link>
               </div>
 
-              <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1">
                 {(["open", "all", "done"] as const).map((tab) => (
                   <button
                     key={tab}
@@ -2161,6 +2173,32 @@ function AppContextWorkspace({
                     {tab}
                   </button>
                 ))}
+                {(hiddenOlderTasksCount > 0 || showOlderTasks) && (
+                  <button
+                    type="button"
+                    data-slot="app-tasks-older-toggle"
+                    aria-pressed={showOlderTasks}
+                    title={
+                      showOlderTasks
+                        ? "Showing older done and archived tasks. Click to hide them again."
+                        : `Done > ${DEFAULT_DONE_MAX_AGE_DAYS}d and archived > ${DEFAULT_ARCHIVED_MAX_AGE_DAYS}d hidden by default. Click to show them.`
+                    }
+                    onClick={() => setShowOlderTasks((prev) => !prev)}
+                    className={cn(
+                      "ml-auto inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs tabular-nums transition-colors",
+                      showOlderTasks
+                        ? "bg-foreground/10 text-foreground font-medium"
+                        : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                    )}
+                  >
+                    <History aria-hidden="true" strokeWidth={1.5} className="size-3 shrink-0" />
+                    <span>
+                      {showOlderTasks
+                        ? "Hide older"
+                        : `${hiddenOlderTasksCount.toLocaleString()} older hidden`}
+                    </span>
+                  </button>
+                )}
               </div>
 
               {filteredTasks.length > 0 ? (
@@ -2204,13 +2242,26 @@ function AppContextWorkspace({
                   )}
                 </div>
               ) : (
-                <p className="text-muted-foreground py-2 text-xs">
-                  {tasksQuery.isLoading || taskBodiesQuery.isFetching
-                    ? "Loading tasks…"
-                    : taskFilter === "open"
-                      ? "No open tasks for this app."
-                      : "No tasks linked to this app yet."}
-                </p>
+                <div className="flex flex-col items-start gap-2 py-2">
+                  <p className="text-muted-foreground text-xs">
+                    {tasksQuery.isLoading || taskBodiesQuery.isFetching
+                      ? "Loading tasks…"
+                      : !showOlderTasks && hiddenOlderTasksCount > 0
+                        ? `All matching tasks are older than ${DEFAULT_DONE_MAX_AGE_DAYS}d (done) or ${DEFAULT_ARCHIVED_MAX_AGE_DAYS}d (archived).`
+                        : taskFilter === "open"
+                          ? "No open tasks for this app."
+                          : "No tasks linked to this app yet."}
+                  </p>
+                  {!showOlderTasks && hiddenOlderTasksCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowOlderTasks(true)}
+                      className="border-border text-muted-foreground hover:bg-muted/50 hover:text-foreground rounded-md border px-2.5 py-1 text-xs font-medium transition-colors"
+                    >
+                      Show older ({hiddenOlderTasksCount.toLocaleString()})
+                    </button>
+                  )}
+                </div>
               )}
               {/* The list then lacks the tasks that refer to the app only in their details. */}
               {taskBodiesQuery.isError && (

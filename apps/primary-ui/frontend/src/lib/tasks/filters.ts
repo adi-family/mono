@@ -1,4 +1,5 @@
 import type { SettingsProject } from "../settings-api";
+import { uiStatusOf } from "./format";
 import { parseAssignees, projectSubtreeIds, taskKey } from "./tree";
 import {
   NO_PROJECT_VALUE,
@@ -54,6 +55,62 @@ export function toggleTaskSort(current: TaskSort, column: TaskSortColumn): TaskS
   return { column, direction: column === "task" ? "asc" : "desc" };
 }
 
+export const DEFAULT_DONE_MAX_AGE_DAYS = 30;
+export const DEFAULT_ARCHIVED_MAX_AGE_DAYS = 7;
+export const DEFAULT_DONE_MAX_AGE_SECS = DEFAULT_DONE_MAX_AGE_DAYS * 86_400;
+export const DEFAULT_ARCHIVED_MAX_AGE_SECS = DEFAULT_ARCHIVED_MAX_AGE_DAYS * 86_400;
+
+/** Last activity timestamp in Unix seconds (`updated_at` falling back to `created_at`). */
+export function taskLastActivitySec(row: Pick<TaskRow, "updated_at" | "created_at">): number {
+  return row.updated_at || row.created_at;
+}
+
+/**
+ * Returns `true` when a task should be hidden by the default closed-task age filter:
+ * - `done` tasks with last activity older than 30 days (or missing/invalid timestamp <= 0)
+ * - `archived` tasks with last activity older than 7 days (or missing/invalid timestamp <= 0)
+ * - `open` and `blocked` tasks are never hidden.
+ */
+export function isHiddenByDefaultAge(
+  row: Pick<TaskRow, "status" | "effective" | "updated_at" | "created_at">,
+  nowSec = Math.floor(Date.now() / 1000),
+  uiStatus?: TaskUiStatus,
+): boolean {
+  const status = uiStatus ?? uiStatusOf(row);
+  if (status !== "done" && status !== "archived") return false;
+  const lastActivity = taskLastActivitySec(row);
+  if (!Number.isFinite(lastActivity) || lastActivity <= 0) return true;
+  const maxAgeSecs =
+    status === "archived" ? DEFAULT_ARCHIVED_MAX_AGE_SECS : DEFAULT_DONE_MAX_AGE_SECS;
+  return nowSec - lastActivity > maxAgeSecs;
+}
+
+/**
+ * Filters a list of tasks using the default closed-task age rule (`done` > 30d, `archived` > 7d),
+ * returning both the visible subset and how many older closed tasks were hidden.
+ */
+export function filterTasksByDefaultAge<
+  T extends Pick<TaskRow, "status" | "effective" | "updated_at" | "created_at">,
+>(
+  tasks: readonly T[],
+  options: { showOlderClosed?: boolean; nowSec?: number } = {},
+): { visible: T[]; hiddenCount: number } {
+  const { showOlderClosed = false, nowSec = Math.floor(Date.now() / 1000) } = options;
+  if (showOlderClosed) {
+    return { visible: [...tasks], hiddenCount: 0 };
+  }
+  const visible: T[] = [];
+  let hiddenCount = 0;
+  for (const task of tasks) {
+    if (isHiddenByDefaultAge(task, nowSec)) {
+      hiddenCount += 1;
+    } else {
+      visible.push(task);
+    }
+  }
+  return { visible, hiddenCount };
+}
+
 export const defaultTaskFilters: TaskFilterState = {
   project: "all",
   statuses: ["open"],
@@ -64,6 +121,7 @@ export const defaultTaskFilters: TaskFilterState = {
   tag: "all",
   extra: "all",
   search: "",
+  showOlderClosed: false,
 };
 
 export function isDefaultStatusFilter(statuses: readonly TaskUiStatus[]): boolean {
@@ -96,7 +154,8 @@ export function hasActiveExtraFilters(filters: TaskFilterState): boolean {
     filters.hasConversations !== "all" ||
     filters.tag !== "all" ||
     filters.extra !== "all" ||
-    filters.search.trim().length > 0
+    filters.search.trim().length > 0 ||
+    filters.showOlderClosed
   );
 }
 
@@ -129,6 +188,7 @@ export function filterTasks(
       : null;
 
   const scoped: EnrichedTask[] = [];
+  const hiddenOlderCounts = { all: 0, done: 0, archived: 0 };
   for (const row of rawScope) {
     const item = index.enrichedById.get(taskKey(row.source, row.id));
     if (!item) continue;
@@ -153,7 +213,7 @@ export function filterTasks(
 
     if (filters.updated !== "all") {
       const windowSecs = UPDATED_WINDOW_SECS[filters.updated];
-      const updated = row.updated_at || row.created_at;
+      const updated = taskLastActivitySec(row);
       if (updated <= 0 || nowSec - updated > windowSecs) continue;
     }
 
@@ -178,6 +238,13 @@ export function filterTasks(
       const haystack =
         `${row.id} ${row.title} ${row.project ?? ""} ${row.tag ?? ""} ${row.assignee ?? ""} ${row.source ?? ""} ${searchableDetails(row, bodies)}`.toLowerCase();
       if (!haystack.includes(search)) continue;
+    }
+
+    if (!filters.showOlderClosed && isHiddenByDefaultAge(row, nowSec, item.uiStatus)) {
+      if (item.uiStatus === "done") hiddenOlderCounts.done += 1;
+      else if (item.uiStatus === "archived") hiddenOlderCounts.archived += 1;
+      hiddenOlderCounts.all += 1;
+      continue;
     }
 
     scoped.push(item);
@@ -224,5 +291,5 @@ export function filterTasks(
     return a.row.id.localeCompare(b.row.id);
   });
 
-  return { tasks: matched, counts, searchingAllLevels };
+  return { tasks: matched, counts, hiddenOlderCounts, searchingAllLevels };
 }

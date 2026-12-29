@@ -443,6 +443,7 @@ export function MultiFilterDropdown({
   options,
   onToggle,
   onClear,
+  footer,
   dataSlot,
 }: {
   label: string;
@@ -453,6 +454,7 @@ export function MultiFilterDropdown({
   options: readonly MultiFilterOption[];
   onToggle: (value: string) => void;
   onClear: () => void;
+  footer?: ReactNode;
   dataSlot?: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -552,6 +554,12 @@ export function MultiFilterDropdown({
               </button>
             );
           })}
+          {footer && (
+            <>
+              <div role="separator" className="bg-border my-1 h-px" />
+              {footer}
+            </>
+          )}
         </div>
       )}
     </div>

@@ -17,15 +17,19 @@ import {
   collectProjectOptions,
   createTask,
   dateInputToUnixSec,
+  DEFAULT_ARCHIVED_MAX_AGE_SECS,
+  DEFAULT_DONE_MAX_AGE_SECS,
   defaultTaskFilters,
   defaultTaskSort,
   filterTasks,
+  filterTasksByDefaultAge,
   focusBreadcrumbs,
   formatRelativeAge,
   formatScheduleRange,
   groupTasksByStatus,
   hasActiveExtraFilters,
   isDefaultStatusFilter,
+  isHiddenByDefaultAge,
   isWideStatusViewMode,
   loadTask,
   loadTaskBodies,
@@ -838,4 +842,141 @@ test("schedule fields map start_at/due_at (including explicit null clears) and f
   } finally {
     Object.assign(globalThis, { window: origWindow });
   }
+});
+
+test("default closed-task age filter hides done >30d and archived >7d while preserving active and recent tasks", () => {
+  const now = 1_800_000_000;
+  const tasks: TaskRow[] = [
+    makeTask({
+      id: "OPEN-OLD",
+      title: "Very old open task",
+      status: "open",
+      effective: "ready",
+      created_at: now - 365 * 86_400,
+      updated_at: now - 365 * 86_400,
+    }),
+    makeTask({
+      id: "BLOCKED-OLD",
+      title: "Very old blocked task",
+      status: "open",
+      effective: "blocked",
+      created_at: 0,
+      updated_at: 0,
+    }),
+    makeTask({
+      id: "DONE-EDGE",
+      title: "Done right at 30d boundary",
+      status: "done",
+      effective: "done",
+      updated_at: now - DEFAULT_DONE_MAX_AGE_SECS,
+    }),
+    makeTask({
+      id: "DONE-OLD",
+      title: "Done 30d + 1s ago",
+      status: "done",
+      effective: "done",
+      updated_at: now - DEFAULT_DONE_MAX_AGE_SECS - 1,
+    }),
+    makeTask({
+      id: "DONE-FALLBACK-RECENT",
+      title: "Done using created_at fallback",
+      status: "done",
+      effective: "done",
+      created_at: now - 5 * 86_400,
+      updated_at: 0,
+    }),
+    makeTask({
+      id: "DONE-INVALID",
+      title: "Done with zero timestamps",
+      status: "done",
+      effective: "done",
+      created_at: 0,
+      updated_at: 0,
+    }),
+    makeTask({
+      id: "ARCH-EDGE",
+      title: "Archived right at 7d boundary",
+      status: "archived",
+      effective: "archived",
+      updated_at: now - DEFAULT_ARCHIVED_MAX_AGE_SECS,
+    }),
+    makeTask({
+      id: "ARCH-OLD",
+      title: "Archived 7d + 1s ago",
+      status: "archived",
+      effective: "archived",
+      updated_at: now - DEFAULT_ARCHIVED_MAX_AGE_SECS - 1,
+    }),
+    makeTask({
+      id: "ARCH-INVALID",
+      title: "Archived with zero timestamps",
+      status: "archived",
+      effective: "archived",
+      created_at: 0,
+      updated_at: 0,
+    }),
+  ];
+
+  // Unit checks on isHiddenByDefaultAge
+  assert.equal(isHiddenByDefaultAge(tasks[0], now), false);
+  assert.equal(isHiddenByDefaultAge(tasks[1], now), false);
+  assert.equal(isHiddenByDefaultAge(tasks[2], now), false);
+  assert.equal(isHiddenByDefaultAge(tasks[3], now), true);
+  assert.equal(isHiddenByDefaultAge(tasks[4], now), false);
+  assert.equal(isHiddenByDefaultAge(tasks[5], now), true);
+  assert.equal(isHiddenByDefaultAge(tasks[6], now), false);
+  assert.equal(isHiddenByDefaultAge(tasks[7], now), true);
+  assert.equal(isHiddenByDefaultAge(tasks[8], now), true);
+
+  // Shared list helper filterTasksByDefaultAge
+  const defaultList = filterTasksByDefaultAge(tasks, { nowSec: now });
+  assert.deepEqual(
+    defaultList.visible.map((t) => t.id),
+    ["OPEN-OLD", "BLOCKED-OLD", "DONE-EDGE", "DONE-FALLBACK-RECENT", "ARCH-EDGE"],
+  );
+  assert.equal(defaultList.hiddenCount, 4);
+
+  const revealedList = filterTasksByDefaultAge(tasks, { showOlderClosed: true, nowSec: now });
+  assert.equal(revealedList.visible.length, tasks.length);
+  assert.equal(revealedList.hiddenCount, 0);
+
+  // filterTasks applies the rule by default and reports accurate visible counts + hiddenOlderCounts
+  const index = buildTaskIndex(tasks);
+  const allStatuses = { ...defaultTaskFilters, statuses: [] };
+  const filteredDefault = filterTasks(index, null, allStatuses, now);
+  assert.deepEqual(filteredDefault.tasks.map((t) => t.row.id).sort(), [
+    "ARCH-EDGE",
+    "BLOCKED-OLD",
+    "DONE-EDGE",
+    "DONE-FALLBACK-RECENT",
+    "OPEN-OLD",
+  ]);
+  assert.deepEqual(filteredDefault.counts, {
+    all: 5,
+    open: 1,
+    blocked: 1,
+    done: 2,
+    archived: 1,
+  });
+  assert.deepEqual(filteredDefault.hiddenOlderCounts, {
+    all: 4,
+    done: 2,
+    archived: 2,
+  });
+
+  // Opt-in override reveals all older done and archived tasks
+  const filteredAll = filterTasks(index, null, { ...allStatuses, showOlderClosed: true }, now);
+  assert.equal(filteredAll.tasks.length, tasks.length);
+  assert.deepEqual(filteredAll.counts, {
+    all: 9,
+    open: 1,
+    blocked: 1,
+    done: 4,
+    archived: 3,
+  });
+  assert.deepEqual(filteredAll.hiddenOlderCounts, { all: 0, done: 0, archived: 0 });
+
+  // hasActiveExtraFilters treats showOlderClosed: false as clean default, true as active
+  assert.equal(hasActiveExtraFilters(defaultTaskFilters), false);
+  assert.equal(hasActiveExtraFilters({ ...defaultTaskFilters, showOlderClosed: true }), true);
 });

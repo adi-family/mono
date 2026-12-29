@@ -32,6 +32,7 @@ export function TasksTableView({
   hasAnyTasks,
   searchPending,
   filters,
+  hiddenOlderCount,
   activeFocusId,
   crumbs,
   listHeading,
@@ -47,6 +48,7 @@ export function TasksTableView({
   onSelectTask,
   onFocusTask,
   onShowMore,
+  onShowOlderClosed,
   onResetFilters,
   onShowAllStatuses,
   onNewTask,
@@ -56,6 +58,7 @@ export function TasksTableView({
   hasAnyTasks: boolean;
   searchPending: boolean;
   filters: TaskFilterState;
+  hiddenOlderCount?: number;
   activeFocusId: string | null;
   crumbs: TaskRow[];
   listHeading: string;
@@ -71,6 +74,7 @@ export function TasksTableView({
   onSelectTask: (id: string) => void;
   onFocusTask: (id: string) => void;
   onShowMore: () => void;
+  onShowOlderClosed?: () => void;
   onResetFilters: () => void;
   onShowAllStatuses: () => void;
   onNewTask: () => void;
@@ -279,6 +283,8 @@ export function TasksTableView({
           hasAnyTasks={hasAnyTasks}
           searchPending={searchPending}
           filters={filters}
+          hiddenOlderCount={hiddenOlderCount}
+          onShowOlderClosed={onShowOlderClosed}
           onResetFilters={onResetFilters}
           onShowAllStatuses={onShowAllStatuses}
           onNewTask={onNewTask}

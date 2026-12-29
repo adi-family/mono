@@ -5,7 +5,13 @@ import type { Agent, Conversation } from "./app-chat";
 import { appContextHref, computeAppProgressContext } from "./app-context";
 import type { KnowledgeBaseDto } from "./knowledge";
 import type { SettingsProject } from "./settings-api";
-import type { TaskBodies, TaskRow } from "./tasks";
+import {
+  DEFAULT_ARCHIVED_MAX_AGE_SECS,
+  DEFAULT_DONE_MAX_AGE_SECS,
+  filterTasksByDefaultAge,
+  type TaskBodies,
+  type TaskRow,
+} from "./tasks";
 
 function makeTask(id: string, overrides: Partial<TaskRow> = {}): TaskRow {
   return {
@@ -158,5 +164,62 @@ describe("app-context progress aggregation", () => {
       }).tasks.total;
     assert.equal(found(), 0);
     assert.equal(found({ "N-1": "Speed up [[adi:app:nosh|Nosh]]", "N-2": "" }), 1);
+  });
+
+  it("hides old done (>30d) and archived (>7d) app tasks by default while keeping recent and active tasks", () => {
+    const nowSec = 1_800_000_000;
+    const ctx = computeAppProgressContext({
+      app: { id: "nosh", name: "Nosh", project: "nosh" },
+      projects: [{ id: "nosh", name: "Nosh" }],
+      tasks: [
+        makeTask("N-OPEN", {
+          project: "nosh",
+          status: "open",
+          effective: "ready",
+          updated_at: nowSec - 90 * 86_400,
+        }),
+        makeTask("N-DONE-RECENT", {
+          project: "nosh",
+          status: "done",
+          effective: "done",
+          updated_at: nowSec - 10 * 86_400,
+        }),
+        makeTask("N-DONE-OLD", {
+          project: "nosh",
+          status: "done",
+          effective: "done",
+          updated_at: nowSec - DEFAULT_DONE_MAX_AGE_SECS - 60,
+        }),
+        makeTask("N-ARCH-RECENT", {
+          project: "nosh",
+          status: "archived",
+          effective: "archived",
+          updated_at: nowSec - 2 * 86_400,
+        }),
+        makeTask("N-ARCH-OLD", {
+          project: "nosh",
+          status: "archived",
+          effective: "archived",
+          updated_at: nowSec - DEFAULT_ARCHIVED_MAX_AGE_SECS - 60,
+        }),
+      ],
+      conversations: [],
+      agents: [],
+      knowledgeBases: [],
+    });
+
+    const filtered = filterTasksByDefaultAge(ctx.tasks.tasks, { nowSec });
+    assert.deepEqual(
+      filtered.visible.map((t) => t.id),
+      ["N-OPEN", "N-DONE-RECENT", "N-ARCH-RECENT"],
+    );
+    assert.equal(filtered.hiddenCount, 2);
+
+    const revealed = filterTasksByDefaultAge(ctx.tasks.tasks, {
+      showOlderClosed: true,
+      nowSec,
+    });
+    assert.equal(revealed.visible.length, 5);
+    assert.equal(revealed.hiddenCount, 0);
   });
 });

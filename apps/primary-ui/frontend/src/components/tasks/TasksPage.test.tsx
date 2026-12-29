@@ -24,10 +24,11 @@ interface StoredTask {
   parent?: string | null;
   assignee?: string;
   result?: unknown;
-  status?: "open" | "done";
+  status?: "open" | "done" | "archived";
   blockedBy?: string[];
   startAt?: number | null;
   dueAt?: number | null;
+  createdAt?: number;
   updatedAt?: number;
 }
 
@@ -68,7 +69,8 @@ class FakeServer {
   constructor(tasks: StoredTask[], conversationCounts: StoredTaskConversationCount[] = []) {
     this.tasks = tasks.map((task) => ({
       status: "open",
-      effective: task.status === "done" ? "done" : "ready",
+      effective:
+        task.status === "done" ? "done" : task.status === "archived" ? "archived" : "ready",
       blockedBy: [...(task.blockedBy ?? [])].sort(),
       blocks: [],
       childrenTotal: 0,
@@ -1099,4 +1101,120 @@ test("Gantt view widens filters, renders hierarchy & arrows, supports bar drag, 
   // Escape closes the detail overlay in Gantt mode.
   await page.fireDocument("keydown", { key: "Escape" });
   assert.equal(page.findAll((node) => node.attributes["data-region"] === "task-detail").length, 0);
+});
+
+test("default age filter hides old done (>30d) and archived (>7d) tasks across List, Board, and Gantt without showing Clear", async (context) => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const server = new FakeServer([
+    {
+      id: "OPEN-OLD",
+      title: "Old open epic",
+      details: "Still active",
+      createdAt: nowSec - 120 * DAY_SECONDS,
+      updatedAt: nowSec - 120 * DAY_SECONDS,
+    },
+    {
+      id: "SUB-DONE-OLD",
+      title: "Old done subtask",
+      parent: "OPEN-OLD",
+      status: "done",
+      updatedAt: nowSec - 45 * DAY_SECONDS,
+    },
+    {
+      id: "DONE-RECENT",
+      title: "Recently completed task",
+      status: "done",
+      updatedAt: nowSec - 5 * DAY_SECONDS,
+    },
+    {
+      id: "DONE-OLD",
+      title: "Ancient completed task",
+      details: "Direct link must still open",
+      status: "done",
+      updatedAt: nowSec - 60 * DAY_SECONDS,
+    },
+    {
+      id: "ARCH-RECENT",
+      title: "Recently archived task",
+      status: "archived",
+      updatedAt: nowSec - 2 * DAY_SECONDS,
+    },
+    {
+      id: "ARCH-OLD",
+      title: "Ancient archived task",
+      status: "archived",
+      updatedAt: nowSec - 15 * DAY_SECONDS,
+    },
+  ]);
+
+  // Direct link to an old done task still loads and displays its detail pane
+  const page = await openTasks(context, server, "/tasks/DONE-OLD");
+  assert.match(page.detail(), /Ancient completed task/);
+  assert.match(page.detail(), /Direct link must still open/);
+
+  // Default List view shows Open tasks only and does NOT show Clear
+  assert.deepEqual(page.listed(), ["OPEN-OLD"]);
+  assert.equal(
+    page.findAll((node) => node.attributes["data-slot"] === "tasks-clear-filters").length,
+    0,
+  );
+
+  // Switch to Board view: shows open + recent done + recent archived, hides DONE-OLD & ARCH-OLD, no Clear button
+  await page.click("Board");
+  const boardCardIds = () =>
+    page
+      .findAll((node) => node.attributes["data-slot"] === "task-card")
+      .map((node) => node.attributes["data-task-id"])
+      .sort();
+  assert.deepEqual(boardCardIds(), ["ARCH-RECENT", "DONE-RECENT", "OPEN-OLD"]);
+  assert.equal(
+    page.findAll((node) => node.attributes["data-slot"] === "tasks-clear-filters").length,
+    0,
+  );
+
+  // Toolbar shows quiet one-click toggle with exact hidden count (DONE-OLD + ARCH-OLD = 2)
+  const [toggleBtn] = page.findAll(
+    (node) => node.attributes["data-slot"] === "tasks-older-closed-toggle",
+  );
+  assert.ok(toggleBtn);
+  assert.match(toggleBtn.textContent, /2 older hidden/);
+
+  // Switch to Gantt view: hides DONE-OLD, ARCH-OLD, and nested SUB-DONE-OLD; Clear still hidden
+  await page.click("Gantt");
+  const ganttRowIds = () =>
+    page
+      .findAll((node) => node.attributes["data-slot"] === "gantt-tree-row")
+      .map((node) => node.attributes["data-task-id"])
+      .sort();
+  assert.deepEqual(ganttRowIds(), ["ARCH-RECENT", "DONE-RECENT", "OPEN-OLD"]);
+  assert.equal(
+    page.findAll((node) => node.attributes["data-slot"] === "tasks-clear-filters").length,
+    0,
+  );
+
+  // Click the toggle to reveal older done & archived tasks (including nested SUB-DONE-OLD) -> Clear appears
+  const [ganttToggle] = page.findAll(
+    (node) => node.attributes["data-slot"] === "tasks-older-closed-toggle",
+  );
+  await ganttToggle.click();
+  await server.settle();
+  assert.deepEqual(ganttRowIds(), [
+    "ARCH-OLD",
+    "ARCH-RECENT",
+    "DONE-OLD",
+    "DONE-RECENT",
+    "OPEN-OLD",
+    "SUB-DONE-OLD",
+  ]);
+  const [clearBtn] = page.findAll((node) => node.attributes["data-slot"] === "tasks-clear-filters");
+  assert.ok(clearBtn);
+
+  // Clicking Clear resets back to default age hiding
+  await clearBtn.click();
+  await server.settle();
+  assert.deepEqual(ganttRowIds(), ["ARCH-RECENT", "DONE-RECENT", "OPEN-OLD"]);
+  assert.equal(
+    page.findAll((node) => node.attributes["data-slot"] === "tasks-clear-filters").length,
+    0,
+  );
 });

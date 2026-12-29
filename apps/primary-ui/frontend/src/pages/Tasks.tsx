@@ -421,6 +421,7 @@ export function Tasks() {
       filters.tag !== "all" ||
       filters.extra !== "all" ||
       filters.search.trim().length > 0 ||
+      filters.showOlderClosed ||
       visibleOptionalFilters.length > 0
     : hasActiveExtraFilters(filters) || visibleOptionalFilters.length > 0;
 
@@ -449,6 +450,7 @@ export function Tasks() {
       <TasksToolbar
         filters={filters}
         counts={filtered.counts}
+        hiddenOlderCounts={filtered.hiddenOlderCounts}
         viewMode={viewMode}
         projectOptions={projectOptions}
         assigneeOptions={assigneeOptions}
@@ -468,6 +470,12 @@ export function Tasks() {
           }))
         }
         onClearStatuses={() => setFilters((current) => ({ ...current, statuses: [] }))}
+        onToggleShowOlderClosed={() =>
+          setFilters((current) => ({
+            ...current,
+            showOlderClosed: !current.showOlderClosed,
+          }))
+        }
         onUpdateFilter={updateFilter}
         onAddOptionalFilter={addOptionalFilter}
         onRemoveOptionalFilter={removeOptionalFilter}
@@ -525,6 +533,7 @@ export function Tasks() {
               hasAnyTasks={rawTasks.length > 0}
               searchPending={searchPending}
               filters={filters}
+              hiddenOlderCount={filtered.hiddenOlderCounts.all}
               searchingAllLevels={filtered.searchingAllLevels}
               activeFocusId={activeFocusKey}
               crumbs={crumbs}
@@ -551,6 +560,9 @@ export function Tasks() {
               onRemoveBlocker={async (targetSource, id, blockerId) =>
                 Boolean(await actions.removeBlocker(targetSource, id, blockerId))
               }
+              onShowOlderClosed={() =>
+                setFilters((current) => ({ ...current, showOlderClosed: true }))
+              }
               onResetFilters={resetAllFilters}
               onShowAllStatuses={() => setFilters((current) => ({ ...current, statuses: [] }))}
               onNewTask={openNewTaskDialog}
@@ -562,6 +574,7 @@ export function Tasks() {
               hasAnyTasks={rawTasks.length > 0}
               searchPending={searchPending}
               filters={filters}
+              hiddenOlderCount={filtered.hiddenOlderCounts.all}
               activeFocusId={activeFocusKey}
               crumbs={crumbs}
               listHeading={listHeading}
@@ -577,6 +590,9 @@ export function Tasks() {
               onSelectTask={(key) => selectTask(key)}
               onFocusTask={(key) => focusTask(key)}
               onShowMore={() => setVisibleLimit((prev) => prev + PAGE_SIZE)}
+              onShowOlderClosed={() =>
+                setFilters((current) => ({ ...current, showOlderClosed: true }))
+              }
               onResetFilters={resetAllFilters}
               onShowAllStatuses={() => setFilters((current) => ({ ...current, statuses: [] }))}
               onNewTask={openNewTaskDialog}
