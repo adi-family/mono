@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import {
   Bold,
+  Calendar,
   Check,
   CheckSquare,
   CircleMinus,
@@ -28,8 +29,10 @@ import { smartPasteAdiTextIntoTextarea } from "../../lib/adi-refs";
 import { sourceKey, sourceName } from "../../lib/app-chat-sources";
 import {
   changedTaskFields,
+  dateInputToUnixSec,
   formatAssignees,
   parseAssignees,
+  unixSecToDateInput,
   type NewTaskInput,
   type ProjectOption,
   type TaskRow,
@@ -49,6 +52,8 @@ interface TaskFormValues {
   tag: string;
   cwd: string;
   details: string;
+  start_at: string;
+  due_at: string;
 }
 
 type MarkdownFormat = "bold" | "italic" | "code" | "list" | "checklist" | "codeblock";
@@ -169,6 +174,8 @@ export function TaskFormDialog({
     register,
     handleSubmit,
     setValue,
+    setError,
+    clearErrors,
     watch,
     formState: { errors },
   } = useForm<TaskFormValues>({
@@ -182,6 +189,8 @@ export function TaskFormDialog({
             tag: task.tag ?? "",
             cwd: task.cwd ?? "",
             details: task.details ?? "",
+            start_at: unixSecToDateInput(task.start_at),
+            due_at: unixSecToDateInput(task.due_at),
           }
         : {
             title: "",
@@ -191,11 +200,15 @@ export function TaskFormDialog({
             tag: "",
             cwd: "",
             details: "",
+            start_at: "",
+            due_at: "",
           },
   });
 
   const watchedParent = watch("parent");
   const watchedDetails = watch("details");
+  const watchedStartAt = watch("start_at");
+  const watchedDueAt = watch("due_at");
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -250,6 +263,17 @@ export function TaskFormDialog({
       const trimmed = v.trim();
       return trimmed.length > 0 ? trimmed : undefined;
     };
+    const parsedStartAt = dateInputToUnixSec(values.start_at);
+    const parsedDueAt = dateInputToUnixSec(values.due_at);
+    if (parsedStartAt !== null && parsedDueAt !== null && parsedStartAt > parsedDueAt) {
+      setError("due_at", {
+        type: "validate",
+        message: "Due date cannot be before start date.",
+      });
+      return;
+    }
+    clearErrors("due_at");
+
     const mergedAssignees = assigneeDraft.trim()
       ? [...selectedAssignees, ...parseAssignees(assigneeDraft)]
       : selectedAssignees;
@@ -261,9 +285,15 @@ export function TaskFormDialog({
     let ok: boolean;
     if (task) {
       const changed = changedTaskFields(task, {
-        ...values,
+        title: values.title,
+        details: values.details,
+        tag: values.tag,
+        cwd: values.cwd,
+        parent: values.parent,
         assignee: serializedAssignee,
         blocked_by: selectedBlockedBy,
+        start_at: parsedStartAt,
+        due_at: parsedDueAt,
       });
       ok = Object.keys(changed).length === 0 || (await onUpdate({ id: task.id, ...changed }));
     } else {
@@ -276,6 +306,8 @@ export function TaskFormDialog({
         tag: clean(values.tag),
         cwd: clean(values.cwd),
         details: clean(values.details),
+        ...(parsedStartAt !== null ? { start_at: parsedStartAt } : {}),
+        ...(parsedDueAt !== null ? { due_at: parsedDueAt } : {}),
       });
     }
     if (!ok) return;
@@ -284,6 +316,8 @@ export function TaskFormDialog({
       setCreatedCount((n) => n + 1);
       setValue("title", "", { shouldDirty: false });
       setValue("details", "", { shouldDirty: false });
+      setValue("start_at", "", { shouldDirty: false });
+      setValue("due_at", "", { shouldDirty: false });
       setSelectedBlockedBy([]);
       setDescriptionTab("write");
       window.requestAnimationFrame(() => titleInputRef.current?.focus());
@@ -660,8 +694,87 @@ export function TaskFormDialog({
             </div>
           </div>
 
-          {/* Section 4: Dependencies, People, Labels & Environment metadata */}
+          {/* Section 4: Schedule, Dependencies, People, Labels & Environment metadata */}
           <div className="border-border/80 grid gap-4 border-t pt-5 sm:grid-cols-2">
+            <label className="block space-y-1.5">
+              <span className={labelTitleClass}>
+                <Calendar
+                  aria-hidden="true"
+                  strokeWidth={1.5}
+                  className="text-muted-foreground size-3.5"
+                />
+                Start date
+              </span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="date"
+                  aria-label="Start date"
+                  data-slot="task-form-start-at"
+                  className={cn(jiraFieldClass, "tabular-nums")}
+                  {...register("start_at", {
+                    onChange: () => clearErrors("due_at"),
+                  })}
+                />
+                {watchedStartAt && (
+                  <button
+                    type="button"
+                    aria-label="Clear start date"
+                    data-slot="task-form-clear-start-at"
+                    disabled={busy}
+                    onClick={() => {
+                      setValue("start_at", "", { shouldDirty: true });
+                      clearErrors("due_at");
+                    }}
+                    className="text-muted-foreground hover:text-foreground hover:bg-muted inline-flex size-9 shrink-0 items-center justify-center rounded-md transition-colors disabled:opacity-50"
+                  >
+                    <X aria-hidden="true" strokeWidth={1.5} className="size-3.5" />
+                  </button>
+                )}
+              </div>
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className={labelTitleClass}>
+                <Calendar
+                  aria-hidden="true"
+                  strokeWidth={1.5}
+                  className="text-muted-foreground size-3.5"
+                />
+                Due date
+              </span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="date"
+                  aria-label="Due date"
+                  data-slot="task-form-due-at"
+                  className={cn(jiraFieldClass, "tabular-nums")}
+                  {...register("due_at", {
+                    onChange: () => clearErrors("due_at"),
+                  })}
+                />
+                {watchedDueAt && (
+                  <button
+                    type="button"
+                    aria-label="Clear due date"
+                    data-slot="task-form-clear-due-at"
+                    disabled={busy}
+                    onClick={() => {
+                      setValue("due_at", "", { shouldDirty: true });
+                      clearErrors("due_at");
+                    }}
+                    className="text-muted-foreground hover:text-foreground hover:bg-muted inline-flex size-9 shrink-0 items-center justify-center rounded-md transition-colors disabled:opacity-50"
+                  >
+                    <X aria-hidden="true" strokeWidth={1.5} className="size-3.5" />
+                  </button>
+                )}
+              </div>
+              {errors.due_at && (
+                <span role="alert" className="text-destructive block text-xs">
+                  {errors.due_at.message}
+                </span>
+              )}
+            </label>
+
             <div className="space-y-1.5 sm:col-span-2">
               <span className={labelTitleClass}>
                 <CircleMinus

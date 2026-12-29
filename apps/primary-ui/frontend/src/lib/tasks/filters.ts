@@ -22,12 +22,17 @@ export function loadTaskViewMode(): TaskViewMode {
   try {
     if (typeof window !== "undefined" && window.localStorage) {
       const stored = window.localStorage.getItem(TASK_VIEW_MODE_STORAGE_KEY);
-      if (stored === "list" || stored === "board") return stored;
+      if (stored === "list" || stored === "board" || stored === "gantt") return stored;
     }
   } catch {
     // Ignore storage access errors (private browsing / sandbox).
   }
   return "list";
+}
+
+/** Views where showing all statuses (including blocked) by default gives the full picture. */
+export function isWideStatusViewMode(mode: TaskViewMode): boolean {
+  return mode === "board" || mode === "gantt";
 }
 
 export function saveTaskViewMode(mode: TaskViewMode): void {

@@ -9,6 +9,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
+import { dateInputToUnixSec, DAY_SECONDS, startOfLocalDaySec } from "../../lib/tasks";
 import { setTasksSource, setTasksSources } from "../../lib/tasks-source";
 import { Tasks } from "../../pages/Tasks";
 
@@ -20,10 +21,13 @@ interface StoredTask {
   id: string;
   title: string;
   details?: string;
+  parent?: string | null;
   assignee?: string;
   result?: unknown;
   status?: "open" | "done";
   blockedBy?: string[];
+  startAt?: number | null;
+  dueAt?: number | null;
   updatedAt?: number;
 }
 
@@ -31,6 +35,7 @@ interface ServerTaskRow {
   id: string;
   title: string;
   details?: string;
+  parent?: string | null;
   assignee?: string;
   result?: unknown;
   status: string;
@@ -40,6 +45,8 @@ interface ServerTaskRow {
   childrenTotal: number;
   childrenOpen: number;
   blockedByOpen: number;
+  startAt: number | null;
+  dueAt: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -67,6 +74,8 @@ class FakeServer {
       childrenTotal: 0,
       childrenOpen: 0,
       blockedByOpen: 0,
+      startAt: task.startAt ?? null,
+      dueAt: task.dueAt ?? null,
       createdAt: 1_700_000_000,
       updatedAt: 1_700_000_000,
       ...task,
@@ -78,6 +87,7 @@ class FakeServer {
   private recomputeDependencies() {
     const byId = new Map(this.tasks.map((task) => [task.id, task]));
     const blocksMap = new Map<string, string[]>();
+    const childrenMap = new Map<string, ServerTaskRow[]>();
     for (const task of this.tasks) {
       task.blockedBy = [...new Set(task.blockedBy)].sort();
       for (const blockerId of task.blockedBy) {
@@ -85,8 +95,16 @@ class FakeServer {
         list.push(task.id);
         blocksMap.set(blockerId, list);
       }
+      if (task.parent) {
+        const kids = childrenMap.get(task.parent) ?? [];
+        kids.push(task);
+        childrenMap.set(task.parent, kids);
+      }
     }
     for (const task of this.tasks) {
+      const kids = childrenMap.get(task.id) ?? [];
+      task.childrenTotal = kids.length;
+      task.childrenOpen = kids.filter((k) => k.status === "open").length;
       task.blocks = (blocksMap.get(task.id) ?? []).sort();
       task.blockedByOpen = task.blockedBy.filter(
         (blockerId) => byId.get(blockerId)?.status === "open",
@@ -151,7 +169,15 @@ class FakeServer {
     task: ({ id }: { id: string }) => this.find(id),
     completeTask: ({ id, result }: { id: string; result?: unknown }) =>
       this.change(id, { status: "done", effective: "done", result }),
-    updateTask: ({ input: { id, ...changes } }: { input: StoredTask }) => this.change(id, changes),
+    updateTask: ({ input: { id, ...changes } }: { input: StoredTask }) => {
+      const task = this.find(id)!;
+      const nextStart = "startAt" in changes ? (changes.startAt ?? null) : task.startAt;
+      const nextDue = "dueAt" in changes ? (changes.dueAt ?? null) : task.dueAt;
+      if (nextStart !== null && nextDue !== null && nextStart > nextDue) {
+        throw new Error("start_at cannot be after due_at");
+      }
+      return this.change(id, changes);
+    },
     addTaskBlocker: ({ id, blockerId }: { id: string; blockerId: string }) => {
       const task = this.find(id);
       const blocker = this.find(blockerId);
@@ -223,6 +249,11 @@ class FakeNode {
   addEventListener(type: string, listener: (event: object) => void) {
     this.listeners.push({ type, listener });
   }
+  removeEventListener(type: string, listener: (event: object) => void) {
+    this.listeners = this.listeners.filter(
+      (entry) => !(entry.type === type && entry.listener === listener),
+    );
+  }
   setAttribute(name: string, value: string | boolean) {
     this.attributes[name] = String(value);
   }
@@ -270,10 +301,28 @@ class FakeNode {
     ]);
   }
   /** A plain click, unless `fields` say otherwise. */
-  async click(fields: { type?: string; button?: number; metaKey?: boolean } = {}) {
-    const event = { type: "click", target: this, button: 0, preventDefault() {}, ...fields };
+  async click(
+    fields: {
+      type?: string;
+      button?: number;
+      metaKey?: boolean;
+      clientX?: number;
+      clientY?: number;
+    } = {},
+  ) {
+    let stopped = false;
+    const event = {
+      type: "click",
+      target: this,
+      button: 0,
+      preventDefault() {},
+      stopPropagation() {
+        stopped = true;
+      },
+      ...fields,
+    };
     await act(async () => {
-      for (let at: FakeNode | undefined = this; at; at = at.parentNode)
+      for (let at: FakeNode | undefined = this; at && !stopped; at = at.parentNode)
         for (const on of at.listeners) if (on.type === event.type) on.listener(event);
     });
   }
@@ -285,19 +334,36 @@ class FakeNode {
 
 /** Opens the Tasks page of this machine on `server`. */
 async function openTasks(context: TestContext, server: FakeServer, address = "/tasks") {
+  const docListeners: { type: string; listener: (event: object) => void }[] = [];
   const document = {
     nodeType: 9,
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type: string, listener: (event: object) => void) {
+      docListeners.push({ type, listener });
+    },
+    removeEventListener(type: string, listener: (event: object) => void) {
+      const idx = docListeners.findIndex((e) => e.type === type && e.listener === listener);
+      if (idx >= 0) docListeners.splice(idx, 1);
+    },
     createElement: (tag: string) => new FakeNode(document, tag),
     createElementNS: (_namespace: string, tag: string) => new FakeNode(document, tag),
     createTextNode: (text: string) => new FakeNode(document, "", 3, text),
     createDocumentFragment: () => new FakeNode(document, "", 11),
   };
+  const storageItems = new Map<string, string>();
   const globals: Record<string, unknown> = {
     IS_REACT_ACT_ENVIRONMENT: true,
     document,
-    window: { HTMLIFrameElement: class {}, clearTimeout, getSelection: () => null },
+    window: {
+      HTMLIFrameElement: class {},
+      clearTimeout,
+      getSelection: () => null,
+      localStorage: {
+        getItem: (key: string) => storageItems.get(key) ?? null,
+        setItem: (key: string, value: string) => void storageItems.set(key, value),
+        removeItem: (key: string) => void storageItems.delete(key),
+        clear: () => storageItems.clear(),
+      },
+    },
     HTMLElement: class {},
     // The page then reads over HTTP, as it does while `/api/ws` is down.
     WebSocket: undefined,
@@ -366,6 +432,16 @@ async function openTasks(context: TestContext, server: FakeServer, address = "/t
       get("a status pill", (node) => node.attributes["data-slot"] === "task-detail-status")
         .attributes["data-status"],
     findAll: (matches: (node: FakeNode) => boolean) => page.findAll(matches),
+    storage: storageItems,
+    async fireDocument(type: string, fields: Record<string, unknown> = {}) {
+      const event = { type, preventDefault() {}, ...fields };
+      await act(async () => {
+        for (const entry of [...docListeners]) {
+          if (entry.type === type) entry.listener(event);
+        }
+      });
+      await server.settle();
+    },
     text: () => page.textContent,
     /** Reads what the page shows again, as its polls do. */
     async refresh() {
@@ -822,4 +898,205 @@ test("blocked_by dependencies can be added, navigated, removed, and surface cycl
   assert.equal(server.asksFor("RemoveTaskBlocker"), 1);
   assert.equal(page.detailStatus(), "open");
   assert.match(page.detail(), /Blocked by.*1 resolved.*Done prerequisite.*Done.*T-3/s);
+});
+
+test("Gantt view widens filters, renders hierarchy & arrows, supports bar drag, dependency linking/unlinking, and schedule edits", async (context) => {
+  const day0 = startOfLocalDaySec(Math.floor(Date.now() / 1000));
+  const day3 = day0 + 3 * DAY_SECONDS;
+  const server = new FakeServer([
+    {
+      id: "EPIC-1",
+      title: "Release milestone",
+      details: "Parent epic",
+    },
+    {
+      id: "T-1",
+      title: "Build API",
+      parent: "EPIC-1",
+      startAt: day0,
+      dueAt: day3,
+    },
+    {
+      id: "T-2",
+      title: "Wire Gantt UI",
+      parent: "EPIC-1",
+      blockedBy: ["T-1"],
+    },
+    {
+      id: "T-3",
+      title: "QA verification",
+    },
+  ]);
+
+  const page = await openTasks(context, server, "/tasks");
+
+  // Default List view hides blocked tasks (EPIC-1 is blocked by open children).
+  assert.deepEqual(page.listed(), ["T-3"]);
+
+  // Switch to Gantt -> widens default status filter so blocked tasks + hierarchy + dependency edges appear immediately.
+  await page.click("Gantt");
+  assert.equal(page.storage.get("adi:tasks:view-mode"), "gantt");
+
+  const treeIds = () =>
+    page
+      .findAll((node) => node.attributes["data-slot"] === "gantt-tree-row")
+      .map((node) => node.attributes["data-task-id"]);
+  assert.deepEqual(treeIds(), ["EPIC-1", "T-1", "T-2", "T-3"]);
+
+  // Collapse EPIC-1 hides its subtasks T-1 and T-2; expanding restores them.
+  await page.click("Collapse EPIC-1");
+  assert.deepEqual(treeIds(), ["EPIC-1", "T-3"]);
+  await page.click("Expand EPIC-1");
+  assert.deepEqual(treeIds(), ["EPIC-1", "T-1", "T-2", "T-3"]);
+
+  // Existing dependency arrow T-1 -> T-2 is rendered.
+  const edgeIds = () =>
+    page
+      .findAll((node) => node.attributes["data-slot"] === "gantt-dependency-edge")
+      .map(
+        (node) => `${node.attributes["data-blocker-id"]}->${node.attributes["data-dependent-id"]}`,
+      );
+  assert.deepEqual(edgeIds(), ["T-1->T-2"]);
+
+  // Zoom switching works and persists.
+  await page.click("Day");
+  assert.equal(page.storage.get("adi:tasks:gantt-zoom"), "day");
+  await page.click("Week");
+  assert.equal(page.storage.get("adi:tasks:gantt-zoom"), "week");
+
+  // Drag T-1 bar right by +48px on Week zoom (24px/day -> +2 days) calls UpdateTask with shifted startAt & dueAt.
+  const [bar1] = page.findAll(
+    (node) =>
+      node.attributes["data-slot"] === "gantt-bar" && node.attributes["data-task-id"] === "T-1",
+  );
+  assert.ok(bar1);
+  assert.equal(bar1.attributes["data-planned"], "true");
+  await act(async () =>
+    bar1.props.onPointerDown({
+      button: 0,
+      clientX: 100,
+      preventDefault() {},
+      stopPropagation() {},
+    }),
+  );
+  await page.fireDocument("pointermove", { clientX: 148 });
+  await page.fireDocument("pointerup", { clientX: 148 });
+  assert.equal(server.asksFor("UpdateTask"), 1);
+
+  const lastUpdate = JSON.parse(
+    server.answers.filter((a) => a.operation === "UpdateTask").at(-1)!.body,
+  ).data.updateTask as ServerTaskRow[];
+  const updatedT1 = lastUpdate.find((t) => t.id === "T-1")!;
+  assert.equal(updatedT1.startAt, day0 + 2 * DAY_SECONDS);
+  assert.equal(updatedT1.dueAt, day3 + 2 * DAY_SECONDS);
+
+  // Drag connector handle from T-2 onto T-3 calls AddTaskBlocker(id="T-3", blockerId="T-2").
+  const [connectT2] = page.findAll(
+    (node) =>
+      node.attributes["data-slot"] === "gantt-connect-handle" &&
+      node.attributes["data-task-id"] === "T-2",
+  );
+  const [barT3] = page.findAll(
+    (node) =>
+      node.attributes["data-slot"] === "gantt-bar" && node.attributes["data-task-id"] === "T-3",
+  );
+  assert.ok(connectT2 && barT3);
+  await act(async () =>
+    connectT2.props.onPointerDown({
+      button: 0,
+      clientX: 200,
+      preventDefault() {},
+      stopPropagation() {},
+    }),
+  );
+  await act(async () =>
+    barT3.props.onPointerUp({
+      button: 0,
+      stopPropagation() {},
+    }),
+  );
+  await server.settle();
+  assert.equal(server.asksFor("AddTaskBlocker"), 1);
+  assert.deepEqual(edgeIds().sort(), ["T-1->T-2", "T-2->T-3"]);
+
+  // Attempting to drag a cycle (T-3 -> T-1) surfaces the cycle error inline in Gantt.
+  const [connectT3] = page.findAll(
+    (node) =>
+      node.attributes["data-slot"] === "gantt-connect-handle" &&
+      node.attributes["data-task-id"] === "T-3",
+  );
+  const [barT1Again] = page.findAll(
+    (node) =>
+      node.attributes["data-slot"] === "gantt-bar" && node.attributes["data-task-id"] === "T-1",
+  );
+  await act(async () =>
+    connectT3.props.onPointerDown({
+      button: 0,
+      clientX: 300,
+      preventDefault() {},
+      stopPropagation() {},
+    }),
+  );
+  await act(async () =>
+    barT1Again.props.onPointerUp({
+      button: 0,
+      stopPropagation() {},
+    }),
+  );
+  await server.settle();
+  const [ganttErr] = page.findAll((node) => node.attributes["data-slot"] === "gantt-error");
+  assert.ok(ganttErr);
+  assert.match(ganttErr.textContent, /dependency cycle/);
+
+  // Clicking the T-2 -> T-3 arrow opens the remove popover, and Remove calls RemoveTaskBlocker.
+  const [edge23] = page.findAll(
+    (node) =>
+      node.attributes["data-slot"] === "gantt-dependency-edge" &&
+      node.attributes["data-blocker-id"] === "T-2" &&
+      node.attributes["data-dependent-id"] === "T-3",
+  );
+  assert.ok(edge23);
+  await act(async () => edge23.props.onClick({ stopPropagation() {} }));
+  await server.settle();
+  const [popover] = page.findAll((node) => node.attributes["data-slot"] === "gantt-edge-popover");
+  assert.ok(popover);
+  await page.click("Remove dependency T-2 to T-3");
+  assert.equal(server.asksFor("RemoveTaskBlocker"), 1);
+  assert.deepEqual(edgeIds(), ["T-1->T-2"]);
+
+  // Selecting T-1 in the tree opens the detail pane where schedule dates can be cleared and Escape closes it.
+  const [selectT1] = page.findAll(
+    (node) =>
+      node.attributes["data-slot"] === "gantt-tree-select" &&
+      node.attributes["data-task-id"] === "T-1",
+  );
+  assert.ok(selectT1);
+  await selectT1.click();
+  await server.settle();
+  assert.match(page.detail(), /Build API/);
+
+  // Clear start date in detail pane -> sends startAt: null.
+  await page.click("Clear detail start date");
+  assert.equal(server.asksFor("UpdateTask"), 2);
+  const afterClear = JSON.parse(
+    server.answers.filter((a) => a.operation === "UpdateTask").at(-1)!.body,
+  ).data.updateTask as ServerTaskRow[];
+  assert.equal(afterClear.find((t) => t.id === "T-1")!.startAt, null);
+  assert.equal(afterClear.find((t) => t.id === "T-1")!.dueAt, day3 + 2 * DAY_SECONDS);
+
+  // Set start date via detail input -> sends Unix seconds.
+  const [startInput] = page.findAll(
+    (node) => node.attributes["data-slot"] === "task-detail-start-at",
+  );
+  assert.ok(startInput);
+  await act(async () => startInput.props.onChange({ target: { value: "2026-12-01" } }));
+  await server.settle();
+  const afterSet = JSON.parse(
+    server.answers.filter((a) => a.operation === "UpdateTask").at(-1)!.body,
+  ).data.updateTask as ServerTaskRow[];
+  assert.equal(afterSet.find((t) => t.id === "T-1")!.startAt, dateInputToUnixSec("2026-12-01"));
+
+  // Escape closes the detail overlay in Gantt mode.
+  await page.fireDocument("keydown", { key: "Escape" });
+  assert.equal(page.findAll((node) => node.attributes["data-region"] === "task-detail").length, 0);
 });

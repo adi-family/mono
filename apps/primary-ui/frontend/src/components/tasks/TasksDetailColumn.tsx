@@ -5,6 +5,7 @@ import type {
   TaskDetailState,
   TaskRow,
   TaskViewMode,
+  UpdateTaskInput,
   WholeTaskRow,
 } from "../../lib/tasks";
 import { TaskDetailPane } from "./TaskDetailPane";
@@ -33,6 +34,7 @@ export function TasksDetailColumn({
   onAddSubtask,
   onAddBlocker,
   onRemoveBlocker,
+  onUpdateSchedule,
   onEdit,
   onComplete,
   onReopen,
@@ -63,6 +65,9 @@ export function TasksDetailColumn({
   onAddSubtask: () => void;
   onAddBlocker?: (id: string, blockerId: string) => Promise<boolean>;
   onRemoveBlocker?: (id: string, blockerId: string) => Promise<boolean>;
+  onUpdateSchedule?: (
+    input: Pick<UpdateTaskInput, "id" | "start_at" | "due_at">,
+  ) => Promise<boolean>;
   onEdit: (task: WholeTaskRow) => void;
   onComplete: (id: string, result?: unknown) => Promise<boolean>;
   onReopen: (id: string) => Promise<boolean>;
@@ -74,7 +79,7 @@ export function TasksDetailColumn({
     <div
       className={cn(
         "min-h-0 min-w-0 flex-col",
-        viewMode === "board"
+        viewMode === "board" || viewMode === "gantt"
           ? "flex w-full lg:w-[440px] lg:shrink-0"
           : cn(
               "flex-[2] lg:flex lg:min-w-[360px] lg:max-w-[580px]",
@@ -105,6 +110,7 @@ export function TasksDetailColumn({
           onAddSubtask={onAddSubtask}
           onAddBlocker={onAddBlocker}
           onRemoveBlocker={onRemoveBlocker}
+          onUpdateSchedule={onUpdateSchedule}
           onEdit={onEdit}
           onComplete={onComplete}
           onReopen={onReopen}

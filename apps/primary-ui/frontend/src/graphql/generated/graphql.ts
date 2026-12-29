@@ -1623,6 +1623,8 @@ export type TaskListFieldsFragment = {
   childrenTotal: number;
   childrenOpen: number;
   blockedByOpen: number;
+  startAt: number | null;
+  dueAt: number | null;
   createdAt: number;
   updatedAt: number;
   outputSchema: unknown;
@@ -1648,6 +1650,8 @@ export type TaskFieldsFragment = {
   childrenTotal: number;
   childrenOpen: number;
   blockedByOpen: number;
+  startAt: number | null;
+  dueAt: number | null;
   createdAt: number;
   updatedAt: number;
   outputSchema: unknown;
@@ -1673,6 +1677,8 @@ export type TasksQuery = {
     childrenTotal: number;
     childrenOpen: number;
     blockedByOpen: number;
+    startAt: number | null;
+    dueAt: number | null;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -1699,6 +1705,8 @@ export type TasksWorkspaceQuery = {
     childrenTotal: number;
     childrenOpen: number;
     blockedByOpen: number;
+    startAt: number | null;
+    dueAt: number | null;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -1734,6 +1742,8 @@ export type LegacyTasksWorkspaceQuery = {
     childrenTotal: number;
     childrenOpen: number;
     blockedByOpen: number;
+    startAt: number | null;
+    dueAt: number | null;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -1774,6 +1784,8 @@ export type TaskByIdQuery = {
     childrenTotal: number;
     childrenOpen: number;
     blockedByOpen: number;
+    startAt: number | null;
+    dueAt: number | null;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -1860,6 +1872,8 @@ export type CreateTaskMutation = {
     childrenTotal: number;
     childrenOpen: number;
     blockedByOpen: number;
+    startAt: number | null;
+    dueAt: number | null;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -1888,6 +1902,8 @@ export type UpdateTaskMutation = {
     childrenTotal: number;
     childrenOpen: number;
     blockedByOpen: number;
+    startAt: number | null;
+    dueAt: number | null;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -1917,6 +1933,8 @@ export type CompleteTaskMutation = {
     childrenTotal: number;
     childrenOpen: number;
     blockedByOpen: number;
+    startAt: number | null;
+    dueAt: number | null;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -1945,6 +1963,8 @@ export type ReopenTaskMutation = {
     childrenTotal: number;
     childrenOpen: number;
     blockedByOpen: number;
+    startAt: number | null;
+    dueAt: number | null;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -1974,6 +1994,8 @@ export type ArchiveTaskMutation = {
     childrenTotal: number;
     childrenOpen: number;
     blockedByOpen: number;
+    startAt: number | null;
+    dueAt: number | null;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -2003,6 +2025,8 @@ export type GiveUpTaskMutation = {
     childrenTotal: number;
     childrenOpen: number;
     blockedByOpen: number;
+    startAt: number | null;
+    dueAt: number | null;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -2031,6 +2055,8 @@ export type DeleteTaskMutation = {
     childrenTotal: number;
     childrenOpen: number;
     blockedByOpen: number;
+    startAt: number | null;
+    dueAt: number | null;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -2091,6 +2117,8 @@ export type AddTaskBlockerMutation = {
     childrenTotal: number;
     childrenOpen: number;
     blockedByOpen: number;
+    startAt: number | null;
+    dueAt: number | null;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -2120,6 +2148,8 @@ export type RemoveTaskBlockerMutation = {
     childrenTotal: number;
     childrenOpen: number;
     blockedByOpen: number;
+    startAt: number | null;
+    dueAt: number | null;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -2422,6 +2452,8 @@ export const TaskListFieldsFragmentDoc = new TypedDocumentString(
   childrenTotal
   childrenOpen
   blockedByOpen
+  startAt
+  dueAt
   createdAt
   updatedAt
   outputSchema
@@ -2454,6 +2486,8 @@ export const TaskFieldsFragmentDoc = new TypedDocumentString(
   childrenTotal
   childrenOpen
   blockedByOpen
+  startAt
+  dueAt
   createdAt
   updatedAt
   outputSchema
@@ -3803,6 +3837,8 @@ export const TasksDocument = new TypedDocumentString(`
   childrenTotal
   childrenOpen
   blockedByOpen
+  startAt
+  dueAt
   createdAt
   updatedAt
   outputSchema
@@ -3846,6 +3882,8 @@ fragment TaskListFields on Task {
   childrenTotal
   childrenOpen
   blockedByOpen
+  startAt
+  dueAt
   createdAt
   updatedAt
   outputSchema
@@ -3888,6 +3926,8 @@ fragment TaskListFields on Task {
   childrenTotal
   childrenOpen
   blockedByOpen
+  startAt
+  dueAt
   createdAt
   updatedAt
   outputSchema
@@ -3918,6 +3958,8 @@ export const TaskByIdDocument = new TypedDocumentString(`
   childrenTotal
   childrenOpen
   blockedByOpen
+  startAt
+  dueAt
   createdAt
   updatedAt
   outputSchema
@@ -4010,6 +4052,8 @@ export const CreateTaskDocument = new TypedDocumentString(`
   childrenTotal
   childrenOpen
   blockedByOpen
+  startAt
+  dueAt
   createdAt
   updatedAt
   outputSchema
@@ -4037,6 +4081,8 @@ export const UpdateTaskDocument = new TypedDocumentString(`
   childrenTotal
   childrenOpen
   blockedByOpen
+  startAt
+  dueAt
   createdAt
   updatedAt
   outputSchema
@@ -4064,6 +4110,8 @@ export const CompleteTaskDocument = new TypedDocumentString(`
   childrenTotal
   childrenOpen
   blockedByOpen
+  startAt
+  dueAt
   createdAt
   updatedAt
   outputSchema
@@ -4091,6 +4139,8 @@ export const ReopenTaskDocument = new TypedDocumentString(`
   childrenTotal
   childrenOpen
   blockedByOpen
+  startAt
+  dueAt
   createdAt
   updatedAt
   outputSchema
@@ -4118,6 +4168,8 @@ export const ArchiveTaskDocument = new TypedDocumentString(`
   childrenTotal
   childrenOpen
   blockedByOpen
+  startAt
+  dueAt
   createdAt
   updatedAt
   outputSchema
@@ -4145,6 +4197,8 @@ export const GiveUpTaskDocument = new TypedDocumentString(`
   childrenTotal
   childrenOpen
   blockedByOpen
+  startAt
+  dueAt
   createdAt
   updatedAt
   outputSchema
@@ -4172,6 +4226,8 @@ export const DeleteTaskDocument = new TypedDocumentString(`
   childrenTotal
   childrenOpen
   blockedByOpen
+  startAt
+  dueAt
   createdAt
   updatedAt
   outputSchema
@@ -4224,6 +4280,8 @@ export const AddTaskBlockerDocument = new TypedDocumentString(`
   childrenTotal
   childrenOpen
   blockedByOpen
+  startAt
+  dueAt
   createdAt
   updatedAt
   outputSchema
@@ -4251,6 +4309,8 @@ export const RemoveTaskBlockerDocument = new TypedDocumentString(`
   childrenTotal
   childrenOpen
   blockedByOpen
+  startAt
+  dueAt
   createdAt
   updatedAt
   outputSchema

@@ -287,7 +287,11 @@ export function normalizeTaskIds(ids?: readonly string[] | null): string[] {
  */
 export function changedTaskFields(
   opened: TaskRow,
-  form: Required<Omit<UpdateTaskInput, "id" | "blocked_by">> & { blocked_by?: readonly string[] },
+  form: Required<Omit<UpdateTaskInput, "id" | "blocked_by" | "start_at" | "due_at">> & {
+    blocked_by?: readonly string[];
+    start_at?: number | null;
+    due_at?: number | null;
+  },
 ): Omit<UpdateTaskInput, "id"> {
   // A textarea gives `\r\n` back as `\n`, also when nothing was typed into it.
   const textOf = (value?: string | null) => (value ?? "").replace(/\r\n?/g, "\n").trim();
@@ -305,6 +309,16 @@ export function changedTaskFields(
       nextBlockedBy.length === prevBlockedBy.length &&
       nextBlockedBy.every((id, index) => id === prevBlockedBy[index]);
     if (!same) changed.blocked_by = nextBlockedBy;
+  }
+  if (form.start_at !== undefined) {
+    const nextStart = form.start_at ?? null;
+    const prevStart = opened.start_at ?? null;
+    if (nextStart !== prevStart) changed.start_at = nextStart;
+  }
+  if (form.due_at !== undefined) {
+    const nextDue = form.due_at ?? null;
+    const prevDue = opened.due_at ?? null;
+    if (nextDue !== prevDue) changed.due_at = nextDue;
   }
   return changed;
 }

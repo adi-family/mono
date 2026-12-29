@@ -1,4 +1,5 @@
 import {
+  ChartGantt,
   Circle,
   Clock,
   Columns3,
@@ -336,6 +337,7 @@ export function TasksToolbar({
             [
               { value: "list" as const, label: "List", icon: List },
               { value: "board" as const, label: "Board", icon: Columns3 },
+              { value: "gantt" as const, label: "Gantt", icon: ChartGantt },
             ] as const
           ).map((opt) => {
             const Icon = opt.icon;

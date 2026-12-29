@@ -12,7 +12,7 @@ import { readKnowledgeSources, setKnowledgeSource } from "../../lib/knowledge-so
 import { createMachineChoice } from "../../lib/machine-choice";
 import { createMachineSources } from "../../lib/machine-sources";
 import { sourceKey } from "../../lib/app-chat-sources";
-import type { TaskRow, WholeTaskRow } from "../../lib/tasks";
+import { dateInputToUnixSec, type TaskRow, type WholeTaskRow } from "../../lib/tasks";
 import { readTasksSource, readTasksSources, setTasksSource } from "../../lib/tasks-source";
 import { TasksDialogs, type TaskFormDialogState } from "./TasksDialogs";
 
@@ -345,6 +345,39 @@ test("create and edit forms allow selecting and clearing blocked_by tasks while 
   await editDialog.click("Remove blocker T-2");
   await editDialog.save();
   assert.deepEqual(editDialog.sent, [{ update: { id: "T-1", blocked_by: [] } }]);
+});
+
+test("create and edit forms handle start_at and due_at dates, validation, and explicit null clears", async (context) => {
+  const startSec = dateInputToUnixSec("2026-12-10")!;
+  const dueSec = dateInputToUnixSec("2026-12-14")!;
+
+  // Create mode: reject due_at < start_at, then accept valid range
+  const createDialog = await openDialog(context, { mode: "create" });
+  await createDialog.fill("title", "Scheduled task");
+  await createDialog.fill("start_at", "2026-12-14");
+  await createDialog.fill("due_at", "2026-12-10");
+  await createDialog.save();
+  assert.deepEqual(createDialog.sent, []);
+  assert.match(createDialog.error() ?? "", /Due date cannot be before start date/);
+  assert.equal(createDialog.isOpen(), true);
+
+  await createDialog.fill("start_at", "2026-12-10");
+  await createDialog.fill("due_at", "2026-12-14");
+  await createDialog.save();
+  assert.deepEqual(createDialog.sent, [
+    { create: { title: "Scheduled task", start_at: startSec, due_at: dueSec } },
+  ]);
+  assert.equal(createDialog.isOpen(), false);
+
+  // Edit mode: clearing start_at sends explicit null while leaving due_at untouched
+  const editDialog = await openDialog(context, {
+    mode: "edit",
+    task: { ...task, start_at: startSec, due_at: dueSec },
+  });
+  await editDialog.click("Clear start date");
+  await editDialog.save();
+  assert.deepEqual(editDialog.sent, [{ update: { id: "T-1", start_at: null } }]);
+  assert.equal(editDialog.isOpen(), false);
 });
 
 test("text can be selected past the edge of the form, and only a click outside closes it", async (context) => {

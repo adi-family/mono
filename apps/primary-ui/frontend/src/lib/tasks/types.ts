@@ -26,6 +26,8 @@ export interface TaskRow {
   children_total: number;
   children_open: number;
   blocked_by_open?: number;
+  start_at?: number | null;
+  due_at?: number | null;
   created_at: number;
   updated_at: number;
   input?: unknown;
@@ -63,6 +65,8 @@ export interface NewTaskInput {
   blocked_by?: string[];
   cwd?: string | null;
   assignee?: string | null;
+  start_at?: number | null;
+  due_at?: number | null;
 }
 
 export interface UpdateTaskInput {
@@ -74,6 +78,8 @@ export interface UpdateTaskInput {
   cwd?: string;
   parent?: string;
   blocked_by?: string[];
+  start_at?: number | null;
+  due_at?: number | null;
 }
 
 export interface TaskConversationsState {
@@ -151,7 +157,7 @@ export type OptionalTaskFilterKey =
   "updated" | "hasSubtasks" | "hasConversations" | "tag" | "extra";
 export type TaskSortColumn = "task" | "subtasks" | "chats" | "updated";
 export type SortDirection = "asc" | "desc";
-export type TaskViewMode = "list" | "board";
+export type TaskViewMode = "list" | "board" | "gantt";
 
 export interface ProjectOption {
   value: string;

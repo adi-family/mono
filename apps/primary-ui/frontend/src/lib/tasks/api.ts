@@ -100,6 +100,8 @@ function normalizeTaskRow<T extends TaskRow>(task: T): T {
     blocked_by: Array.isArray(task.blocked_by) ? task.blocked_by : [],
     blocks: Array.isArray(task.blocks) ? task.blocks : [],
     blocked_by_open: typeof task.blocked_by_open === "number" ? task.blocked_by_open : 0,
+    start_at: typeof task.start_at === "number" ? task.start_at : null,
+    due_at: typeof task.due_at === "number" ? task.due_at : null,
   };
 }
 
@@ -124,6 +126,8 @@ function mapTaskFragment(task: TaskListFieldsFragment): TaskRow {
     children_total: task.childrenTotal,
     children_open: task.childrenOpen,
     blocked_by_open: typeof task.blockedByOpen === "number" ? task.blockedByOpen : 0,
+    start_at: typeof task.startAt === "number" ? task.startAt : null,
+    due_at: typeof task.dueAt === "number" ? task.dueAt : null,
     created_at: task.createdAt,
     updated_at: task.updatedAt,
     output_schema: task.outputSchema,
@@ -362,8 +366,13 @@ export async function createTask(
   input: NewTaskInput,
 ): Promise<TasksState> {
   try {
-    const { blocked_by, ...rest } = input;
-    const gqlInput = blocked_by !== undefined ? { ...rest, blockedBy: blocked_by } : rest;
+    const { blocked_by, start_at, due_at, ...rest } = input;
+    const gqlInput = {
+      ...rest,
+      ...(blocked_by !== undefined ? { blockedBy: blocked_by } : {}),
+      ...(start_at !== undefined ? { startAt: start_at } : {}),
+      ...(due_at !== undefined ? { dueAt: due_at } : {}),
+    };
     const data = await graphqlRequest(source, CreateTaskDocument, { input: gqlInput });
     return { tasks: data.createTask.map(mapTaskFragment) };
   } catch (cause) {
@@ -379,8 +388,13 @@ export async function updateTask(
   input: UpdateTaskInput,
 ): Promise<TasksState> {
   try {
-    const { blocked_by, ...rest } = input;
-    const gqlInput = blocked_by !== undefined ? { ...rest, blockedBy: blocked_by } : rest;
+    const { blocked_by, start_at, due_at, ...rest } = input;
+    const gqlInput = {
+      ...rest,
+      ...(blocked_by !== undefined ? { blockedBy: blocked_by } : {}),
+      ...(start_at !== undefined ? { startAt: start_at } : {}),
+      ...(due_at !== undefined ? { dueAt: due_at } : {}),
+    };
     const data = await graphqlRequest(source, UpdateTaskDocument, { input: gqlInput });
     return { tasks: data.updateTask.map(mapTaskFragment) };
   } catch (cause) {

@@ -5,6 +5,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import { TasksBoardPane } from "../components/tasks/TasksBoardPane";
 import { TasksDetailColumn } from "../components/tasks/TasksDetailColumn";
 import { TasksDialogs, type TaskFormDialogState } from "../components/tasks/TasksDialogs";
+import { TasksGanttPane } from "../components/tasks/TasksGanttPane";
 import {
   TasksErrorState,
   TasksLoadingState,
@@ -31,6 +32,7 @@ import {
   focusBreadcrumbs,
   hasActiveExtraFilters,
   isDefaultStatusFilter,
+  isWideStatusViewMode,
   loadTaskDetail,
   loadTasksWorkspace,
   loadTaskViewMode,
@@ -70,7 +72,9 @@ export function Tasks() {
 
   const [viewMode, setViewMode] = useState<TaskViewMode>(loadTaskViewMode);
   const [filters, setFilters] = useState<TaskFilterState>(() =>
-    loadTaskViewMode() === "board" ? { ...defaultTaskFilters, statuses: [] } : defaultTaskFilters,
+    isWideStatusViewMode(loadTaskViewMode())
+      ? { ...defaultTaskFilters, statuses: [] }
+      : defaultTaskFilters,
   );
   const [visibleOptionalFilters, setVisibleOptionalFilters] = useState<OptionalTaskFilterKey[]>([]);
   const [autoOpenFilter, setAutoOpenFilter] = useState<OptionalTaskFilterKey | null>(null);
@@ -108,7 +112,7 @@ export function Tasks() {
   }, [linkedSource, sources, navigate]);
 
   useEffect(() => {
-    if (viewMode !== "board" || !boardDetailOpen) return;
+    if (!isWideStatusViewMode(viewMode) || !boardDetailOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !formDialog && !giveUpTaskKey && !deleteTaskKey) {
         setBoardDetailOpen(false);
@@ -325,7 +329,7 @@ export function Tasks() {
     if (next === viewMode) return;
     setViewMode(next);
     saveTaskViewMode(next);
-    if (next === "board") {
+    if (isWideStatusViewMode(next)) {
       setBoardDetailOpen(false);
       if (isDefaultStatusFilter(filters.statuses)) {
         setFilters((current) => ({ ...current, statuses: [] }));
@@ -382,7 +386,9 @@ export function Tasks() {
   }
 
   function resetAllFilters() {
-    setFilters(viewMode === "board" ? { ...defaultTaskFilters, statuses: [] } : defaultTaskFilters);
+    setFilters(
+      isWideStatusViewMode(viewMode) ? { ...defaultTaskFilters, statuses: [] } : defaultTaskFilters,
+    );
     setVisibleOptionalFilters([]);
     setAutoOpenFilter(null);
   }
@@ -405,19 +411,18 @@ export function Tasks() {
     });
   }
 
-  const hasFiltersToClear =
-    viewMode === "board"
-      ? filters.project !== "all" ||
-        filters.statuses.length > 0 ||
-        filters.assignee !== "all" ||
-        filters.updated !== "all" ||
-        filters.hasSubtasks !== "all" ||
-        filters.hasConversations !== "all" ||
-        filters.tag !== "all" ||
-        filters.extra !== "all" ||
-        filters.search.trim().length > 0 ||
-        visibleOptionalFilters.length > 0
-      : hasActiveExtraFilters(filters) || visibleOptionalFilters.length > 0;
+  const hasFiltersToClear = isWideStatusViewMode(viewMode)
+    ? filters.project !== "all" ||
+      filters.statuses.length > 0 ||
+      filters.assignee !== "all" ||
+      filters.updated !== "all" ||
+      filters.hasSubtasks !== "all" ||
+      filters.hasConversations !== "all" ||
+      filters.tag !== "all" ||
+      filters.extra !== "all" ||
+      filters.search.trim().length > 0 ||
+      visibleOptionalFilters.length > 0
+    : hasActiveExtraFilters(filters) || visibleOptionalFilters.length > 0;
 
   const listHeading = activeFocusTask
     ? `Subtasks of ${activeFocusTask.id}`
@@ -513,6 +518,43 @@ export function Tasks() {
               onMoveStatus={handleMoveTaskStatus}
               onNewTask={openNewTaskDialog}
             />
+          ) : viewMode === "gantt" ? (
+            <TasksGanttPane
+              machine={machineLabel}
+              multiSource={multiSource}
+              hasAnyTasks={rawTasks.length > 0}
+              searchPending={searchPending}
+              filters={filters}
+              searchingAllLevels={filtered.searchingAllLevels}
+              activeFocusId={activeFocusKey}
+              crumbs={crumbs}
+              tasks={filtered.tasks}
+              index={index}
+              selectedId={selected?.key ?? null}
+              detailOpen={boardDetailOpen}
+              mobileDetailOpen={mobileDetailOpen}
+              hasSelected={Boolean(selected)}
+              busy={actions.busy}
+              blockerError={actions.blockerError}
+              actionError={actions.error}
+              onClearErrors={actions.clearError}
+              onSelectCrumb={selectFocusCrumb}
+              onExitFocus={exitFocus}
+              onSelectTask={(key) => selectTask(key)}
+              onFocusTask={(key) => focusTask(key)}
+              onUpdateSchedule={async (targetSource, input) =>
+                Boolean(await actions.update(targetSource, input))
+              }
+              onAddBlocker={async (targetSource, id, blockerId) =>
+                Boolean(await actions.addBlocker(targetSource, id, blockerId))
+              }
+              onRemoveBlocker={async (targetSource, id, blockerId) =>
+                Boolean(await actions.removeBlocker(targetSource, id, blockerId))
+              }
+              onResetFilters={resetAllFilters}
+              onShowAllStatuses={() => setFilters((current) => ({ ...current, statuses: [] }))}
+              onNewTask={openNewTaskDialog}
+            />
           ) : (
             <TasksTableView
               machine={machineLabel}
@@ -561,7 +603,7 @@ export function Tasks() {
                 setMobileDetailOpen(false);
                 setBoardDetailOpen(false);
               }}
-              onClose={viewMode === "board" ? () => setBoardDetailOpen(false) : undefined}
+              onClose={isWideStatusViewMode(viewMode) ? () => setBoardDetailOpen(false) : undefined}
               onFocus={() => selected && focusTask(selected.key)}
               onSelectParent={(parentId) => {
                 const parentKey = taskKey(selectedSource, parentId);
@@ -597,6 +639,9 @@ export function Tasks() {
               }
               onRemoveBlocker={async (id, blockerId) =>
                 Boolean(await actions.removeBlocker(selectedSource, id, blockerId))
+              }
+              onUpdateSchedule={async (input) =>
+                Boolean(await actions.update(selectedSource, input))
               }
               onEdit={(task) => {
                 actions.clearError();

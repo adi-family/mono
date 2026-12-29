@@ -5,6 +5,7 @@ import {
   Archive,
   ArrowLeft,
   ArrowRight,
+  Calendar,
   Check,
   CheckCircle2,
   CircleMinus,
@@ -35,15 +36,19 @@ import { newChatHref } from "../../lib/app-chat-model";
 import { sourceName } from "../../lib/app-chat-sources";
 import {
   blockedReasonSummary,
+  dateInputToUnixSec,
   formatFullTimestamp,
   formatRelativeAge,
+  formatScheduleRange,
   parseAssignees,
   statusLabel,
   uiStatusOf,
+  unixSecToDateInput,
   type EnrichedTask,
   type TaskActivity,
   type TaskDetailState,
   type TaskRow,
+  type UpdateTaskInput,
   type WholeTaskRow,
 } from "../../lib/tasks";
 import { TaskActivityFeed } from "./TaskActivityFeed";
@@ -158,6 +163,7 @@ export function TaskDetailPane({
   onAddSubtask,
   onAddBlocker,
   onRemoveBlocker,
+  onUpdateSchedule,
   onEdit,
   onComplete,
   onReopen,
@@ -186,6 +192,9 @@ export function TaskDetailPane({
   onAddSubtask: () => void;
   onAddBlocker?: (id: string, blockerId: string) => Promise<boolean>;
   onRemoveBlocker?: (id: string, blockerId: string) => Promise<boolean>;
+  onUpdateSchedule?: (
+    input: Pick<UpdateTaskInput, "id" | "start_at" | "due_at">,
+  ) => Promise<boolean>;
   onEdit: (task: WholeTaskRow) => void;
   onComplete: (id: string, result?: unknown) => Promise<boolean>;
   onReopen: (id: string) => Promise<boolean>;
@@ -200,6 +209,7 @@ export function TaskDetailPane({
   const [detailsExpanded, setDetailsExpanded] = useState(false);
   const [blockerPickerOpen, setBlockerPickerOpen] = useState(false);
   const [blockerQuery, setBlockerQuery] = useState("");
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const blockerSearchRef = useRef<HTMLInputElement>(null);
 
@@ -208,6 +218,7 @@ export function TaskDetailPane({
     setDetailsExpanded(false);
     setBlockerPickerOpen(false);
     setBlockerQuery("");
+    setScheduleError(null);
     onClearBlockerError?.();
   }, [row.id]);
 
@@ -265,6 +276,9 @@ export function TaskDetailPane({
         : "text-foreground";
 
   const updatedAge = formatRelativeAge(row.updated_at || row.created_at);
+  const scheduleSummary = formatScheduleRange(row.start_at, row.due_at);
+  const startDateValue = unixSecToDateInput(row.start_at);
+  const dueDateValue = unixSecToDateInput(row.due_at);
   const detailsText = row.details?.trim() ?? "";
   const isLongDetails = detailsText.length > 480 || detailsText.split("\n").length > 8;
 
@@ -555,6 +569,15 @@ export function TaskDetailPane({
             <Clock aria-hidden="true" strokeWidth={1.75} className="size-3.5" />
             {updatedAge === "now" ? "Updated just now" : `Updated ${updatedAge} ago`}
           </span>
+          {scheduleSummary && (
+            <span
+              data-slot="task-detail-schedule-summary"
+              className="inline-flex items-center gap-1.5 tabular-nums"
+            >
+              <Calendar aria-hidden="true" strokeWidth={1.5} className="size-3.5" />
+              {scheduleSummary}
+            </span>
+          )}
           {row.parent && (
             <button
               type="button"
@@ -663,6 +686,106 @@ export function TaskDetailPane({
           </p>
         )}
       </div>
+
+      {/* Schedule: Start date & Due date */}
+      {onUpdateSchedule && (
+        <div data-region="task-schedule" className="flex flex-col gap-2">
+          <div className="text-muted-foreground flex items-center gap-2">
+            <Calendar aria-hidden="true" strokeWidth={1.5} className="size-3.5" />
+            <h3 className="text-[13px] font-medium">Schedule</h3>
+          </div>
+          <div className="border-border grid grid-cols-2 gap-2.5 border-t pt-2.5">
+            <label className="block space-y-1">
+              <span className="text-muted-foreground block text-xs">Start date</span>
+              <div className="flex items-center gap-1">
+                <input
+                  type="date"
+                  aria-label="Detail start date"
+                  data-slot="task-detail-start-at"
+                  value={startDateValue}
+                  disabled={busy}
+                  onChange={(event) => {
+                    const nextStart = dateInputToUnixSec(event.target.value);
+                    if (
+                      nextStart !== null &&
+                      typeof row.due_at === "number" &&
+                      nextStart > row.due_at
+                    ) {
+                      setScheduleError("Start date cannot be after due date.");
+                      return;
+                    }
+                    setScheduleError(null);
+                    void onUpdateSchedule({ id: row.id, start_at: nextStart });
+                  }}
+                  className="border-input bg-muted/25 text-foreground focus-visible:ring-ring h-8 w-full min-w-0 rounded-md border px-2 text-xs tabular-nums outline-none focus-visible:ring-2 disabled:opacity-50"
+                />
+                {startDateValue && (
+                  <button
+                    type="button"
+                    aria-label="Clear detail start date"
+                    data-slot="task-detail-clear-start-at"
+                    disabled={busy}
+                    onClick={() => {
+                      setScheduleError(null);
+                      void onUpdateSchedule({ id: row.id, start_at: null });
+                    }}
+                    className="text-muted-foreground hover:text-foreground hover:bg-muted inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-colors disabled:opacity-50"
+                  >
+                    <X aria-hidden="true" strokeWidth={1.5} className="size-3.5" />
+                  </button>
+                )}
+              </div>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-muted-foreground block text-xs">Due date</span>
+              <div className="flex items-center gap-1">
+                <input
+                  type="date"
+                  aria-label="Detail due date"
+                  data-slot="task-detail-due-at"
+                  value={dueDateValue}
+                  disabled={busy}
+                  onChange={(event) => {
+                    const nextDue = dateInputToUnixSec(event.target.value);
+                    if (
+                      nextDue !== null &&
+                      typeof row.start_at === "number" &&
+                      row.start_at > nextDue
+                    ) {
+                      setScheduleError("Due date cannot be before start date.");
+                      return;
+                    }
+                    setScheduleError(null);
+                    void onUpdateSchedule({ id: row.id, due_at: nextDue });
+                  }}
+                  className="border-input bg-muted/25 text-foreground focus-visible:ring-ring h-8 w-full min-w-0 rounded-md border px-2 text-xs tabular-nums outline-none focus-visible:ring-2 disabled:opacity-50"
+                />
+                {dueDateValue && (
+                  <button
+                    type="button"
+                    aria-label="Clear detail due date"
+                    data-slot="task-detail-clear-due-at"
+                    disabled={busy}
+                    onClick={() => {
+                      setScheduleError(null);
+                      void onUpdateSchedule({ id: row.id, due_at: null });
+                    }}
+                    className="text-muted-foreground hover:text-foreground hover:bg-muted inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-colors disabled:opacity-50"
+                  >
+                    <X aria-hidden="true" strokeWidth={1.5} className="size-3.5" />
+                  </button>
+                )}
+              </div>
+            </label>
+          </div>
+          {scheduleError && (
+            <p role="alert" data-slot="task-schedule-error" className="text-destructive text-xs">
+              {scheduleError}
+            </p>
+          )}
+        </div>
+      )}
 
       {/* 3b. Dependencies: Blocked by + Blocks */}
       <div data-region="task-blocked-by" className="flex flex-col">

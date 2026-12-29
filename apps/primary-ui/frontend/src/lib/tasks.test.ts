@@ -16,23 +16,29 @@ import {
   changedTaskFields,
   collectProjectOptions,
   createTask,
+  dateInputToUnixSec,
   defaultTaskFilters,
   defaultTaskSort,
   filterTasks,
   focusBreadcrumbs,
   formatRelativeAge,
+  formatScheduleRange,
   groupTasksByStatus,
   hasActiveExtraFilters,
   isDefaultStatusFilter,
+  isWideStatusViewMode,
   loadTask,
   loadTaskBodies,
   loadTasksWorkspace,
+  loadTaskViewMode,
   NO_PROJECT_VALUE,
   removeTaskBlocker,
+  saveTaskViewMode,
   toggleStatusFilter,
   toggleTaskSort,
   uiStatusOf,
   UNASSIGNED_VALUE,
+  unixSecToDateInput,
   updateTask,
   type TaskBodies,
   type TaskRow,
@@ -47,6 +53,8 @@ function makeTask(overrides: Partial<TaskRow> & Pick<TaskRow, "id" | "title">): 
     blocked_by: [],
     blocks: [],
     blocked_by_open: 0,
+    start_at: null,
+    due_at: null,
     created_at: 1_700_000_000,
     updated_at: 1_700_000_000,
     ...overrides,
@@ -739,4 +747,95 @@ test("blocker mutations map snake_case to GraphQL and fall back to REST", async 
   assert.deepEqual(restCalls[0]!.body, { id: "T-2", blocker_id: "T-1" });
   assert.match(restCalls[1]!.url, /\/node\/old-box\/api\/tasks\/blockers\/remove$/);
   assert.deepEqual(restCalls[1]!.body, { id: "T-2", blocker_id: "T-1" });
+});
+
+test("schedule fields map start_at/due_at (including explicit null clears) and format dates", async (context) => {
+  const originalFetch = globalThis.fetch;
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    resetRemoteGraphqlCache();
+  });
+
+  const gqlCalls: Array<{ query: string; variables: Record<string, unknown> }> = [];
+  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      query: string;
+      variables: Record<string, unknown>;
+    };
+    gqlCalls.push(body);
+    const op = /\bmutation (\w+)/.exec(body.query)?.[1];
+    const key = op === "CreateTask" ? "createTask" : "updateTask";
+    return Response.json({ data: { [key]: [] } });
+  }) as typeof fetch;
+
+  const startSec = dateInputToUnixSec("2026-12-10")!;
+  const dueSec = dateInputToUnixSec("2026-12-15")!;
+  assert.equal(unixSecToDateInput(startSec), "2026-12-10");
+  assert.equal(unixSecToDateInput(null), "");
+  assert.equal(dateInputToUnixSec(""), null);
+  assert.ok(formatScheduleRange(startSec, dueSec, startSec * 1000));
+
+  await createTask(undefined, { title: "Scheduled", start_at: startSec, due_at: dueSec });
+  await updateTask(undefined, { id: "T-1", start_at: null, due_at: dueSec });
+  await updateTask(undefined, { id: "T-1", title: "Renamed" });
+
+  assert.deepEqual(gqlCalls[0]?.variables, {
+    input: { title: "Scheduled", startAt: startSec, dueAt: dueSec },
+  });
+  assert.deepEqual(gqlCalls[1]?.variables, {
+    input: { id: "T-1", startAt: null, dueAt: dueSec },
+  });
+  assert.deepEqual(gqlCalls[2]?.variables, {
+    input: { id: "T-1", title: "Renamed" },
+  });
+
+  // changedTaskFields omits unchanged dates and sends explicit null when cleared
+  const opened = makeTask({ id: "T-1", title: "Task", start_at: startSec, due_at: dueSec });
+  assert.deepEqual(
+    changedTaskFields(opened, {
+      title: "Task",
+      details: "",
+      tag: "",
+      cwd: "",
+      parent: "",
+      assignee: "",
+      start_at: startSec,
+      due_at: dueSec,
+    }),
+    {},
+  );
+  assert.deepEqual(
+    changedTaskFields(opened, {
+      title: "Task",
+      details: "",
+      tag: "",
+      cwd: "",
+      parent: "",
+      assignee: "",
+      start_at: null,
+      due_at: dueSec,
+    }),
+    { start_at: null },
+  );
+
+  // Gantt view mode persistence and wide-status detection
+  assert.equal(isWideStatusViewMode("gantt"), true);
+  assert.equal(isWideStatusViewMode("board"), true);
+  assert.equal(isWideStatusViewMode("list"), false);
+  const items = new Map<string, string>();
+  const origWindow = globalThis.window;
+  Object.assign(globalThis, {
+    window: {
+      localStorage: {
+        getItem: (k: string) => items.get(k) ?? null,
+        setItem: (k: string, v: string) => void items.set(k, v),
+      },
+    },
+  });
+  try {
+    saveTaskViewMode("gantt");
+    assert.equal(loadTaskViewMode(), "gantt");
+  } finally {
+    Object.assign(globalThis, { window: origWindow });
+  }
 });
