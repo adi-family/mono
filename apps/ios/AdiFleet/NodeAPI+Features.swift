@@ -971,3 +971,256 @@ struct FsContentDTO: Decodable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey { case path, content, size, modified }
 }
+
+// MARK: - Notifications API
+
+extension NodeAPI {
+    func notifications() async throws -> NotificationsStateDTO {
+        try await get("/api/notifications")
+    }
+
+    func ackNotification(
+        action: String,
+        id: String? = nil,
+        ids: [String] = [],
+        snoozeMs: UInt64? = nil,
+        threadKey: String? = nil
+    ) async throws -> NotificationsStateDTO {
+        var body: [String: Any] = ["action": action]
+        if let id, !id.isEmpty { body["id"] = id }
+        if !ids.isEmpty { body["ids"] = ids }
+        if let snoozeMs { body["snooze_ms"] = snoozeMs }
+        if let threadKey, !threadKey.isEmpty { body["thread_key"] = threadKey }
+        return try await post("/api/notifications/ack", body)
+    }
+
+    func markAllNotificationsRead() async throws -> NotificationsStateDTO {
+        try await post("/api/notifications/read-all", [:])
+    }
+
+    func saveNotificationSettings(_ settings: NotificationSettingsDTO) async throws -> NotificationsStateDTO {
+        let data = try JSONEncoder().encode(settings)
+        let dict = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        return try await post("/api/notifications/settings", dict)
+    }
+}
+
+struct NotificationRuleDTO: Codable, Equatable, Hashable, Sendable {
+    var enabled: Bool
+    var desktop: Bool
+    var sound: Bool
+
+    init(enabled: Bool = true, desktop: Bool = true, sound: Bool = true) {
+        self.enabled = enabled
+        self.desktop = desktop
+        self.sound = sound
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = c.value(.enabled, or: true)
+        desktop = c.value(.desktop, or: true)
+        sound = c.value(.sound, or: true)
+    }
+
+    enum CodingKeys: String, CodingKey { case enabled, desktop, sound }
+}
+
+struct TaggedInChatsSettingsDTO: Codable, Equatable, Hashable, Sendable {
+    var enabled: Bool
+    var direct_mention: NotificationRuleDTO
+    var everyone_mention: NotificationRuleDTO
+    var direct_message: NotificationRuleDTO
+
+    init(
+        enabled: Bool = true,
+        direct_mention: NotificationRuleDTO = NotificationRuleDTO(),
+        everyone_mention: NotificationRuleDTO = NotificationRuleDTO(enabled: true, desktop: true, sound: false),
+        direct_message: NotificationRuleDTO = NotificationRuleDTO()
+    ) {
+        self.enabled = enabled
+        self.direct_mention = direct_mention
+        self.everyone_mention = everyone_mention
+        self.direct_message = direct_message
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = c.value(.enabled, or: true)
+        direct_mention = c.value(.direct_mention, or: NotificationRuleDTO())
+        everyone_mention = c.value(
+            .everyone_mention, or: NotificationRuleDTO(enabled: true, desktop: true, sound: false))
+        direct_message = c.value(.direct_message, or: NotificationRuleDTO())
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, direct_mention, everyone_mention, direct_message
+    }
+}
+
+struct StartedByMeSettingsDTO: Codable, Equatable, Hashable, Sendable {
+    var enabled: Bool
+    var need_answer: NotificationRuleDTO
+    var finished: NotificationRuleDTO
+    var failed: NotificationRuleDTO
+    var waiting_on_unlock: NotificationRuleDTO
+    var goal_closed: NotificationRuleDTO
+    var reported: NotificationRuleDTO
+
+    init(
+        enabled: Bool = true,
+        need_answer: NotificationRuleDTO = NotificationRuleDTO(),
+        finished: NotificationRuleDTO = NotificationRuleDTO(),
+        failed: NotificationRuleDTO = NotificationRuleDTO(),
+        waiting_on_unlock: NotificationRuleDTO = NotificationRuleDTO(),
+        goal_closed: NotificationRuleDTO = NotificationRuleDTO(enabled: true, desktop: false, sound: false),
+        reported: NotificationRuleDTO = NotificationRuleDTO(enabled: true, desktop: false, sound: false)
+    ) {
+        self.enabled = enabled
+        self.need_answer = need_answer
+        self.finished = finished
+        self.failed = failed
+        self.waiting_on_unlock = waiting_on_unlock
+        self.goal_closed = goal_closed
+        self.reported = reported
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = c.value(.enabled, or: true)
+        need_answer = c.value(.need_answer, or: NotificationRuleDTO())
+        finished = c.value(.finished, or: NotificationRuleDTO())
+        failed = c.value(.failed, or: NotificationRuleDTO())
+        waiting_on_unlock = c.value(.waiting_on_unlock, or: NotificationRuleDTO())
+        goal_closed = c.value(.goal_closed, or: NotificationRuleDTO(enabled: true, desktop: false, sound: false))
+        reported = c.value(.reported, or: NotificationRuleDTO(enabled: true, desktop: false, sound: false))
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, need_answer, finished, failed, waiting_on_unlock, goal_closed, reported
+    }
+}
+
+struct NotificationSettingsDTO: Codable, Equatable, Hashable, Sendable {
+    var desktop_enabled: Bool
+    var sound_enabled: Bool
+    var suppress_active_thread: Bool
+    var muted_until: UInt64?
+    var tagged_in_chats: TaggedInChatsSettingsDTO
+    var started_by_me: StartedByMeSettingsDTO
+
+    init(
+        desktop_enabled: Bool = true,
+        sound_enabled: Bool = true,
+        suppress_active_thread: Bool = true,
+        muted_until: UInt64? = nil,
+        tagged_in_chats: TaggedInChatsSettingsDTO = TaggedInChatsSettingsDTO(),
+        started_by_me: StartedByMeSettingsDTO = StartedByMeSettingsDTO()
+    ) {
+        self.desktop_enabled = desktop_enabled
+        self.sound_enabled = sound_enabled
+        self.suppress_active_thread = suppress_active_thread
+        self.muted_until = muted_until
+        self.tagged_in_chats = tagged_in_chats
+        self.started_by_me = started_by_me
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        desktop_enabled = c.value(.desktop_enabled, or: true)
+        sound_enabled = c.value(.sound_enabled, or: true)
+        suppress_active_thread = c.value(.suppress_active_thread, or: true)
+        muted_until = c.optional(.muted_until)
+        tagged_in_chats = c.value(.tagged_in_chats, or: TaggedInChatsSettingsDTO())
+        started_by_me = c.value(.started_by_me, or: StartedByMeSettingsDTO())
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case desktop_enabled, sound_enabled, suppress_active_thread, muted_until,
+             tagged_in_chats, started_by_me
+    }
+}
+
+struct NotificationItemDTO: Decodable, Equatable, Hashable, Identifiable, Sendable {
+    let id: String
+    /// `"tagged_in_chats"` or `"started_by_me"`.
+    let category: String
+    /// `"direct_mention"`, `"everyone_mention"`, `"direct_message"`, `"need_answer"`,
+    /// `"finished"`, `"failed"`, `"waiting_on_unlock"`, `"goal_closed"`, or `"reported"`.
+    let kind: String
+    /// `"blocking"`, `"error"`, or `"outcome"`.
+    let tier: String
+    let title: String
+    let body: String
+    let href: String
+    let agent: String?
+    let runID: String?
+    let roomID: String?
+    let roomTitle: String?
+    let senderLabel: String?
+    let conversationTitle: String?
+    /// Unix milliseconds.
+    let createdAt: UInt64
+    let read: Bool
+    let resolved: Bool
+    /// Unix milliseconds until snoozed, if any.
+    let snoozedUntil: UInt64?
+    let desktop: Bool
+    let sound: Bool
+    let ask: Ask?
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.value(.id, or: "")
+        category = c.value(.category, or: "started_by_me")
+        kind = c.value(.kind, or: "finished")
+        tier = c.value(.tier, or: "outcome")
+        title = c.value(.title, or: "")
+        body = c.value(.body, or: "")
+        href = c.value(.href, or: "/chats")
+        agent = c.optional(.agent)
+        runID = c.optional(.run_id)
+        roomID = c.optional(.room_id)
+        roomTitle = c.optional(.room_title)
+        senderLabel = c.optional(.sender_label)
+        conversationTitle = c.optional(.conversation_title)
+        createdAt = c.value(.created_at, or: 0)
+        read = c.value(.read, or: false)
+        resolved = c.value(.resolved, or: false)
+        snoozedUntil = c.optional(.snoozed_until)
+        desktop = c.value(.desktop, or: false)
+        sound = c.value(.sound, or: false)
+        ask = c.optional(.ask)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, category, kind, tier, title, body, href, agent, run_id, room_id, room_title,
+             sender_label, conversation_title, created_at, read, resolved, snoozed_until,
+             desktop, sound, ask
+    }
+}
+
+struct NotificationsStateDTO: Decodable, Equatable, Sendable {
+    let items: [NotificationItemDTO]
+    let unreadCount: Int
+    let attentionCount: Int
+    let settings: NotificationSettingsDTO
+    let watchedThreads: [String]
+    let mutedThreads: [String]
+    let serverNow: UInt64
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = c.value(.items, or: [])
+        unreadCount = c.value(.unread_count, or: 0)
+        attentionCount = c.value(.attention_count, or: 0)
+        settings = c.value(.settings, or: NotificationSettingsDTO())
+        watchedThreads = c.value(.watched_threads, or: [])
+        mutedThreads = c.value(.muted_threads, or: [])
+        serverNow = c.value(.server_now, or: 0)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case items, unread_count, attention_count, settings, watched_threads, muted_threads, server_now
+    }
+}

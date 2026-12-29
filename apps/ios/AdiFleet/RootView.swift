@@ -4,12 +4,13 @@ import SwiftUI
 /// on macOS, sharing the exact same models and feature views.
 struct RootView: View {
     enum Tab: Hashable {
-        case apps, chats, awaits, tasks, knowledge, fleet
+        case apps, chats, notifications, awaits, tasks, knowledge, fleet
     }
 
     @State private var model = FleetModel()
     @State private var telemetry = FleetTelemetryStore()
     @State private var chats = ChatStore()
+    @State private var notifications = NotificationStore()
     @State private var tasks = TaskStore()
     @State private var knowledge = KnowledgeStore()
     @State private var siblingBusy = false
@@ -30,6 +31,19 @@ struct RootView: View {
     @State private var leftAt: Date?
 
     init() {
+        #if DEBUG
+        if let initial = ProcessInfo.processInfo.environment["ADI_DEV_TAB"]?.lowercased() {
+            switch initial {
+            case "apps": _tab = State(initialValue: .apps)
+            case "chats": _tab = State(initialValue: .chats)
+            case "notifications", "alerts": _tab = State(initialValue: .notifications)
+            case "tasks": _tab = State(initialValue: .tasks)
+            case "knowledge": _tab = State(initialValue: .knowledge)
+            case "fleet": _tab = State(initialValue: .fleet)
+            default: break
+            }
+        }
+        #endif
         #if os(iOS)
         // The tab bar is UIKit's, like the navigation bar: chrome on `--bg-side` over a hairline,
         // the chosen tab in ink and the other dimmed — never the accent (§2.4).
@@ -65,6 +79,13 @@ struct RootView: View {
                     try? await Task.sleep(for: .seconds(10))
                 }
             }
+            .task(id: TelemetryPoll(front: scenePhase == .active, nodes: model.nodes.map(\.petname))) {
+                guard scenePhase == .active, !model.nodes.isEmpty else { return }
+                while !Task.isCancelled {
+                    await notifications.refresh(model.nodes)
+                    try? await Task.sleep(for: .seconds(10))
+                }
+            }
             .onChange(of: scenePhase) { _, phase in
                 switch phase {
                 case .background:
@@ -93,8 +114,12 @@ struct RootView: View {
                     link = PendingLink(node: target.node, service: target.service)
                     tab = .fleet
                 } else if let target = HomeScreenLink.parseAppLink(url) {
-                    link = PendingLink(node: target.node, service: "app", path: target.path)
-                    tab = .fleet
+                    if target.path == "/notifications" {
+                        tab = .notifications
+                    } else {
+                        link = PendingLink(node: target.node, service: "app", path: target.path)
+                        tab = .fleet
+                    }
                 }
             }
     }
@@ -119,6 +144,14 @@ struct RootView: View {
                     Text("Chats")
                 }
                 .tag(Tab.chats)
+
+            NotificationsView(model: model, store: notifications, chats: chats, tasks: tasks, knowledge: knowledge)
+                .tabItem {
+                    Image(uiImage: Lucide.bell.tabImage)
+                    Text("Alerts")
+                }
+                .badge(notifications.unreadCount)
+                .tag(Tab.notifications)
 
             TasksView(model: model, chats: chats, store: tasks, knowledge: knowledge)
                 .tabItem {
@@ -172,6 +205,13 @@ struct RootView: View {
                 .padding(.bottom, 8)
 
                 sidebarRow(.chats, icon: .messageSquare, title: "Chats", count: chats.chats.count)
+                sidebarRow(
+                    .notifications,
+                    icon: .bell,
+                    title: "Notifications",
+                    count: notifications.unreadCount,
+                    dot: notifications.hasUnreadError ? ADI.err : (notifications.attentionCount > 0 ? ADI.warn : nil)
+                )
                 sidebarRow(
                     .awaits,
                     icon: .clock,
@@ -277,6 +317,8 @@ struct RootView: View {
             }
         case .chats:
             ChatsView(model: model, store: chats, tasks: tasks, knowledge: knowledge, starting: $startingChat)
+        case .notifications:
+            NotificationsView(model: model, store: notifications, chats: chats, tasks: tasks, knowledge: knowledge)
         case .awaits:
             AwaitsView(model: model, store: chats, tasks: tasks, knowledge: knowledge)
         case .tasks:

@@ -840,13 +840,13 @@ private struct Steps: Decodable {
 }
 
 /// A question the agent put to its person, which holds the run until somebody answers.
-struct Ask: Decodable, Equatable {
+struct Ask: Decodable, Equatable, Hashable, Sendable {
     let id: String
     let note: String
     let headline: String
     let questions: [Question]
 
-    struct Question: Decodable, Equatable {
+    struct Question: Decodable, Equatable, Hashable, Sendable {
         let header: String
         let question: String
         let options: [Choice]
@@ -863,7 +863,7 @@ struct Ask: Decodable, Equatable {
         enum CodingKeys: String, CodingKey { case header, question, options, multi_select }
     }
 
-    struct Choice: Decodable, Equatable {
+    struct Choice: Decodable, Equatable, Hashable, Sendable {
         let label: String
         let description: String
 
