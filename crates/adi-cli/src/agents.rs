@@ -980,13 +980,34 @@ pub(crate) fn run_agents(adi: Adi, command: AgentsCommand) -> Result<(), String>
                 None => store.list().map_err(|e| e.to_string())?,
             };
 
+            // "waiting" is a promise that something will wake the run. With the scheduler stopped
+            // nothing will, and a listing that says "waiting" all the same is how runs sat for
+            // hours on 2026-11-24 with their work finished — and, until the reaper in
+            // `awaits::tick` catches up (ADI-55), how a `pid`/registry disagreement like ADI-55's
+            // own report starts. Folded into every waiting row's own `pending_awaits` and
+            // `scheduler_stalled` fields below, not only a blanket warning, so `--json` carries the
+            // same disagreement a person reading stderr would see.
+            let awaits_store = awaits::Awaits::with_config(store.config().clone());
+            let now = adi_config::now_unix();
+            let scheduler = awaits_store.scheduler();
+            let stalled = scheduler.stalled(now);
+
             let mut rows: Vec<RunRow> = Vec::new();
             for a in &agents {
                 for run in store.runs(a) {
                     if run.started_at < cutoff {
                         continue;
                     }
-                    let row = RunRow::of(&a.name, run);
+                    let pending_awaits = if run.state == RunLifecycle::Waiting {
+                        awaits_store
+                            .for_conversation(&a.name, &run.run_id)
+                            .iter()
+                            .map(awaits::Await::describe)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let row = RunRow::of(&a.name, run, pending_awaits, stalled);
                     if wanted.is_some_and(|want| row.status != want) {
                         continue;
                     }
@@ -998,12 +1019,7 @@ pub(crate) fn run_agents(adi: Adi, command: AgentsCommand) -> Result<(), String>
             rows.sort_unstable_by(|a, b| b.started_at.cmp(&a.started_at));
             rows.truncate(limit);
 
-            // "waiting" is a promise that something will wake the run. With the scheduler stopped
-            // nothing will, and a listing that says "waiting" all the same is how runs sat for
-            // hours on 2026-11-24 with their work finished. On stderr, so `--json` stays an array.
-            let scheduler = awaits::Awaits::with_config(store.config().clone()).scheduler();
-            let now = adi_config::now_unix();
-            if scheduler.stalled(now) && rows.iter().any(|row| row.status == "waiting") {
+            if stalled && rows.iter().any(|row| row.status == "waiting") {
                 eprintln!(
                     "WARNING: {}. Runs listed as waiting on an await will stay that way.",
                     scheduler.describe(now)
@@ -1383,11 +1399,28 @@ struct RunRow {
     message: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     result_head: String,
+    /// What a `waiting` row is actually waiting on, each described the way `agents awaits list`
+    /// would — empty for every other status (ADI-55). Carried here, not only in a blanket stderr
+    /// warning, so a caller reading `--json` alone (the diagnostic ADI-55's own report built by
+    /// hand) can see what this host's own `agents runs` already knows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pending_awaits: Vec<String>,
+    /// Whether the await scheduler itself has gone quiet (ADI-55) — when `true` on a `waiting`
+    /// row, `pending_awaits` is a promise nothing is currently able to keep, not a normal pause
+    /// between polls.
+    #[serde(skip_serializing_if = "is_false")]
+    scheduler_stalled: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(stalled: &bool) -> bool {
+    !*stalled
 }
 
 impl RunRow {
-    fn of(agent: &str, run: RunInfo) -> Self {
+    fn of(agent: &str, run: RunInfo, pending_awaits: Vec<String>, scheduler_stalled: bool) -> Self {
         let outcome = run.outcome;
+        let waiting = run.state == RunLifecycle::Waiting;
         Self {
             agent: agent.to_string(),
             run_id: run.run_id,
@@ -1409,6 +1442,8 @@ impl RunRow {
             cost_micro_usd: outcome.as_ref().and_then(|o| o.cost_micro_usd),
             message: title(&run.message),
             result_head: outcome.map(|o| o.result_head).unwrap_or_default(),
+            pending_awaits,
+            scheduler_stalled: waiting && scheduler_stalled,
         }
     }
 
@@ -1438,6 +1473,12 @@ impl RunRow {
         println!("  task: {}", self.message);
         if !self.result_head.is_empty() {
             println!("  said: {}", self.result_head);
+        }
+        for pending in &self.pending_awaits {
+            println!("  pending: {pending}");
+        }
+        if self.scheduler_stalled {
+            println!("  WARNING: the await scheduler is stalled — nothing will wake this run");
         }
     }
 }

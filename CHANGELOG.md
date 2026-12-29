@@ -20,6 +20,10 @@ extraction script cares about.
 
 ## Unreleased
 
+### Fixed
+
+- **`knowledge reembed` no longer fails silently**: a base that could not be re-embedded used to exit 1 with no output at all, leaving its notes permanently unsearchable with no way to tell why; it now always prints the cause, and a base another write is using right now exits with its own code (75) instead of looking identical to a base that is actually broken (ADI-52).
+
 ## 1.75.0 — 2026-12-28
 
 ### Added

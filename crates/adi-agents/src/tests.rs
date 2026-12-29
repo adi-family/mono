@@ -5729,6 +5729,187 @@ fn a_run_that_stopped_with_a_pending_await_is_waiting_not_finished() {
     );
 }
 
+/// ADI-55: a polling await ("in Ns, then every 60s, if the check passes") whose own deadline has
+/// sat overdue far past [`awaits::ABANDONED_AFTER_SECS`] — exactly what a scheduler that stopped
+/// ticking for half an hour leaves behind, since a healthy one rearms `at` on every look — must
+/// not leave its run `Waiting` forever. The reaper inside [`awaits::tick`] declares it dead, drops
+/// the await, and announces `adi.agents.run.finished` so a parent's own wake on it resolves.
+#[test]
+fn an_abandoned_polling_await_reaps_its_run_to_a_terminal_state() {
+    let store = scratch("abandoned-await");
+    store
+        .save("gate-merge", spec("process:claude"))
+        .expect("save");
+    let agent = store.get("gate-merge").expect("get").expect("present");
+    let sessions = store.sessions();
+    let conv = sessions
+        .create(
+            "gate-merge",
+            Backend::ProcessClaude,
+            "/tmp",
+            "watch the pipeline",
+        )
+        .expect("create")
+        .id;
+
+    let pending = awaits::Awaits::with_config(store.config().clone());
+    let registered = awaits::register(
+        &pending,
+        "gate-merge",
+        &conv,
+        &awaits::Request {
+            note: "the pipeline".into(),
+            after_seconds: Some(135),
+            every_seconds: Some(60),
+            check: Some("false".into()),
+            ..awaits::Request::default()
+        },
+    )
+    .expect("register");
+
+    // Back-date its deadline the way a scheduler stalled for half an hour would have left it: a
+    // poll's own re-arm (`consider`) never ran, so `at` is still sitting where registration put
+    // it, now far in the past.
+    let mut stale = registered.clone();
+    stale.at = Some(now_unix().saturating_sub(31 * 60));
+    pending.save(&stale).expect("back-date");
+
+    let woken = awaits::tick(&store);
+    assert!(
+        woken.is_empty(),
+        "nothing was delivered — the run is declared dead, not woken: {woken:?}"
+    );
+    assert!(
+        pending.for_conversation("gate-merge", &conv).is_empty(),
+        "the abandoned await is gone"
+    );
+
+    let runs = store.runs(&agent);
+    assert_eq!(runs[0].state, RunLifecycle::Finished);
+    let outcome = runs[0].outcome.as_ref().expect("an outcome was written");
+    assert!(outcome.is_error);
+    assert_eq!(
+        outcome.terminal_reason.as_deref(),
+        Some(PROCESS_EXITED_WHILE_WAITING)
+    );
+    assert!(
+        adi_events::Events::with_config(store.config().clone())
+            .catch_up("test", 100)
+            .expect("catch up")
+            .iter()
+            .any(|e| e.record.name == AgentRunFinished::NAME),
+        "a parent's own await on this run finishing must have something to fire on",
+    );
+}
+
+/// ADI-55's own counterpart to the reap above: a poll that is merely *between* looks — its
+/// deadline still ahead, exactly what a healthy scheduler leaves a run holding between turns —
+/// must not be touched. [`RunLifecycle::Waiting`] on no live process is this platform's normal
+/// shape for a run that is going to speak again on its own, not a disagreement to reconcile away.
+#[test]
+fn a_polling_await_still_within_its_own_schedule_is_left_alone() {
+    let store = scratch("healthy-poll");
+    store
+        .save("gate-merge", spec("process:claude"))
+        .expect("save");
+    let agent = store.get("gate-merge").expect("get").expect("present");
+    let sessions = store.sessions();
+    let conv = sessions
+        .create(
+            "gate-merge",
+            Backend::ProcessClaude,
+            "/tmp",
+            "watch the pipeline",
+        )
+        .expect("create")
+        .id;
+
+    let pending = awaits::Awaits::with_config(store.config().clone());
+    awaits::register(
+        &pending,
+        "gate-merge",
+        &conv,
+        &awaits::Request {
+            note: "the pipeline".into(),
+            after_seconds: Some(1),
+            every_seconds: Some(60),
+            check: Some("false".into()),
+            ..awaits::Request::default()
+        },
+    )
+    .expect("register");
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let woken = awaits::tick(&store);
+    assert!(woken.is_empty(), "the check still says not yet: {woken:?}");
+    assert_eq!(
+        pending.for_conversation("gate-merge", &conv).len(),
+        1,
+        "a poll well within its own schedule is legitimately parked, not abandoned",
+    );
+    assert_eq!(store.runs(&agent)[0].state, RunLifecycle::Waiting);
+}
+
+/// ADI-55: `agents stop --run-id` on a run with nothing live to signal, parked on a pending
+/// await, no longer merely answers "wasn't running" and leaves the row exactly as it was — it
+/// reconciles the registry to a terminal state right there, on the operator's own say-so, without
+/// waiting for [`awaits::ABANDONED_AFTER_SECS`] to establish abandonment on its own.
+#[test]
+fn stop_run_reconciles_a_run_parked_on_a_pending_await() {
+    let store = scratch("stop-reconciles");
+    store
+        .save("gate-merge", spec("process:claude"))
+        .expect("save");
+    let agent = store.get("gate-merge").expect("get").expect("present");
+    let sessions = store.sessions();
+    let conv = sessions
+        .create(
+            "gate-merge",
+            Backend::ProcessClaude,
+            "/tmp",
+            "watch the pipeline",
+        )
+        .expect("create")
+        .id;
+
+    let pending = awaits::Awaits::with_config(store.config().clone());
+    awaits::register(
+        &pending,
+        "gate-merge",
+        &conv,
+        &awaits::Request {
+            note: "the pipeline".into(),
+            after_seconds: Some(135),
+            every_seconds: Some(60),
+            check: Some("false".into()),
+            ..awaits::Request::default()
+        },
+    )
+    .expect("register");
+
+    assert_eq!(store.runs(&agent)[0].state, RunLifecycle::Waiting);
+    assert!(
+        store.stop_run("gate-merge", &conv).expect("stop"),
+        "nothing was live, but a pending await means there was still something to reconcile",
+    );
+    assert!(pending.for_conversation("gate-merge", &conv).is_empty());
+
+    let runs = store.runs(&agent);
+    assert_eq!(runs[0].state, RunLifecycle::Finished);
+    assert_eq!(
+        runs[0]
+            .outcome
+            .as_ref()
+            .expect("an outcome was written")
+            .terminal_reason
+            .as_deref(),
+        Some(STOPPED_WHILE_WAITING)
+    );
+
+    // A second stop finds a genuinely finished run and nothing left to reconcile.
+    assert!(!store.stop_run("gate-merge", &conv).expect("stop again"));
+}
+
 /// ADI-46: a detached run whose process dies mid-turn without writing a terminal result record
 /// must NOT fire `adi.agents.run.finished` with `is_error: false` and no `terminal_reason`.
 #[test]

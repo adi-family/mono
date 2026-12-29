@@ -152,6 +152,17 @@ const LAUNCH_LOST: &str = "launch_lost";
 /// reports `is_error: true` rather than looking like a clean completion.
 pub(crate) const EXITED_WITHOUT_RESULT: &str = "exited_without_result";
 
+/// The `terminal_reason` [`Agents::reap_abandoned_run`] gives a run whose polling await sat
+/// abandoned (ADI-55) long enough that nothing still running could plausibly resolve it — the
+/// process behind it had, true to [`run::RunLifecycle::Waiting`]'s own design, long since exited
+/// to wait for a wake that was never coming.
+const PROCESS_EXITED_WHILE_WAITING: &str = "process_exited_while_waiting";
+
+/// The `terminal_reason` [`Agents::stop_run`] gives a run it found nothing live to signal, but
+/// which was still parked on a pending await (ADI-55) — an operator's own way to end one before
+/// [`Agents::reap_abandoned_run`] would have judged it abandoned on its own.
+const STOPPED_WHILE_WAITING: &str = "stopped_while_waiting";
+
 /// How long a session may sit [`launching`](store::SessionRecord::launching) without a sign of
 /// life before [`note_finished`](Agents::note_finished) gives up on it and records
 /// [`LAUNCH_LOST`] rather than waiting forever (ADI-MONO-218).
@@ -4989,7 +5000,15 @@ impl Agents {
         }
     }
 
-    /// Stops one specific run of an agent, returning whether a live run was found.
+    /// Stops one specific run of an agent, returning whether a live run was found — or, finding
+    /// none, whether this call is the one that reconciled it instead (ADI-55).
+    ///
+    /// A run with nothing left to signal is not necessarily a run with nothing wrong: one still
+    /// holding a pending [`awaits::Await`] is going to sit `Waiting` forever if whatever was meant
+    /// to wake it never does (a stalled scheduler, a check that can never pass). Before this, that
+    /// read as "wasn't running" and left the row exactly as it was — true, and useless to whoever
+    /// asked to stop it. Now the same call that finds nothing to signal also declares the run dead
+    /// on the operator's own say-so: see [`Self::reconcile_dead_run`].
     ///
     /// # Errors
     /// Returns name validation or backend lifecycle errors.
@@ -5023,8 +5042,83 @@ impl Agents {
                     }),
                 ))
             });
+            return Ok(true);
         }
-        Ok(stopped)
+        let awaits_store = awaits::Awaits::with_config(self.config.clone());
+        let reconciled =
+            self.reconcile_dead_run(&awaits_store, name, run_id, STOPPED_WHILE_WAITING) > 0;
+        Ok(reconciled)
+    }
+
+    /// Declare `agent`'s run `run_id` dead rather than merely between turns (ADI-55): drop every
+    /// pending await it still holds and, if nothing is actually running it and it has no outcome
+    /// yet, write one down under `terminal_reason` and announce `adi.agents.run.finished` so a
+    /// parent's own wake on it resolves instead of hanging behind a run that was never coming
+    /// back. Called both by an operator's own [`Self::stop_run`] and by
+    /// [`awaits::tick`]'s own reaper once an await has sat abandoned far longer than a healthy
+    /// scheduler would ever leave it.
+    ///
+    /// Re-checks liveness itself rather than trusting a caller's own read of it a moment earlier:
+    /// a run that started a fresh turn in the gap is not dead, it is just running, and is left
+    /// exactly as [`Self::note_finished`] already would leave it.
+    ///
+    /// Returns how many pending awaits were dropped — `0` when the run turned out to be alive
+    /// after all, when it already carries an outcome, or when it held none to begin with (a run
+    /// merely holding a queued message or an unanswered question is not this function's business;
+    /// those resolve on their own through the chat UI and the questions inbox).
+    fn reconcile_dead_run(
+        &self,
+        store: &awaits::Awaits,
+        agent: &str,
+        run_id: &str,
+        terminal_reason: &str,
+    ) -> usize {
+        let session_store = self.sessions();
+        let Some(record) = session_store.get(agent, run_id) else {
+            // Nothing left to reconcile against — the agent or the run itself is already gone.
+            // Still worth sweeping: an await naming either is otherwise never claimed again.
+            return store.forget_conversation(agent, run_id);
+        };
+        if record.outcome.is_some() || Self::session_is_alive(&session_store, &record) {
+            return 0;
+        }
+        let dropped = store.forget_conversation(agent, run_id);
+        if dropped == 0 {
+            return 0;
+        }
+        let _ = session_store.clear_queue(agent, run_id);
+        let now = now_ms();
+        let outcome = store::RunOutcome {
+            terminal_reason: Some(terminal_reason.to_string()),
+            is_error: true,
+            duration_ms: Some(now.saturating_sub(record.started_at)),
+            noted_at: now,
+            ..store::RunOutcome::default()
+        };
+        if self.record_and_announce(&session_store, agent, run_id, &outcome) {
+            tracing::warn!(
+                agent,
+                run_id,
+                terminal_reason,
+                dropped,
+                "declared a run dead that was parked on a pending await nothing was ever going \
+                 to resolve"
+            );
+        }
+        dropped
+    }
+
+    /// [`Self::reconcile_dead_run`] under [`PROCESS_EXITED_WHILE_WAITING`] — the automatic half,
+    /// called by [`awaits::tick`] once one of `agent`'s run `run_id`'s own pending awaits has sat
+    /// overdue far longer than a healthy scheduler would ever leave it (ADI-55). Returns how many
+    /// pending awaits were dropped, `0` meaning there was nothing to reap after all.
+    pub(crate) fn reap_abandoned_run(
+        &self,
+        store: &awaits::Awaits,
+        agent: &str,
+        run_id: &str,
+    ) -> usize {
+        self.reconcile_dead_run(store, agent, run_id, PROCESS_EXITED_WHILE_WAITING)
     }
 
     /// Stop every live session on `user`'s lease, subagents included, and clear their queues

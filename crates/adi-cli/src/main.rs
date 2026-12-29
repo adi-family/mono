@@ -45,7 +45,7 @@ use crate::facts::{FactsCommand, run_facts};
 use crate::format::{print_bun, print_json, print_report, print_service};
 use crate::goals::{GoalsCommand, run_goals};
 use crate::indexer::{IndexerCommand, run_indexer};
-use crate::knowledge::{KnowledgeCommand, run_knowledge};
+use crate::knowledge::{KnowledgeCliError, KnowledgeCommand, run_knowledge};
 use crate::llm::{LlmCommand, run_llm};
 use crate::marketplace::{MarketplaceCommand, run_marketplace};
 use crate::mcp::run_mcp;
@@ -560,12 +560,24 @@ fn dispatch_command(adi: Adi, command: Command) -> i32 {
         Command::Sessions { command } => finish_cli(run_sessions(adi, command)),
         Command::Triggers { command } => finish_cli(run_triggers(adi, command)),
         Command::Workflows { command } => finish_cli(run_workflows(adi, command)),
+        // Not `finish_cli`: `reembed` has a second failure shape (busy, not broken) that needs
+        // its own exit code, which `finish_cli`'s uniform "anything Err is a 1" can't carry.
         Command::Knowledge {
             as_agent,
             as_project,
             root,
             command,
-        } => finish_cli(run_knowledge(adi, as_agent, as_project, root, command)),
+        } => match run_knowledge(adi, as_agent, as_project, root, command) {
+            Ok(()) => 0,
+            Err(KnowledgeCliError::Busy(e)) => {
+                logs::report_error(&e);
+                knowledge::EXIT_BUSY
+            }
+            Err(KnowledgeCliError::Failed(e)) => {
+                logs::report_error(&e);
+                1
+            }
+        },
         // No `adi` facade, unlike `knowledge`: the fact store carries an injectable classifier,
         // and putting it on the facade would make `adi-app` — which links that facade — carry a
         // blocking HTTP client it never calls.

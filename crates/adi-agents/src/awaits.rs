@@ -135,6 +135,27 @@ const REPLAY_WINDOW_SECS: u64 = 60;
 /// [`REPLAY_LOOKBACK`] rows, however long ago).
 const REPLAY_LOOKBACK: u64 = 5_000;
 
+/// How long a poll's own deadline may sit overdue, while it is still pending, before the run
+/// holding it is declared abandoned (ADI-55) rather than merely waiting on a scheduler a touch
+/// behind — see [`crate::Agents::reap_abandoned_run`]'s own call site below, which also requires
+/// [`Await::every`] to be set before applying this at all.
+///
+/// [`consider`] rearms a poll's own `at` to `now + every` on every single "not yet", so a
+/// deadline still this far in the past, with the await still on file, cannot be a slow poll. It
+/// can only mean nothing has looked at it in all that time: the scheduler itself stopped
+/// ticking, for however long it takes an operator to notice and restart `adi-app`, not a blip
+/// [`adi_events::supervise`] already recovers from within a second. Far longer than that
+/// recovery window, so a brief stall and restart never reaps a run that was about to resolve on
+/// its own moments later.
+///
+/// Gated on [`Await::every`] because a bare one-shot timer (no `every`, with or without a check —
+/// [`register`] turns a checked deadline into a poll the moment it has one) has no way to sit
+/// abandoned in the first place: [`consider`]'s own `Cause::Timer` branch wakes it outright the
+/// very next tick, due or overdue by a second or a year alike. Without this gate, every test that
+/// back-dates a one-shot await's `at` to simulate "already due" (`have_wait`'s own "wake" case,
+/// among others) would read as abandoned instead.
+const ABANDONED_AFTER_SECS: u64 = 30 * 60;
+
 /// How many consecutive "not yet"s from a poll's own check are worth a warning (ADI-MONO-129).
 ///
 /// Not an action on its own — [`tick`] still leaves the await registered — only a signal, logged
@@ -1349,6 +1370,15 @@ pub fn tick(agents: &Agents) -> Vec<Woken> {
             if let Some(w) = wake(agents, &store, &a, Cause::Expired, None) {
                 woken.push(w);
             }
+            continue;
+        }
+        if a.every.is_some()
+            && a.at
+                .is_some_and(|at| now.saturating_sub(at) >= ABANDONED_AFTER_SECS)
+            && agents.reap_abandoned_run(&store, &a.agent, &a.conv) > 0
+        {
+            // Declared dead rather than woken: nothing is left running to deliver a wake to, and
+            // the run's own ending has already been written down and announced.
             continue;
         }
         if now.saturating_sub(a.created_at) <= REPLAY_WINDOW_SECS

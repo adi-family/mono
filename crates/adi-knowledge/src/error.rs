@@ -51,6 +51,13 @@ pub enum Error {
     #[error("knowledge backend: {0}")]
     Backend(String),
 
+    /// Another connection holds this base's write lock past `busy_timeout` — recoverable by
+    /// retrying, unlike every other [`Self::Backend`] failure. Kept distinct so a caller running
+    /// `reembed` across many bases can tell "busy, try again" from "this one will never embed"
+    /// (ADI-52).
+    #[error("another write is using this base right now: {0}")]
+    Busy(String),
+
     /// The config store could not read or write a base manifest.
     #[error(transparent)]
     Config(#[from] adi_config::Error),
@@ -62,7 +69,12 @@ pub enum Error {
 
 impl From<rusqlite::Error> for Error {
     fn from(e: rusqlite::Error) -> Self {
-        Self::Backend(e.to_string())
+        match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                Self::Busy(e.to_string())
+            }
+            _ => Self::Backend(e.to_string()),
+        }
     }
 }
 
