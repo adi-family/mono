@@ -42,6 +42,8 @@ pub enum Error {
     CommentNotFound(String),
     /// Tried to post a blank comment.
     EmptyComment,
+    /// `start_at` is later than `due_at`.
+    InvalidSchedule,
 }
 
 impl From<anyhow::Error> for Error {
@@ -80,6 +82,7 @@ impl fmt::Display for Error {
             Error::NotOpen(status) => write!(f, "task is {status}; cannot give up on it"),
             Error::CommentNotFound(id) => write!(f, "no comment with id {id:?}"),
             Error::EmptyComment => write!(f, "comment body cannot be empty"),
+            Error::InvalidSchedule => write!(f, "start_at cannot be after due_at"),
         }
     }
 }

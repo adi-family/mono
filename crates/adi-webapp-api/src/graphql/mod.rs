@@ -19,8 +19,8 @@ use adi_knowledge::{BaseId, KnowledgeStore};
 use adi_projects::Projects;
 use adi_tasks::{NewTask as StoreNewTask, TaskPatch, Tasks};
 use async_graphql::{
-    Context, EmptySubscription, Error as GqlError, InputObject, Json, MergedObject, Object,
-    Request as GqlRequest, Schema, SimpleObject, Value as GqlValue, Variables,
+    Context, EmptySubscription, Error as GqlError, InputObject, Json, MaybeUndefined, MergedObject,
+    Object, Request as GqlRequest, Schema, SimpleObject, Value as GqlValue, Variables,
     http::GraphiQLSource,
     parser::{parse_query, types as ast},
 };
@@ -559,6 +559,8 @@ pub struct TaskGql {
     pub blocked_by_open: usize,
     pub created_at: u64,
     pub updated_at: u64,
+    pub start_at: Option<u64>,
+    pub due_at: Option<u64>,
     pub input: Option<Json<serde_json::Value>>,
     pub output_schema: Option<Json<serde_json::Value>>,
     pub result: Option<Json<serde_json::Value>>,
@@ -586,6 +588,8 @@ impl From<TaskRow> for TaskGql {
             blocked_by_open: t.blocked_by_open,
             created_at: t.created_at,
             updated_at: t.updated_at,
+            start_at: t.start_at,
+            due_at: t.due_at,
             input: t.input.map(Json),
             output_schema: t.output_schema.map(Json),
             result: t.result.map(Json),
@@ -726,6 +730,8 @@ pub struct CreateTaskInput {
     pub blocked_by: Option<Vec<String>>,
     pub cwd: Option<String>,
     pub assignee: Option<String>,
+    pub start_at: Option<u64>,
+    pub due_at: Option<u64>,
 }
 
 /// Input for editing mutable fields of an existing task.
@@ -739,6 +745,10 @@ pub struct UpdateTaskInput {
     pub cwd: Option<String>,
     pub parent: Option<String>,
     pub blocked_by: Option<Vec<String>>,
+    /// Planned start time (Unix epoch seconds). Omit to leave unchanged; pass `null` to clear.
+    pub start_at: MaybeUndefined<u64>,
+    /// Planned due / end time (Unix epoch seconds). Omit to leave unchanged; pass `null` to clear.
+    pub due_at: MaybeUndefined<u64>,
 }
 
 // MARK: Core Query
@@ -876,6 +886,14 @@ impl CoreQuery {
 // MARK: Core Mutation
 
 /// Core GraphQL mutations (projects, tasks).
+fn maybe_undefined_to_patch<T>(value: MaybeUndefined<T>) -> Option<Option<T>> {
+    match value {
+        MaybeUndefined::Undefined => None,
+        MaybeUndefined::Null => Some(None),
+        MaybeUndefined::Value(v) => Some(Some(v)),
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct CoreMutation;
 
@@ -983,6 +1001,8 @@ impl CoreMutation {
                 blocked_by: input.blocked_by.unwrap_or_default(),
                 cwd: input.cwd,
                 assignee: input.assignee,
+                start_at: input.start_at,
+                due_at: input.due_at,
                 ..StoreNewTask::default()
             })?;
             claim_task_attachments(&agents, &created.task.id, details_for_claim.as_deref());
@@ -1017,6 +1037,8 @@ impl CoreMutation {
                     cwd: input.cwd,
                     parent: input.parent,
                     blocked_by: input.blocked_by,
+                    start_at: maybe_undefined_to_patch(input.start_at),
+                    due_at: maybe_undefined_to_patch(input.due_at),
                 },
             )?;
             claim_task_attachments(&agents, &id, details_for_claim.as_deref());
@@ -1734,5 +1756,41 @@ mod tests {
         assert_eq!(projects.status, 200);
         let json: serde_json::Value = serde_json::from_str(&projects.body).expect("json");
         assert_eq!(json["data"]["projects"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn task_schedule_create_update_omit_clear_and_reject_invalid() {
+        let (_dir, schema) = test_schema();
+        let create = br#"{"query":"mutation { createTask(input: { title: \"Plan\", startAt: 1700000000, dueAt: 1700086400 }) { id startAt dueAt } }"}"#;
+        let resp = execute_http(&schema, create, None).await;
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        let json: serde_json::Value = serde_json::from_str(&resp.body).expect("json");
+        assert_eq!(json["data"]["createTask"][0]["id"], "t1");
+        assert_eq!(json["data"]["createTask"][0]["startAt"], 1_700_000_000);
+        assert_eq!(json["data"]["createTask"][0]["dueAt"], 1_700_086_400);
+
+        // Omitting startAt/dueAt keeps them untouched.
+        let rename = br#"{"query":"mutation { updateTask(input: { id: \"t1\", title: \"Plan v2\" }) { id title startAt dueAt } }"}"#;
+        let resp = execute_http(&schema, rename, None).await;
+        let json: serde_json::Value = serde_json::from_str(&resp.body).expect("json");
+        assert_eq!(json["data"]["updateTask"][0]["title"], "Plan v2");
+        assert_eq!(json["data"]["updateTask"][0]["startAt"], 1_700_000_000);
+        assert_eq!(json["data"]["updateTask"][0]["dueAt"], 1_700_086_400);
+
+        // Passing explicit null clears only the specified field.
+        let clear = br#"{"query":"mutation { updateTask(input: { id: \"t1\", startAt: null }) { id startAt dueAt } }"}"#;
+        let resp = execute_http(&schema, clear, None).await;
+        let json: serde_json::Value = serde_json::from_str(&resp.body).expect("json");
+        assert_eq!(
+            json["data"]["updateTask"][0]["startAt"],
+            serde_json::Value::Null
+        );
+        assert_eq!(json["data"]["updateTask"][0]["dueAt"], 1_700_086_400);
+
+        // Setting startAt > dueAt returns a GraphQL error.
+        let bad = br#"{"query":"mutation { updateTask(input: { id: \"t1\", startAt: 1700200000 }) { id } }"}"#;
+        let resp = execute_http(&schema, bad, None).await;
+        let json: serde_json::Value = serde_json::from_str(&resp.body).expect("json");
+        assert!(json["errors"].is_array(), "expected error: {}", resp.body);
     }
 }

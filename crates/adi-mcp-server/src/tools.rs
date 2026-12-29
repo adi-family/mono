@@ -325,7 +325,9 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
                         "items": { "type": "string" },
                         "description": "Optional ids of tasks that block this task."
                     },
-                    "assignee": { "type": "string" }
+                    "assignee": { "type": "string" },
+                    "start_at": { "type": "integer", "description": "Optional planned start time (Unix epoch seconds)." },
+                    "due_at": { "type": "integer", "description": "Optional planned due / end time (Unix epoch seconds)." }
                 },
                 "required": ["title"],
                 "additionalProperties": false
@@ -350,7 +352,9 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Replacement list of blocking task ids (pass [] to clear all)."
-                    }
+                    },
+                    "start_at": { "type": ["integer", "null"], "description": "Planned start time (Unix epoch seconds); pass null to clear." },
+                    "due_at": { "type": ["integer", "null"], "description": "Planned due / end time (Unix epoch seconds); pass null to clear." }
                 },
                 "required": ["id"],
                 "additionalProperties": false
@@ -612,6 +616,26 @@ fn opt_string_vec(args: &Value, field: &str) -> Option<Vec<String>> {
 
 fn opt_u64(args: &Value, field: &str, default: u64) -> u64 {
     args.get(field).and_then(Value::as_u64).unwrap_or(default)
+}
+
+fn opt_timestamp(args: &Value, field: &str) -> Result<Option<u64>> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            Error::InvalidArguments(format!("`{field}` must be a Unix timestamp (u64)"))
+        }),
+    }
+}
+
+#[allow(clippy::option_option)]
+fn opt_nullable_timestamp(args: &Value, field: &str) -> Result<Option<Option<u64>>> {
+    match args.get(field) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(v) => v.as_u64().map(|ts| Some(Some(ts))).ok_or_else(|| {
+            Error::InvalidArguments(format!("`{field}` must be a Unix timestamp (u64) or null"))
+        }),
+    }
 }
 
 fn base_id_str(base: &Value) -> Option<String> {
@@ -1069,6 +1093,8 @@ fn task_json(view: &TaskView) -> Value {
         "result": view.task.result,
         "created_at": view.task.created_at,
         "updated_at": view.task.updated_at,
+        "start_at": view.task.start_at,
+        "due_at": view.task.due_at,
     })
 }
 
@@ -1301,6 +1327,8 @@ fn handle_tasks_create(
         parent: parent.map(ToString::to_string),
         blocked_by,
         assignee: opt_str(args, "assignee").map(ToString::to_string),
+        start_at: opt_timestamp(args, "start_at")?,
+        due_at: opt_timestamp(args, "due_at")?,
         ..NewTask::default()
     })?;
     let summary = format!("Created task {}: {}", created.task.id, created.task.title);
@@ -1334,6 +1362,8 @@ fn handle_tasks_update(
             ));
         }
     };
+    let start_at = opt_nullable_timestamp(args, "start_at")?;
+    let due_at = opt_nullable_timestamp(args, "due_at")?;
     let patch = TaskPatch {
         title: opt_str(args, "title").map(ToString::to_string),
         details: opt_str(args, "details").map(ToString::to_string),
@@ -1342,6 +1372,8 @@ fn handle_tasks_update(
         cwd: None,
         parent: None,
         blocked_by,
+        start_at,
+        due_at,
     };
     let status = opt_str(args, "status").map(parse_status).transpose()?;
     let mut updated = if patch.title.is_some()
@@ -1349,6 +1381,8 @@ fn handle_tasks_update(
         || patch.tag.is_some()
         || patch.assignee.is_some()
         || patch.blocked_by.is_some()
+        || patch.start_at.is_some()
+        || patch.due_at.is_some()
     {
         ctx.tasks.update(id, patch)?
     } else {

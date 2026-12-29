@@ -68,7 +68,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     result         TEXT,
     workflow_run   TEXT,
     step_key       TEXT,
-    give_up_reason TEXT
+    give_up_reason TEXT,
+    start_at       INTEGER,
+    due_at         INTEGER
 );
 CREATE INDEX IF NOT EXISTS tasks_parent ON tasks (parent);
 CREATE INDEX IF NOT EXISTS tasks_project ON tasks (project);
@@ -124,13 +126,21 @@ INSERT OR IGNORE INTO task_comment_next_id (id, value) VALUES (1, 0);
 /// applied separately so there is exactly one `execute_batch` to get the ordering right against.
 const OUTBOX_SCHEMA: &str = adi_events::outbox::SCHEMA;
 
+/// Additive columns introduced after the initial `tasks` table schema. Checked via
+/// `PRAGMA table_info(tasks)` before running so opening an already-migrated database takes no
+/// writer lock.
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("start_at", "ALTER TABLE tasks ADD COLUMN start_at INTEGER"),
+    ("due_at", "ALTER TABLE tasks ADD COLUMN due_at INTEGER"),
+];
+
 /// The columns of a task, in the order [`row_to_task`] reads them and [`write_task`] binds them.
 const TASK_COLUMNS: &str = "id, title, details, status, project, cwd, parent, tag, assignee, \
                              created_at, updated_at, input, output_schema, result, workflow_run, \
-                             step_key, give_up_reason";
+                             step_key, give_up_reason, start_at, due_at";
 
 /// The parameters [`write_task`] binds, one for each of [`TASK_COLUMNS`].
-const TASK_PARAMS: &str = "?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17";
+const TASK_PARAMS: &str = "?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19";
 
 // One connection per thread per database — see adi-agents' `sessions.db` for the measurement that
 // justifies caching rather than opening fresh each call.
@@ -155,6 +165,7 @@ pub(crate) fn conn(path: &Path) -> Result<Rc<Connection>, Error> {
         connection
             .execute_batch(SCHEMA)
             .map_err(|e| sql_err("create the schema in", e))?;
+        apply_migrations(&connection)?;
         let seeded: bool = connection
             .query_row(COUNTERS_SEEDED, [], |row| row.get(0))
             .map_err(|e| sql_err("check the id counters in", e))?;
@@ -510,6 +521,8 @@ fn write_task(tx: &Connection, sql: &str, task: &Task) -> Result<(), Error> {
             task.workflow_run,
             task.step_key,
             task.give_up_reason,
+            task.start_at,
+            task.due_at,
         ],
     )
     .map_err(|e| match e.sqlite_error_code() {
@@ -542,7 +555,31 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         workflow_run: row.get(14)?,
         step_key: row.get(15)?,
         give_up_reason: row.get(16)?,
+        start_at: row.get(17)?,
+        due_at: row.get(18)?,
     })
+}
+
+/// Apply any missing additive columns on an existing `tasks` table. Inspects `table_info` first so
+/// steady-state opens never acquire a writer lock; tolerates a concurrent process adding the same
+/// column between the check and the `ALTER TABLE`.
+fn apply_migrations(conn: &Connection) -> Result<(), Error> {
+    let existing: std::collections::HashSet<String> = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(tasks)")
+            .map_err(|e| sql_err("inspect the task table schema in", e))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| sql_err("inspect the task table schema in", e))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| sql_err("inspect the task table schema in", e))?
+    };
+    for (col, sql) in MIGRATIONS {
+        if !existing.contains(*col) {
+            let _ = conn.execute(sql, []);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn task_exists(tx: &Connection, id: &str) -> Result<bool, Error> {

@@ -222,7 +222,8 @@ parent, a project, a tag and a working directory (`--cwd`, inherited by its subt
   now: open, with no open direct child and no open blocker. An open task with open children
   or open `blocked_by` dependencies is `blocked`.
   `add` prints the new id. `--parent <ID>` files a subtask; `--blocked-by <ID>` (repeatable)
-  adds blocking dependencies.
+  adds blocking dependencies; `--start-at` / `--due-at` set optional planned dates (Unix
+  seconds, `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM:SSZ`; pass `""` to `edit` to clear).
   `block <ID> --by <BLOCKER_ID>` and `unblock <ID> --by <BLOCKER_ID>` manage blocking
   dependencies (cycles across blockers and parent-child links are rejected).
   `complete` finishes a task. If the task declares an output shape, the call is

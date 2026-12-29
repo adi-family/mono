@@ -2326,6 +2326,10 @@ pub(crate) enum TasksCommand {
         blocked_by: Vec<String>,
         #[arg(long)]
         cwd: Option<String>,
+        #[arg(long = "start-at")]
+        start_at: Option<String>,
+        #[arg(long = "due-at")]
+        due_at: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -2352,6 +2356,10 @@ pub(crate) enum TasksCommand {
         remove_blocker: Vec<String>,
         #[arg(long)]
         cwd: Option<String>,
+        #[arg(long = "start-at")]
+        start_at: Option<String>,
+        #[arg(long = "due-at")]
+        due_at: Option<String>,
         #[arg(long)]
         json: bool,
     },

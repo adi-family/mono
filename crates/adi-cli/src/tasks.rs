@@ -44,6 +44,12 @@ pub(crate) enum TasksCommand {
         /// A subtask inherits it from its parent unless it states its own.
         #[arg(long)]
         cwd: Option<String>,
+        /// Optional planned start time (Unix seconds, `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM:SSZ`).
+        #[arg(long = "start-at")]
+        start_at: Option<String>,
+        /// Optional planned due / end time (Unix seconds, `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM:SSZ`).
+        #[arg(long = "due-at")]
+        due_at: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -75,6 +81,14 @@ pub(crate) enum TasksCommand {
         /// Where this task's work happens; pass an empty string to clear it.
         #[arg(long)]
         cwd: Option<String>,
+        /// Planned start time (Unix seconds, `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM:SSZ`); pass an
+        /// empty string to clear it.
+        #[arg(long = "start-at")]
+        start_at: Option<String>,
+        /// Planned due / end time (Unix seconds, `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM:SSZ`); pass an
+        /// empty string to clear it.
+        #[arg(long = "due-at")]
+        due_at: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -208,8 +222,18 @@ pub(crate) fn run_tasks(adi: Adi, command: TasksCommand) -> Result<(), String> {
             parent,
             blocked_by,
             cwd,
+            start_at,
+            due_at,
             json,
         } => {
+            let start_at = start_at
+                .as_deref()
+                .map(|raw| parse_schedule_arg("--start-at", raw))
+                .transpose()?;
+            let due_at = due_at
+                .as_deref()
+                .map(|raw| parse_schedule_arg("--due-at", raw))
+                .transpose()?;
             let task = store
                 .create_full(NewTask {
                     title,
@@ -219,6 +243,8 @@ pub(crate) fn run_tasks(adi: Adi, command: TasksCommand) -> Result<(), String> {
                     parent,
                     blocked_by,
                     cwd,
+                    start_at,
+                    due_at,
                     ..NewTask::default()
                 })
                 .map_err(|e| e.to_string())?;
@@ -249,6 +275,8 @@ pub(crate) fn run_tasks(adi: Adi, command: TasksCommand) -> Result<(), String> {
             add_blocker,
             remove_blocker,
             cwd,
+            start_at,
+            due_at,
             json,
         } => {
             // Every field is optional, so clap accepts a call naming none of them — and without
@@ -263,13 +291,23 @@ pub(crate) fn run_tasks(adi: Adi, command: TasksCommand) -> Result<(), String> {
                 cwd.as_deref(),
                 &add_blocker,
                 &remove_blocker,
+                start_at.as_deref(),
+                due_at.as_deref(),
             ) {
                 return Err(
                     "edit needs at least one of --title, --details, --tag, --assignee, \
-                     --parent, --cwd, --add-blocker, --remove-blocker"
+                     --parent, --cwd, --add-blocker, --remove-blocker, --start-at, --due-at"
                         .to_string(),
                 );
             }
+            let start_at = start_at
+                .as_deref()
+                .map(|raw| parse_schedule_patch("--start-at", raw))
+                .transpose()?;
+            let due_at = due_at
+                .as_deref()
+                .map(|raw| parse_schedule_patch("--due-at", raw))
+                .transpose()?;
             let blocked_by = if add_blocker.is_empty() && remove_blocker.is_empty() {
                 None
             } else {
@@ -291,6 +329,8 @@ pub(crate) fn run_tasks(adi: Adi, command: TasksCommand) -> Result<(), String> {
                         parent,
                         cwd,
                         blocked_by,
+                        start_at,
+                        due_at,
                     },
                 )
                 .map_err(|e| e.to_string())?;
@@ -497,6 +537,8 @@ fn edit_names_nothing(
     cwd: Option<&str>,
     add_blocker: &[String],
     remove_blocker: &[String],
+    start_at: Option<&str>,
+    due_at: Option<&str>,
 ) -> bool {
     title.is_none()
         && details.is_none()
@@ -506,6 +548,95 @@ fn edit_names_nothing(
         && cwd.is_none()
         && add_blocker.is_empty()
         && remove_blocker.is_empty()
+        && start_at.is_none()
+        && due_at.is_none()
+}
+
+/// Parse `--start-at` / `--due-at` on `edit`: empty string clears (`None`), non-empty parses as
+/// Unix seconds, `YYYY-MM-DD`, or UTC RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
+fn parse_schedule_patch(flag: &str, raw: &str) -> Result<Option<u64>, String> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    parse_schedule_arg(flag, raw).map(Some)
+}
+
+/// Parse a schedule timestamp argument: Unix epoch seconds, `YYYY-MM-DD` (UTC midnight), or
+/// `YYYY-MM-DDTHH:MM:SSZ`.
+fn parse_schedule_arg(flag: &str, raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if let Ok(ts) = s.parse::<u64>() {
+        return Ok(ts);
+    }
+    parse_iso_utc(s).ok_or_else(|| {
+        format!("{flag} expects Unix seconds, YYYY-MM-DD, or YYYY-MM-DDTHH:MM:SSZ (got {raw:?})")
+    })
+}
+
+fn parse_iso_utc(raw: &str) -> Option<u64> {
+    let (date_part, time_part) = match raw.split_once('T').or_else(|| raw.split_once(' ')) {
+        Some((date, time)) => (date, Some(time)),
+        None => (raw, None),
+    };
+    let mut date_parts = date_part.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: u32 = date_parts.next()?.parse().ok()?;
+    let day: u32 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hour, min, sec) = match time_part {
+        None => (0u64, 0u64, 0u64),
+        Some(time_raw) => {
+            let utc = time_raw
+                .strip_suffix('Z')
+                .or_else(|| time_raw.strip_suffix('z'))?;
+            let core = utc.split('.').next()?;
+            let mut parts = core.split(':');
+            let parsed_hour: u64 = parts.next()?.parse().ok()?;
+            let parsed_min: u64 = parts.next()?.parse().ok()?;
+            let parsed_sec: u64 = parts.next().unwrap_or("0").parse().ok()?;
+            if parts.next().is_some() || parsed_hour > 23 || parsed_min > 59 || parsed_sec > 59 {
+                return None;
+            }
+            (parsed_hour, parsed_min, parsed_sec)
+        }
+    };
+    // Howard Hinnant's `days_from_civil` (proleptic Gregorian, 1970-01-01 = 0).
+    let adj_year = year - i64::from(month <= 2);
+    let era = adj_year.div_euclid(400);
+    let yoe = adj_year.rem_euclid(400) as u64;
+    let adj_month = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * adj_month + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
+fn format_schedule_utc(ts: u64) -> String {
+    let days = (ts / 86_400) as i64;
+    let rem = ts % 86_400;
+    // Howard Hinnant's `civil_from_days`.
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let doe = shifted.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let year_base = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = year_base + i64::from(month <= 2);
+    if rem == 0 {
+        format!("{year:04}-{month:02}-{day:02}")
+    } else {
+        let hour = rem / 3600;
+        let min = (rem % 3600) / 60;
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}Z")
+    }
 }
 
 /// Print a task in the compact human CLI format.
@@ -560,6 +691,12 @@ fn task_meta_line(task: &TaskView) -> String {
     }
     if !task.blocks.is_empty() {
         meta.push(format!("blocks: {}", task.blocks.join(", ")));
+    }
+    if let Some(start_at) = task.task.start_at {
+        meta.push(format!("start: {}", format_schedule_utc(start_at)));
+    }
+    if let Some(due_at) = task.task.due_at {
+        meta.push(format!("due: {}", format_schedule_utc(due_at)));
     }
     if let Some(reason) = &task.task.give_up_reason {
         meta.push(format!("gave up: {reason}"));
@@ -660,6 +797,8 @@ mod tests {
             add_blocker,
             remove_blocker,
             cwd,
+            start_at,
+            due_at,
             ..
         } = parse(&["edit", "task-1"])
         else {
@@ -674,6 +813,8 @@ mod tests {
             cwd.as_deref(),
             &add_blocker,
             &remove_blocker,
+            start_at.as_deref(),
+            due_at.as_deref(),
         ));
 
         let TasksCommand::Edit {
@@ -685,6 +826,8 @@ mod tests {
             add_blocker,
             remove_blocker,
             cwd,
+            start_at,
+            due_at,
             ..
         } = parse(&["edit", "task-1", "--title", "New title"])
         else {
@@ -699,6 +842,8 @@ mod tests {
             cwd.as_deref(),
             &add_blocker,
             &remove_blocker,
+            start_at.as_deref(),
+            due_at.as_deref(),
         ));
 
         let TasksCommand::Edit {
@@ -710,6 +855,8 @@ mod tests {
             add_blocker,
             remove_blocker,
             cwd,
+            start_at,
+            due_at,
             ..
         } = parse(&["edit", "task-1", "--add-blocker", "task-2"])
         else {
@@ -724,6 +871,52 @@ mod tests {
             cwd.as_deref(),
             &add_blocker,
             &remove_blocker,
+            start_at.as_deref(),
+            due_at.as_deref(),
         ));
+
+        let TasksCommand::Edit {
+            title,
+            details,
+            tag,
+            assignee,
+            parent,
+            add_blocker,
+            remove_blocker,
+            cwd,
+            start_at,
+            due_at,
+            ..
+        } = parse(&["edit", "task-1", "--start-at", "2026-12-29"])
+        else {
+            panic!("expected edit");
+        };
+        assert!(!edit_names_nothing(
+            title.as_deref(),
+            details.as_deref(),
+            tag.as_deref(),
+            assignee.as_deref(),
+            parent.as_deref(),
+            cwd.as_deref(),
+            &add_blocker,
+            &remove_blocker,
+            start_at.as_deref(),
+            due_at.as_deref(),
+        ));
+    }
+
+    #[test]
+    fn schedule_arg_parses_unix_iso_and_formats_utc() {
+        assert_eq!(
+            parse_schedule_arg("--start-at", "1700000000").unwrap(),
+            1_700_000_000
+        );
+        let day = parse_schedule_arg("--start-at", "2026-12-29").unwrap();
+        assert_eq!(format_schedule_utc(day), "2026-12-29");
+        let dt = parse_schedule_arg("--due-at", "2026-12-29T14:30:00Z").unwrap();
+        assert_eq!(dt - day, 14 * 3600 + 30 * 60);
+        assert_eq!(format_schedule_utc(dt), "2026-12-29T14:30Z");
+        assert_eq!(parse_schedule_patch("--due-at", "").unwrap(), None);
+        assert!(parse_schedule_arg("--start-at", "not-a-date").is_err());
     }
 }

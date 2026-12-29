@@ -77,7 +77,7 @@ pub use task::{
 use task::{
     ParentChange, TasksDoc, blocks_by_blocker, children_by_parent, clean, count_open_blockers,
     descendants, effective_status, max_num_for_key, normalize_blockers, project_key,
-    waits_on_reaches,
+    validate_schedule, waits_on_reaches,
 };
 
 /// The config module (`~/.adi/mono/tasks`) the tracker persists under.
@@ -411,11 +411,14 @@ impl Tasks {
             blocked_by,
             cwd,
             assignee,
+            start_at,
+            due_at,
             input,
             output_schema,
             workflow_run,
             step_key,
         } = new;
+        validate_schedule(start_at, due_at)?;
         let view = self.with_doc(move |doc| {
             let parent = clean(parent);
             if let Some(pid) = parent.as_deref()
@@ -481,6 +484,8 @@ impl Tasks {
                 assignee: clean(assignee),
                 created_at: now,
                 updated_at: now,
+                start_at,
+                due_at,
                 input,
                 output_schema,
                 result: None,
@@ -740,6 +745,13 @@ impl Tasks {
             } else {
                 None
             };
+            if let Some(start_at) = patch.start_at {
+                task.start_at = start_at;
+            }
+            if let Some(due_at) = patch.due_at {
+                task.due_at = due_at;
+            }
+            validate_schedule(task.start_at, task.due_at)?;
             task.updated_at = now_unix();
 
             // Validate the resulting combined waits-on graph (returning Err discards `doc`).
@@ -2157,6 +2169,8 @@ mod tests {
             cwd: Some("~/repos/thing".into()),
             parent: None,
             blocked_by: None,
+            start_at: Some(Some(1_700_000_000)),
+            due_at: Some(Some(1_700_086_400)),
         };
         put(&mut doc, store.update("t1", edited).expect("update"));
         check("update", &doc);
@@ -3301,5 +3315,142 @@ mod tests {
         assert!(dep.task.blocked_by.is_empty());
         assert_eq!(dep.blocked_by_open, 0);
         assert_eq!(dep.effective, EffectiveStatus::Ready);
+    }
+
+    #[test]
+    fn schedule_create_update_clear_and_validation() {
+        let store = scratch("schedule-validation");
+
+        assert!(matches!(
+            store.create_full(NewTask {
+                title: "Backwards".into(),
+                start_at: Some(2000),
+                due_at: Some(1000),
+                ..NewTask::default()
+            }),
+            Err(Error::InvalidSchedule)
+        ));
+
+        let created = store
+            .create_full(NewTask {
+                title: "Planned".into(),
+                start_at: Some(1_700_000_000),
+                due_at: Some(1_700_086_400),
+                ..NewTask::default()
+            })
+            .expect("create scheduled task");
+        assert_eq!(created.task.start_at, Some(1_700_000_000));
+        assert_eq!(created.task.due_at, Some(1_700_086_400));
+
+        // Omitting schedule fields in update leaves them intact.
+        let renamed = store
+            .update(
+                &created.task.id,
+                TaskPatch {
+                    title: Some("Planned v2".into()),
+                    ..TaskPatch::default()
+                },
+            )
+            .expect("rename keeps schedule");
+        assert_eq!(renamed.task.start_at, Some(1_700_000_000));
+        assert_eq!(renamed.task.due_at, Some(1_700_086_400));
+
+        // Moving start_at after existing due_at is rejected.
+        assert!(matches!(
+            store.update(
+                &created.task.id,
+                TaskPatch {
+                    start_at: Some(Some(1_700_200_000)),
+                    ..TaskPatch::default()
+                }
+            ),
+            Err(Error::InvalidSchedule)
+        ));
+
+        // Clearing start_at while keeping due_at succeeds, then clearing due_at too.
+        let cleared_start = store
+            .update(
+                &created.task.id,
+                TaskPatch {
+                    start_at: Some(None),
+                    ..TaskPatch::default()
+                },
+            )
+            .expect("clear start_at");
+        assert_eq!(cleared_start.task.start_at, None);
+        assert_eq!(cleared_start.task.due_at, Some(1_700_086_400));
+
+        let cleared_both = store
+            .update(
+                &created.task.id,
+                TaskPatch {
+                    due_at: Some(None),
+                    ..TaskPatch::default()
+                },
+            )
+            .expect("clear due_at");
+        assert_eq!(cleared_both.task.start_at, None);
+        assert_eq!(cleared_both.task.due_at, None);
+    }
+
+    #[test]
+    fn migrates_pre_schedule_sqlite_table_without_losing_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "adi-tasks-migrate-schedule-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_dir = dir.join("tasks");
+        std::fs::create_dir_all(&db_dir).expect("mkdir");
+        let db_path = db_dir.join("tasks.db");
+        {
+            let conn = Connection::open(&db_path).expect("open raw db");
+            conn.execute_batch(
+                "CREATE TABLE tasks (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    details TEXT,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    project TEXT,
+                    cwd TEXT,
+                    parent TEXT,
+                    tag TEXT,
+                    assignee TEXT,
+                    created_at INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    input TEXT,
+                    output_schema TEXT,
+                    result TEXT,
+                    workflow_run TEXT,
+                    step_key TEXT,
+                    give_up_reason TEXT
+                );
+                INSERT INTO tasks (id, title, status, created_at, updated_at)
+                VALUES ('t1', 'Legacy task', 'open', 1700000000, 1700000000);",
+            )
+            .expect("seed old schema");
+        }
+        db::forget_connections();
+        let store = Tasks::with_config(Config::with_root(dir.clone()));
+        let legacy = store.get("t1").expect("read migrated task");
+        assert_eq!(legacy.task.title, "Legacy task");
+        assert_eq!(legacy.task.start_at, None);
+        assert_eq!(legacy.task.due_at, None);
+
+        let scheduled = store
+            .update(
+                "t1",
+                TaskPatch {
+                    start_at: Some(Some(1_700_000_000)),
+                    due_at: Some(Some(1_700_086_400)),
+                    ..TaskPatch::default()
+                },
+            )
+            .expect("schedule migrated task");
+        assert_eq!(scheduled.task.start_at, Some(1_700_000_000));
+        assert_eq!(scheduled.task.due_at, Some(1_700_086_400));
+        db::forget_connections();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -878,6 +878,8 @@ pub struct TaskGql {
     pub blocked_by_open: usize,
     pub created_at: u64,
     pub updated_at: u64,
+    pub start_at: Option<u64>,
+    pub due_at: Option<u64>,
     pub input: Option<Json<serde_json::Value>>,
     pub output_schema: Option<Json<serde_json::Value>>,
     pub result: Option<Json<serde_json::Value>>,
@@ -994,6 +996,8 @@ pub struct CreateTaskInput {
     pub blocked_by: Option<Vec<String>>,
     pub cwd: Option<String>,
     pub assignee: Option<String>,
+    pub start_at: Option<u64>,
+    pub due_at: Option<u64>,
 }
 ```
 
@@ -1012,6 +1016,8 @@ pub struct UpdateTaskInput {
     pub cwd: Option<String>,
     pub parent: Option<String>,
     pub blocked_by: Option<Vec<String>>,
+    pub start_at: MaybeUndefined<u64>,
+    pub due_at: MaybeUndefined<u64>,
 }
 ```
 
@@ -1025,8 +1031,6 @@ pub struct CoreQuery;
 ```
 
 ### struct `CoreMutation`
-
-Core GraphQL mutations (projects, tasks).
 
 ```rust
 #[derive(Debug, Default)]
@@ -8347,6 +8351,10 @@ pub struct TaskRow {
     pub blocked_by_open: usize,
     pub created_at: u64,
     pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at: Option<u64>,
     #[serde(default)]
     pub input: Option<serde_json::Value>,
     #[serde(default)]
@@ -8393,6 +8401,10 @@ pub struct NewTask {
     pub cwd: Option<String>,
     #[serde(default)]
     pub assignee: Option<String>,
+    #[serde(default)]
+    pub start_at: Option<u64>,
+    #[serde(default)]
+    pub due_at: Option<u64>,
 }
 ```
 
@@ -8418,6 +8430,10 @@ pub struct UpdateTask {
     pub parent: Option<String>,
     #[serde(default)]
     pub blocked_by: Option<Vec<String>>,
+    #[serde( default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_opt_u64" )]
+    pub start_at: Option<Option<u64>>,
+    #[serde( default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_opt_u64" )]
+    pub due_at: Option<Option<u64>>,
 }
 ```
 

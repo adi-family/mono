@@ -45,8 +45,10 @@ export type CreateTaskInput = {
   blockedBy?: Array<string> | null | undefined;
   cwd?: string | null | undefined;
   details?: string | null | undefined;
+  dueAt?: number | null | undefined;
   parent?: string | null | undefined;
   project?: string | null | undefined;
+  startAt?: number | null | undefined;
   tag?: string | null | undefined;
   title: string;
 };
@@ -119,8 +121,12 @@ export type UpdateTaskInput = {
   blockedBy?: Array<string> | null | undefined;
   cwd?: string | null | undefined;
   details?: string | null | undefined;
+  /** Planned due / end time (Unix epoch seconds). Omit to leave unchanged; pass `null` to clear. */
+  dueAt?: number | null | undefined;
   id: string;
   parent?: string | null | undefined;
+  /** Planned start time (Unix epoch seconds). Omit to leave unchanged; pass `null` to clear. */
+  startAt?: number | null | undefined;
   tag?: string | null | undefined;
   title?: string | null | undefined;
 };

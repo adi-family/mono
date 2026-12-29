@@ -41,6 +41,12 @@ pub struct TaskRow {
     pub blocked_by_open: usize,
     pub created_at: u64,
     pub updated_at: u64,
+    /// Optional planned start time (Unix epoch seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_at: Option<u64>,
+    /// Optional planned due / end time (Unix epoch seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at: Option<u64>,
     /// The input a run picking this up was given — a workflow's `ctx.task` most often. `None` for
     /// an ordinary task, whose instructions are [`details`](Self::details) alone.
     #[serde(default)]
@@ -93,6 +99,12 @@ pub struct NewTask {
     /// Optional assignee (agent or person name).
     #[serde(default)]
     pub assignee: Option<String>,
+    /// Optional planned start time (Unix epoch seconds).
+    #[serde(default)]
+    pub start_at: Option<u64>,
+    /// Optional planned due / end time (Unix epoch seconds).
+    #[serde(default)]
+    pub due_at: Option<u64>,
 }
 
 /// Request body editing a task's mutable fields — `POST /api/tasks/update`. Absent (`None`) fields
@@ -116,6 +128,30 @@ pub struct UpdateTask {
     /// Replacement list of blocking task ids; omit to leave unchanged, `[]` to clear all.
     #[serde(default)]
     pub blocked_by: Option<Vec<String>>,
+    /// Planned start time (Unix epoch seconds); omit to leave unchanged, `null` to clear.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_opt_u64"
+    )]
+    pub start_at: Option<Option<u64>>,
+    /// Planned due / end time (Unix epoch seconds); omit to leave unchanged, `null` to clear.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_opt_u64"
+    )]
+    pub due_at: Option<Option<u64>>,
+}
+
+/// Deserialize an optional nullable `u64` field so JSON distinguishes an absent field (`None`)
+/// from an explicit `null` (`Some(None)`) or a timestamp (`Some(Some(ts))`).
+#[allow(clippy::option_option)]
+fn deserialize_opt_opt_u64<'de, D>(deserializer: D) -> Result<Option<Option<u64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<u64>::deserialize(deserializer)?))
 }
 
 /// Request body for `POST /api/tasks/blockers/add` and `POST /api/tasks/blockers/remove`.

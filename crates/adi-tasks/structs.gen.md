@@ -70,6 +70,7 @@ pub enum Error {
     NotOpen(String),
     CommentNotFound(String),
     EmptyComment,
+    InvalidSchedule,
 }
 ```
 
@@ -232,6 +233,10 @@ pub struct Task {
     pub created_at: u64,
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<serde_json::Value>,
@@ -334,6 +339,8 @@ pub struct NewTask {
     pub blocked_by: Vec<String>,
     pub cwd: Option<String>,
     pub assignee: Option<String>,
+    pub start_at: Option<u64>,
+    pub due_at: Option<u64>,
     pub input: Option<serde_json::Value>,
     pub output_schema: Option<serde_json::Value>,
     pub workflow_run: Option<String>,
@@ -355,6 +362,8 @@ pub struct TaskPatch {
     pub cwd: Option<String>,
     pub parent: Option<String>,
     pub blocked_by: Option<Vec<String>>,
+    pub start_at: Option<Option<u64>>,
+    pub due_at: Option<Option<u64>>,
 }
 ```
 

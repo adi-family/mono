@@ -125,6 +125,12 @@ pub struct Task {
     pub created_at: u64,
     /// Last-update time (Unix epoch seconds).
     pub updated_at: u64,
+    /// Optional planned start time (Unix epoch seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_at: Option<u64>,
+    /// Optional planned due / end time (Unix epoch seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at: Option<u64>,
     /// The input a run picking up this task was given — set once, at creation, by whatever filed
     /// it (a workflow's `ctx.task`, most often). `None` for an ordinary task nobody handed
     /// structured input: its instructions are [`details`](Self::details) alone.
@@ -258,6 +264,8 @@ impl TaskView {
                 assignee: None,
                 created_at: 1_700_000_000,
                 updated_at: 1_700_000_000,
+                start_at: None,
+                due_at: None,
                 input: None,
                 output_schema: None,
                 result: None,
@@ -382,6 +390,10 @@ pub struct NewTask {
     /// Optional assignee, set at creation rather than through a later
     /// [`update`](crate::Tasks::update) — a workflow step is usually created already assigned.
     pub assignee: Option<String>,
+    /// Optional planned start time (Unix epoch seconds).
+    pub start_at: Option<u64>,
+    /// Optional planned due / end time (Unix epoch seconds).
+    pub due_at: Option<u64>,
     /// The input a run picking this up is given.
     pub input: Option<serde_json::Value>,
     /// The JSON Schema a result must satisfy to complete this task.
@@ -411,6 +423,22 @@ pub struct TaskPatch {
     pub parent: Option<String>,
     /// Replacement list of blocking task ids; `None` leaves unchanged, `Some(vec![])` clears all.
     pub blocked_by: Option<Vec<String>>,
+    /// New planned start time (Unix epoch seconds); `None` leaves unchanged, `Some(None)` clears.
+    pub start_at: Option<Option<u64>>,
+    /// New planned due / end time (Unix epoch seconds); `None` leaves unchanged, `Some(None)`
+    /// clears.
+    pub due_at: Option<Option<u64>>,
+}
+
+/// Validate a task's planned schedule: when both endpoints are set, `start_at` must not follow
+/// `due_at`.
+pub(crate) fn validate_schedule(start_at: Option<u64>, due_at: Option<u64>) -> crate::Result<()> {
+    if let (Some(start), Some(due)) = (start_at, due_at)
+        && start > due
+    {
+        return Err(crate::Error::InvalidSchedule);
+    }
+    Ok(())
 }
 
 /// A resolved, validated parent change to apply to a task.

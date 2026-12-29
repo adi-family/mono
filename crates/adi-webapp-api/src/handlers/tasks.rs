@@ -95,6 +95,8 @@ pub fn create_task(store: &Tasks, agents: Option<&Agents>, body: &[u8]) -> Respo
                 blocked_by: req.blocked_by,
                 cwd: req.cwd,
                 assignee: req.assignee,
+                start_at: req.start_at,
+                due_at: req.due_at,
                 ..StoreNewTask::default()
             })?;
             if let Some(agents) = agents {
@@ -124,6 +126,8 @@ pub fn update_task(store: &Tasks, agents: Option<&Agents>, body: &[u8]) -> Respo
                     cwd: req.cwd,
                     parent: req.parent,
                     blocked_by: req.blocked_by,
+                    start_at: req.start_at,
+                    due_at: req.due_at,
                 },
             )?;
             if let Some(agents) = agents {
@@ -524,6 +528,8 @@ pub(crate) fn task_row(view: &TaskView) -> TaskRow {
         blocked_by_open: view.blocked_by_open,
         created_at: task.created_at,
         updated_at: task.updated_at,
+        start_at: task.start_at,
+        due_at: task.due_at,
         input: task.input.clone(),
         output_schema: task.output_schema.clone(),
         result: task.result.clone(),
@@ -545,7 +551,8 @@ impl From<&TaskStoreError> for Response {
             | TaskStoreError::InvalidOutputSchema(_)
             | TaskStoreError::ResultRequired
             | TaskStoreError::ResultInvalid { .. }
-            | TaskStoreError::EmptyComment => 400,
+            | TaskStoreError::EmptyComment
+            | TaskStoreError::InvalidSchedule => 400,
             TaskStoreError::ReopenFirst
             | TaskStoreError::DuplicateStepId(_)
             | TaskStoreError::NotOpen(_) => 409,
@@ -642,6 +649,23 @@ mod tests {
             ]
         );
         assert!(extract_task_attachment_ids("no attachments here").is_empty());
+    }
+
+    #[test]
+    fn rest_update_task_distinguishes_absent_null_and_timestamp() {
+        let omit: UpdateTask = serde_json::from_str(r#"{"id":"t1","title":"x"}"#).unwrap();
+        assert_eq!(omit.start_at, None);
+        assert_eq!(omit.due_at, None);
+
+        let clear: UpdateTask = serde_json::from_str(r#"{"id":"t1","start_at":null}"#).unwrap();
+        assert_eq!(clear.start_at, Some(None));
+        assert_eq!(clear.due_at, None);
+
+        let set: UpdateTask =
+            serde_json::from_str(r#"{"id":"t1","start_at":1700000000,"due_at":1700086400}"#)
+                .unwrap();
+        assert_eq!(set.start_at, Some(Some(1_700_000_000)));
+        assert_eq!(set.due_at, Some(Some(1_700_086_400)));
     }
 }
 

@@ -182,6 +182,8 @@ input CreateTaskInput {
 	blockedBy: [String!]
 	cwd: String
 	assignee: String
+	startAt: Int
+	dueAt: Int
 }
 
 """
@@ -758,6 +760,8 @@ type Task {
 	blockedByOpen: Int!
 	createdAt: Int!
 	updatedAt: Int!
+	startAt: Int
+	dueAt: Int
 	input: JSON
 	outputSchema: JSON
 	result: JSON
@@ -835,6 +839,14 @@ input UpdateTaskInput {
 	cwd: String
 	parent: String
 	blockedBy: [String!]
+	"""
+	Planned start time (Unix epoch seconds). Omit to leave unchanged; pass `null` to clear.
+	"""
+	startAt: Int
+	"""
+	Planned due / end time (Unix epoch seconds). Omit to leave unchanged; pass `null` to clear.
+	"""
+	dueAt: Int
 }
 
 """
