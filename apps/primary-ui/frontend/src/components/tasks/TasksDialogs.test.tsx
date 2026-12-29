@@ -11,7 +11,8 @@ import { readFilesSource, setFilesSource } from "../../lib/files-source";
 import { readKnowledgeSources, setKnowledgeSource } from "../../lib/knowledge-source";
 import { createMachineChoice } from "../../lib/machine-choice";
 import { createMachineSources } from "../../lib/machine-sources";
-import type { WholeTaskRow } from "../../lib/tasks";
+import { sourceKey } from "../../lib/app-chat-sources";
+import type { TaskRow, WholeTaskRow } from "../../lib/tasks";
 import { readTasksSource, readTasksSources, setTasksSource } from "../../lib/tasks-source";
 import { TasksDialogs, type TaskFormDialogState } from "./TasksDialogs";
 
@@ -23,6 +24,9 @@ const task: WholeTaskRow = {
   tag: "docs",
   cwd: "~/repo",
   parent: "T-9",
+  blocked_by: [],
+  blocks: [],
+  blocked_by_open: 0,
   status: "open",
   effective: "ready",
   children_total: 0,
@@ -43,6 +47,8 @@ class FakeNode {
   href?: string;
   target?: string;
   "aria-label"?: string;
+  "data-slot"?: string;
+  "data-task-id"?: string;
   parentNode?: FakeNode;
   children: FakeNode[] = [];
   listeners: { type: string; listener: (event: object) => void }[] = [];
@@ -87,6 +93,15 @@ class FakeNode {
     }
     return undefined;
   }
+  findAll(matches: (node: FakeNode) => boolean): FakeNode[] {
+    return this.children.flatMap((child) => [
+      ...(matches(child) ? [child] : []),
+      ...child.findAll(matches),
+    ]);
+  }
+  get props(): Record<string, (event: object) => void> {
+    return Object.entries(this).find(([key]) => key.startsWith("__reactProps$"))![1];
+  }
   async fire(type: string, fields = {}) {
     const event = { type, target: this, button: 0, preventDefault() {}, ...fields };
     await act(async () => {
@@ -113,7 +128,8 @@ async function openDialog(
     refusal = null,
     source,
     busy = false,
-  }: { refusal?: string | null; source?: string; busy?: boolean } = {},
+    allTasks = [],
+  }: { refusal?: string | null; source?: string; busy?: boolean; allTasks?: TaskRow[] } = {},
 ) {
   const document = {
     nodeType: 9,
@@ -161,7 +177,7 @@ async function openDialog(
         givingUpTask={undefined}
         deletingTask={undefined}
         projectOptionsBySource={new Map()}
-        rawTasksBySource={new Map()}
+        rawTasksBySource={new Map([[sourceKey(source), allTasks]])}
         busy={busy}
         error={error}
         onClearError={() => setError(null)}
@@ -229,6 +245,18 @@ async function openDialog(
       await form.fire("click");
     },
     link: () => get("a link", (node) => node.tagName === "a"),
+    findAll: (matches: (node: FakeNode) => boolean) => page.findAll(matches),
+    async openBlockerMenu() {
+      const input = get("a blocker input", (node) => node["data-slot"] === "task-blocker-input");
+      await act(async () => input.props.onFocus({}));
+    },
+    async pickBlocker(id: string) {
+      const opt = get(
+        `a blocker option ${id}`,
+        (node) => node["data-slot"] === "task-blocker-option" && node["data-task-id"] === id,
+      );
+      await opt.fire("click");
+    },
     save: () => get("a form", (node) => node.tagName === "form").fire("submit"),
   };
 }
@@ -269,6 +297,54 @@ test("a new task is created from what the form holds", async (context) => {
   await dialog.save();
   assert.deepEqual(dialog.sent, [{ create: { title: "Write the notes", parent: "T-9" } }]);
   assert.equal(dialog.isOpen(), false);
+});
+
+test("create and edit forms allow selecting and clearing blocked_by tasks while excluding self", async (context) => {
+  const candidates: TaskRow[] = [
+    task,
+    {
+      ...task,
+      id: "T-2",
+      title: "Build schema",
+      blocked_by: [],
+      blocks: [],
+      blocked_by_open: 0,
+    },
+    {
+      ...task,
+      id: "T-3",
+      title: "Deploy API",
+      blocked_by: [],
+      blocks: [],
+      blocked_by_open: 0,
+    },
+  ];
+
+  // Create mode with blocker picked
+  const createDialog = await openDialog(context, { mode: "create" }, { allTasks: candidates });
+  await createDialog.fill("title", "Wire UI");
+  await createDialog.openBlockerMenu();
+  await createDialog.pickBlocker("T-2");
+  await createDialog.save();
+  assert.deepEqual(createDialog.sent, [{ create: { title: "Wire UI", blocked_by: ["T-2"] } }]);
+
+  // Edit mode excludes self from options and sends [] when all blockers are removed
+  const editDialog = await openDialog(
+    context,
+    { mode: "edit", task: { ...task, blocked_by: ["T-2"] } },
+    { allTasks: candidates },
+  );
+  await editDialog.openBlockerMenu();
+  const optionIds = editDialog
+    .findAll((node) => node["data-slot"] === "task-blocker-option")
+    .map((node) => node["data-task-id"]);
+  assert.equal(optionIds.includes("T-1"), false);
+  assert.equal(optionIds.includes("T-2"), true);
+  assert.equal(optionIds.includes("T-3"), true);
+
+  await editDialog.click("Remove blocker T-2");
+  await editDialog.save();
+  assert.deepEqual(editDialog.sent, [{ update: { id: "T-1", blocked_by: [] } }]);
 });
 
 test("text can be selected past the edge of the form, and only a click outside closes it", async (context) => {

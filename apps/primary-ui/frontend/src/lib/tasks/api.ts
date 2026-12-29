@@ -1,4 +1,5 @@
 import {
+  AddTaskBlockerDocument,
   AddTaskCommentDocument,
   ArchiveTaskDocument,
   CompleteTaskDocument,
@@ -8,6 +9,7 @@ import {
   GiveUpTaskDocument,
   LegacyTasksWorkspaceDocument,
   ProjectsDocument,
+  RemoveTaskBlockerDocument,
   ReopenTaskDocument,
   TaskBodiesDocument,
   TaskByIdDocument,
@@ -92,6 +94,19 @@ export const wholeTaskKey = (source: string | undefined, id: string | null) =>
 export const taskBodiesKey = (source?: string) => ["tasks-bodies", source ?? ""] as const;
 export const taskProjectsKey = (source?: string) => ["tasks-projects", source ?? ""] as const;
 
+function normalizeTaskRow<T extends TaskRow>(task: T): T {
+  return {
+    ...task,
+    blocked_by: Array.isArray(task.blocked_by) ? task.blocked_by : [],
+    blocks: Array.isArray(task.blocks) ? task.blocks : [],
+    blocked_by_open: typeof task.blocked_by_open === "number" ? task.blocked_by_open : 0,
+  };
+}
+
+function normalizeTasksState(state: TasksState): TasksState {
+  return { tasks: state.tasks.map(normalizeTaskRow) };
+}
+
 /** Leaves the keys of what a list does not ask for out, so that they read as not loaded. */
 function mapTaskFragment(task: TaskListFieldsFragment): TaskRow {
   return {
@@ -102,10 +117,13 @@ function mapTaskFragment(task: TaskListFieldsFragment): TaskRow {
     project: task.project,
     cwd: task.cwd,
     parent: task.parent,
+    blocked_by: Array.isArray(task.blockedBy) ? task.blockedBy : [],
+    blocks: Array.isArray(task.blocks) ? task.blocks : [],
     tag: task.tag,
     assignee: task.assignee,
     children_total: task.childrenTotal,
     children_open: task.childrenOpen,
+    blocked_by_open: typeof task.blockedByOpen === "number" ? task.blockedByOpen : 0,
     created_at: task.createdAt,
     updated_at: task.updatedAt,
     output_schema: task.outputSchema,
@@ -213,7 +231,7 @@ export const loadTasksWorkspace =
           loadSettingsProjects(source)({ signal }),
         ]);
         return {
-          tasks: tasksRes.tasks,
+          tasks: tasksRes.tasks.map(normalizeTaskRow),
           counts: conversationsRes.counts,
           runningAgents: conversationsRes.running_agents ?? {},
           projects,
@@ -232,7 +250,9 @@ export const loadTasks =
     } catch (cause) {
       // Older paired machines may not expose /api/graphql yet.
       if (isRemoteGraphqlUnavailable(source, cause)) {
-        return tasksRequest<TasksState>(source, "/tasks", undefined, signal);
+        return normalizeTasksState(
+          await tasksRequest<TasksState>(source, "/tasks", undefined, signal),
+        );
       }
       throw cause;
     }
@@ -248,7 +268,7 @@ export const loadTask =
       if (isRemoteGraphqlUnavailable(source, cause)) {
         const { tasks } = await tasksRequest<TasksState>(source, "/tasks", undefined, signal);
         const task = tasks.find((candidate) => candidate.id === id);
-        return task ? { ...task, details: task.details ?? null } : null;
+        return task ? normalizeTaskRow({ ...task, details: task.details ?? null }) : null;
       }
       throw cause;
     }
@@ -342,11 +362,13 @@ export async function createTask(
   input: NewTaskInput,
 ): Promise<TasksState> {
   try {
-    const data = await graphqlRequest(source, CreateTaskDocument, { input });
+    const { blocked_by, ...rest } = input;
+    const gqlInput = blocked_by !== undefined ? { ...rest, blockedBy: blocked_by } : rest;
+    const data = await graphqlRequest(source, CreateTaskDocument, { input: gqlInput });
     return { tasks: data.createTask.map(mapTaskFragment) };
   } catch (cause) {
     if (isRemoteGraphqlUnavailable(source, cause)) {
-      return tasksRequest<TasksState>(source, "/tasks/create", input);
+      return normalizeTasksState(await tasksRequest<TasksState>(source, "/tasks/create", input));
     }
     throw cause;
   }
@@ -357,11 +379,55 @@ export async function updateTask(
   input: UpdateTaskInput,
 ): Promise<TasksState> {
   try {
-    const data = await graphqlRequest(source, UpdateTaskDocument, { input });
+    const { blocked_by, ...rest } = input;
+    const gqlInput = blocked_by !== undefined ? { ...rest, blockedBy: blocked_by } : rest;
+    const data = await graphqlRequest(source, UpdateTaskDocument, { input: gqlInput });
     return { tasks: data.updateTask.map(mapTaskFragment) };
   } catch (cause) {
     if (isRemoteGraphqlUnavailable(source, cause)) {
-      return tasksRequest<TasksState>(source, "/tasks/update", input);
+      return normalizeTasksState(await tasksRequest<TasksState>(source, "/tasks/update", input));
+    }
+    throw cause;
+  }
+}
+
+export async function addTaskBlocker(
+  source: string | undefined,
+  id: string,
+  blockerId: string,
+): Promise<TasksState> {
+  try {
+    const data = await graphqlRequest(source, AddTaskBlockerDocument, { id, blockerId });
+    return { tasks: data.addTaskBlocker.map(mapTaskFragment) };
+  } catch (cause) {
+    if (isRemoteGraphqlUnavailable(source, cause)) {
+      return normalizeTasksState(
+        await tasksRequest<TasksState>(source, "/tasks/blockers/add", {
+          id,
+          blocker_id: blockerId,
+        }),
+      );
+    }
+    throw cause;
+  }
+}
+
+export async function removeTaskBlocker(
+  source: string | undefined,
+  id: string,
+  blockerId: string,
+): Promise<TasksState> {
+  try {
+    const data = await graphqlRequest(source, RemoveTaskBlockerDocument, { id, blockerId });
+    return { tasks: data.removeTaskBlocker.map(mapTaskFragment) };
+  } catch (cause) {
+    if (isRemoteGraphqlUnavailable(source, cause)) {
+      return normalizeTasksState(
+        await tasksRequest<TasksState>(source, "/tasks/blockers/remove", {
+          id,
+          blocker_id: blockerId,
+        }),
+      );
     }
     throw cause;
   }
@@ -381,10 +447,12 @@ export async function completeTask(
     return { tasks: data.completeTask.map(mapTaskFragment) };
   } catch (cause) {
     if (isRemoteGraphqlUnavailable(source, cause)) {
-      return tasksRequest<TasksState>(
-        source,
-        "/tasks/complete",
-        result === undefined ? { id } : { id, result },
+      return normalizeTasksState(
+        await tasksRequest<TasksState>(
+          source,
+          "/tasks/complete",
+          result === undefined ? { id } : { id, result },
+        ),
       );
     }
     throw cause;
@@ -397,7 +465,7 @@ export async function reopenTask(source: string | undefined, id: string): Promis
     return { tasks: data.reopenTask.map(mapTaskFragment) };
   } catch (cause) {
     if (isRemoteGraphqlUnavailable(source, cause)) {
-      return tasksRequest<TasksState>(source, "/tasks/reopen", { id });
+      return normalizeTasksState(await tasksRequest<TasksState>(source, "/tasks/reopen", { id }));
     }
     throw cause;
   }
@@ -413,7 +481,9 @@ export async function archiveTask(
     return { tasks: data.archiveTask.map(mapTaskFragment) };
   } catch (cause) {
     if (isRemoteGraphqlUnavailable(source, cause)) {
-      return tasksRequest<TasksState>(source, "/tasks/archive", { id, cascade });
+      return normalizeTasksState(
+        await tasksRequest<TasksState>(source, "/tasks/archive", { id, cascade }),
+      );
     }
     throw cause;
   }
@@ -429,7 +499,9 @@ export async function giveUpTask(
     return { tasks: data.giveUpTask.map(mapTaskFragment) };
   } catch (cause) {
     if (isRemoteGraphqlUnavailable(source, cause)) {
-      return tasksRequest<TasksState>(source, "/tasks/give-up", { id, reason });
+      return normalizeTasksState(
+        await tasksRequest<TasksState>(source, "/tasks/give-up", { id, reason }),
+      );
     }
     throw cause;
   }
@@ -441,7 +513,7 @@ export async function deleteTask(source: string | undefined, id: string): Promis
     return { tasks: data.deleteTask.map(mapTaskFragment) };
   } catch (cause) {
     if (isRemoteGraphqlUnavailable(source, cause)) {
-      return tasksRequest<TasksState>(source, "/tasks/delete", { id });
+      return normalizeTasksState(await tasksRequest<TasksState>(source, "/tasks/delete", { id }));
     }
     throw cause;
   }

@@ -2,11 +2,13 @@ import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import {
+  addTaskBlocker,
   archiveTask,
   completeTask,
   createTask,
   deleteTask,
   giveUpTask,
+  removeTaskBlocker,
   reopenTask,
   taskBodiesKey,
   tasksWorkspaceKey,
@@ -24,15 +26,21 @@ export function useTaskActions() {
   const pending = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [blockerError, setBlockerError] = useState<string | null>(null);
 
   async function runAction(
     source: string | undefined,
     action: () => Promise<TasksState>,
+    errorTarget: "general" | "blocker" = "general",
   ): Promise<TasksState | null> {
     if (pending.current) return null;
     pending.current = true;
     setBusy(true);
-    setError(null);
+    if (errorTarget === "blocker") {
+      setBlockerError(null);
+    } else {
+      setError(null);
+    }
     const key = tasksWorkspaceKey(source);
     try {
       const next = await action();
@@ -47,7 +55,12 @@ export function useTaskActions() {
       void cache.invalidateQueries({ queryKey: key });
       return next;
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "The task action failed. Try again.");
+      const message = cause instanceof Error ? cause.message : "The task action failed. Try again.";
+      if (errorTarget === "blocker") {
+        setBlockerError(message);
+      } else {
+        setError(message);
+      }
       return null;
     } finally {
       pending.current = false;
@@ -78,9 +91,18 @@ export function useTaskActions() {
   return {
     busy,
     error,
-    clearError: () => setError(null),
+    blockerError,
+    clearError: () => {
+      setError(null);
+      setBlockerError(null);
+    },
+    clearBlockerError: () => setBlockerError(null),
     create,
     update,
+    addBlocker: (source: string | undefined, id: string, blockerId: string) =>
+      runAction(source, () => addTaskBlocker(source, id, blockerId), "blocker"),
+    removeBlocker: (source: string | undefined, id: string, blockerId: string) =>
+      runAction(source, () => removeTaskBlocker(source, id, blockerId), "blocker"),
     complete: (source: string | undefined, id: string, result?: unknown) =>
       runAction(source, () => completeTask(source, id, result)),
     reopen: (source: string | undefined, id: string) =>

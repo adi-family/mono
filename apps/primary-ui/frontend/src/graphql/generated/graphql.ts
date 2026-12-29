@@ -1610,10 +1610,13 @@ export type TaskListFieldsFragment = {
   project: string | null;
   cwd: string | null;
   parent: string | null;
+  blockedBy: Array<string>;
+  blocks: Array<string>;
   tag: string | null;
   assignee: string | null;
   childrenTotal: number;
   childrenOpen: number;
+  blockedByOpen: number;
   createdAt: number;
   updatedAt: number;
   outputSchema: unknown;
@@ -1632,10 +1635,13 @@ export type TaskFieldsFragment = {
   project: string | null;
   cwd: string | null;
   parent: string | null;
+  blockedBy: Array<string>;
+  blocks: Array<string>;
   tag: string | null;
   assignee: string | null;
   childrenTotal: number;
   childrenOpen: number;
+  blockedByOpen: number;
   createdAt: number;
   updatedAt: number;
   outputSchema: unknown;
@@ -1654,10 +1660,13 @@ export type TasksQuery = {
     project: string | null;
     cwd: string | null;
     parent: string | null;
+    blockedBy: Array<string>;
+    blocks: Array<string>;
     tag: string | null;
     assignee: string | null;
     childrenTotal: number;
     childrenOpen: number;
+    blockedByOpen: number;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -1677,10 +1686,13 @@ export type TasksWorkspaceQuery = {
     project: string | null;
     cwd: string | null;
     parent: string | null;
+    blockedBy: Array<string>;
+    blocks: Array<string>;
     tag: string | null;
     assignee: string | null;
     childrenTotal: number;
     childrenOpen: number;
+    blockedByOpen: number;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -1709,10 +1721,13 @@ export type LegacyTasksWorkspaceQuery = {
     project: string | null;
     cwd: string | null;
     parent: string | null;
+    blockedBy: Array<string>;
+    blocks: Array<string>;
     tag: string | null;
     assignee: string | null;
     childrenTotal: number;
     childrenOpen: number;
+    blockedByOpen: number;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -1746,10 +1761,13 @@ export type TaskByIdQuery = {
     project: string | null;
     cwd: string | null;
     parent: string | null;
+    blockedBy: Array<string>;
+    blocks: Array<string>;
     tag: string | null;
     assignee: string | null;
     childrenTotal: number;
     childrenOpen: number;
+    blockedByOpen: number;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -1829,10 +1847,13 @@ export type CreateTaskMutation = {
     project: string | null;
     cwd: string | null;
     parent: string | null;
+    blockedBy: Array<string>;
+    blocks: Array<string>;
     tag: string | null;
     assignee: string | null;
     childrenTotal: number;
     childrenOpen: number;
+    blockedByOpen: number;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -1854,10 +1875,13 @@ export type UpdateTaskMutation = {
     project: string | null;
     cwd: string | null;
     parent: string | null;
+    blockedBy: Array<string>;
+    blocks: Array<string>;
     tag: string | null;
     assignee: string | null;
     childrenTotal: number;
     childrenOpen: number;
+    blockedByOpen: number;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -1880,10 +1904,13 @@ export type CompleteTaskMutation = {
     project: string | null;
     cwd: string | null;
     parent: string | null;
+    blockedBy: Array<string>;
+    blocks: Array<string>;
     tag: string | null;
     assignee: string | null;
     childrenTotal: number;
     childrenOpen: number;
+    blockedByOpen: number;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -1905,10 +1932,13 @@ export type ReopenTaskMutation = {
     project: string | null;
     cwd: string | null;
     parent: string | null;
+    blockedBy: Array<string>;
+    blocks: Array<string>;
     tag: string | null;
     assignee: string | null;
     childrenTotal: number;
     childrenOpen: number;
+    blockedByOpen: number;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -1931,10 +1961,13 @@ export type ArchiveTaskMutation = {
     project: string | null;
     cwd: string | null;
     parent: string | null;
+    blockedBy: Array<string>;
+    blocks: Array<string>;
     tag: string | null;
     assignee: string | null;
     childrenTotal: number;
     childrenOpen: number;
+    blockedByOpen: number;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -1957,10 +1990,13 @@ export type GiveUpTaskMutation = {
     project: string | null;
     cwd: string | null;
     parent: string | null;
+    blockedBy: Array<string>;
+    blocks: Array<string>;
     tag: string | null;
     assignee: string | null;
     childrenTotal: number;
     childrenOpen: number;
+    blockedByOpen: number;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -1982,10 +2018,13 @@ export type DeleteTaskMutation = {
     project: string | null;
     cwd: string | null;
     parent: string | null;
+    blockedBy: Array<string>;
+    blocks: Array<string>;
     tag: string | null;
     assignee: string | null;
     childrenTotal: number;
     childrenOpen: number;
+    blockedByOpen: number;
     createdAt: number;
     updatedAt: number;
     outputSchema: unknown;
@@ -2022,6 +2061,64 @@ export type DeleteTaskCommentMutation = {
     author: string | null;
     body: string;
     createdAt: number;
+  }>;
+};
+
+export type AddTaskBlockerMutationVariables = Exact<{
+  id: string;
+  blockerId: string;
+}>;
+
+export type AddTaskBlockerMutation = {
+  addTaskBlocker: Array<{
+    id: string;
+    title: string;
+    status: string;
+    effective: string;
+    project: string | null;
+    cwd: string | null;
+    parent: string | null;
+    blockedBy: Array<string>;
+    blocks: Array<string>;
+    tag: string | null;
+    assignee: string | null;
+    childrenTotal: number;
+    childrenOpen: number;
+    blockedByOpen: number;
+    createdAt: number;
+    updatedAt: number;
+    outputSchema: unknown;
+    giveUpReason: string | null;
+    workflowRun: string | null;
+  }>;
+};
+
+export type RemoveTaskBlockerMutationVariables = Exact<{
+  id: string;
+  blockerId: string;
+}>;
+
+export type RemoveTaskBlockerMutation = {
+  removeTaskBlocker: Array<{
+    id: string;
+    title: string;
+    status: string;
+    effective: string;
+    project: string | null;
+    cwd: string | null;
+    parent: string | null;
+    blockedBy: Array<string>;
+    blocks: Array<string>;
+    tag: string | null;
+    assignee: string | null;
+    childrenTotal: number;
+    childrenOpen: number;
+    blockedByOpen: number;
+    createdAt: number;
+    updatedAt: number;
+    outputSchema: unknown;
+    giveUpReason: string | null;
+    workflowRun: string | null;
   }>;
 };
 
@@ -2312,10 +2409,13 @@ export const TaskListFieldsFragmentDoc = new TypedDocumentString(
   project
   cwd
   parent
+  blockedBy
+  blocks
   tag
   assignee
   childrenTotal
   childrenOpen
+  blockedByOpen
   createdAt
   updatedAt
   outputSchema
@@ -2341,10 +2441,13 @@ export const TaskFieldsFragmentDoc = new TypedDocumentString(
   project
   cwd
   parent
+  blockedBy
+  blocks
   tag
   assignee
   childrenTotal
   childrenOpen
+  blockedByOpen
   createdAt
   updatedAt
   outputSchema
@@ -3687,10 +3790,13 @@ export const TasksDocument = new TypedDocumentString(`
   project
   cwd
   parent
+  blockedBy
+  blocks
   tag
   assignee
   childrenTotal
   childrenOpen
+  blockedByOpen
   createdAt
   updatedAt
   outputSchema
@@ -3727,10 +3833,13 @@ fragment TaskListFields on Task {
   project
   cwd
   parent
+  blockedBy
+  blocks
   tag
   assignee
   childrenTotal
   childrenOpen
+  blockedByOpen
   createdAt
   updatedAt
   outputSchema
@@ -3766,10 +3875,13 @@ fragment TaskListFields on Task {
   project
   cwd
   parent
+  blockedBy
+  blocks
   tag
   assignee
   childrenTotal
   childrenOpen
+  blockedByOpen
   createdAt
   updatedAt
   outputSchema
@@ -3793,10 +3905,13 @@ export const TaskByIdDocument = new TypedDocumentString(`
   project
   cwd
   parent
+  blockedBy
+  blocks
   tag
   assignee
   childrenTotal
   childrenOpen
+  blockedByOpen
   createdAt
   updatedAt
   outputSchema
@@ -3882,10 +3997,13 @@ export const CreateTaskDocument = new TypedDocumentString(`
   project
   cwd
   parent
+  blockedBy
+  blocks
   tag
   assignee
   childrenTotal
   childrenOpen
+  blockedByOpen
   createdAt
   updatedAt
   outputSchema
@@ -3906,10 +4024,13 @@ export const UpdateTaskDocument = new TypedDocumentString(`
   project
   cwd
   parent
+  blockedBy
+  blocks
   tag
   assignee
   childrenTotal
   childrenOpen
+  blockedByOpen
   createdAt
   updatedAt
   outputSchema
@@ -3930,10 +4051,13 @@ export const CompleteTaskDocument = new TypedDocumentString(`
   project
   cwd
   parent
+  blockedBy
+  blocks
   tag
   assignee
   childrenTotal
   childrenOpen
+  blockedByOpen
   createdAt
   updatedAt
   outputSchema
@@ -3954,10 +4078,13 @@ export const ReopenTaskDocument = new TypedDocumentString(`
   project
   cwd
   parent
+  blockedBy
+  blocks
   tag
   assignee
   childrenTotal
   childrenOpen
+  blockedByOpen
   createdAt
   updatedAt
   outputSchema
@@ -3978,10 +4105,13 @@ export const ArchiveTaskDocument = new TypedDocumentString(`
   project
   cwd
   parent
+  blockedBy
+  blocks
   tag
   assignee
   childrenTotal
   childrenOpen
+  blockedByOpen
   createdAt
   updatedAt
   outputSchema
@@ -4002,10 +4132,13 @@ export const GiveUpTaskDocument = new TypedDocumentString(`
   project
   cwd
   parent
+  blockedBy
+  blocks
   tag
   assignee
   childrenTotal
   childrenOpen
+  blockedByOpen
   createdAt
   updatedAt
   outputSchema
@@ -4026,10 +4159,13 @@ export const DeleteTaskDocument = new TypedDocumentString(`
   project
   cwd
   parent
+  blockedBy
+  blocks
   tag
   assignee
   childrenTotal
   childrenOpen
+  blockedByOpen
   createdAt
   updatedAt
   outputSchema
@@ -4060,4 +4196,61 @@ export const DeleteTaskCommentDocument = new TypedDocumentString(`
     `) as unknown as TypedDocumentString<
   DeleteTaskCommentMutation,
   DeleteTaskCommentMutationVariables
+>;
+export const AddTaskBlockerDocument = new TypedDocumentString(`
+    mutation AddTaskBlocker($id: String!, $blockerId: String!) {
+  addTaskBlocker(id: $id, blockerId: $blockerId) {
+    ...TaskListFields
+  }
+}
+    fragment TaskListFields on Task {
+  id
+  title
+  status
+  effective
+  project
+  cwd
+  parent
+  blockedBy
+  blocks
+  tag
+  assignee
+  childrenTotal
+  childrenOpen
+  blockedByOpen
+  createdAt
+  updatedAt
+  outputSchema
+  giveUpReason
+  workflowRun
+}`) as unknown as TypedDocumentString<AddTaskBlockerMutation, AddTaskBlockerMutationVariables>;
+export const RemoveTaskBlockerDocument = new TypedDocumentString(`
+    mutation RemoveTaskBlocker($id: String!, $blockerId: String!) {
+  removeTaskBlocker(id: $id, blockerId: $blockerId) {
+    ...TaskListFields
+  }
+}
+    fragment TaskListFields on Task {
+  id
+  title
+  status
+  effective
+  project
+  cwd
+  parent
+  blockedBy
+  blocks
+  tag
+  assignee
+  childrenTotal
+  childrenOpen
+  blockedByOpen
+  createdAt
+  updatedAt
+  outputSchema
+  giveUpReason
+  workflowRun
+}`) as unknown as TypedDocumentString<
+  RemoveTaskBlockerMutation,
+  RemoveTaskBlockerMutationVariables
 >;

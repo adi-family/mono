@@ -47,6 +47,15 @@ export function buildTaskIndex(
       else if (childStatus === "open" || childStatus === "blocked") subsOpen += 1;
     }
     const uiStatus = uiStatusOf(task);
+    const blockedBy = task.blocked_by ?? [];
+    const blocks = task.blocks ?? [];
+    const blockedByOpen =
+      typeof task.blocked_by_open === "number"
+        ? task.blocked_by_open
+        : blockedBy.reduce((count, blockerId) => {
+            const blocker = byId.get(taskKey(task.source, blockerId));
+            return blocker && blocker.status === "open" ? count + 1 : count;
+          }, 0);
     enrichedById.set(key, {
       key,
       row: task,
@@ -57,6 +66,9 @@ export function buildTaskIndex(
       subsPct: subsTotal > 0 ? Math.round((subsDone / subsTotal) * 100) : 0,
       subsLabel: subsTotal > 0 ? `${subsDone}/${subsTotal}` : "",
       hasSubs: subsTotal > 0,
+      blockedByCount: blockedBy.length,
+      blockedByOpen,
+      blocksCount: blocks.length,
       chats: chatCounts[key] ?? 0,
       runningAgents: [...(runningAgents[key] ?? [])],
     });
@@ -253,6 +265,21 @@ export function formatAssignees(assignees: readonly string[]): string {
   return parseAssignees(assignees.join(",")).join(", ");
 }
 
+/** Normalize a list of task IDs into a sorted, deduplicated array of non-empty IDs. */
+export function normalizeTaskIds(ids?: readonly string[] | null): string[] {
+  if (!ids || ids.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of ids) {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  out.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return out;
+}
+
 /**
  * The fields an edit form holds differently from the row it was filled from. A save sends no
  * others: the server leaves an absent field alone, so what an agent changed in it while the form
@@ -260,7 +287,7 @@ export function formatAssignees(assignees: readonly string[]): string {
  */
 export function changedTaskFields(
   opened: TaskRow,
-  form: Required<Omit<UpdateTaskInput, "id">>,
+  form: Required<Omit<UpdateTaskInput, "id" | "blocked_by">> & { blocked_by?: readonly string[] },
 ): Omit<UpdateTaskInput, "id"> {
   // A textarea gives `\r\n` back as `\n`, also when nothing was typed into it.
   const textOf = (value?: string | null) => (value ?? "").replace(/\r\n?/g, "\n").trim();
@@ -271,6 +298,14 @@ export function changedTaskFields(
   }
   const assignee = formatAssignees(parseAssignees(form.assignee));
   if (assignee !== formatAssignees(parseAssignees(opened.assignee))) changed.assignee = assignee;
+  if (form.blocked_by !== undefined) {
+    const nextBlockedBy = normalizeTaskIds(form.blocked_by);
+    const prevBlockedBy = normalizeTaskIds(opened.blocked_by);
+    const same =
+      nextBlockedBy.length === prevBlockedBy.length &&
+      nextBlockedBy.every((id, index) => id === prevBlockedBy[index]);
+    if (!same) changed.blocked_by = nextBlockedBy;
+  }
   return changed;
 }
 

@@ -1,9 +1,19 @@
-import { ArrowDown, ArrowUp, Folder, ListTree, MessageSquare, Network, User } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  CircleMinus,
+  Folder,
+  ListTree,
+  MessageSquare,
+  Network,
+  User,
+} from "lucide-react";
 
 import { Button, cn } from "@design-system/ui";
 
 import { sourceName } from "../../lib/app-chat-sources";
 import {
+  blockedReasonSummary,
   formatFullTimestamp,
   formatRelativeAge,
   type EnrichedTask,
@@ -189,6 +199,24 @@ export function TasksTableView({
                               className="size-3 shrink-0"
                             />
                             <span className="truncate">{item.row.assignee}</span>
+                          </span>
+                        )}
+                        {item.blockedByOpen > 0 && (
+                          <span
+                            data-slot="task-row-blocked-by"
+                            title={blockedReasonSummary(item) ?? undefined}
+                            className="inline-flex shrink-0 items-center gap-1 font-sans text-[#D96B43] tabular-nums dark:text-[#F08A66]"
+                          >
+                            <CircleMinus
+                              aria-hidden="true"
+                              strokeWidth={1.5}
+                              className="size-3 shrink-0"
+                            />
+                            <span>
+                              {item.blockedByOpen === 1
+                                ? "1 blocker"
+                                : `${item.blockedByOpen} blockers`}
+                            </span>
                           </span>
                         )}
                       </span>

@@ -23,7 +23,25 @@ interface StoredTask {
   assignee?: string;
   result?: unknown;
   status?: "open" | "done";
+  blockedBy?: string[];
   updatedAt?: number;
+}
+
+interface ServerTaskRow {
+  id: string;
+  title: string;
+  details?: string;
+  assignee?: string;
+  result?: unknown;
+  status: string;
+  effective: string;
+  blockedBy: string[];
+  blocks: string[];
+  childrenTotal: number;
+  childrenOpen: number;
+  blockedByOpen: number;
+  createdAt: number;
+  updatedAt: number;
 }
 
 interface StoredTaskConversationCount {
@@ -37,20 +55,63 @@ class FakeServer {
   readonly answers: { operation: string; body: string }[] = [];
   private asked = 0;
   private readonly held = new Map<string, Promise<string | undefined>>();
-  private readonly tasks: { id: string; updatedAt: number }[];
+  private readonly tasks: ServerTaskRow[];
   private readonly conversationCounts: StoredTaskConversationCount[];
 
   constructor(tasks: StoredTask[], conversationCounts: StoredTaskConversationCount[] = []) {
     this.tasks = tasks.map((task) => ({
       status: "open",
       effective: task.status === "done" ? "done" : "ready",
+      blockedBy: [...(task.blockedBy ?? [])].sort(),
+      blocks: [],
       childrenTotal: 0,
       childrenOpen: 0,
+      blockedByOpen: 0,
       createdAt: 1_700_000_000,
       updatedAt: 1_700_000_000,
       ...task,
     }));
+    this.recomputeDependencies();
     this.conversationCounts = conversationCounts;
+  }
+
+  private recomputeDependencies() {
+    const byId = new Map(this.tasks.map((task) => [task.id, task]));
+    const blocksMap = new Map<string, string[]>();
+    for (const task of this.tasks) {
+      task.blockedBy = [...new Set(task.blockedBy)].sort();
+      for (const blockerId of task.blockedBy) {
+        const list = blocksMap.get(blockerId) ?? [];
+        list.push(task.id);
+        blocksMap.set(blockerId, list);
+      }
+    }
+    for (const task of this.tasks) {
+      task.blocks = (blocksMap.get(task.id) ?? []).sort();
+      task.blockedByOpen = task.blockedBy.filter(
+        (blockerId) => byId.get(blockerId)?.status === "open",
+      ).length;
+      if (task.status === "done") task.effective = "done";
+      else if (task.status === "archived") task.effective = "archived";
+      else task.effective = task.childrenOpen > 0 || task.blockedByOpen > 0 ? "blocked" : "ready";
+    }
+  }
+
+  private wouldCreateCycle(id: string, blockerId: string): boolean {
+    if (id === blockerId) return true;
+    const byId = new Map(this.tasks.map((task) => [task.id, task]));
+    const stack = [blockerId];
+    const visited = new Set<string>();
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      if (current === id) return true;
+      if (visited.has(current)) continue;
+      visited.add(current);
+      for (const next of byId.get(current)?.blockedBy ?? []) {
+        stack.push(next);
+      }
+    }
+    return false;
   }
 
   /** Keeps the answers to `operation` back until the returned function is called. */
@@ -68,6 +129,7 @@ class FakeServer {
   change(id: string, changes: object) {
     const task = this.find(id)!;
     Object.assign(task, changes, { updatedAt: task.updatedAt + 60 });
+    this.recomputeDependencies();
     return this.tasks;
   }
 
@@ -90,6 +152,20 @@ class FakeServer {
     completeTask: ({ id, result }: { id: string; result?: unknown }) =>
       this.change(id, { status: "done", effective: "done", result }),
     updateTask: ({ input: { id, ...changes } }: { input: StoredTask }) => this.change(id, changes),
+    addTaskBlocker: ({ id, blockerId }: { id: string; blockerId: string }) => {
+      const task = this.find(id);
+      const blocker = this.find(blockerId);
+      if (!task || !blocker) throw new Error(`no task with id "${!task ? id : blockerId}"`);
+      if (this.wouldCreateCycle(id, blockerId)) {
+        throw new Error("adding that blocker would create a dependency cycle");
+      }
+      return this.change(id, { blockedBy: [...task.blockedBy, blockerId] });
+    },
+    removeTaskBlocker: ({ id, blockerId }: { id: string; blockerId: string }) => {
+      const task = this.find(id);
+      if (!task) throw new Error(`no task with id "${id}"`);
+      return this.change(id, { blockedBy: task.blockedBy.filter((item) => item !== blockerId) });
+    },
     addTaskComment: ({ id, body }: { id: string; body: string }) => {
       // It counts as a change of the task, as it does on a node.
       this.change(id, {});
@@ -286,6 +362,10 @@ async function openTasks(context: TestContext, server: FakeServer, address = "/t
     /** What the pane of the selected task says. */
     detail: () =>
       get("a pane", (node) => node.attributes["data-region"] === "task-detail").textContent,
+    detailStatus: () =>
+      get("a status pill", (node) => node.attributes["data-slot"] === "task-detail-status")
+        .attributes["data-status"],
+    findAll: (matches: (node: FakeNode) => boolean) => page.findAll(matches),
     text: () => page.textContent,
     /** Reads what the page shows again, as its polls do. */
     async refresh() {
@@ -325,6 +405,24 @@ async function openTasks(context: TestContext, server: FakeServer, address = "/t
     async search(text: string) {
       const input = get("a search", (node) => node.attributes["aria-label"] === "Search tasks");
       await act(async () => input.props.onChange({ target: { value: text } }));
+      await server.settle();
+    },
+    async searchBlockers(text: string) {
+      const input = get(
+        "a blocker search",
+        (node) => node.attributes["data-slot"] === "task-blocker-search",
+      );
+      await act(async () => input.props.onChange({ target: { value: text } }));
+      await server.settle();
+    },
+    async pickBlockerCandidate(id: string) {
+      const candidate = get(
+        `a blocker candidate ${id}`,
+        (node) =>
+          node.attributes["data-slot"] === "task-blocker-candidate" &&
+          node.attributes["data-task-id"] === id,
+      );
+      await candidate.click();
       await server.settle();
     },
     /** What the open form holds as the task's details. */
@@ -648,4 +746,80 @@ test("multi-machine tasks stay usable when one selected machine is offline", asy
   assert.deepEqual(page.listed(), ["T-1"]);
   assert.match(page.text(), /Local healthy task/);
   assert.match(page.text(), /Couldn’t load tasks from studio/);
+});
+
+test("blocked_by dependencies can be added, navigated, removed, and surface cycle errors", async (context) => {
+  const server = new FakeServer([
+    { id: "T-1", title: "Foundation work", details: "Step one" },
+    { id: "T-2", title: "Dependent work", details: "Step two", blockedBy: ["T-1"] },
+    { id: "T-3", title: "Done prerequisite", details: "Already finished", status: "done" },
+  ]);
+  const page = await openTasks(context, server, "/tasks/T-2");
+
+  // T-2 is blocked by T-1 (open), so detail pane shows Blocked status and T-1 in Blocked by.
+  assert.equal(page.detailStatus(), "blocked");
+  assert.match(page.detail(), /Blocked by.*1 open.*Foundation work.*Open.*T-1/s);
+
+  // Switch to Board view to verify blocked column card shows the open blocker indicator.
+  await page.click("Board");
+  const blockedCard = page.card("T-2");
+  const [blockerTag] = blockedCard.findAll(
+    (node) => node.attributes["data-slot"] === "task-card-blocked-by",
+  );
+  assert.ok(blockerTag);
+  assert.equal(blockerTag.textContent, "1 blocker");
+
+  // Open T-2 again in detail, click blocker T-1 to navigate to it, and verify Blocks section.
+  await page.select("T-2");
+  const [blockerRow] = page.findAll(
+    (node) =>
+      node.attributes["data-slot"] === "task-detail-blocker" &&
+      node.attributes["data-blocker-id"] === "T-1",
+  );
+  assert.ok(blockerRow);
+  const [blockerLink] = blockerRow.findAll((node) => node.tagName === "button");
+  await blockerLink.click();
+  await server.settle();
+  assert.match(page.detail(), /Foundation work/);
+  assert.match(page.detail(), /Blocks.*1.*Dependent work.*Blocked.*T-2/s);
+
+  // Attempting to make T-1 blocked by T-2 creates a cycle and surfaces the server error cleanly.
+  await page.click("Add blocker");
+  // Self (T-1) is excluded from candidates.
+  const candidateIds = page
+    .findAll((node) => node.attributes["data-slot"] === "task-blocker-candidate")
+    .map((node) => node.attributes["data-task-id"]);
+  assert.equal(candidateIds.includes("T-1"), false);
+  assert.equal(candidateIds.includes("T-2"), true);
+  await page.searchBlockers("Dependent");
+  await page.pickBlockerCandidate("T-2");
+  assert.equal(server.asksFor("AddTaskBlocker"), 1);
+  const [blockerError] = page.findAll(
+    (node) => node.attributes["data-slot"] === "task-blocker-error",
+  );
+  assert.ok(blockerError);
+  assert.match(blockerError.textContent, /dependency cycle/);
+
+  // Navigate to T-2 via the Blocks link and remove T-1 as a blocker -> T-2 becomes open again.
+  const [blocksItem] = page.findAll(
+    (node) =>
+      node.attributes["data-slot"] === "task-detail-blocks-item" &&
+      node.attributes["data-blocked-id"] === "T-2",
+  );
+  await blocksItem.click();
+  await server.settle();
+  assert.equal(page.detailStatus(), "blocked");
+
+  // Add T-3 (done) as a blocker: excluded after adding, doesn't block by itself once T-1 is removed.
+  await page.click("Add blocker");
+  await page.searchBlockers("T-3");
+  await page.pickBlockerCandidate("T-3");
+  assert.equal(server.asksFor("AddTaskBlocker"), 2);
+  assert.match(page.detail(), /Done prerequisite.*Done.*T-3/s);
+
+  // Remove open blocker T-1 -> T-2 transitions from blocked to open while T-3 stays resolved.
+  await page.click("Remove blocker T-1");
+  assert.equal(server.asksFor("RemoveTaskBlocker"), 1);
+  assert.equal(page.detailStatus(), "open");
+  assert.match(page.detail(), /Blocked by.*1 resolved.*Done prerequisite.*Done.*T-3/s);
 });

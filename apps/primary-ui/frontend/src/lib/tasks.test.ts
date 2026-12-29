@@ -8,11 +8,14 @@ import { buildSchema, parse, type SelectionSetNode } from "graphql";
 import * as generated from "../graphql/generated/graphql";
 import { markRemoteGraphqlUnavailable, resetRemoteGraphqlCache } from "./graphql-client";
 import {
+  addTaskBlocker,
+  blockedReasonSummary,
   boardColumnsFor,
   buildTaskIndex,
   canDropTaskInStatus,
   changedTaskFields,
   collectProjectOptions,
+  createTask,
   defaultTaskFilters,
   defaultTaskSort,
   filterTasks,
@@ -25,10 +28,12 @@ import {
   loadTaskBodies,
   loadTasksWorkspace,
   NO_PROJECT_VALUE,
+  removeTaskBlocker,
   toggleStatusFilter,
   toggleTaskSort,
   uiStatusOf,
   UNASSIGNED_VALUE,
+  updateTask,
   type TaskBodies,
   type TaskRow,
 } from "./tasks";
@@ -39,6 +44,9 @@ function makeTask(overrides: Partial<TaskRow> & Pick<TaskRow, "id" | "title">): 
     effective: "ready",
     children_total: 0,
     children_open: 0,
+    blocked_by: [],
+    blocks: [],
+    blocked_by_open: 0,
     created_at: 1_700_000_000,
     updated_at: 1_700_000_000,
     ...overrides,
@@ -390,6 +398,65 @@ test("an edit form gives only the fields that differ from the row it was filled 
     changedTaskFields(opened, { ...form, details: "Done", assignee: "b, a", cwd: "~/repo" }),
     { details: "Done", assignee: "b, a", cwd: "~/repo" },
   );
+
+  // `blocked_by` diffing: ignores order, sends sorted array when changed, sends [] when cleared.
+  const blocked = makeTask({ id: "T-2", title: "Blocked", blocked_by: ["T-1", "T-3"] });
+  assert.deepEqual(
+    changedTaskFields(blocked, {
+      ...form,
+      title: "Blocked",
+      details: "",
+      assignee: "",
+      tag: "",
+      parent: "",
+      blocked_by: ["T-3", "T-1"],
+    }),
+    {},
+  );
+  assert.deepEqual(
+    changedTaskFields(blocked, {
+      ...form,
+      title: "Blocked",
+      details: "",
+      assignee: "",
+      tag: "",
+      parent: "",
+      blocked_by: ["T-4", "T-1"],
+    }),
+    {
+      blocked_by: ["T-1", "T-4"],
+    },
+  );
+  assert.deepEqual(
+    changedTaskFields(blocked, {
+      ...form,
+      title: "Blocked",
+      details: "",
+      assignee: "",
+      tag: "",
+      parent: "",
+      blocked_by: [],
+    }),
+    {
+      blocked_by: [],
+    },
+  );
+});
+
+test("blockedReasonSummary describes open blockers, open subtasks, or both", () => {
+  assert.equal(blockedReasonSummary({ uiStatus: "open", subsOpen: 0, blockedByOpen: 0 }), null);
+  assert.equal(
+    blockedReasonSummary({ uiStatus: "blocked", subsOpen: 0, blockedByOpen: 1 }),
+    "Blocked by 1 open blocker",
+  );
+  assert.equal(
+    blockedReasonSummary({ uiStatus: "blocked", subsOpen: 2, blockedByOpen: 0 }),
+    "Blocked by 2 open subtasks",
+  );
+  assert.equal(
+    blockedReasonSummary({ uiStatus: "blocked", subsOpen: 1, blockedByOpen: 2 }),
+    "Blocked by 2 open blockers and 1 open subtask",
+  );
 });
 
 test("loadTasksWorkspace fetches tasks, conversation counts, and projects in one GraphQL call", async (context) => {
@@ -414,10 +481,13 @@ test("loadTasksWorkspace fetches tasks, conversation counts, and projects in one
               project: "adi",
               cwd: null,
               parent: null,
+              blockedBy: ["T-0"],
+              blocks: ["T-2"],
               tag: null,
               assignee: null,
               childrenTotal: 0,
               childrenOpen: 0,
+              blockedByOpen: 1,
               createdAt: 1_700_000_000,
               updatedAt: 1_700_000_100,
               input: null,
@@ -451,6 +521,9 @@ test("loadTasksWorkspace fetches tasks, conversation counts, and projects in one
   assert.match(calls[0]!.query, /query TasksWorkspace/);
   assert.equal(state.tasks.length, 1);
   assert.equal(state.tasks[0]?.id, "T-1");
+  assert.deepEqual(state.tasks[0]?.blocked_by, ["T-0"]);
+  assert.deepEqual(state.tasks[0]?.blocks, ["T-2"]);
+  assert.equal(state.tasks[0]?.blocked_by_open, 1);
   assert.deepEqual(state.counts, { "T-1": 2 });
   assert.deepEqual(state.runningAgents, { "T-1": ["adi-dev"] });
   assert.equal(state.projects[0]?.id, "adi");
@@ -535,6 +608,8 @@ test("a document that answers with a list of tasks leaves out what each of them 
     ArchiveTask: [],
     DeleteTask: [],
     GiveUpTask: [],
+    AddTaskBlocker: [],
+    RemoveTaskBlocker: [],
   });
 });
 
@@ -586,4 +661,82 @@ test("a node without GraphQL gives one task, and the details of all, over REST",
   assert.deepEqual(await loadTaskBodies("old-box")({ signal }), { "T-1": "Ask first", "T-2": "" });
   assert.equal(requested.length, 3);
   for (const url of requested) assert.match(url, /\/node\/old-box\/api\/tasks$/);
+});
+
+test("older REST nodes without blocker fields default safely to empty lists and zero", async (context) => {
+  const originalFetch = globalThis.fetch;
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    resetRemoteGraphqlCache();
+  });
+  markRemoteGraphqlUnavailable("legacy-box");
+  const legacyRow = {
+    id: "T-1",
+    title: "Legacy task",
+    details: "Old node",
+    status: "open",
+    effective: "ready",
+    children_total: 0,
+    children_open: 0,
+    created_at: 1_700_000_000,
+    updated_at: 1_700_000_000,
+  };
+  globalThis.fetch = (async () => Response.json({ tasks: [legacyRow] })) as typeof fetch;
+
+  const loaded = await loadTask("legacy-box", "T-1")({ signal: new AbortController().signal });
+  assert.deepEqual(loaded?.blocked_by, []);
+  assert.deepEqual(loaded?.blocks, []);
+  assert.equal(loaded?.blocked_by_open, 0);
+});
+
+test("blocker mutations map snake_case to GraphQL and fall back to REST", async (context) => {
+  const originalFetch = globalThis.fetch;
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    resetRemoteGraphqlCache();
+  });
+
+  const gqlCalls: Array<{ query: string; variables: Record<string, unknown> }> = [];
+  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      query: string;
+      variables: Record<string, unknown>;
+    };
+    gqlCalls.push(body);
+    const op = /\bmutation (\w+)/.exec(body.query)?.[1];
+    const key =
+      op === "CreateTask"
+        ? "createTask"
+        : op === "UpdateTask"
+          ? "updateTask"
+          : op === "AddTaskBlocker"
+            ? "addTaskBlocker"
+            : "removeTaskBlocker";
+    return Response.json({ data: { [key]: [] } });
+  }) as typeof fetch;
+
+  await createTask(undefined, { title: "New", blocked_by: ["T-1"] });
+  await updateTask(undefined, { id: "T-2", blocked_by: [] });
+  await addTaskBlocker(undefined, "T-2", "T-1");
+  await removeTaskBlocker(undefined, "T-2", "T-1");
+
+  assert.deepEqual(gqlCalls[0]?.variables, { input: { title: "New", blockedBy: ["T-1"] } });
+  assert.deepEqual(gqlCalls[1]?.variables, { input: { id: "T-2", blockedBy: [] } });
+  assert.deepEqual(gqlCalls[2]?.variables, { id: "T-2", blockerId: "T-1" });
+  assert.deepEqual(gqlCalls[3]?.variables, { id: "T-2", blockerId: "T-1" });
+
+  // REST fallback on an older paired node
+  markRemoteGraphqlUnavailable("old-box");
+  const restCalls: Array<{ url: string; body: unknown }> = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    restCalls.push({ url: String(input), body: JSON.parse(String(init?.body ?? "{}")) });
+    return Response.json({ tasks: [] });
+  }) as typeof fetch;
+
+  await addTaskBlocker("old-box", "T-2", "T-1");
+  await removeTaskBlocker("old-box", "T-2", "T-1");
+  assert.match(restCalls[0]!.url, /\/node\/old-box\/api\/tasks\/blockers\/add$/);
+  assert.deepEqual(restCalls[0]!.body, { id: "T-2", blocker_id: "T-1" });
+  assert.match(restCalls[1]!.url, /\/node\/old-box\/api\/tasks\/blockers\/remove$/);
+  assert.deepEqual(restCalls[1]!.body, { id: "T-2", blocker_id: "T-1" });
 });

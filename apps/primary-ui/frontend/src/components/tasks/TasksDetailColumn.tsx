@@ -1,6 +1,12 @@
 import { cn } from "@design-system/ui";
 
-import type { EnrichedTask, TaskDetailState, TaskViewMode, WholeTaskRow } from "../../lib/tasks";
+import type {
+  EnrichedTask,
+  TaskDetailState,
+  TaskRow,
+  TaskViewMode,
+  WholeTaskRow,
+} from "../../lib/tasks";
 import { TaskDetailPane } from "./TaskDetailPane";
 
 export function TasksDetailColumn({
@@ -8,6 +14,7 @@ export function TasksDetailColumn({
   multiSource = false,
   mobileDetailOpen,
   selected,
+  allTasks = [],
   subtasks,
   projectLabel,
   detail,
@@ -15,12 +22,17 @@ export function TasksDetailColumn({
   source,
   busy,
   actionError,
+  blockerError = null,
+  onClearBlockerError,
   onBackToList,
   onClose,
   onFocus,
   onSelectParent,
+  onSelectRelatedTask,
   onOpenSubtask,
   onAddSubtask,
+  onAddBlocker,
+  onRemoveBlocker,
   onEdit,
   onComplete,
   onReopen,
@@ -32,6 +44,7 @@ export function TasksDetailColumn({
   multiSource?: boolean;
   mobileDetailOpen: boolean;
   selected: EnrichedTask | undefined;
+  allTasks?: readonly TaskRow[];
   subtasks: EnrichedTask[];
   projectLabel: string | null;
   detail: TaskDetailState | undefined;
@@ -39,12 +52,17 @@ export function TasksDetailColumn({
   source?: string;
   busy: boolean;
   actionError: string | null;
+  blockerError?: string | null;
+  onClearBlockerError?: () => void;
   onBackToList: () => void;
   onClose?: () => void;
   onFocus: () => void;
   onSelectParent: (parentId: string) => void;
+  onSelectRelatedTask?: (taskId: string) => void;
   onOpenSubtask: (subtaskId: string) => void;
   onAddSubtask: () => void;
+  onAddBlocker?: (id: string, blockerId: string) => Promise<boolean>;
+  onRemoveBlocker?: (id: string, blockerId: string) => Promise<boolean>;
   onEdit: (task: WholeTaskRow) => void;
   onComplete: (id: string, result?: unknown) => Promise<boolean>;
   onReopen: (id: string) => Promise<boolean>;
@@ -68,6 +86,7 @@ export function TasksDetailColumn({
         <TaskDetailPane
           task={selected}
           multiSource={multiSource}
+          allTasks={allTasks}
           subtasks={subtasks}
           projectLabel={projectLabel}
           detail={detail}
@@ -75,12 +94,17 @@ export function TasksDetailColumn({
           source={source}
           busy={busy}
           actionError={actionError}
+          blockerError={blockerError}
+          onClearBlockerError={onClearBlockerError}
           onBackToList={onBackToList}
           onClose={onClose}
           onFocus={onFocus}
           onSelectParent={onSelectParent}
+          onSelectRelatedTask={onSelectRelatedTask}
           onOpenSubtask={onOpenSubtask}
           onAddSubtask={onAddSubtask}
+          onAddBlocker={onAddBlocker}
+          onRemoveBlocker={onRemoveBlocker}
           onEdit={onEdit}
           onComplete={onComplete}
           onReopen={onReopen}

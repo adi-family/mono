@@ -547,6 +547,7 @@ export function Tasks() {
               multiSource={multiSource}
               mobileDetailOpen={mobileDetailOpen}
               selected={selected}
+              allTasks={selected ? (rawTasksBySource.get(sourceKey(selectedSource)) ?? []) : []}
               subtasks={selectedSubtasks}
               projectLabel={selected ? projectLabelOf(selected.row.project) : null}
               detail={detailQuery.data}
@@ -554,6 +555,8 @@ export function Tasks() {
               source={selectedSource}
               busy={actions.busy}
               actionError={actions.error}
+              blockerError={actions.blockerError}
+              onClearBlockerError={actions.clearBlockerError}
               onBackToList={() => {
                 setMobileDetailOpen(false);
                 setBoardDetailOpen(false);
@@ -566,6 +569,13 @@ export function Tasks() {
                 if (!parent) return;
                 setFocusKey(parent.parent ? taskKey(parent.source, parent.parent) : null);
                 selectTask(parentKey);
+              }}
+              onSelectRelatedTask={(relatedId) => {
+                const relatedKey = taskKey(selectedSource, relatedId);
+                const related = index.byId.get(relatedKey);
+                if (!related) return;
+                setFocusKey(related.parent ? taskKey(related.source, related.parent) : null);
+                selectTask(relatedKey);
               }}
               onOpenSubtask={(subtaskId) => {
                 if (!selected) return;
@@ -582,6 +592,12 @@ export function Tasks() {
                   defaultProject: selected.row.project ?? null,
                 });
               }}
+              onAddBlocker={async (id, blockerId) =>
+                Boolean(await actions.addBlocker(selectedSource, id, blockerId))
+              }
+              onRemoveBlocker={async (id, blockerId) =>
+                Boolean(await actions.removeBlocker(selectedSource, id, blockerId))
+              }
               onEdit={(task) => {
                 actions.clearError();
                 setFormDialog({ mode: "edit", task });

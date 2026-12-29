@@ -8,10 +8,13 @@ fragment TaskListFields on Task {
   project
   cwd
   parent
+  blockedBy
+  blocks
   tag
   assignee
   childrenTotal
   childrenOpen
+  blockedByOpen
   createdAt
   updatedAt
   outputSchema
@@ -180,5 +183,17 @@ mutation DeleteTaskComment($id: String!, $commentId: String!) {
     author
     body
     createdAt
+  }
+}
+
+mutation AddTaskBlocker($id: String!, $blockerId: String!) {
+  addTaskBlocker(id: $id, blockerId: $blockerId) {
+    ...TaskListFields
+  }
+}
+
+mutation RemoveTaskBlocker($id: String!, $blockerId: String!) {
+  removeTaskBlocker(id: $id, blockerId: $blockerId) {
+    ...TaskListFields
   }
 }

@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import {
   AlertTriangle,
   Archive,
   ArrowLeft,
+  ArrowRight,
   Check,
   CheckCircle2,
+  CircleMinus,
   Clock,
   Copy,
   CornerUpLeft,
@@ -17,6 +19,7 @@ import {
   Pencil,
   Plus,
   RotateCcw,
+  Search,
   Tag,
   Terminal,
   Trash2,
@@ -31,16 +34,20 @@ import { copyText } from "../../lib/copy-text";
 import { newChatHref } from "../../lib/app-chat-model";
 import { sourceName } from "../../lib/app-chat-sources";
 import {
+  blockedReasonSummary,
   formatFullTimestamp,
   formatRelativeAge,
   parseAssignees,
   statusLabel,
+  uiStatusOf,
   type EnrichedTask,
   type TaskActivity,
   type TaskDetailState,
+  type TaskRow,
   type WholeTaskRow,
 } from "../../lib/tasks";
 import { TaskActivityFeed } from "./TaskActivityFeed";
+import { filterBlockerCandidates } from "./TaskBlockerMultiSelect";
 import { TaskBodyState } from "./TasksStateViews";
 import { TaskStatusIcon } from "./TaskStatusIcon";
 import { useWholeTask } from "./useTaskBody";
@@ -132,6 +139,7 @@ function ResultCompletionForm({
 export function TaskDetailPane({
   task,
   multiSource = false,
+  allTasks = [],
   subtasks,
   projectLabel,
   detail,
@@ -139,12 +147,17 @@ export function TaskDetailPane({
   source,
   busy,
   actionError,
+  blockerError = null,
+  onClearBlockerError,
   onBackToList,
   onClose,
   onFocus,
   onSelectParent,
+  onSelectRelatedTask,
   onOpenSubtask,
   onAddSubtask,
+  onAddBlocker,
+  onRemoveBlocker,
   onEdit,
   onComplete,
   onReopen,
@@ -154,6 +167,7 @@ export function TaskDetailPane({
 }: {
   task: EnrichedTask;
   multiSource?: boolean;
+  allTasks?: readonly TaskRow[];
   subtasks: EnrichedTask[];
   projectLabel: string | null;
   detail: TaskDetailState | undefined;
@@ -161,12 +175,17 @@ export function TaskDetailPane({
   source?: string;
   busy: boolean;
   actionError: string | null;
+  blockerError?: string | null;
+  onClearBlockerError?: () => void;
   onBackToList: () => void;
   onClose?: () => void;
   onFocus: () => void;
   onSelectParent: (parentId: string) => void;
+  onSelectRelatedTask?: (taskId: string) => void;
   onOpenSubtask: (subtaskId: string) => void;
   onAddSubtask: () => void;
+  onAddBlocker?: (id: string, blockerId: string) => Promise<boolean>;
+  onRemoveBlocker?: (id: string, blockerId: string) => Promise<boolean>;
   onEdit: (task: WholeTaskRow) => void;
   onComplete: (id: string, result?: unknown) => Promise<boolean>;
   onReopen: (id: string) => Promise<boolean>;
@@ -179,12 +198,46 @@ export function TaskDetailPane({
   const [menuOpen, setMenuOpen] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
   const [detailsExpanded, setDetailsExpanded] = useState(false);
+  const [blockerPickerOpen, setBlockerPickerOpen] = useState(false);
+  const [blockerQuery, setBlockerQuery] = useState("");
   const menuRef = useRef<HTMLDivElement>(null);
+  const blockerSearchRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setMenuOpen(false);
     setDetailsExpanded(false);
+    setBlockerPickerOpen(false);
+    setBlockerQuery("");
+    onClearBlockerError?.();
   }, [row.id]);
+
+  useEffect(() => {
+    if (blockerPickerOpen) {
+      blockerSearchRef.current?.focus();
+    }
+  }, [blockerPickerOpen]);
+
+  const tasksById = useMemo(() => {
+    const map = new Map<string, TaskRow>();
+    for (const candidate of allTasks) map.set(candidate.id, candidate);
+    return map;
+  }, [allTasks]);
+
+  const blockedByIds = row.blocked_by ?? [];
+  const blocksIds = row.blocks ?? [];
+  const excludedBlockerIds = useMemo(
+    () => new Set([row.id, ...blockedByIds]),
+    [row.id, blockedByIds],
+  );
+  const blockerCandidates = useMemo(
+    () =>
+      blockerPickerOpen ? filterBlockerCandidates(allTasks, blockerQuery, excludedBlockerIds) : [],
+    [allTasks, blockerPickerOpen, blockerQuery, excludedBlockerIds],
+  );
+  const visibleBlockerCandidates = blockerCandidates.slice(0, 60);
+  const hiddenBlockerCandidates = blockerCandidates.length - visibleBlockerCandidates.length;
+  const blockedHint = blockedReasonSummary(task);
+  const selectRelated = onSelectRelatedTask ?? onSelectParent;
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -279,6 +332,7 @@ export function TaskDetailPane({
           <span
             data-slot="task-detail-status"
             data-status={task.uiStatus}
+            title={blockedHint ?? undefined}
             className={cn(
               "bg-muted inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-xs font-medium",
               statusToneClass,
@@ -610,7 +664,263 @@ export function TaskDetailPane({
         )}
       </div>
 
-      {/* 3b. Subtasks: click one to focus into parent & select it */}
+      {/* 3b. Dependencies: Blocked by + Blocks */}
+      <div data-region="task-blocked-by" className="flex flex-col">
+        <div className="text-muted-foreground mb-2 flex items-center gap-2">
+          <CircleMinus aria-hidden="true" strokeWidth={1.5} className="size-3.5" />
+          <h3 className="text-[13px] font-medium">Blocked by</h3>
+          {blockedByIds.length > 0 && (
+            <span className="text-muted-foreground/80 text-xs tabular-nums">
+              {task.blockedByOpen > 0
+                ? `${task.blockedByOpen} open`
+                : `${blockedByIds.length} resolved`}
+            </span>
+          )}
+          {onAddBlocker && (
+            <button
+              type="button"
+              aria-label="Add blocker"
+              aria-expanded={blockerPickerOpen}
+              data-slot="task-add-blocker"
+              disabled={busy}
+              onClick={() => {
+                onClearBlockerError?.();
+                setBlockerPickerOpen((prev) => !prev);
+                setBlockerQuery("");
+              }}
+              className="text-muted-foreground hover:text-foreground hover:bg-muted/60 ml-auto inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[13px] transition-colors disabled:opacity-50"
+            >
+              <Plus aria-hidden="true" strokeWidth={1.5} className="size-3.5" />
+              Add
+            </button>
+          )}
+        </div>
+
+        {blockerError && (
+          <p role="alert" data-slot="task-blocker-error" className="text-destructive mb-2 text-xs">
+            {blockerError}
+          </p>
+        )}
+
+        {blockerPickerOpen && onAddBlocker && (
+          <div
+            data-slot="task-blocker-picker"
+            className="border-border bg-muted/20 mb-2 flex flex-col overflow-hidden rounded-md border"
+          >
+            <div className="border-border flex items-center gap-2 border-b px-2.5 py-1.5">
+              <Search
+                aria-hidden="true"
+                strokeWidth={1.5}
+                className="text-muted-foreground size-3.5 shrink-0"
+              />
+              <input
+                ref={blockerSearchRef}
+                type="text"
+                aria-label="Search blocker tasks"
+                data-slot="task-blocker-search"
+                placeholder="Search tasks by ID or title…"
+                value={blockerQuery}
+                disabled={busy}
+                onChange={(event) => setBlockerQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    setBlockerPickerOpen(false);
+                    setBlockerQuery("");
+                    onClearBlockerError?.();
+                  }
+                }}
+                className="text-foreground placeholder:text-muted-foreground min-w-0 flex-1 bg-transparent text-[13px] outline-none"
+              />
+              <button
+                type="button"
+                aria-label="Close blocker picker"
+                onClick={() => {
+                  setBlockerPickerOpen(false);
+                  setBlockerQuery("");
+                  onClearBlockerError?.();
+                }}
+                className="text-muted-foreground hover:text-foreground inline-flex size-6 items-center justify-center rounded transition-colors"
+              >
+                <X aria-hidden="true" strokeWidth={1.5} className="size-3.5" />
+              </button>
+            </div>
+            <div
+              role="listbox"
+              aria-label="Available blocker tasks"
+              className="max-h-48 overflow-y-auto p-1"
+            >
+              {visibleBlockerCandidates.length > 0 ? (
+                <>
+                  {visibleBlockerCandidates.map((candidate) => {
+                    const candidateStatus = uiStatusOf(candidate);
+                    return (
+                      <button
+                        key={candidate.id}
+                        type="button"
+                        role="option"
+                        aria-selected={false}
+                        data-slot="task-blocker-candidate"
+                        data-task-id={candidate.id}
+                        disabled={busy}
+                        onClick={async () => {
+                          const ok = await onAddBlocker(row.id, candidate.id);
+                          if (ok) {
+                            setBlockerPickerOpen(false);
+                            setBlockerQuery("");
+                          }
+                        }}
+                        className="hover:bg-muted/60 focus-visible:bg-muted/60 flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors outline-none disabled:opacity-50"
+                      >
+                        <TaskStatusIcon status={candidateStatus} size="sm" />
+                        <span
+                          className={cn(
+                            "min-w-0 flex-1 truncate",
+                            candidateStatus === "done" || candidateStatus === "archived"
+                              ? "text-muted-foreground line-through"
+                              : "text-foreground",
+                          )}
+                        >
+                          {candidate.title}
+                        </span>
+                        <span className="text-muted-foreground shrink-0 text-[11px]">
+                          {statusLabel(candidateStatus)}
+                        </span>
+                        <span className="text-muted-foreground shrink-0 font-mono text-[11px]">
+                          {candidate.id}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  {hiddenBlockerCandidates > 0 && (
+                    <p className="text-muted-foreground px-2 py-1 text-center text-xs tabular-nums">
+                      {hiddenBlockerCandidates} more tasks — refine your search
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p className="text-muted-foreground px-2 py-2.5 text-center text-xs">
+                  {blockerQuery.trim() ? "No matching tasks" : "No eligible tasks to add"}
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+
+        {blockedByIds.length > 0 ? (
+          blockedByIds.map((blockerId) => {
+            const blocker = tasksById.get(blockerId);
+            const blockerStatus = blocker ? uiStatusOf(blocker) : null;
+            const resolved = blockerStatus === "done" || blockerStatus === "archived";
+            return (
+              <div
+                key={blockerId}
+                data-slot="task-detail-blocker"
+                data-blocker-id={blockerId}
+                className="border-border hover:bg-muted/40 flex items-center gap-1 border-t transition-colors"
+              >
+                <button
+                  type="button"
+                  onClick={() => selectRelated(blockerId)}
+                  disabled={!blocker}
+                  className="flex min-w-0 flex-1 items-center gap-2.5 py-2 text-left text-[13px] disabled:cursor-default"
+                >
+                  {blockerStatus ? (
+                    <TaskStatusIcon status={blockerStatus} size="sm" />
+                  ) : (
+                    <CircleMinus
+                      aria-hidden="true"
+                      strokeWidth={1.5}
+                      className="text-muted-foreground size-3.5 shrink-0"
+                    />
+                  )}
+                  <span
+                    className={cn(
+                      "min-w-0 flex-1 truncate",
+                      resolved ? "text-muted-foreground line-through" : "text-foreground",
+                    )}
+                  >
+                    {blocker ? blocker.title : blockerId}
+                  </span>
+                  <span className="text-muted-foreground ml-auto flex shrink-0 items-center gap-2 text-xs">
+                    {blockerStatus && <span>{statusLabel(blockerStatus)}</span>}
+                    <span className="font-mono">{blockerId}</span>
+                  </span>
+                </button>
+                {onRemoveBlocker && (
+                  <button
+                    type="button"
+                    aria-label={`Remove blocker ${blockerId}`}
+                    title={`Remove blocker ${blockerId}`}
+                    data-slot="task-remove-blocker"
+                    disabled={busy}
+                    onClick={() => void onRemoveBlocker(row.id, blockerId)}
+                    className="text-muted-foreground hover:text-foreground hover:bg-muted inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-colors disabled:opacity-50"
+                  >
+                    <X aria-hidden="true" strokeWidth={1.5} className="size-3.5" />
+                  </button>
+                )}
+              </div>
+            );
+          })
+        ) : !blockerPickerOpen ? (
+          <div className="border-border text-muted-foreground border-t py-2 text-[13px]">
+            No blockers
+          </div>
+        ) : null}
+      </div>
+
+      {blocksIds.length > 0 && (
+        <div data-region="task-blocks" className="flex flex-col">
+          <div className="text-muted-foreground mb-2 flex items-center gap-2">
+            <ArrowRight aria-hidden="true" strokeWidth={1.5} className="size-3.5" />
+            <h3 className="text-[13px] font-medium">Blocks</h3>
+            <span className="text-muted-foreground/80 text-xs tabular-nums">
+              {blocksIds.length}
+            </span>
+          </div>
+          {blocksIds.map((blockedId) => {
+            const blockedTask = tasksById.get(blockedId);
+            const blockedStatus = blockedTask ? uiStatusOf(blockedTask) : null;
+            const resolved = blockedStatus === "done" || blockedStatus === "archived";
+            return (
+              <button
+                key={blockedId}
+                type="button"
+                data-slot="task-detail-blocks-item"
+                data-blocked-id={blockedId}
+                onClick={() => selectRelated(blockedId)}
+                disabled={!blockedTask}
+                className="border-border hover:bg-muted/40 flex w-full items-center gap-2.5 border-t py-2 text-left text-[13px] transition-colors disabled:cursor-default"
+              >
+                {blockedStatus ? (
+                  <TaskStatusIcon status={blockedStatus} size="sm" />
+                ) : (
+                  <CircleMinus
+                    aria-hidden="true"
+                    strokeWidth={1.5}
+                    className="text-muted-foreground size-3.5 shrink-0"
+                  />
+                )}
+                <span
+                  className={cn(
+                    "min-w-0 flex-1 truncate",
+                    resolved ? "text-muted-foreground line-through" : "text-foreground",
+                  )}
+                >
+                  {blockedTask ? blockedTask.title : blockedId}
+                </span>
+                <span className="text-muted-foreground ml-auto flex shrink-0 items-center gap-2 text-xs">
+                  {blockedStatus && <span>{statusLabel(blockedStatus)}</span>}
+                  <span className="font-mono">{blockedId}</span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* 3c. Subtasks: click one to focus into parent & select it */}
       <div data-region="task-subtasks" className="flex flex-col">
         <div className="text-muted-foreground mb-2 flex items-center gap-2">
           <ListTree aria-hidden="true" strokeWidth={1.75} className="size-3.5" />

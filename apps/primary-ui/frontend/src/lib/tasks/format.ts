@@ -1,4 +1,4 @@
-import type { TaskRow, TaskUiStatus } from "./types";
+import type { EnrichedTask, TaskRow, TaskUiStatus } from "./types";
 
 export function uiStatusOf(task: Pick<TaskRow, "effective" | "status">): TaskUiStatus {
   switch (task.effective) {
@@ -28,6 +28,21 @@ export function statusLabel(status: TaskUiStatus): string {
     case "archived":
       return "Archived";
   }
+}
+
+/** Explains why a task is blocked (open blockers, open subtasks, or both). */
+export function blockedReasonSummary(
+  task: Pick<EnrichedTask, "uiStatus" | "subsOpen" | "blockedByOpen">,
+): string | null {
+  if (task.uiStatus !== "blocked") return null;
+  const parts: string[] = [];
+  if (task.blockedByOpen > 0) {
+    parts.push(task.blockedByOpen === 1 ? "1 open blocker" : `${task.blockedByOpen} open blockers`);
+  }
+  if (task.subsOpen > 0) {
+    parts.push(task.subsOpen === 1 ? "1 open subtask" : `${task.subsOpen} open subtasks`);
+  }
+  return parts.length > 0 ? `Blocked by ${parts.join(" and ")}` : "Blocked";
 }
 
 function toMs(unixSecOrMs: number): number {

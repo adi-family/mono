@@ -19,10 +19,13 @@ export interface TaskRow {
   project?: string | null;
   cwd?: string | null;
   parent?: string | null;
+  blocked_by?: string[];
+  blocks?: string[];
   tag?: string | null;
   assignee?: string | null;
   children_total: number;
   children_open: number;
+  blocked_by_open?: number;
   created_at: number;
   updated_at: number;
   input?: unknown;
@@ -57,6 +60,7 @@ export interface NewTaskInput {
   project?: string | null;
   tag?: string | null;
   parent?: string | null;
+  blocked_by?: string[];
   cwd?: string | null;
   assignee?: string | null;
 }
@@ -69,6 +73,7 @@ export interface UpdateTaskInput {
   assignee?: string;
   cwd?: string;
   parent?: string;
+  blocked_by?: string[];
 }
 
 export interface TaskConversationsState {
@@ -126,6 +131,9 @@ export interface EnrichedTask {
   subsPct: number;
   subsLabel: string;
   hasSubs: boolean;
+  blockedByCount: number;
+  blockedByOpen: number;
+  blocksCount: number;
   chats: number;
   runningAgents: string[];
 }

@@ -1,9 +1,20 @@
 import { useMemo, useState, type DragEvent } from "react";
-import { Bot, Folder, ListTree, MessageSquare, Network, Plus, Tag, User } from "lucide-react";
+import {
+  Bot,
+  CircleMinus,
+  Folder,
+  ListTree,
+  MessageSquare,
+  Network,
+  Plus,
+  Tag,
+  User,
+} from "lucide-react";
 import { Button, cn } from "@design-system/ui";
 
 import { sourceName } from "../../lib/app-chat-sources";
 import {
+  blockedReasonSummary,
   boardColumnsFor,
   canDropTaskInStatus,
   formatFullTimestamp,
@@ -184,7 +195,8 @@ export function TaskBoardView({
                       projLabel ||
                       item.row.assignee ||
                       extraRunningAgents.length > 0 ||
-                      item.row.tag,
+                      item.row.tag ||
+                      item.blockedByOpen > 0,
                     );
                     const hasFooter = item.hasSubs || item.chats > 0;
 
@@ -311,6 +323,24 @@ export function TaskBoardView({
                                   className="size-2.5 shrink-0"
                                 />
                                 <span className="truncate">{item.row.tag}</span>
+                              </span>
+                            )}
+                            {item.blockedByOpen > 0 && (
+                              <span
+                                data-slot="task-card-blocked-by"
+                                title={blockedReasonSummary(item) ?? undefined}
+                                className="inline-flex shrink-0 items-center gap-1 text-[#D96B43] tabular-nums dark:text-[#F08A66]"
+                              >
+                                <CircleMinus
+                                  aria-hidden="true"
+                                  strokeWidth={1.5}
+                                  className="size-3 shrink-0"
+                                />
+                                <span>
+                                  {item.blockedByOpen === 1
+                                    ? "1 blocker"
+                                    : `${item.blockedByOpen} blockers`}
+                                </span>
                               </span>
                             )}
                           </div>

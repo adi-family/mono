@@ -4,6 +4,7 @@ import {
   Bold,
   Check,
   CheckSquare,
+  CircleMinus,
   Code,
   CornerDownRight,
   Eye,
@@ -38,6 +39,7 @@ import {
 import { useBackdropClose } from "../../lib/use-backdrop-close";
 import { ChatMarkdown } from "../ChatMarkdown";
 import { AssigneeMultiSelect } from "./AssigneeMultiSelect";
+import { TaskBlockerMultiSelect } from "./TaskBlockerMultiSelect";
 
 interface TaskFormValues {
   title: string;
@@ -159,6 +161,9 @@ export function TaskFormDialog({
     mode === "edit" && task ? parseAssignees(task.assignee) : [],
   );
   const [assigneeDraft, setAssigneeDraft] = useState("");
+  const [selectedBlockedBy, setSelectedBlockedBy] = useState<string[]>(() =>
+    mode === "edit" && task ? [...(task.blocked_by ?? [])] : [],
+  );
 
   const {
     register,
@@ -255,13 +260,18 @@ export function TaskFormDialog({
     }
     let ok: boolean;
     if (task) {
-      const changed = changedTaskFields(task, { ...values, assignee: serializedAssignee });
+      const changed = changedTaskFields(task, {
+        ...values,
+        assignee: serializedAssignee,
+        blocked_by: selectedBlockedBy,
+      });
       ok = Object.keys(changed).length === 0 || (await onUpdate({ id: task.id, ...changed }));
     } else {
       ok = await onCreate({
         title: values.title.trim(),
         project: clean(values.project),
         parent: clean(values.parent),
+        blocked_by: selectedBlockedBy.length > 0 ? selectedBlockedBy : undefined,
         assignee: clean(serializedAssignee),
         tag: clean(values.tag),
         cwd: clean(values.cwd),
@@ -274,6 +284,7 @@ export function TaskFormDialog({
       setCreatedCount((n) => n + 1);
       setValue("title", "", { shouldDirty: false });
       setValue("details", "", { shouldDirty: false });
+      setSelectedBlockedBy([]);
       setDescriptionTab("write");
       window.requestAnimationFrame(() => titleInputRef.current?.focus());
     } else {
@@ -420,6 +431,7 @@ export function TaskFormDialog({
                     onSourceChange(next);
                     setValue("project", "");
                     setValue("parent", "");
+                    setSelectedBlockedBy([]);
                   }}
                 >
                   {availableSources.map((candidate) => (
@@ -648,8 +660,29 @@ export function TaskFormDialog({
             </div>
           </div>
 
-          {/* Section 4: People, Labels & Environment metadata */}
+          {/* Section 4: Dependencies, People, Labels & Environment metadata */}
           <div className="border-border/80 grid gap-4 border-t pt-5 sm:grid-cols-2">
+            <div className="space-y-1.5 sm:col-span-2">
+              <span className={labelTitleClass}>
+                <CircleMinus
+                  aria-hidden="true"
+                  strokeWidth={1.5}
+                  className="text-muted-foreground size-3.5"
+                />
+                Blocked by
+              </span>
+              <TaskBlockerMultiSelect
+                allTasks={allTasks}
+                excludeTaskId={task?.id}
+                selected={selectedBlockedBy}
+                disabled={busy}
+                onSelectedChange={setSelectedBlockedBy}
+              />
+              <p className="text-muted-foreground text-xs">
+                This task stays blocked while any selected blocker is open.
+              </p>
+            </div>
+
             <div className="space-y-1.5 sm:col-span-2">
               <span className={labelTitleClass}>
                 <User aria-hidden="true" className="text-muted-foreground size-3.5" />
