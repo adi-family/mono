@@ -28,7 +28,6 @@ struct ChatsView: View {
     @State private var renaming: Chat?
     @State private var title = ""
     @State private var failure: String?
-    @State private var showingAwaits = false
     @State private var editingFolder: ChatFolder?
     @State private var creatingFolder = false
 
@@ -71,12 +70,6 @@ struct ChatsView: View {
                     path.append(AdiDestination.chat(ChatRoute(
                         node: agent.node, agent: agent.name, runID: nil, title: agent.name)))
                 }
-            }
-            .sheet(isPresented: $showingAwaits) {
-                AwaitsView(model: model, store: store, tasks: tasks, knowledge: knowledge)
-                    #if os(macOS)
-                    .frame(minWidth: 560, minHeight: 460)
-                    #endif
             }
             .sheet(isPresented: $creatingFolder) {
                 ChatFolderEditorSheet(
@@ -265,28 +258,6 @@ struct ChatsView: View {
 
     private var list: some View {
         List {
-            if !store.allAwaits.isEmpty, query.trimmingCharacters(in: .whitespaces).isEmpty {
-                Button {
-                    showingAwaits = true
-                } label: {
-                    HStack(spacing: 8) {
-                        LucideIcon(icon: .clock, size: .sm)
-                            .foregroundStyle(ADI.ink2)
-                        Text(store.allAwaits.count == 1
-                            ? "1 active await"
-                            : "\(store.allAwaits.count) active awaits")
-                            .font(ADI.sans(13, .medium))
-                            .foregroundStyle(ADI.ink)
-                        Spacer(minLength: 8)
-                        LucideIcon(icon: .chevronRight, size: .sm)
-                            .foregroundStyle(ADI.ink3)
-                    }
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .adiRow()
-            }
             // Top unified block (matches desktop AppChatSidebar: rooms, pinned chats, featured agents, people)
             ForEach(shownRooms) { entry in
                 NavigationLink(value: AdiDestination.app(AppRoute(
