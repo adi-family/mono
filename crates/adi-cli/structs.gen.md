@@ -2322,6 +2322,8 @@ pub(crate) enum TasksCommand {
         tag: Option<String>,
         #[arg(long)]
         parent: Option<String>,
+        #[arg(long = "blocked-by")]
+        blocked_by: Vec<String>,
         #[arg(long)]
         cwd: Option<String>,
         #[arg(long)]
@@ -2344,6 +2346,10 @@ pub(crate) enum TasksCommand {
         assignee: Option<String>,
         #[arg(long)]
         parent: Option<String>,
+        #[arg(long = "add-blocker")]
+        add_blocker: Vec<String>,
+        #[arg(long = "remove-blocker")]
+        remove_blocker: Vec<String>,
         #[arg(long)]
         cwd: Option<String>,
         #[arg(long)]
@@ -2408,6 +2414,20 @@ pub(crate) enum TasksCommand {
     CommentRm {
         id: String,
         comment_id: String,
+    },
+    Block {
+        id: String,
+        #[arg(long = "by")]
+        by: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Unblock {
+        id: String,
+        #[arg(long = "by")]
+        by: String,
+        #[arg(long)]
+        json: bool,
     },
     Llm(crate::llm_help::LlmHelp),
 }

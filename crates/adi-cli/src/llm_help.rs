@@ -219,8 +219,12 @@ const INTRO_TASKS: &str = r#"adi-tasks (adi-mono tasks) — the task tree. A tas
 parent, a project, a tag and a working directory (`--cwd`, inherited by its subtasks).
 
   Stored status is open, done or archived. `list --effective ready` is what can be worked
-  now: open, with no open direct child. An open task with open children is `blocked`.
-  `add` prints the new id. `--parent <ID>` files a subtask.
+  now: open, with no open direct child and no open blocker. An open task with open children
+  or open `blocked_by` dependencies is `blocked`.
+  `add` prints the new id. `--parent <ID>` files a subtask; `--blocked-by <ID>` (repeatable)
+  adds blocking dependencies.
+  `block <ID> --by <BLOCKER_ID>` and `unblock <ID> --by <BLOCKER_ID>` manage blocking
+  dependencies (cycles across blockers and parent-child links are rejected).
   `complete` finishes a task. If the task declares an output shape, the call is
   refused unless `--result '<json>'` (or `--result-file`) fits it; the error names the path.
   `give-up <ID> --reason "…"` records why you stopped, and leaves the task open.

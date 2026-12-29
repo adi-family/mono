@@ -99,6 +99,12 @@ CREATE TABLE IF NOT EXISTS task_comment_next_id (
     id    INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
     value INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS task_blockers (
+    task_id    TEXT NOT NULL,
+    blocker_id TEXT NOT NULL,
+    PRIMARY KEY (task_id, blocker_id)
+);
+CREATE INDEX IF NOT EXISTS task_blockers_blocker ON task_blockers (blocker_id);
 ";
 
 /// Whether both id counters have their one row.
@@ -235,23 +241,33 @@ pub(crate) fn load(tx: &Connection) -> Result<TasksDoc, Error> {
             seq.insert(key, value);
         }
     }
+    let mut tasks = read_tasks(tx, "", [])?;
+    let edges = read_blockers(tx)?;
+    attach_blockers(&mut tasks, &edges);
     Ok(TasksDoc {
         next_id,
         seq,
-        tasks: read_tasks(tx, "", [])?,
+        tasks,
     })
 }
 
 /// The number of direct children, finished ones included, of each task that has any, by its id.
 pub(crate) type ChildTotals = Vec<(String, usize)>;
 
-/// What a listing only open tasks can match needs: those tasks, and the totals to go with them.
-/// The totals come off the `tasks_parent` index, so no finished task is read for them.
+/// All stored `(task_id, blocker_id)` edges.
+pub(crate) type BlockerEdges = Vec<(String, String)>;
+
+/// What a listing only open tasks can match needs: those tasks, the child totals, and all blocker
+/// edges so both `blocked_by_open` and `blocks` stay exact. The totals come off the `tasks_parent`
+/// index, so no finished task is read for them.
 ///
-/// Takes a transaction, not any connection, because the two have to be of one commit: a child
-/// created in between would be counted without being among the open tasks, and pass for finished.
-pub(crate) fn load_open(tx: &rusqlite::Transaction<'_>) -> Result<(Vec<Task>, ChildTotals), Error> {
-    let open = read_tasks(
+/// Takes a transaction, not any connection, because all reads have to be of one commit: a child or
+/// blocker created in between would be counted without being among the open tasks, and pass for
+/// finished.
+pub(crate) fn load_open(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<(Vec<Task>, ChildTotals, BlockerEdges), Error> {
+    let mut open = read_tasks(
         tx,
         "WHERE status NOT IN (?1, ?2, ?3)",
         crate::task::TaskStatus::NOT_OPEN,
@@ -263,7 +279,42 @@ pub(crate) fn load_open(tx: &rusqlite::Transaction<'_>) -> Result<(Vec<Task>, Ch
                 .collect()
         })
         .map_err(|e| sql_err("count the children in", e))?;
-    Ok((open, child_totals))
+    let edges = read_blockers(tx)?;
+    attach_blockers(&mut open, &edges);
+    Ok((open, child_totals, edges))
+}
+
+fn read_blockers(tx: &Connection) -> Result<BlockerEdges, Error> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT task_id, blocker_id FROM task_blockers ORDER BY task_id ASC, blocker_id ASC",
+        )
+        .map_err(|e| sql_err("read the task blockers table in", e))?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|e| sql_err("read the task blockers table in", e))?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| sql_err("read a blocker row in", e))
+}
+
+fn attach_blockers(tasks: &mut [Task], edges: &[(String, String)]) {
+    if edges.is_empty() {
+        return;
+    }
+    let mut by_task: HashMap<&str, Vec<String>> = HashMap::new();
+    for (task_id, blocker_id) in edges {
+        by_task
+            .entry(task_id.as_str())
+            .or_default()
+            .push(blocker_id.clone());
+    }
+    for task in tasks {
+        if let Some(mut blockers) = by_task.remove(task.id.as_str()) {
+            blockers.sort();
+            blockers.dedup();
+            task.blocked_by = blockers;
+        }
+    }
 }
 
 /// The rows of the task table that `condition` keeps, by creation time and then id.
@@ -311,10 +362,13 @@ pub(crate) fn is_empty(tx: &Connection) -> Result<bool, Error> {
 /// legacy import alone, which brings a whole document to a store holding nothing: it writes as much
 /// as the table holds, so a mutation goes through [`save_changes`].
 pub(crate) fn save(tx: &Connection, doc: &TasksDoc) -> Result<(), Error> {
+    tx.execute("DELETE FROM task_blockers", [])
+        .map_err(|e| sql_err("clear the task blockers table in", e))?;
     tx.execute("DELETE FROM tasks", [])
         .map_err(|e| sql_err("clear the task table in", e))?;
     for task in &doc.tasks {
         insert_task(tx, task)?;
+        insert_task_blockers(tx, &task.id, &task.blocked_by)?;
     }
     write_next_id(tx, doc.next_id)?;
     tx.execute("DELETE FROM task_seq", [])
@@ -351,19 +405,28 @@ pub(crate) fn save_changes(
         // change to the first and silently overwrite it.
         match stored.remove(task.id.as_str()) {
             Some(same) if same == task => {}
-            Some(_) => changed.push(task),
+            Some(prev) => changed.push((prev, task)),
             None => added.push(task),
         }
     }
     for id in stored.into_keys() {
+        tx.execute(
+            "DELETE FROM task_blockers WHERE task_id = ?1 OR blocker_id = ?1",
+            [id],
+        )
+        .map_err(|e| sql_err("delete blockers for a task from", e))?;
         tx.execute("DELETE FROM tasks WHERE id = ?1", [id])
             .map_err(|e| sql_err("delete a row from", e))?;
     }
-    for task in changed {
+    for (prev, task) in changed {
         update_task(tx, task)?;
+        if prev.blocked_by != task.blocked_by {
+            sync_task_blockers(tx, &task.id, &task.blocked_by)?;
+        }
     }
     for task in added {
         insert_task(tx, task)?;
+        insert_task_blockers(tx, &task.id, &task.blocked_by)?;
     }
     if after.next_id != before.next_id {
         write_next_id(tx, after.next_id)?;
@@ -398,6 +461,23 @@ fn insert_task(tx: &Connection, task: &Task) -> Result<(), Error> {
         &format!("INSERT INTO tasks ({TASK_COLUMNS}) VALUES ({TASK_PARAMS})"),
         task,
     )
+}
+
+fn insert_task_blockers(tx: &Connection, task_id: &str, blockers: &[String]) -> Result<(), Error> {
+    for blocker_id in blockers {
+        tx.execute(
+            "INSERT OR IGNORE INTO task_blockers (task_id, blocker_id) VALUES (?1, ?2)",
+            rusqlite::params![task_id, blocker_id],
+        )
+        .map_err(|e| sql_err("insert a task blocker into", e))?;
+    }
+    Ok(())
+}
+
+fn sync_task_blockers(tx: &Connection, task_id: &str, blockers: &[String]) -> Result<(), Error> {
+    tx.execute("DELETE FROM task_blockers WHERE task_id = ?1", [task_id])
+        .map_err(|e| sql_err("clear task blockers in", e))?;
+    insert_task_blockers(tx, task_id, blockers)
 }
 
 fn update_task(tx: &Connection, task: &Task) -> Result<(), Error> {
@@ -451,6 +531,7 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         project: row.get(4)?,
         cwd: row.get(5)?,
         parent: row.get(6)?,
+        blocked_by: Vec::new(),
         tag: row.get(7)?,
         assignee: row.get(8)?,
         created_at: row.get(9)?,

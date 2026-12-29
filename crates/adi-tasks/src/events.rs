@@ -154,7 +154,7 @@ pub fn event_types() -> Vec<EventType> {
             &TaskCreated::new(&view),
         ),
         EventType::of_event(
-            "A task's fields (title, details, tag, assignee, parent) were edited.",
+            "A task's fields (title, details, tag, assignee, parent, blocked_by) were edited.",
             view_schema.clone(),
             &TaskUpdated::new(&view),
         ),

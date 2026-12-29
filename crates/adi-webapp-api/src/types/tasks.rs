@@ -24,12 +24,21 @@ pub struct TaskRow {
     pub cwd: Option<String>,
     #[serde(default)]
     pub parent: Option<String>,
+    /// Ids of tasks that block this task.
+    #[serde(default)]
+    pub blocked_by: Vec<String>,
+    /// Ids of tasks blocked by this task (derived inverse of `blocked_by`).
+    #[serde(default)]
+    pub blocks: Vec<String>,
     #[serde(default)]
     pub tag: Option<String>,
     #[serde(default)]
     pub assignee: Option<String>,
     pub children_total: usize,
     pub children_open: usize,
+    /// Number of tasks in `blocked_by` whose stored status is `open`.
+    #[serde(default)]
+    pub blocked_by_open: usize,
     pub created_at: u64,
     pub updated_at: u64,
     /// The input a run picking this up was given — a workflow's `ctx.task` most often. `None` for
@@ -75,6 +84,9 @@ pub struct NewTask {
     pub tag: Option<String>,
     #[serde(default)]
     pub parent: Option<String>,
+    /// Optional ids of tasks that block this task.
+    #[serde(default)]
+    pub blocked_by: Vec<String>,
     /// Where this task's work happens (`~` allowed). Omitted, a subtask inherits its parent's.
     #[serde(default)]
     pub cwd: Option<String>,
@@ -101,6 +113,17 @@ pub struct UpdateTask {
     pub cwd: Option<String>,
     #[serde(default)]
     pub parent: Option<String>,
+    /// Replacement list of blocking task ids; omit to leave unchanged, `[]` to clear all.
+    #[serde(default)]
+    pub blocked_by: Option<Vec<String>>,
+}
+
+/// Request body for `POST /api/tasks/blockers/add` and `POST /api/tasks/blockers/remove`.
+/// Returns a fresh [`TasksState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskBlockerRef {
+    pub id: String,
+    pub blocker_id: String,
 }
 
 /// `GET /api/tasks/conversations` — count of linked agent conversations per task id, plus the

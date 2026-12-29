@@ -4,7 +4,7 @@
 
 > The adi app: a Rust HTTP backend serving a control-panel SPA at / and a JSON API at /api, fronted by adi-hive at app.adi.
 
-44 structs · 3 enums · 2 type aliases across 12 files.
+45 structs · 3 enums · 2 type aliases across 12 files.
 
 ## Index
 
@@ -18,7 +18,7 @@
 - [`src/primary_ui.rs`](#srcprimary_uirs) — `PrimaryUi`, `Asset`
 - [`src/relay.rs`](#srcrelayrs) — `PulledRecord`, `SenderRequest`
 - [`src/scan.rs`](#srcscanrs) — `Proc`, `ProcessTable`
-- [`src/viewer.rs`](#srcviewerrs) — `Credential`, `Credentials`, `HeldCredentials`
+- [`src/viewer.rs`](#srcviewerrs) — `Credential`, `Credentials`, `RemoteGraphqlCache`, `HeldCredentials`
 - [`src/ws.rs`](#srcwsrs) — `Frame`, `Reader`
 
 ---
@@ -611,6 +611,15 @@ struct Credential {
 
 ```rust
 type Credentials = BTreeMap<String, Credential>;
+```
+
+### struct `RemoteGraphqlCache`
+
+```rust
+#[derive(Default)]
+struct RemoteGraphqlCache {
+    entries: HashMap<String, HashMap<(bool, String, String), Instant>>,
+}
 ```
 
 ### struct `HeldCredentials`

@@ -550,10 +550,13 @@ pub struct TaskGql {
     pub project: Option<String>,
     pub cwd: Option<String>,
     pub parent: Option<String>,
+    pub blocked_by: Vec<String>,
+    pub blocks: Vec<String>,
     pub tag: Option<String>,
     pub assignee: Option<String>,
     pub children_total: usize,
     pub children_open: usize,
+    pub blocked_by_open: usize,
     pub created_at: u64,
     pub updated_at: u64,
     pub input: Option<Json<serde_json::Value>>,
@@ -574,10 +577,13 @@ impl From<TaskRow> for TaskGql {
             project: t.project,
             cwd: t.cwd,
             parent: t.parent,
+            blocked_by: t.blocked_by,
+            blocks: t.blocks,
             tag: t.tag,
             assignee: t.assignee,
             children_total: t.children_total,
             children_open: t.children_open,
+            blocked_by_open: t.blocked_by_open,
             created_at: t.created_at,
             updated_at: t.updated_at,
             input: t.input.map(Json),
@@ -717,6 +723,7 @@ pub struct CreateTaskInput {
     pub project: Option<String>,
     pub tag: Option<String>,
     pub parent: Option<String>,
+    pub blocked_by: Option<Vec<String>>,
     pub cwd: Option<String>,
     pub assignee: Option<String>,
 }
@@ -731,6 +738,7 @@ pub struct UpdateTaskInput {
     pub assignee: Option<String>,
     pub cwd: Option<String>,
     pub parent: Option<String>,
+    pub blocked_by: Option<Vec<String>>,
 }
 
 // MARK: Core Query
@@ -972,6 +980,7 @@ impl CoreMutation {
                 project: input.project,
                 tag: input.tag,
                 parent: input.parent,
+                blocked_by: input.blocked_by.unwrap_or_default(),
                 cwd: input.cwd,
                 assignee: input.assignee,
                 ..StoreNewTask::default()
@@ -1007,6 +1016,7 @@ impl CoreMutation {
                     assignee: input.assignee,
                     cwd: input.cwd,
                     parent: input.parent,
+                    blocked_by: input.blocked_by,
                 },
             )?;
             claim_task_attachments(&agents, &id, details_for_claim.as_deref());
@@ -1193,6 +1203,52 @@ impl CoreMutation {
             .map(TaskCommentGql::from)
             .collect())
     }
+
+    /// Add a blocking dependency (`id` is blocked by `blockerId`) and return the refreshed task
+    /// tree.
+    async fn add_task_blocker(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+        blocker_id: String,
+    ) -> async_graphql::Result<Vec<TaskGql>> {
+        require_acl(ctx, true, "addTaskBlocker", None)?;
+        let id = id.trim().to_string();
+        let blocker_id = blocker_id.trim().to_string();
+        if id.is_empty() || blocker_id.is_empty() {
+            return Err(GqlError::new("task id and blocker id are required"));
+        }
+        let store = app_ctx(ctx)?.tasks.clone();
+        let state = run_blocking(move || {
+            store.add_blocker(&id, &blocker_id)?;
+            tasks_state(&store)
+        })
+        .await?;
+        Ok(state.tasks.into_iter().map(TaskGql::from).collect())
+    }
+
+    /// Remove a blocking dependency (`id` is no longer blocked by `blockerId`) and return the
+    /// refreshed task tree.
+    async fn remove_task_blocker(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+        blocker_id: String,
+    ) -> async_graphql::Result<Vec<TaskGql>> {
+        require_acl(ctx, true, "removeTaskBlocker", None)?;
+        let id = id.trim().to_string();
+        let blocker_id = blocker_id.trim().to_string();
+        if id.is_empty() || blocker_id.is_empty() {
+            return Err(GqlError::new("task id and blocker id are required"));
+        }
+        let store = app_ctx(ctx)?.tasks.clone();
+        let state = run_blocking(move || {
+            store.remove_blocker(&id, &blocker_id)?;
+            tasks_state(&store)
+        })
+        .await?;
+        Ok(state.tasks.into_iter().map(TaskGql::from).collect())
+    }
 }
 
 #[cfg(test)]
@@ -1245,6 +1301,8 @@ mod tests {
             "type Conversation",
             "type Message",
             "createTask",
+            "addTaskBlocker",
+            "removeTaskBlocker",
             "createKnowledgeBase",
             "sendMessage",
         ] {
@@ -1271,6 +1329,68 @@ mod tests {
         assert_eq!(json["data"]["health"]["ok"], true);
         assert_eq!(json["data"]["health"]["service"], "adi-app-test");
         assert_eq!(json["data"]["health"]["version"], "0.0.0-test");
+    }
+
+    #[tokio::test]
+    async fn task_blocker_mutations_update_effective_status_and_reject_cycles() {
+        let (_dir, schema) = test_schema();
+
+        let create_a = execute_http(
+            &schema,
+            br#"{"query":"mutation { createTask(input: { title: \"Prereq\" }) { id effective blockedBy blocks blockedByOpen } }"}"#,
+            None,
+        )
+        .await;
+        let a_json: serde_json::Value = serde_json::from_str(&create_a.body).expect("json");
+        assert!(a_json.get("errors").is_none(), "{}", create_a.body);
+        let a_id = a_json["data"]["createTask"][0]["id"]
+            .as_str()
+            .expect("a id")
+            .to_string();
+
+        let create_b_body = serde_json::json!({
+            "query": "mutation($blocker: String!) { createTask(input: { title: \"Dependent\", blockedBy: [$blocker] }) { id effective blockedBy blocks blockedByOpen } }",
+            "variables": { "blocker": a_id },
+        });
+        let create_b = execute_http(&schema, create_b_body.to_string().as_bytes(), None).await;
+        let b_json: serde_json::Value = serde_json::from_str(&create_b.body).expect("json");
+        assert!(b_json.get("errors").is_none(), "{}", create_b.body);
+        let rows = b_json["data"]["createTask"].as_array().expect("tasks");
+        let a_row = rows.iter().find(|r| r["id"] == a_id).expect("a row");
+        let b_row = rows.iter().find(|r| r["id"] != a_id).expect("b row");
+        let b_id = b_row["id"].as_str().expect("b id").to_string();
+        assert_eq!(a_row["effective"], "ready");
+        assert_eq!(a_row["blocks"], serde_json::json!([b_id]));
+        assert_eq!(b_row["effective"], "blocked");
+        assert_eq!(b_row["blockedBy"], serde_json::json!([a_id]));
+        assert_eq!(b_row["blockedByOpen"], 1);
+
+        // Cycle attempt: A blocked by B must fail.
+        let cycle_body = serde_json::json!({
+            "query": "mutation($id: String!, $blockerId: String!) { addTaskBlocker(id: $id, blockerId: $blockerId) { id } }",
+            "variables": { "id": a_id, "blockerId": b_id },
+        });
+        let cycle = execute_http(&schema, cycle_body.to_string().as_bytes(), None).await;
+        let cycle_json: serde_json::Value = serde_json::from_str(&cycle.body).expect("json");
+        assert!(cycle_json.get("errors").is_some(), "expected cycle error");
+
+        // Remove blocker: B becomes ready again.
+        let remove_body = serde_json::json!({
+            "query": "mutation($id: String!, $blockerId: String!) { removeTaskBlocker(id: $id, blockerId: $blockerId) { id effective blockedBy blocks blockedByOpen } }",
+            "variables": { "id": b_id, "blockerId": a_id },
+        });
+        let removed = execute_http(&schema, remove_body.to_string().as_bytes(), None).await;
+        let rem_json: serde_json::Value = serde_json::from_str(&removed.body).expect("json");
+        assert!(rem_json.get("errors").is_none(), "{}", removed.body);
+        let b_after = rem_json["data"]["removeTaskBlocker"]
+            .as_array()
+            .expect("tasks")
+            .iter()
+            .find(|r| r["id"] == b_id)
+            .expect("b row");
+        assert_eq!(b_after["effective"], "ready");
+        assert_eq!(b_after["blockedBy"], serde_json::json!([]));
+        assert_eq!(b_after["blockedByOpen"], 0);
     }
 
     #[tokio::test]

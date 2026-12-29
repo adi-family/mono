@@ -4,7 +4,7 @@
 //! store in [`crate`] owns I/O.
 
 pub(crate) use adi_config::clean;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use schemars::JsonSchema;
@@ -56,13 +56,14 @@ impl TaskStatus {
     pub(crate) const NOT_OPEN: [&'static str; 3] = ["done", "archived", "cancelled"];
 }
 
-/// A task's *computed* status, derived from its stored status and direct children. Never stored.
+/// A task's *computed* status, derived from its stored status, direct children, and `blocked_by`
+/// dependencies. Never stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectiveStatus {
-    /// Open with no open direct child — actionable now.
+    /// Open with no open direct child and no open blocker — actionable now.
     Ready,
-    /// Open but waiting on at least one still-open direct child.
+    /// Open, waiting on at least one still-open direct child or still-open blocker.
     Blocked,
     /// Stored status is `done`.
     Done,
@@ -110,6 +111,10 @@ pub struct Task {
     /// Optional parent task id — the link that forms the tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// Ids of tasks that block this task. While any blocker's stored status is `open`, this
+    /// task's effective status is `blocked` (never `ready`). Stored sorted and deduplicated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<String>,
     /// Optional free-form tag / label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
@@ -164,7 +169,8 @@ impl Task {
 }
 
 /// A task plus its derived fields — the shape every store method returns (never stored). Flattens
-/// all of [`Task`]'s stored fields and adds the computed status and direct-child rollup.
+/// all of [`Task`]'s stored fields and adds the computed status, direct-child rollup, and blocker
+/// rollups.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TaskView {
     /// The stored task, inlined.
@@ -176,25 +182,50 @@ pub struct TaskView {
     pub children_total: usize,
     /// Number of direct children whose stored status is `open`.
     pub children_open: usize,
+    /// Number of tasks in `blocked_by` whose stored status is `open`.
+    pub blocked_by_open: usize,
+    /// Ids of tasks that have this task in their `blocked_by` (derived, never stored).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<String>,
 }
 
 impl TaskView {
-    /// Build the view of `task` against the full task list `tasks` (needed for the tree rollup).
+    /// Build the view of `task` against the full task list `tasks` (needed for the tree and
+    /// blocker rollups).
     pub(crate) fn of(task: Task, tasks: &[Task]) -> Self {
         let mut children = Children::default();
         for child in direct_children(tasks, &task.id) {
             children.add(child);
         }
-        Self::with_children(task, children)
+        let open_ids: HashSet<&str> = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Open)
+            .map(|t| t.id.as_str())
+            .collect();
+        let blocked_by_open = count_open_blockers(&task, &open_ids);
+        let mut blocks: Vec<String> = tasks
+            .iter()
+            .filter(|other| other.blocked_by.iter().any(|b| b == &task.id))
+            .map(|other| other.id.clone())
+            .collect();
+        blocks.sort();
+        Self::with_rollups(task, children, blocked_by_open, blocks)
     }
 
-    /// Build the view of `task` from its direct children, already counted.
-    pub(crate) fn with_children(task: Task, children: Children) -> Self {
+    /// Build the view of `task` from its pre-computed direct-child and blocker rollups.
+    pub(crate) fn with_rollups(
+        task: Task,
+        children: Children,
+        blocked_by_open: usize,
+        blocks: Vec<String>,
+    ) -> Self {
         Self {
-            effective: effective_status(task.status, children),
+            effective: effective_status(task.status, children, blocked_by_open),
             task,
             children_total: children.total,
             children_open: children.open,
+            blocked_by_open,
+            blocks,
         }
     }
 
@@ -222,6 +253,7 @@ impl TaskView {
                 project: None,
                 cwd: None,
                 parent: None,
+                blocked_by: Vec::new(),
                 tag: None,
                 assignee: None,
                 created_at: 1_700_000_000,
@@ -236,6 +268,8 @@ impl TaskView {
             effective: EffectiveStatus::Ready,
             children_total: 0,
             children_open: 0,
+            blocked_by_open: 0,
+            blocks: Vec::new(),
         }
     }
 }
@@ -341,6 +375,8 @@ pub struct NewTask {
     pub tag: Option<String>,
     /// Optional parent task id.
     pub parent: Option<String>,
+    /// Optional ids of tasks that block this task. Every id must exist.
+    pub blocked_by: Vec<String>,
     /// Where this task's work happens; inherited from the parent when absent.
     pub cwd: Option<String>,
     /// Optional assignee, set at creation rather than through a later
@@ -373,6 +409,8 @@ pub struct TaskPatch {
     pub cwd: Option<String>,
     /// A requested parent change: `None` leaves it; `Some("")` detaches to root; `Some(id)` sets.
     pub parent: Option<String>,
+    /// Replacement list of blocking task ids; `None` leaves unchanged, `Some(vec![])` clears all.
+    pub blocked_by: Option<Vec<String>>,
 }
 
 /// A resolved, validated parent change to apply to a task.
@@ -430,14 +468,51 @@ pub(crate) fn children_by_parent(tasks: &[Task]) -> HashMap<&str, Children> {
     by_parent
 }
 
-/// The computed status of a task whose stored status is `status`, given its direct children:
-/// `archived`/`done` mirror the stored status; an open task is `blocked` while any direct child is
-/// still open, else `ready`.
-pub(crate) fn effective_status(status: TaskStatus, children: Children) -> EffectiveStatus {
+/// Normalize a list of blocker ids: trim whitespace, drop empty strings, sort and deduplicate.
+pub(crate) fn normalize_blockers(raw: Vec<String>) -> Vec<String> {
+    let mut ids: Vec<String> = raw.into_iter().filter_map(|id| clean(Some(id))).collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Count how many tasks in `task.blocked_by` are currently open.
+pub(crate) fn count_open_blockers(task: &Task, open_ids: &HashSet<&str>) -> usize {
+    task.blocked_by
+        .iter()
+        .filter(|id| open_ids.contains(id.as_str()))
+        .count()
+}
+
+/// Inverse blocker lookup: for each blocker id, the sorted ids of tasks it blocks.
+pub(crate) fn blocks_by_blocker(tasks: &[Task]) -> HashMap<&str, Vec<String>> {
+    let mut out: HashMap<&str, Vec<String>> = HashMap::new();
+    for task in tasks {
+        for blocker in &task.blocked_by {
+            out.entry(blocker.as_str())
+                .or_default()
+                .push(task.id.clone());
+        }
+    }
+    for list in out.values_mut() {
+        list.sort();
+        list.dedup();
+    }
+    out
+}
+
+/// The computed status of a task whose stored status is `status`, given its direct children and
+/// open blockers: `archived`/`done` mirror the stored status; an open task is `blocked` while any
+/// direct child or any task in `blocked_by` is still open, else `ready`.
+pub(crate) fn effective_status(
+    status: TaskStatus,
+    children: Children,
+    blocked_by_open: usize,
+) -> EffectiveStatus {
     match status {
         TaskStatus::Archived => EffectiveStatus::Archived,
         TaskStatus::Done => EffectiveStatus::Done,
-        TaskStatus::Open if children.open > 0 => EffectiveStatus::Blocked,
+        TaskStatus::Open if children.open > 0 || blocked_by_open > 0 => EffectiveStatus::Blocked,
         TaskStatus::Open => EffectiveStatus::Ready,
     }
 }
@@ -455,18 +530,46 @@ pub(crate) fn descendants(tasks: &[Task], root: &str) -> Vec<String> {
     out
 }
 
-/// Whether making `new_parent` the parent of `task_id` would form a cycle — i.e. walking parent
-/// links up from `new_parent` reaches `task_id` (which also rejects making a task its own parent).
-pub(crate) fn would_cycle(tasks: &[Task], task_id: &str, new_parent: &str) -> bool {
-    let mut cursor = Some(new_parent.to_string());
-    while let Some(pid) = cursor {
-        if pid == task_id {
-            return true;
+/// Whether `start` transitively waits on `target` in the combined dependency graph where a task
+/// waits on both its direct children (`child.parent == Some(u)`) and its blockers (`u.blocked_by`).
+/// Rejecting any edge `u -> v` when `waits_on_reaches(tasks, v, u)` is true prevents self-links,
+/// parent cycles, blocker cycles, and mixed parent/blocker deadlocks.
+pub(crate) fn waits_on_reaches(tasks: &[Task], start: &str, target: &str) -> bool {
+    if start == target {
+        return true;
+    }
+    let by_id: HashMap<&str, &Task> = tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    for task in tasks {
+        if let Some(parent) = task.parent.as_deref() {
+            children.entry(parent).or_default().push(task.id.as_str());
         }
-        cursor = tasks
-            .iter()
-            .find(|t| t.id == pid)
-            .and_then(|t| t.parent.clone());
+    }
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut stack = vec![start];
+    visited.insert(start);
+    while let Some(cur) = stack.pop() {
+        if let Some(task) = by_id.get(cur) {
+            for blocker in &task.blocked_by {
+                let next = blocker.as_str();
+                if next == target {
+                    return true;
+                }
+                if visited.insert(next) {
+                    stack.push(next);
+                }
+            }
+        }
+        if let Some(kids) = children.get(cur) {
+            for &kid in kids {
+                if kid == target {
+                    return true;
+                }
+                if visited.insert(kid) {
+                    stack.push(kid);
+                }
+            }
+        }
     }
     false
 }

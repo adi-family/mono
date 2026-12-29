@@ -9,6 +9,7 @@ the user agree on, so progress survives across runs.
   `project` and `parent` are optional ids — a task can belong to a project and nest under
   another task.
 - Comments: `{{cli}} tasks comment <id> "<body>"` / `{{cli}} tasks comments <id>`, or `GET /api/tasks/comments?id=<id>` · `POST /api/tasks/comments/add` · `/comments/delete`.
+- Blockers: `{{cli}} tasks block <id> --by <blocker-id>` / `{{cli}} tasks unblock <id> --by <blocker-id>`, or `POST /api/tasks/blockers/add` · `/blockers/remove`. An open task with any open blocker has effective status `blocked`.
 - Close / reopen / archive / delete: `POST /api/tasks/archive` · `/reopen` · `/delete`.
 
 ## Notes

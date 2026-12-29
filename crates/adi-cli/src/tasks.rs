@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use adi_core::{Adi, TaskComment, TaskPatch, TaskView};
+use adi_core::{Adi, NewTask, TaskComment, TaskPatch, TaskView};
 use clap::Subcommand;
 
 use crate::format::{parse_effective_status_opt, parse_task_status_opt, print_json};
@@ -36,6 +36,10 @@ pub(crate) enum TasksCommand {
         tag: Option<String>,
         #[arg(long)]
         parent: Option<String>,
+        /// Task id that blocks this task (repeatable). While any blocker is open, this task's
+        /// effective status is `blocked`.
+        #[arg(long = "blocked-by")]
+        blocked_by: Vec<String>,
         /// Where this task's work happens — the directory a run picking it up starts in.
         /// A subtask inherits it from its parent unless it states its own.
         #[arg(long)]
@@ -62,6 +66,12 @@ pub(crate) enum TasksCommand {
         assignee: Option<String>,
         #[arg(long)]
         parent: Option<String>,
+        /// Add a blocking task id (repeatable).
+        #[arg(long = "add-blocker")]
+        add_blocker: Vec<String>,
+        /// Remove a blocking task id (repeatable).
+        #[arg(long = "remove-blocker")]
+        remove_blocker: Vec<String>,
         /// Where this task's work happens; pass an empty string to clear it.
         #[arg(long)]
         cwd: Option<String>,
@@ -139,6 +149,25 @@ pub(crate) enum TasksCommand {
     },
     /// Delete one comment from a task.
     CommentRm { id: String, comment_id: String },
+    /// Mark a task as blocked by another task. While the blocker is open, this task's effective
+    /// status is `blocked`.
+    Block {
+        id: String,
+        /// Id of the task that blocks this one.
+        #[arg(long = "by")]
+        by: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a blocking dependency from a task.
+    Unblock {
+        id: String,
+        /// Id of the blocking task to remove.
+        #[arg(long = "by")]
+        by: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Help written for a language model rather than for a person. Bare `llm` prints it too.
     Llm(crate::llm_help::LlmHelp),
 }
@@ -177,11 +206,21 @@ pub(crate) fn run_tasks(adi: Adi, command: TasksCommand) -> Result<(), String> {
             project,
             tag,
             parent,
+            blocked_by,
             cwd,
             json,
         } => {
             let task = store
-                .create(title, details, project, tag, parent, cwd)
+                .create_full(NewTask {
+                    title,
+                    details,
+                    project,
+                    tag,
+                    parent,
+                    blocked_by,
+                    cwd,
+                    ..NewTask::default()
+                })
                 .map_err(|e| e.to_string())?;
             task_event(&adi, &task, "created");
             if json {
@@ -207,6 +246,8 @@ pub(crate) fn run_tasks(adi: Adi, command: TasksCommand) -> Result<(), String> {
             tag,
             assignee,
             parent,
+            add_blocker,
+            remove_blocker,
             cwd,
             json,
         } => {
@@ -220,13 +261,25 @@ pub(crate) fn run_tasks(adi: Adi, command: TasksCommand) -> Result<(), String> {
                 assignee.as_deref(),
                 parent.as_deref(),
                 cwd.as_deref(),
+                &add_blocker,
+                &remove_blocker,
             ) {
                 return Err(
                     "edit needs at least one of --title, --details, --tag, --assignee, \
-                     --parent, --cwd"
+                     --parent, --cwd, --add-blocker, --remove-blocker"
                         .to_string(),
                 );
             }
+            let blocked_by = if add_blocker.is_empty() && remove_blocker.is_empty() {
+                None
+            } else {
+                let mut next = store.get(&id).map_err(|e| e.to_string())?.task.blocked_by;
+                let remove_set: std::collections::HashSet<&str> =
+                    remove_blocker.iter().map(|s| s.trim()).collect();
+                next.retain(|b| !remove_set.contains(b.as_str()));
+                next.extend(add_blocker);
+                Some(next)
+            };
             let task = store
                 .update(
                     &id,
@@ -237,6 +290,7 @@ pub(crate) fn run_tasks(adi: Adi, command: TasksCommand) -> Result<(), String> {
                         assignee,
                         parent,
                         cwd,
+                        blocked_by,
                     },
                 )
                 .map_err(|e| e.to_string())?;
@@ -368,6 +422,26 @@ pub(crate) fn run_tasks(adi: Adi, command: TasksCommand) -> Result<(), String> {
             );
             println!("Deleted comment {comment_id} from task {id}.");
         }
+        TasksCommand::Block { id, by, json } => {
+            let task = store.add_blocker(&id, &by).map_err(|e| e.to_string())?;
+            task_event(&adi, &task, "updated");
+            if json {
+                print_json(&task);
+            } else {
+                println!("Task {} is now blocked by {by}.", task.task.id);
+                print_task(&task);
+            }
+        }
+        TasksCommand::Unblock { id, by, json } => {
+            let task = store.remove_blocker(&id, &by).map_err(|e| e.to_string())?;
+            task_event(&adi, &task, "updated");
+            if json {
+                print_json(&task);
+            } else {
+                println!("Removed blocker {by} from task {}.", task.task.id);
+                print_task(&task);
+            }
+        }
     }
     Ok(())
 }
@@ -413,6 +487,7 @@ fn parse_result(
 
 /// Whether an `edit` call named not one field to change — the hole that let it succeed as a
 /// no-op (ADI-56; see the same check in `knowledge::edit_names_nothing`).
+#[allow(clippy::too_many_arguments)]
 fn edit_names_nothing(
     title: Option<&str>,
     details: Option<&str>,
@@ -420,6 +495,8 @@ fn edit_names_nothing(
     assignee: Option<&str>,
     parent: Option<&str>,
     cwd: Option<&str>,
+    add_blocker: &[String],
+    remove_blocker: &[String],
 ) -> bool {
     title.is_none()
         && details.is_none()
@@ -427,6 +504,8 @@ fn edit_names_nothing(
         && assignee.is_none()
         && parent.is_none()
         && cwd.is_none()
+        && add_blocker.is_empty()
+        && remove_blocker.is_empty()
 }
 
 /// Print a task in the compact human CLI format.
@@ -470,6 +549,17 @@ fn task_meta_line(task: &TaskView) -> String {
             "subtasks: {}/{} open",
             task.children_open, task.children_total
         ));
+    }
+    if !task.task.blocked_by.is_empty() {
+        meta.push(format!(
+            "blocked by: {} ({}/{} open)",
+            task.task.blocked_by.join(", "),
+            task.blocked_by_open,
+            task.task.blocked_by.len()
+        ));
+    }
+    if !task.blocks.is_empty() {
+        meta.push(format!("blocks: {}", task.blocks.join(", ")));
     }
     if let Some(reason) = &task.task.give_up_reason {
         meta.push(format!("gave up: {reason}"));
@@ -567,6 +657,8 @@ mod tests {
             tag,
             assignee,
             parent,
+            add_blocker,
+            remove_blocker,
             cwd,
             ..
         } = parse(&["edit", "task-1"])
@@ -579,7 +671,9 @@ mod tests {
             tag.as_deref(),
             assignee.as_deref(),
             parent.as_deref(),
-            cwd.as_deref()
+            cwd.as_deref(),
+            &add_blocker,
+            &remove_blocker,
         ));
 
         let TasksCommand::Edit {
@@ -588,6 +682,8 @@ mod tests {
             tag,
             assignee,
             parent,
+            add_blocker,
+            remove_blocker,
             cwd,
             ..
         } = parse(&["edit", "task-1", "--title", "New title"])
@@ -600,7 +696,34 @@ mod tests {
             tag.as_deref(),
             assignee.as_deref(),
             parent.as_deref(),
-            cwd.as_deref()
+            cwd.as_deref(),
+            &add_blocker,
+            &remove_blocker,
+        ));
+
+        let TasksCommand::Edit {
+            title,
+            details,
+            tag,
+            assignee,
+            parent,
+            add_blocker,
+            remove_blocker,
+            cwd,
+            ..
+        } = parse(&["edit", "task-1", "--add-blocker", "task-2"])
+        else {
+            panic!("expected edit");
+        };
+        assert!(!edit_names_nothing(
+            title.as_deref(),
+            details.as_deref(),
+            tag.as_deref(),
+            assignee.as_deref(),
+            parent.as_deref(),
+            cwd.as_deref(),
+            &add_blocker,
+            &remove_blocker,
         ));
     }
 }

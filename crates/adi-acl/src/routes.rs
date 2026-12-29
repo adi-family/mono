@@ -490,7 +490,9 @@ pub fn http_route_requirement(
             | "/api/tasks/complete"
             | "/api/tasks/give-up"
             | "/api/tasks/comments/add"
-            | "/api/tasks/comments/delete",
+            | "/api/tasks/comments/delete"
+            | "/api/tasks/blockers/add"
+            | "/api/tasks/blockers/remove",
         ) => RouteRequirement::require_resource(perm::TASKS_WRITE, json_str(body, &["project"])),
         ("POST", "/api/tasks/delete") => {
             RouteRequirement::require_resource(perm::TASKS_DELETE, json_str(body, &["project"]))
@@ -865,9 +867,8 @@ pub fn graphql_requirement(
             RouteRequirement::require_resource(perm::PROJECTS_MANAGE, resource)
         }
         "createTask" | "updateTask" | "archiveTask" | "reopenTask" | "completeTask"
-        | "giveUpTask" | "addTaskComment" | "deleteTaskComment" => {
-            RouteRequirement::require_resource(perm::TASKS_WRITE, resource)
-        }
+        | "giveUpTask" | "addTaskComment" | "deleteTaskComment" | "addTaskBlocker"
+        | "removeTaskBlocker" => RouteRequirement::require_resource(perm::TASKS_WRITE, resource),
         "deleteTask" => RouteRequirement::require_resource(perm::TASKS_DELETE, resource),
         "createKnowledgeBase" | "removeKnowledgeBase" | "reembedKnowledge" => {
             RouteRequirement::require_resource(perm::KNOWLEDGE_MANAGE, resource)

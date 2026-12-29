@@ -4,11 +4,11 @@
 
 > The adi task tree: a persistent tree of work items (SQLite under ~/.adi/mono/tasks) with a minimal stored status and a computed effective status. Pure library.
 
-17 structs · 4 enums · 3 type aliases across 5 files.
+17 structs · 4 enums · 4 type aliases across 5 files.
 
 ## Index
 
-- [`src/db.rs`](#srcdbrs) — `ChildTotals`
+- [`src/db.rs`](#srcdbrs) — `ChildTotals`, `BlockerEdges`
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
 - [`src/events.rs`](#srceventsrs) — `TaskCreated`, `TaskUpdated`, `TaskCompleted`, `TaskArchived`, `TaskReopened`, `TaskGaveUp`, `TaskCommented`
 - [`src/lib.rs`](#srclibrs) — `TaskSignatureRow`, `Tasks`
@@ -24,6 +24,14 @@ The number of direct children, finished ones included, of each task that has any
 
 ```rust
 pub(crate) type ChildTotals = Vec<(String, usize)>;
+```
+
+### type `BlockerEdges`
+
+All stored `(task_id, blocker_id)` edges.
+
+```rust
+pub(crate) type BlockerEdges = Vec<(String, String)>;
 ```
 
 ---
@@ -48,6 +56,8 @@ pub enum Error {
     NotFound(String),
     ParentMissing(String),
     Cycle,
+    BlockerMissing(String),
+    BlockerCycle,
     ReopenFirst,
     Store(anyhow::Error),
     InvalidOutputSchema(String),
@@ -182,7 +192,7 @@ pub enum TaskStatus {
 
 ### enum `EffectiveStatus`
 
-A task's *computed* status, derived from its stored status and direct children. Never stored.
+A task's *computed* status, derived from its stored status, direct children, and `blocked_by` dependencies. Never stored.
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -213,6 +223,8 @@ pub struct Task {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,7 +248,7 @@ pub struct Task {
 
 ### struct `TaskView`
 
-A task plus its derived fields — the shape every store method returns (never stored). Flattens all of `Task`'s stored fields and adds the computed status and direct-child rollup.
+A task plus its derived fields — the shape every store method returns (never stored). Flattens all of `Task`'s stored fields and adds the computed status, direct-child rollup, and blocker rollups.
 
 ```rust
 #[derive(Debug, Serialize, JsonSchema)]
@@ -246,6 +258,9 @@ pub struct TaskView {
     pub effective: EffectiveStatus,
     pub children_total: usize,
     pub children_open: usize,
+    pub blocked_by_open: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<String>,
 }
 ```
 
@@ -316,6 +331,7 @@ pub struct NewTask {
     pub project: Option<String>,
     pub tag: Option<String>,
     pub parent: Option<String>,
+    pub blocked_by: Vec<String>,
     pub cwd: Option<String>,
     pub assignee: Option<String>,
     pub input: Option<serde_json::Value>,
@@ -338,6 +354,7 @@ pub struct TaskPatch {
     pub assignee: Option<String>,
     pub cwd: Option<String>,
     pub parent: Option<String>,
+    pub blocked_by: Option<Vec<String>>,
 }
 ```
 

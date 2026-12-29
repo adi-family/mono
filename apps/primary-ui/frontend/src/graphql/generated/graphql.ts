@@ -42,6 +42,7 @@ export type CreateProjectInput = {
 /** Input for creating a task. */
 export type CreateTaskInput = {
   assignee?: string | null | undefined;
+  blockedBy?: Array<string> | null | undefined;
   cwd?: string | null | undefined;
   details?: string | null | undefined;
   parent?: string | null | undefined;
@@ -115,6 +116,7 @@ export type StartConversationInput = {
 /** Input for editing mutable fields of an existing task. */
 export type UpdateTaskInput = {
   assignee?: string | null | undefined;
+  blockedBy?: Array<string> | null | undefined;
   cwd?: string | null | undefined;
   details?: string | null | undefined;
   id: string;

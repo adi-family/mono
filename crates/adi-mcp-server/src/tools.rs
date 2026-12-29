@@ -320,6 +320,11 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
                     "project": { "type": "string" },
                     "tag": { "type": "string" },
                     "parent": { "type": "string" },
+                    "blocked_by": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional ids of tasks that block this task."
+                    },
                     "assignee": { "type": "string" }
                 },
                 "required": ["title"],
@@ -340,7 +345,12 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
                     "details": { "type": "string" },
                     "status": { "type": "string", "enum": ["open", "done", "archived"] },
                     "tag": { "type": "string" },
-                    "assignee": { "type": "string" }
+                    "assignee": { "type": "string" },
+                    "blocked_by": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Replacement list of blocking task ids (pass [] to clear all)."
+                    }
                 },
                 "required": ["id"],
                 "additionalProperties": false
@@ -1050,9 +1060,12 @@ fn task_json(view: &TaskView) -> Value {
         "project": view.task.project,
         "tag": view.task.tag,
         "parent": view.task.parent,
+        "blocked_by": view.task.blocked_by,
+        "blocks": view.blocks,
         "assignee": view.task.assignee,
         "children_total": view.children_total,
         "children_open": view.children_open,
+        "blocked_by_open": view.blocked_by_open,
         "result": view.task.result,
         "created_at": view.task.created_at,
         "updated_at": view.task.updated_at,
@@ -1125,6 +1138,9 @@ fn handle_tasks_list(
                 v.children_open, v.children_total
             ));
         }
+        if !v.task.blocked_by.is_empty() {
+            meta.push(format!("blocked_by={}", v.task.blocked_by.join(",")));
+        }
         if !meta.is_empty() {
             let _ = write!(summary, " ({})", meta.join(", "));
         }
@@ -1163,6 +1179,18 @@ fn handle_tasks_show(
             " | Subtasks: {}/{} open",
             view.children_open, view.children_total
         );
+    }
+    if !view.task.blocked_by.is_empty() {
+        let _ = write!(
+            summary,
+            " | Blocked by: {} ({}/{} open)",
+            view.task.blocked_by.join(", "),
+            view.blocked_by_open,
+            view.task.blocked_by.len()
+        );
+    }
+    if !view.blocks.is_empty() {
+        let _ = write!(summary, " | Blocks: {}", view.blocks.join(", "));
     }
     if let Some(details) = view
         .task
@@ -1254,12 +1282,24 @@ fn handle_tasks_create(
         project.map(ToString::to_string)
     };
     grant.require_project(effective_project.as_deref())?;
+    let blocked_by: Vec<String> = args
+        .get("blocked_by")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     let created = ctx.tasks.create_full(NewTask {
         title: title.to_string(),
         details: opt_str(args, "details").map(ToString::to_string),
         project: effective_project,
         tag: opt_str(args, "tag").map(ToString::to_string),
         parent: parent.map(ToString::to_string),
+        blocked_by,
         assignee: opt_str(args, "assignee").map(ToString::to_string),
         ..NewTask::default()
     })?;
@@ -1279,6 +1319,21 @@ fn handle_tasks_update(
     let id = req_str(args, "id")?;
     let existing = ctx.tasks.get(id)?;
     grant.require_project(existing.task.project.as_deref())?;
+    let blocked_by: Option<Vec<String>> = match args.get("blocked_by") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => Some(
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect(),
+        ),
+        Some(_) => {
+            return Err(Error::InvalidArguments(
+                "`blocked_by` must be an array of task ids".to_string(),
+            ));
+        }
+    };
     let patch = TaskPatch {
         title: opt_str(args, "title").map(ToString::to_string),
         details: opt_str(args, "details").map(ToString::to_string),
@@ -1286,12 +1341,14 @@ fn handle_tasks_update(
         assignee: opt_str(args, "assignee").map(ToString::to_string),
         cwd: None,
         parent: None,
+        blocked_by,
     };
     let status = opt_str(args, "status").map(parse_status).transpose()?;
     let mut updated = if patch.title.is_some()
         || patch.details.is_some()
         || patch.tag.is_some()
         || patch.assignee.is_some()
+        || patch.blocked_by.is_some()
     {
         ctx.tasks.update(id, patch)?
     } else {

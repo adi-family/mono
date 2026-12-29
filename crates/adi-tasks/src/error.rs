@@ -15,6 +15,10 @@ pub enum Error {
     ParentMissing(String),
     /// Setting the requested parent would create a cycle.
     Cycle,
+    /// A referenced blocking task id does not exist.
+    BlockerMissing(String),
+    /// Adding the requested blocker would create a dependency cycle.
+    BlockerCycle,
     /// Tried to complete an archived task.
     ReopenFirst,
     /// Underlying store I/O or (de)serialization failure.
@@ -52,6 +56,10 @@ impl fmt::Display for Error {
             Error::NotFound(id) => write!(f, "no task with id {id:?}"),
             Error::ParentMissing(id) => write!(f, "no parent task with id {id:?}"),
             Error::Cycle => write!(f, "setting that parent would create a cycle"),
+            Error::BlockerMissing(id) => write!(f, "no blocking task with id {id:?}"),
+            Error::BlockerCycle => {
+                write!(f, "adding that blocker would create a dependency cycle")
+            }
             Error::ReopenFirst => write!(f, "task is archived; reopen it first"),
             Error::Store(e) => write!(f, "task store error: {e}"),
             Error::InvalidOutputSchema(detail) => {

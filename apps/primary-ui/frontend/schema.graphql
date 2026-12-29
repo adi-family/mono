@@ -179,6 +179,7 @@ input CreateTaskInput {
 	project: String
 	tag: String
 	parent: String
+	blockedBy: [String!]
 	cwd: String
 	assignee: String
 }
@@ -473,6 +474,16 @@ type MutationRoot {
 	"""
 	deleteTaskComment(id: String!, commentId: String!): [TaskComment!]!
 	"""
+	Add a blocking dependency (`id` is blocked by `blockerId`) and return the refreshed task
+	tree.
+	"""
+	addTaskBlocker(id: String!, blockerId: String!): [Task!]!
+	"""
+	Remove a blocking dependency (`id` is no longer blocked by `blockerId`) and return the
+	refreshed task tree.
+	"""
+	removeTaskBlocker(id: String!, blockerId: String!): [Task!]!
+	"""
 	Create a knowledge base and return the refreshed knowledge state.
 	"""
 	createKnowledgeBase(input: CreateKnowledgeBaseInput!): KnowledgeState!
@@ -738,10 +749,13 @@ type Task {
 	project: String
 	cwd: String
 	parent: String
+	blockedBy: [String!]!
+	blocks: [String!]!
 	tag: String
 	assignee: String
 	childrenTotal: Int!
 	childrenOpen: Int!
+	blockedByOpen: Int!
 	createdAt: Int!
 	updatedAt: Int!
 	input: JSON
@@ -820,6 +834,7 @@ input UpdateTaskInput {
 	assignee: String
 	cwd: String
 	parent: String
+	blockedBy: [String!]
 }
 
 """

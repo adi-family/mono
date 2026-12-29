@@ -6,7 +6,7 @@ use adi_tasks::{
 
 use crate::types::{
     AddTaskComment, CompleteTask, DeleteTaskComment, GiveUpTask, NewTask, TaskActivityDto,
-    TaskCommentDto, TaskCommentsState, TaskConversationDto, TaskConversationsState,
+    TaskBlockerRef, TaskCommentDto, TaskCommentsState, TaskConversationDto, TaskConversationsState,
     TaskDetailState, TaskRef, TaskRow, TasksState, UpdateTask,
 };
 
@@ -92,6 +92,7 @@ pub fn create_task(store: &Tasks, agents: Option<&Agents>, body: &[u8]) -> Respo
                 project: req.project,
                 tag: req.tag,
                 parent: req.parent,
+                blocked_by: req.blocked_by,
                 cwd: req.cwd,
                 assignee: req.assignee,
                 ..StoreNewTask::default()
@@ -122,6 +123,7 @@ pub fn update_task(store: &Tasks, agents: Option<&Agents>, body: &[u8]) -> Respo
                     assignee: req.assignee,
                     cwd: req.cwd,
                     parent: req.parent,
+                    blocked_by: req.blocked_by,
                 },
             )?;
             if let Some(agents) = agents {
@@ -479,6 +481,28 @@ pub fn give_up_task(store: &Tasks, body: &[u8]) -> Response {
     )
 }
 
+/// `POST /api/tasks/blockers/add` — add a blocking task dependency (`id` is blocked by
+/// `blocker_id`), then report the fresh tree.
+#[must_use]
+pub fn add_task_blocker(store: &Tasks, body: &[u8]) -> Response {
+    mutate(
+        body,
+        |req: TaskBlockerRef| store.add_blocker(req.id.trim(), req.blocker_id.trim()),
+        || tasks(store),
+    )
+}
+
+/// `POST /api/tasks/blockers/remove` — remove a blocking task dependency, then report the fresh
+/// tree.
+#[must_use]
+pub fn remove_task_blocker(store: &Tasks, body: &[u8]) -> Response {
+    mutate(
+        body,
+        |req: TaskBlockerRef| store.remove_blocker(req.id.trim(), req.blocker_id.trim()),
+        || tasks(store),
+    )
+}
+
 /// Flatten a store [`TaskView`] into its wire [`TaskRow`] DTO, stringifying the status enums.
 pub(crate) fn task_row(view: &TaskView) -> TaskRow {
     let task = &view.task;
@@ -491,10 +515,13 @@ pub(crate) fn task_row(view: &TaskView) -> TaskRow {
         project: task.project.clone(),
         cwd: task.cwd.clone(),
         parent: task.parent.clone(),
+        blocked_by: task.blocked_by.clone(),
+        blocks: view.blocks.clone(),
         tag: task.tag.clone(),
         assignee: task.assignee.clone(),
         children_total: view.children_total,
         children_open: view.children_open,
+        blocked_by_open: view.blocked_by_open,
         created_at: task.created_at,
         updated_at: task.updated_at,
         input: task.input.clone(),
@@ -513,6 +540,8 @@ impl From<&TaskStoreError> for Response {
             TaskStoreError::NotFound(_) | TaskStoreError::CommentNotFound(_) => 404,
             TaskStoreError::ParentMissing(_)
             | TaskStoreError::Cycle
+            | TaskStoreError::BlockerMissing(_)
+            | TaskStoreError::BlockerCycle
             | TaskStoreError::InvalidOutputSchema(_)
             | TaskStoreError::ResultRequired
             | TaskStoreError::ResultInvalid { .. }
@@ -584,6 +613,15 @@ impl FromBody for DeleteTaskComment {
 
     fn is_complete(&self) -> bool {
         !self.id.trim().is_empty() && !self.comment_id.trim().is_empty()
+    }
+}
+
+impl FromBody for TaskBlockerRef {
+    const EXPECTED: &'static str =
+        "expected JSON body { \"id\": \"…\", \"blocker_id\": \"…\" } with both non-empty";
+
+    fn is_complete(&self) -> bool {
+        !self.id.trim().is_empty() && !self.blocker_id.trim().is_empty()
     }
 }
 

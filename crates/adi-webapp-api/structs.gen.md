@@ -4,11 +4,12 @@
 
 > The wire contract and server handlers for the adi webapp: serde DTO types (compiled everywhere, incl. wasm) plus the /api/* logic over adi-ports-manager behind the `server` feature.
 
-559 structs · 28 enums · 3 type aliases across 39 files.
+563 structs · 30 enums · 3 type aliases across 40 files.
 
 ## Index
 
 - [`src/graphql/agents.rs`](#srcgraphqlagentsrs) — `AgentGql`, `AgentsStateGql`, `ConversationPageGql`, `ChatSummaryGql`, `MessageGql`, `ConversationGql`, `StartedConversationGql`, `ConversationViewInput`, `StartConversationInput`, `SendMessageInput`, `AgentsQuery`, `AgentsMutation`
+- [`src/graphql/compat.rs`](#srcgraphqlcompatrs) — `InputTypeShape`, `FieldInfo`, `SchemaCatalog`, `RemoteUnknownField`, `RemoteFieldDenylist`
 - [`src/graphql/knowledge.rs`](#srcgraphqlknowledgers) — `KnowledgeBaseGql`, `KnowledgeProviderGql`, `KnowledgeStateGql`, `KnowledgeNoteGql`, `KnowledgeNotesGql`, `KnowledgeHitGql`, `KnowledgeResultsGql`, `KnowledgeSavedGql`, `KnowledgeReembedGql`, `KnowledgeSimilarResponseGql`, `KnowledgeSimilarPairGql`, `KnowledgeSimilarPairsResponseGql`, `KnowledgeSimilarityPointGql`, `KnowledgeSimilarityEdgeGql`, `KnowledgeSimilarityMapResponseGql`, `CreateKnowledgeBaseInput`, `AddKnowledgeNoteInput`, `EditKnowledgeNoteInput`, `SearchKnowledgeInput`, `SimilarKnowledgeNotesInput`, `SimilarKnowledgePairsInput`, `KnowledgeSimilarityMapInput`, `KnowledgeQuery`, `KnowledgeMutation`
 - [`src/graphql/mod.rs`](#srcgraphqlmodrs) — `AppSchema`, `QueryRoot`, `MutationRoot`, `GraphqlContext`, `GraphqlCaller`, `LiveQueryCadence`, `HealthGql`, `ProjectGql`, `TaskGql`, `TaskConversationCountGql`, `TaskConversationGql`, `TaskActivityGql`, `TaskCommentGql`, `TaskDetailGql`, `CreateProjectInput`, `CreateTaskInput`, `UpdateTaskInput`, `CoreQuery`, `CoreMutation`
 - [`src/handlers/agents.rs`](#srchandlersagentsrs) — `FleetSender`, `RunCaps`, `Counted`, `RunFilter`, `ActiveThreadCursor`, `ActiveThreadRun`, `ActiveThreadRunsResult`, `RunGroupKind`, `ProjectGrouping`, `Waiting`, `Awaiting`
@@ -44,7 +45,7 @@
 - [`src/types/projects.rs`](#srctypesprojectsrs) — `Project`, `ProjectsState`, `NewProject`, `ProjectRef`, `RenameProject`, `ProjectRenamed`, `StartService`, `StartResult`, `StopResult`, `NewService`, `NewServiceDocker`, `ServiceState`, `ServicePort`, `ProjectService`, `ProjectDetail`
 - [`src/types/software.rs`](#srctypessoftwarers) — `SoftwareCategoryDto`, `SoftwareInstallDto`, `SoftwareStateDto`, `SaveSoftwareRequest`, `SoftwareRef`, `SetSoftwareDefaultRequest`, `ProbeSoftwareRequest`, `InstallSoftwareRequest`, `InstallSoftwareResponseDto`, `StartSoftwareAuthRequest`, `SubmitSoftwareAuthRequest`, `SoftwareAuthStatusDto`, `SoftwareProbeDto`
 - [`src/types/system.rs`](#srctypessystemrs) — `Health`, `UpdateState`, `ChangelogEntry`, `ChangelogPage`, `SystemStatus`, `SystemService`, `SystemAction`, `SystemSetup`, `RunSystemAction`, `SetSystemPower`, `Accepted`, `DiagnosticReport`, `SharedAssetsMode`, `SharedAssetsState`, `SetSharedAssets`, `UsageEventsState`, `SetUsageEvents`, `SetAgentReports`, `Range`, `Lease`, `PortsState`, `ProcessUsage`, `UsedPort`, `UsedPorts`, `LeaseRef`, `ReserveResponse`, `ReleaseResponse`
-- [`src/types/tasks.rs`](#srctypestasksrs) — `TaskRow`, `TasksState`, `NewTask`, `UpdateTask`, `TaskConversationsState`, `TaskConversationDto`, `TaskActivityDto`, `TaskCommentDto`, `TaskCommentsState`, `AddTaskComment`, `DeleteTaskComment`, `TaskDetailState`, `TaskRef`, `CompleteTask`, `GiveUpTask`
+- [`src/types/tasks.rs`](#srctypestasksrs) — `TaskRow`, `TasksState`, `NewTask`, `UpdateTask`, `TaskBlockerRef`, `TaskConversationsState`, `TaskConversationDto`, `TaskActivityDto`, `TaskCommentDto`, `TaskCommentsState`, `AddTaskComment`, `DeleteTaskComment`, `TaskDetailState`, `TaskRef`, `CompleteTask`, `GiveUpTask`
 - [`src/types/tools.rs`](#srctypestoolsrs) — `ToolDto`, `ToolsState`, `NewTool`, `LinkTool`, `ToolRef`, `ToolScript`, `WriteToolScript`, `ToolUi`, `WriteToolUi`, `RunTool`, `ToolRunResult`, `McpValueDto`, `McpTransportDto`, `McpOAuthStatusDto`, `McpOAuthStarted`, `McpServerDto`, `McpServersState`, `SaveMcpServer`, `McpServerRef`, `McpOAuthRef`, `McpAppToolsReq`, `McpAppToolDto`, `McpAppToolsResp`, `McpAppAgentCatalogReq`, `McpAppServerCatalogDto`, `McpAppAgentCatalogResp`, `McpAppResourceReq`, `McpAppCspDto`, `McpAppResourceResp`, `McpAppCallReq`, `McpAppRpcResp`
 - [`src/types/transcript.rs`](#srctypestranscriptrs) — `TranscriptView`, `RunRef`, `RunSteps`, `AgentSteps`, `ReactToRunMessage`, `HideRun`, `StarRun`, `RenameRun`, `ReplyToRun`, `QueueMode`, `AgentAttachment`, `AnswerRun`, `AgentQuestion`, `AgentChoice`, `AgentAsk`, `PendingAsk`, `PendingAsks`, `AgentGoal`, `PromptsOf`, `AgentPrompt`, `AgentPrompts`, `GoalsOf`, `SetGoal`, `CloseGoal`, `AgentGoals`, `AgentAwaitMcpAuth`, `AgentAwaitAdiReport`, `AgentAwait`, `ResolveAdiReport`, `IgnoreAwait`, `AgentAwaits`, `UnqueueFromRun`, `RewindConversation`, `AgentTurn`, `TurnMarker`, `AgentToolStatus`, `AgentStep`, `EventVisibility`, `AgentTurnMetrics`, `AgentCapabilities`, `RunState`, `AgentRunInfo`, `AgentRunOutcome`, `AgentRuns`, `AllAgentRuns`
 
@@ -297,6 +298,78 @@ Agents, conversations, and messages GraphQL mutations.
 ```rust
 #[derive(Debug, Default)]
 pub struct AgentsMutation;
+```
+
+---
+
+## `src/graphql/compat.rs`
+
+### enum `InputTypeShape`
+
+Unwrapped shape of a GraphQL input type (ignoring nullability).
+
+```rust
+#[derive(Debug, Clone)]
+enum InputTypeShape {
+    Named(String),
+    List(Box<InputTypeShape>),
+}
+```
+
+### struct `FieldInfo`
+
+```rust
+#[derive(Debug, Clone)]
+struct FieldInfo {
+    return_type: String,
+    args: HashMap<String, InputTypeShape>,
+}
+```
+
+### struct `SchemaCatalog`
+
+Indexed view of a GraphQL schema's object, interface, union, and input object types.
+
+```rust
+#[derive(Debug)]
+struct SchemaCatalog {
+    query_type: String,
+    mutation_type: Option<String>,
+    objects: HashMap<String, HashMap<String, FieldInfo>>,
+    inputs: HashMap<String, HashMap<String, InputTypeShape>>,
+    unions: HashMap<String, HashSet<String>>,
+}
+```
+
+### enum `RemoteUnknownField`
+
+An unknown-field validation error returned by a remote GraphQL server.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteUnknownField {
+    Output {
+        type_name: String,
+        field: String,
+        locations: Vec<(usize, usize)>,
+    },
+    Input {
+        type_name: String,
+        field: String,
+    },
+}
+```
+
+### struct `RemoteFieldDenylist`
+
+Set of output and input fields known to be absent on a remote node.
+
+```rust
+#[derive(Debug, Clone, Default)]
+pub struct RemoteFieldDenylist {
+    pub output_fields: HashMap<String, HashSet<String>>,
+    pub input_fields: HashMap<String, HashSet<String>>,
+}
 ```
 
 ---
@@ -796,10 +869,13 @@ pub struct TaskGql {
     pub project: Option<String>,
     pub cwd: Option<String>,
     pub parent: Option<String>,
+    pub blocked_by: Vec<String>,
+    pub blocks: Vec<String>,
     pub tag: Option<String>,
     pub assignee: Option<String>,
     pub children_total: usize,
     pub children_open: usize,
+    pub blocked_by_open: usize,
     pub created_at: u64,
     pub updated_at: u64,
     pub input: Option<Json<serde_json::Value>>,
@@ -915,6 +991,7 @@ pub struct CreateTaskInput {
     pub project: Option<String>,
     pub tag: Option<String>,
     pub parent: Option<String>,
+    pub blocked_by: Option<Vec<String>>,
     pub cwd: Option<String>,
     pub assignee: Option<String>,
 }
@@ -934,6 +1011,7 @@ pub struct UpdateTaskInput {
     pub assignee: Option<String>,
     pub cwd: Option<String>,
     pub parent: Option<String>,
+    pub blocked_by: Option<Vec<String>>,
 }
 ```
 
@@ -8256,11 +8334,17 @@ pub struct TaskRow {
     #[serde(default)]
     pub parent: Option<String>,
     #[serde(default)]
+    pub blocked_by: Vec<String>,
+    #[serde(default)]
+    pub blocks: Vec<String>,
+    #[serde(default)]
     pub tag: Option<String>,
     #[serde(default)]
     pub assignee: Option<String>,
     pub children_total: usize,
     pub children_open: usize,
+    #[serde(default)]
+    pub blocked_by_open: usize,
     pub created_at: u64,
     pub updated_at: u64,
     #[serde(default)]
@@ -8304,6 +8388,8 @@ pub struct NewTask {
     #[serde(default)]
     pub parent: Option<String>,
     #[serde(default)]
+    pub blocked_by: Vec<String>,
+    #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
     pub assignee: Option<String>,
@@ -8330,6 +8416,20 @@ pub struct UpdateTask {
     pub cwd: Option<String>,
     #[serde(default)]
     pub parent: Option<String>,
+    #[serde(default)]
+    pub blocked_by: Option<Vec<String>>,
+}
+```
+
+### struct `TaskBlockerRef`
+
+Request body for `POST /api/tasks/blockers/add` and `POST /api/tasks/blockers/remove`. Returns a fresh `TasksState`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskBlockerRef {
+    pub id: String,
+    pub blocker_id: String,
 }
 ```
 

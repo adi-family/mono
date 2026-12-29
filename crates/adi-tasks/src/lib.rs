@@ -57,6 +57,7 @@ mod error;
 mod events;
 mod task;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -74,8 +75,9 @@ pub use task::{
 };
 
 use task::{
-    ParentChange, TasksDoc, children_by_parent, clean, descendants, effective_status,
-    max_num_for_key, project_key, would_cycle,
+    ParentChange, TasksDoc, blocks_by_blocker, children_by_parent, clean, count_open_blockers,
+    descendants, effective_status, max_num_for_key, normalize_blockers, project_key,
+    waits_on_reaches,
 };
 
 /// The config module (`~/.adi/mono/tasks`) the tracker persists under.
@@ -406,6 +408,7 @@ impl Tasks {
             project,
             tag,
             parent,
+            blocked_by,
             cwd,
             assignee,
             input,
@@ -419,6 +422,12 @@ impl Tasks {
                 && !doc.tasks.iter().any(|t| t.id == pid)
             {
                 return Err(Error::ParentMissing(pid.to_string()));
+            }
+            let blocked_by = normalize_blockers(blocked_by);
+            for bid in &blocked_by {
+                if !doc.tasks.iter().any(|t| t.id == *bid) {
+                    return Err(Error::BlockerMissing(bid.clone()));
+                }
             }
             // An explicit value wins; otherwise a subtask inherits from its parent — the project
             // so it lands under the same Jira key, and the working directory because decomposing
@@ -467,6 +476,7 @@ impl Tasks {
                 project,
                 cwd,
                 parent,
+                blocked_by: blocked_by.clone(),
                 tag: clean(tag),
                 assignee: clean(assignee),
                 created_at: now,
@@ -479,6 +489,13 @@ impl Tasks {
                 give_up_reason: None,
             };
             doc.tasks.push(task);
+            // Check after pushing so parent -> new_task edges are visible: a new task blocked by
+            // its own parent (or any ancestor, directly or transitively) would deadlock.
+            for bid in &blocked_by {
+                if waits_on_reaches(&doc.tasks, bid, &id) {
+                    return Err(Error::BlockerCycle);
+                }
+            }
             let view = view_of(doc, &id)?;
             let record = Self::record_of(&TaskCreated::new(&view))?;
             Ok((view, record))
@@ -504,11 +521,11 @@ impl Tasks {
                 effective,
                 Some(EffectiveStatus::Ready | EffectiveStatus::Blocked)
             );
-        let (tasks, child_totals) = self.with_snapshot(|tx| {
+        let (tasks, child_totals, block_edges) = self.with_snapshot(|tx| {
             if only_open {
                 db::load_open(tx)
             } else {
-                Ok((db::load(tx)?.tasks, Vec::new()))
+                Ok((db::load(tx)?.tasks, Vec::new(), Vec::new()))
             }
         })?;
         let mut by_parent = children_by_parent(&tasks);
@@ -516,6 +533,26 @@ impl Tasks {
         for (parent, total) in &child_totals {
             by_parent.entry(parent).or_default().total = *total;
         }
+        let open_ids: HashSet<&str> = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Open)
+            .map(|t| t.id.as_str())
+            .collect();
+        let blocks_map: HashMap<&str, Vec<String>> = if only_open {
+            let mut out: HashMap<&str, Vec<String>> = HashMap::new();
+            for (task_id, blocker_id) in &block_edges {
+                out.entry(blocker_id.as_str())
+                    .or_default()
+                    .push(task_id.clone());
+            }
+            for list in out.values_mut() {
+                list.sort();
+                list.dedup();
+            }
+            out
+        } else {
+            blocks_by_blocker(&tasks)
+        };
         let views = tasks
             .iter()
             .filter(|t| {
@@ -527,11 +564,15 @@ impl Tasks {
             })
             .filter_map(|t| {
                 let children = by_parent.get(t.id.as_str()).copied().unwrap_or_default();
+                let blocked_by_open = count_open_blockers(t, &open_ids);
                 // Decided from the counts, before the clone: the dispatcher asks for `ready`
                 // once a second and keeps a fraction of a table that is mostly finished work.
                 effective
-                    .is_none_or(|e| effective_status(t.status, children) == e)
-                    .then(|| TaskView::with_children(t.clone(), children))
+                    .is_none_or(|e| effective_status(t.status, children, blocked_by_open) == e)
+                    .then(|| {
+                        let blocks = blocks_map.get(t.id.as_str()).cloned().unwrap_or_default();
+                        TaskView::with_rollups(t.clone(), children, blocked_by_open, blocks)
+                    })
             })
             .collect();
         Ok(views)
@@ -629,17 +670,18 @@ impl Tasks {
         Ok(rows)
     }
 
-    /// Edit a task's fields (never its status). Reparenting is validated against the tree.
+    /// Edit a task's fields (never its status). Reparenting and `blocked_by` changes are validated
+    /// against the combined dependency graph to prevent cycles.
     ///
     /// # Errors
-    /// [`Error::NotFound`] / [`Error::ParentMissing`] / [`Error::Cycle`] for a bad edit, or
-    /// [`Error::Store`] on an I/O failure.
+    /// [`Error::NotFound`] / [`Error::ParentMissing`] / [`Error::Cycle`] /
+    /// [`Error::BlockerMissing`] / [`Error::BlockerCycle`] for a bad edit, or [`Error::Store`] on
+    /// an I/O failure.
     pub fn update(&self, id: &str, patch: TaskPatch) -> Result<TaskView> {
         let view = self.with_doc(|doc| {
             let Some(idx) = doc.tasks.iter().position(|t| t.id == id) else {
                 return Err(Error::NotFound(id.to_string()));
             };
-            // Resolve any parent change against the current tree before taking a mutable borrow.
             let parent_change = match patch.parent {
                 None => ParentChange::Keep,
                 Some(raw) => match clean(Some(raw)) {
@@ -648,12 +690,21 @@ impl Tasks {
                         if !doc.tasks.iter().any(|t| t.id == pid) {
                             return Err(Error::ParentMissing(pid));
                         }
-                        if would_cycle(&doc.tasks, id, &pid) {
-                            return Err(Error::Cycle);
-                        }
                         ParentChange::Set(pid)
                     }
                 },
+            };
+            let new_blockers = match patch.blocked_by {
+                None => None,
+                Some(raw) => {
+                    let normalized = normalize_blockers(raw);
+                    for bid in &normalized {
+                        if !doc.tasks.iter().any(|t| t.id == *bid) {
+                            return Err(Error::BlockerMissing(bid.clone()));
+                        }
+                    }
+                    Some(normalized)
+                }
             };
 
             let task = &mut doc.tasks[idx];
@@ -672,12 +723,97 @@ impl Tasks {
             if let Some(cwd) = patch.cwd {
                 task.cwd = clean(Some(cwd));
             }
-            match parent_change {
-                ParentChange::Keep => {}
-                ParentChange::Clear => task.parent = None,
-                ParentChange::Set(pid) => task.parent = Some(pid),
-            }
+            let set_parent = match parent_change {
+                ParentChange::Keep => None,
+                ParentChange::Clear => {
+                    task.parent = None;
+                    None
+                }
+                ParentChange::Set(pid) => {
+                    task.parent = Some(pid.clone());
+                    Some(pid)
+                }
+            };
+            let check_blockers = if let Some(blockers) = new_blockers {
+                task.blocked_by.clone_from(&blockers);
+                Some(blockers)
+            } else {
+                None
+            };
             task.updated_at = now_unix();
+
+            // Validate the resulting combined waits-on graph (returning Err discards `doc`).
+            if let Some(pid) = set_parent
+                && waits_on_reaches(&doc.tasks, id, &pid)
+            {
+                return Err(Error::Cycle);
+            }
+            if let Some(blockers) = check_blockers {
+                for bid in &blockers {
+                    if bid == id || waits_on_reaches(&doc.tasks, bid, id) {
+                        return Err(Error::BlockerCycle);
+                    }
+                }
+            }
+
+            let view = view_of(doc, id)?;
+            let record = Self::record_of(&TaskUpdated::new(&view))?;
+            Ok((view, record))
+        })?;
+        Ok(view)
+    }
+
+    /// Add `blocker_id` to `id`'s `blocked_by` list (idempotent if already present).
+    ///
+    /// # Errors
+    /// [`Error::NotFound`] if `id` does not exist, [`Error::BlockerMissing`] if `blocker_id` does
+    /// not exist, [`Error::BlockerCycle`] if adding the dependency would form a cycle (including
+    /// self-blocking or conflicting with parent-child links), or [`Error::Store`] on an I/O
+    /// failure.
+    pub fn add_blocker(&self, id: &str, blocker_id: &str) -> Result<TaskView> {
+        let blocker_id = blocker_id.trim().to_string();
+        if blocker_id.is_empty() {
+            return Err(Error::BlockerMissing(blocker_id));
+        }
+        let view = self.with_doc(|doc| {
+            let Some(idx) = doc.tasks.iter().position(|t| t.id == id) else {
+                return Err(Error::NotFound(id.to_string()));
+            };
+            if !doc.tasks.iter().any(|t| t.id == blocker_id) {
+                return Err(Error::BlockerMissing(blocker_id));
+            }
+            if blocker_id == id || waits_on_reaches(&doc.tasks, &blocker_id, id) {
+                return Err(Error::BlockerCycle);
+            }
+            let task = &mut doc.tasks[idx];
+            if !task.blocked_by.contains(&blocker_id) {
+                task.blocked_by.push(blocker_id);
+                task.blocked_by.sort();
+                task.updated_at = now_unix();
+            }
+            let view = view_of(doc, id)?;
+            let record = Self::record_of(&TaskUpdated::new(&view))?;
+            Ok((view, record))
+        })?;
+        Ok(view)
+    }
+
+    /// Remove `blocker_id` from `id`'s `blocked_by` list (idempotent if not present).
+    ///
+    /// # Errors
+    /// [`Error::NotFound`] if `id` does not exist, or [`Error::Store`] on an I/O failure.
+    pub fn remove_blocker(&self, id: &str, blocker_id: &str) -> Result<TaskView> {
+        let blocker_id = blocker_id.trim().to_string();
+        let view = self.with_doc(|doc| {
+            let Some(idx) = doc.tasks.iter().position(|t| t.id == id) else {
+                return Err(Error::NotFound(id.to_string()));
+            };
+            let task = &mut doc.tasks[idx];
+            let before_len = task.blocked_by.len();
+            task.blocked_by.retain(|b| b != &blocker_id);
+            if task.blocked_by.len() != before_len {
+                task.updated_at = now_unix();
+            }
             let view = view_of(doc, id)?;
             let record = Self::record_of(&TaskUpdated::new(&view))?;
             Ok((view, record))
@@ -839,6 +975,7 @@ impl Tasks {
             if t.parent.as_deref() == Some(id) {
                 t.parent.clone_from(&orphan_parent);
             }
+            t.blocked_by.retain(|b| b != id);
         }
         doc.tasks.remove(idx);
         db::save_changes(&tx, &before, &doc)?;
@@ -2019,6 +2156,7 @@ mod tests {
             assignee: Some("agent-1".into()),
             cwd: Some("~/repos/thing".into()),
             parent: None,
+            blocked_by: None,
         };
         put(&mut doc, store.update("t1", edited).expect("update"));
         check("update", &doc);
@@ -2986,5 +3124,182 @@ mod tests {
             store.status_of(id).expect("archived"),
             Some(TaskStatus::Archived)
         );
+    }
+
+    #[test]
+    fn blocked_by_affects_effective_status_and_unblocks_on_complete_archive_or_remove() {
+        let store = scratch("blocked-by-status");
+        let a = mk(&store, "prereq A", None);
+        let b = mk(&store, "prereq B", None);
+        let c = store
+            .create_full(NewTask {
+                title: "dependent C".into(),
+                blocked_by: vec![b.task.id.clone(), a.task.id.clone(), a.task.id.clone()],
+                ..NewTask::default()
+            })
+            .expect("create C");
+
+        assert_eq!(c.task.blocked_by, vec!["t1", "t2"]);
+        assert_eq!(c.blocked_by_open, 2);
+        assert_eq!(c.effective, EffectiveStatus::Blocked);
+        assert_eq!(store.get("t1").expect("t1").blocks, vec!["t3"]);
+        assert_eq!(store.get("t2").expect("t2").blocks, vec!["t3"]);
+
+        // Fast-path `list` (only_open) must agree on effective status and rollups.
+        let ready: Vec<String> = store
+            .list(None, None, None, Some(EffectiveStatus::Ready))
+            .expect("ready")
+            .into_iter()
+            .map(|v| v.task.id)
+            .collect();
+        assert_eq!(ready, vec!["t1", "t2"]);
+        let blocked: Vec<TaskView> = store
+            .list(None, None, None, Some(EffectiveStatus::Blocked))
+            .expect("blocked");
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0].task.id, "t3");
+        assert_eq!(blocked[0].blocked_by_open, 2);
+        assert_eq!(blocked[0].task.blocked_by, vec!["t1", "t2"]);
+
+        // Complete t1: still blocked by t2.
+        store.complete("t1", None).expect("complete t1");
+        let c = store.get("t3").expect("t3");
+        assert_eq!(c.effective, EffectiveStatus::Blocked);
+        assert_eq!(c.blocked_by_open, 1);
+        assert_eq!(c.task.blocked_by, vec!["t1", "t2"]);
+
+        // Archive t2: now ready, relation preserved.
+        store.archive("t2", false).expect("archive t2");
+        let c = store.get("t3").expect("t3");
+        assert_eq!(c.effective, EffectiveStatus::Ready);
+        assert_eq!(c.blocked_by_open, 0);
+        assert_eq!(c.task.blocked_by, vec!["t1", "t2"]);
+        let ready: Vec<String> = store
+            .list(None, None, None, Some(EffectiveStatus::Ready))
+            .expect("ready after archive")
+            .into_iter()
+            .map(|v| v.task.id)
+            .collect();
+        assert_eq!(ready, vec!["t3"]);
+
+        // Reopen t1: C becomes blocked again.
+        store.reopen("t1").expect("reopen t1");
+        assert_eq!(
+            store.get("t3").expect("t3").effective,
+            EffectiveStatus::Blocked
+        );
+
+        // Removing t1 as blocker makes C ready again (idempotent on repeat).
+        let c = store.remove_blocker("t3", "t1").expect("remove t1");
+        assert_eq!(c.effective, EffectiveStatus::Ready);
+        assert_eq!(c.task.blocked_by, vec!["t2"]);
+        let c_again = store.remove_blocker("t3", "t1").expect("idempotent remove");
+        assert_eq!(c_again.task.blocked_by, vec!["t2"]);
+    }
+
+    #[test]
+    fn blocked_by_rejects_missing_tasks_and_direct_transitive_or_parent_cycles() {
+        let store = scratch("blocked-by-cycles");
+        let a = mk(&store, "A", None);
+        let b = mk(&store, "B", None);
+        let c = mk(&store, "C", None);
+
+        // Missing blocker
+        assert!(matches!(
+            store.add_blocker(&a.task.id, "t999"),
+            Err(Error::BlockerMissing(_))
+        ));
+        // Self-block
+        assert!(matches!(
+            store.add_blocker(&a.task.id, &a.task.id),
+            Err(Error::BlockerCycle)
+        ));
+
+        // A blocked by B, B blocked by C -> C blocked by A is a transitive cycle.
+        store.add_blocker(&a.task.id, &b.task.id).expect("A <- B");
+        store.add_blocker(&b.task.id, &c.task.id).expect("B <- C");
+        assert!(matches!(
+            store.add_blocker(&b.task.id, &a.task.id),
+            Err(Error::BlockerCycle)
+        ));
+        assert!(matches!(
+            store.add_blocker(&c.task.id, &a.task.id),
+            Err(Error::BlockerCycle)
+        ));
+
+        // Mixed parent + blocker deadlock: P has child CH, so P waits on CH.
+        // Blocking CH by P (or creating a child blocked by its parent) would deadlock.
+        let parent = mk(&store, "Parent", None);
+        let child = mk(&store, "Child", Some(&parent.task.id));
+        let grand = mk(&store, "Grandchild", Some(&child.task.id));
+        assert!(matches!(
+            store.add_blocker(&child.task.id, &parent.task.id),
+            Err(Error::BlockerCycle)
+        ));
+        assert!(matches!(
+            store.add_blocker(&grand.task.id, &parent.task.id),
+            Err(Error::BlockerCycle)
+        ));
+        assert!(matches!(
+            store.create_full(NewTask {
+                title: "deadlock child".into(),
+                parent: Some(parent.task.id.clone()),
+                blocked_by: vec![parent.task.id.clone()],
+                ..NewTask::default()
+            }),
+            Err(Error::BlockerCycle)
+        ));
+
+        // Sibling blocking is valid (common case: step 2 blocked by step 1 under the same parent).
+        let sibling = mk(&store, "Sibling", Some(&parent.task.id));
+        let sibling = store
+            .add_blocker(&sibling.task.id, &child.task.id)
+            .expect("sibling blocked by sibling");
+        assert_eq!(sibling.effective, EffectiveStatus::Blocked);
+
+        // Reparenting A under B when A is already blocked by B would deadlock (B -> A -> B).
+        assert!(matches!(
+            store.update(
+                &a.task.id,
+                TaskPatch {
+                    parent: Some(b.task.id.clone()),
+                    ..TaskPatch::default()
+                }
+            ),
+            Err(Error::Cycle)
+        ));
+        // Clearing blocked_by and setting parent in the same update succeeds.
+        let swapped = store
+            .update(
+                &a.task.id,
+                TaskPatch {
+                    parent: Some(b.task.id.clone()),
+                    blocked_by: Some(Vec::new()),
+                    ..TaskPatch::default()
+                },
+            )
+            .expect("atomic swap");
+        assert_eq!(swapped.task.parent.as_deref(), Some(b.task.id.as_str()));
+        assert!(swapped.task.blocked_by.is_empty());
+    }
+
+    #[test]
+    fn deleting_a_blocker_cleans_up_references_and_unblocks_dependents() {
+        let store = scratch("blocked-by-delete");
+        let blocker = mk(&store, "Blocker", None);
+        let dep = store
+            .create_full(NewTask {
+                title: "Dependent".into(),
+                blocked_by: vec![blocker.task.id.clone()],
+                ..NewTask::default()
+            })
+            .expect("dep");
+        assert_eq!(dep.effective, EffectiveStatus::Blocked);
+
+        store.delete(&blocker.task.id).expect("delete blocker");
+        let dep = store.get(&dep.task.id).expect("dep still exists");
+        assert!(dep.task.blocked_by.is_empty());
+        assert_eq!(dep.blocked_by_open, 0);
+        assert_eq!(dep.effective, EffectiveStatus::Ready);
     }
 }

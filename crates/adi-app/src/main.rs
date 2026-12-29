@@ -1337,6 +1337,8 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
                 .or_else(|| req.header("x-adi-fleet-peer")),
         ),
         ("POST", "/api/tasks/comments/delete") => handlers::delete_task_comment(tasks, &req.body),
+        ("POST", "/api/tasks/blockers/add") => handlers::add_task_blocker(tasks, &req.body),
+        ("POST", "/api/tasks/blockers/remove") => handlers::remove_task_blocker(tasks, &req.body),
         ("GET", "/api/tools") => handlers::tools(tools),
         ("POST", "/api/tools/create") => handlers::create_tool(tools, &req.body),
         ("POST", "/api/tools/link") => handlers::link_tool(tools, &req.body),
