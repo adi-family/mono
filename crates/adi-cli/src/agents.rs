@@ -242,6 +242,15 @@ pub(crate) enum AgentsCommand {
         /// Repeatable key=value backend argument. Objects and arrays may be supplied as JSON.
         /// Overlaid on the agent's existing arguments — what you don't state stays as it was.
         /// Pass `--no-argument` to start from nothing instead.
+        ///
+        /// On a Claude backend (`*:claude`, `harness:claude-sdk`), `allowed_tools` and
+        /// `disallowed_tools` take the engine's own `--allowed-tools`/`--disallowed-tools` syntax
+        /// (space- or comma-separated, `Edit(src/**)` scoped rules included). They are not
+        /// opposites of each other: `allowed_tools` grants the engine's built-ins and pre-approves
+        /// them (naming an `mcp__…` tool there does nothing — ADI's own MCP set always arrives
+        /// whole); `disallowed_tools` is the one that withdraws a tool outright, built-in or
+        /// `mcp__<server>__<tool>` alike, so it is the only way to take back one tool of ADI's own
+        /// set (`mcp__adi__Ask`, `mcp__adi__McpAuth`) while keeping the rest (ADI-57).
         #[arg(long = "argument", visible_alias = "extra")]
         arguments: Vec<String>,
         /// Discard the agent's existing backend arguments (its system prompt included) and keep
@@ -279,7 +288,8 @@ pub(crate) enum AgentsCommand {
         #[arg(long, value_name = "PATH")]
         dir: Option<String>,
         /// A setting this run replaces in the agent's definition — `--set model=opus`,
-        /// `--set permission_mode=bypassPermissions`, `--set unattended=true`. Repeatable.
+        /// `--set permission_mode=bypassPermissions`, `--set unattended=true`,
+        /// `--set disallowed_tools=mcp__adi__Ask`. Repeatable.
         ///
         /// For the launch that is deliberately unlike the others, without editing the agent and
         /// having to edit it back. `--set <key>=` (nothing after the `=`) *unsets* the agent's own
@@ -632,6 +642,7 @@ pub(crate) fn run_agents(adi: Adi, command: AgentsCommand) -> Result<(), String>
                     .unwrap_or_default()
             };
             arguments.extend(parse_arguments(arguments_flags)?);
+            warn_mcp_in_allowed_tools(&arguments);
             if let Some(value) = clean(system_prompt) {
                 arguments.insert("system_prompt".into(), value.into());
             }
@@ -848,6 +859,7 @@ pub(crate) fn run_agents(adi: Adi, command: AgentsCommand) -> Result<(), String>
             let no_task_given = given.is_none();
             let message = given.unwrap_or_else(|| "run".to_string());
             let overrides = RunOverrides::parse_pairs(&set)?;
+            warn_mcp_in_allowed_tools(&overrides.arguments);
 
             // A run started inside a leased run forwards to `adi-app` instead of launching
             // in-process (ADI-MONO-182 P3.3): `adi-app` is the
@@ -1307,6 +1319,31 @@ fn kept<T: Default>(clear: bool, stated: Option<T>, stored: Option<T>) -> T {
 /// what the picker and the panel deal in too.
 fn chain_row(id: String) -> adi_core::llm::AgentBackendEntry {
     adi_core::llm::AgentBackendEntry::new(id)
+}
+
+/// Warn on stderr when `arguments` names an `mcp__…` tool inside `allowed_tools` (ADI-57):
+/// `allowed_tools` is accepted there without complaint and then does nothing with it, which cost
+/// a real agent five probe runs to discover. Checked at both `agents save --argument` and
+/// `agents run --set`, since either is a door a caller can write it through.
+fn warn_mcp_in_allowed_tools(arguments: &BTreeMap<String, serde_json::Value>) {
+    if let Some(message) = mcp_in_allowed_tools_warning(arguments) {
+        eprintln!("{message}");
+    }
+}
+
+/// [`warn_mcp_in_allowed_tools`]'s message, split out so a test can check it without capturing
+/// stderr.
+fn mcp_in_allowed_tools_warning(arguments: &BTreeMap<String, serde_json::Value>) -> Option<String> {
+    let value = arguments.get("allowed_tools").and_then(|v| v.as_str())?;
+    let named = adi_core::mcp_names_in_allowed_tools(value);
+    if named.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "WARNING: `allowed_tools` names {} — an MCP tool there has no effect (ADI's whole MCP \
+         set arrives, or none of it); withdraw it with `disallowed_tools` instead.",
+        named.join(", ")
+    ))
 }
 
 /// The same rule for a boolean, which has no empty value to mean "unmentioned" — so the pair of
@@ -2486,6 +2523,67 @@ pub(crate) mod tests {
         let refused = save(&["--llm", "zai", "--tool", "sys-tasks"]).expect_err("unreadable");
         assert!(refused.contains("spare.toml"), "{refused}");
         assert_eq!(definition(), written);
+    }
+
+    /// ADI-57: `disallowed_tools` used to be refused outright ("not a recognised argument for any
+    /// of this agent's runtimes"); it is now a recognised Claude-engine argument and round-trips
+    /// to the stored definition like any other.
+    #[test]
+    fn disallowed_tools_is_a_recognised_argument_and_round_trips() {
+        if !in_a_home_of_its_own(
+            "agents::tests::disallowed_tools_is_a_recognised_argument_and_round_trips",
+        ) {
+            return;
+        }
+        let save =
+            |flags: &[&str]| run_agents(Adi, parse(&[&["save", "watcher"][..], flags].concat()));
+        save(&[
+            "--backend",
+            "harness:claude-sdk",
+            "--argument",
+            "allowed_tools=Bash",
+            "--argument",
+            "disallowed_tools=mcp__adi__Ask,mcp__adi__McpAuth",
+        ])
+        .expect("disallowed_tools is a recognised argument");
+
+        let store = Adi.agents();
+        let agent = store.get("watcher").expect("read").expect("saved");
+        assert_eq!(
+            agent
+                .manifest
+                .arguments
+                .get("disallowed_tools")
+                .and_then(|v| v.as_str()),
+            Some("mcp__adi__Ask,mcp__adi__McpAuth")
+        );
+    }
+
+    /// The other half of ADI-57: naming an `mcp__…` tool in `allowed_tools` is still accepted (so
+    /// an existing agent's definition never breaks), but a caller doing it now gets a warning
+    /// pointing at `disallowed_tools` instead of silence, and one naming only built-ins sees
+    /// nothing at all.
+    #[test]
+    fn mcp_names_in_allowed_tools_warn_and_plain_ones_dont() {
+        let mut arguments = BTreeMap::new();
+        arguments.insert(
+            "allowed_tools".to_string(),
+            serde_json::json!("Bash,mcp__adi__Ask"),
+        );
+        let warning = mcp_in_allowed_tools_warning(&arguments).expect("mcp__ names warn");
+        assert!(warning.contains("mcp__adi__Ask"), "{warning}");
+        assert!(warning.contains("disallowed_tools"), "{warning}");
+
+        arguments.insert(
+            "allowed_tools".to_string(),
+            serde_json::json!("Read Edit Write Glob Grep"),
+        );
+        assert!(
+            mcp_in_allowed_tools_warning(&arguments).is_none(),
+            "an agent naming only built-ins still gets the full MCP set and no warning"
+        );
+
+        assert!(mcp_in_allowed_tools_warning(&BTreeMap::new()).is_none());
     }
 
     /// A project decides which database, secrets, and knowledge an agent's runs reach. Dropping it

@@ -64,6 +64,17 @@ pub(crate) fn push_tool_scope(argv: &mut Vec<String>, scope: &mcp::ToolScope) {
     push_option(argv, "--allowed-tools", Some(&scope.allowed));
 }
 
+/// Push `--disallowed-tools`, when the agent named one (ADI-57).
+///
+/// Passed straight through — the CLI parses the same comma-or-space syntax `--allowed-tools`
+/// does, so there is nothing to normalise here. Confirmed against the real CLI (2.1.280): a name
+/// here, built-in or `mcp__<server>__<tool>`, is dropped from the `init` event's own `tools`
+/// array, not merely refused when called — which is what [`push_tool_scope`]'s `--allowed-tools`
+/// can never do for an MCP tool, since that flag only pre-approves, never un-declares.
+pub(crate) fn push_disallowed_tools(argv: &mut Vec<String>, value: Option<&str>) {
+    push_option(argv, "--disallowed-tools", value);
+}
+
 /// Point a Claude CLI command at this run's own MCP server — ADI's tools, served by [`mcp`].
 ///
 /// `--strict-mcp-config` always rides with it: without that flag the machine's own MCP

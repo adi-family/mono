@@ -4,7 +4,7 @@ use crate::arguments::{
     ClaudeEffort, ClaudeOutputFormat, ClaudePermissionMode, ProcessClaudeArguments,
 };
 use crate::backends::mcp::ToolScope;
-use crate::backends::{push_mcp_config, push_option, push_tool_scope};
+use crate::backends::{push_disallowed_tools, push_mcp_config, push_option, push_tool_scope};
 
 pub(crate) fn argv(
     config: &ProcessClaudeArguments,
@@ -49,6 +49,7 @@ pub(crate) fn argv(
         argv.extend(["--input-format".to_string(), "stream-json".to_string()]);
     }
     push_tool_scope(&mut argv, tools);
+    push_disallowed_tools(&mut argv, config.disallowed_tools.as_deref());
     if let Some(value) = config.max_budget_usd {
         push_option(&mut argv, "--max-budget-usd", Some(&value.to_string()));
     }
@@ -181,5 +182,27 @@ mod tests {
                 .any(|w| w == ["--output-format", "stream-json", "--verbose"])
         );
         assert!(!argv.iter().any(|a| a == "--"));
+    }
+
+    /// ADI-57: `disallowed_tools` reaches `process:claude` the same way it reaches the other two
+    /// Claude engines — right after `--allowed-tools`, as its own flag.
+    #[test]
+    fn disallowed_tools_reaches_the_engine_as_its_own_flag() {
+        let config = ProcessClaudeArguments {
+            allowed_tools: Some("Bash".into()),
+            disallowed_tools: Some("mcp__adi__Ask".into()),
+            ..ProcessClaudeArguments::default()
+        };
+        let argv = argv(
+            &config,
+            Some("go"),
+            None,
+            &scope_tools(config.allowed_tools.as_deref()),
+        );
+        let at = argv
+            .iter()
+            .position(|a| a == "--disallowed-tools")
+            .expect("--disallowed-tools");
+        assert_eq!(argv[at + 1], "mcp__adi__Ask");
     }
 }

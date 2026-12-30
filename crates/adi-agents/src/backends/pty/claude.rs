@@ -2,7 +2,7 @@
 
 use crate::arguments::{ClaudeEffort, ClaudePermissionMode, PtyClaudeArguments};
 use crate::backends::mcp::ToolScope;
-use crate::backends::{push_mcp_config, push_option, push_tool_scope};
+use crate::backends::{push_disallowed_tools, push_mcp_config, push_option, push_tool_scope};
 
 pub(crate) fn argv(
     config: &PtyClaudeArguments,
@@ -22,6 +22,7 @@ pub(crate) fn argv(
         config.effort.map(ClaudeEffort::as_str),
     );
     push_tool_scope(&mut argv, tools);
+    push_disallowed_tools(&mut argv, config.disallowed_tools.as_deref());
     push_option(&mut argv, "--add-dir", config.add_dir.as_deref());
     push_mcp_config(&mut argv, mcp);
 
@@ -57,6 +58,7 @@ mod tests {
                 permission_mode: Some(ClaudePermissionMode::Plan),
                 effort: Some(ClaudeEffort::High),
                 allowed_tools: Some("Read Edit".into()),
+                disallowed_tools: None,
                 add_dir: Some("/work".into()),
                 system_prompt: Some("You are a solver.".into()),
                 append_system_prompt: Some("Stay concise.".into()),
@@ -88,5 +90,22 @@ mod tests {
                 "You are a solver.\n\nStay concise.",
             ]
         );
+    }
+
+    /// ADI-57: `disallowed_tools` reaches `pty:claude` the same way it reaches
+    /// `harness:claude-sdk` — right after `--allowed-tools`, as its own flag.
+    #[test]
+    fn disallowed_tools_reaches_the_engine_as_its_own_flag() {
+        let config = PtyClaudeArguments {
+            allowed_tools: Some("Bash".into()),
+            disallowed_tools: Some("mcp__adi__Ask".into()),
+            ..PtyClaudeArguments::default()
+        };
+        let argv = argv(&config, None, &scope_tools(config.allowed_tools.as_deref()));
+        let at = argv
+            .iter()
+            .position(|a| a == "--disallowed-tools")
+            .expect("--disallowed-tools");
+        assert_eq!(argv[at + 1], "mcp__adi__Ask");
     }
 }

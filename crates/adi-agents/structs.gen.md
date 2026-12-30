@@ -378,6 +378,8 @@ pub struct PtyClaudeArguments {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disallowed_tools: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub append_system_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub add_dir: Option<String>,
@@ -404,6 +406,8 @@ pub struct ProcessClaudeArguments {
     pub output_format: Option<ClaudeOutputFormat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disallowed_tools: Option<String>,
     #[serde( default, skip_serializing_if = "Option::is_none", deserialize_with = "option_f64" )]
     pub max_budget_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -565,6 +569,8 @@ pub struct HarnessClaudeSdkArguments {
     pub effort: Option<ClaudeEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disallowed_tools: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

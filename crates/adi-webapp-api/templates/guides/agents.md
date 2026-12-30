@@ -55,6 +55,12 @@ nothing runs on ADI's own MCP tools alone — `Bash`, `Await`, `Ask`.
 Widening this list is how an agent gets to read and edit files. Nothing you do not tick can be
 called, so an agent that suddenly cannot read a file is telling you its grant is too narrow.
 
+Naming one of ADI's own `mcp__adi__…` tools in `allowed_tools` does nothing (the server's whole
+set always arrives, or none of it) — the CLI warns when it sees one there. To take back a single
+tool while keeping the rest (`mcp__adi__Ask` for an unwatched run, say), use the `disallowed_tools`
+argument instead: same list syntax, but it really withdraws the tool, built-in or `mcp__…` alike,
+from the run's advertised set. `{{cli}} agents save <name> --argument disallowed_tools="mcp__adi__Ask mcp__adi__McpAuth"`.
+
 ## MCP servers
 An agent may also be given one or more **MCP server** definitions — a second door, beside ADI's
 own `Bash`/`Await`/`Ask`, onto whatever tools that server advertises (an n8n instance, a SaaS

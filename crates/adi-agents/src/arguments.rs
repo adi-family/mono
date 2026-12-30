@@ -142,6 +142,26 @@ string_enum! {
     }
 }
 
+/// The `mcp__…` tool names inside an `allowed_tools` value, if any.
+///
+/// Naming one there is a thing this field accepts without complaint and then does nothing with
+/// (ADI-57): the ADI MCP server's tools arrive as a whole or not at all (see
+/// `crate::backends::mcp::scope_tools`), and `--allowed-tools` only ever pre-approves the engine's
+/// built-ins — it cannot add or remove a server-qualified name from what the engine advertises.
+/// Exposed so a save/run call site can warn a caller who wrote one toward
+/// [`disallowed_tools`](HarnessClaudeSdkArguments::disallowed_tools), which actually does.
+#[must_use]
+pub fn mcp_names_in_allowed_tools(allowed_tools: &str) -> Vec<String> {
+    allowed_tools
+        .split([',', ' ', '\t', '\n'])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| entry.split('(').next().unwrap_or(entry).trim())
+        .filter(|name| name.starts_with("mcp__"))
+        .map(ToString::to_string)
+        .collect()
+}
+
 /// Validate an agent's arguments against the built-in runtimes.
 ///
 /// One agent carries one `[arguments]` table, but its backend chain may span runtimes, and each
@@ -240,6 +260,16 @@ pub struct PtyClaudeArguments {
     /// permits exactly that scope. See `crate::backends::mcp::scope_tools`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<String>,
+    /// Tools withdrawn outright — the engine's own `--disallowed-tools`, same list syntax as
+    /// [`allowed_tools`](Self::allowed_tools). The one that actually removes a tool: unlike
+    /// `allowed_tools`, a name here reaches past the built-in/MCP split and drops the tool from the
+    /// engine's *advertised* set, built-in or `mcp__<server>__<tool>` alike — confirmed against the
+    /// real CLI (ADI-57), not inferred from its docs. `allowed_tools` cannot take back one tool of
+    /// ADI's own MCP set (naming `mcp__adi__Ask` there has no effect, since the server's whole set
+    /// always arrives — see `crate::arguments::mcp_names_in_allowed_tools`); this is the field
+    /// that can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disallowed_tools: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub append_system_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,6 +299,16 @@ pub struct ProcessClaudeArguments {
     /// permits exactly that scope. See `crate::backends::mcp::scope_tools`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<String>,
+    /// Tools withdrawn outright — the engine's own `--disallowed-tools`, same list syntax as
+    /// [`allowed_tools`](Self::allowed_tools). The one that actually removes a tool: unlike
+    /// `allowed_tools`, a name here reaches past the built-in/MCP split and drops the tool from the
+    /// engine's *advertised* set, built-in or `mcp__<server>__<tool>` alike — confirmed against the
+    /// real CLI (ADI-57), not inferred from its docs. `allowed_tools` cannot take back one tool of
+    /// ADI's own MCP set (naming `mcp__adi__Ask` there has no effect, since the server's whole set
+    /// always arrives — see `crate::arguments::mcp_names_in_allowed_tools`); this is the field
+    /// that can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disallowed_tools: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -445,6 +485,16 @@ pub struct HarnessClaudeSdkArguments {
     /// permits exactly that scope. See `crate::backends::mcp::scope_tools`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<String>,
+    /// Tools withdrawn outright — the engine's own `--disallowed-tools`, same list syntax as
+    /// [`allowed_tools`](Self::allowed_tools). The one that actually removes a tool: unlike
+    /// `allowed_tools`, a name here reaches past the built-in/MCP split and drops the tool from the
+    /// engine's *advertised* set, built-in or `mcp__<server>__<tool>` alike — confirmed against the
+    /// real CLI (ADI-57), not inferred from its docs. `allowed_tools` cannot take back one tool of
+    /// ADI's own MCP set (naming `mcp__adi__Ask` there has no effect, since the server's whole set
+    /// always arrives — see `crate::arguments::mcp_names_in_allowed_tools`); this is the field
+    /// that can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disallowed_tools: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -834,5 +884,58 @@ mod tests {
         let value = serde_json::to_value(&arguments).expect("serialize");
         let decoded: HarnessClaudeSdkArguments = serde_json::from_value(value).expect("round-trip");
         assert_eq!(decoded, arguments);
+    }
+
+    /// ADI-57: `disallowed_tools` is a recognised argument on every Claude-engine runtime, not
+    /// just `harness:claude-sdk` — the same shape as `allowed_tools`, round-tripping the same way.
+    #[test]
+    fn disallowed_tools_round_trips_on_every_claude_runtime() {
+        let harness: HarnessClaudeSdkArguments = serde_json::from_value(serde_json::json!({
+            "allowed_tools": "Bash",
+            "disallowed_tools": "mcp__adi__Ask mcp__adi__McpAuth",
+        }))
+        .expect("harness:claude-sdk accepts disallowed_tools");
+        assert_eq!(
+            harness.disallowed_tools.as_deref(),
+            Some("mcp__adi__Ask mcp__adi__McpAuth")
+        );
+
+        let pty: PtyClaudeArguments = serde_json::from_value(serde_json::json!({
+            "disallowed_tools": "mcp__adi__Ask",
+        }))
+        .expect("pty:claude accepts disallowed_tools");
+        assert_eq!(pty.disallowed_tools.as_deref(), Some("mcp__adi__Ask"));
+
+        let process: ProcessClaudeArguments = serde_json::from_value(serde_json::json!({
+            "disallowed_tools": "mcp__adi__Ask",
+        }))
+        .expect("process:claude accepts disallowed_tools");
+        assert_eq!(process.disallowed_tools.as_deref(), Some("mcp__adi__Ask"));
+    }
+
+    /// `validate_builtin` is the door `--set disallowed_tools=…` and `agents save --argument
+    /// disallowed_tools=…` both go through (ADI-57's first probe refused there with "not a
+    /// recognised argument" before this field existed).
+    #[test]
+    fn validate_builtin_accepts_disallowed_tools() {
+        let agent = manifest_v3(serde_json::json!({
+            "allowed_tools": "Bash",
+            "disallowed_tools": "mcp__adi__Ask",
+        }));
+        validate_builtin(&agent).expect("disallowed_tools is a recognised Claude argument");
+    }
+
+    /// The whole point of [`mcp_names_in_allowed_tools`]: it finds exactly the names that
+    /// `allowed_tools` silently does nothing with, built-ins and scoped rules left alone.
+    #[test]
+    fn mcp_names_in_allowed_tools_finds_only_the_mcp_ones() {
+        assert_eq!(
+            mcp_names_in_allowed_tools("Read,Edit,mcp__adi__Bash mcp__adi__Ask"),
+            ["mcp__adi__Bash", "mcp__adi__Ask"]
+        );
+        assert!(mcp_names_in_allowed_tools("Read Edit(src/**) Bash(git *)").is_empty());
+        assert!(mcp_names_in_allowed_tools("").is_empty());
+        // A whole-server grant is still an `mcp__` name, even with nothing after the server id.
+        assert_eq!(mcp_names_in_allowed_tools("mcp__adi"), ["mcp__adi"]);
     }
 }

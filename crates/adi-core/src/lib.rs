@@ -36,7 +36,7 @@ pub use adi_update::{Check as UpdateCheck, Error as UpdateError, State as Update
 /// the published manifest can never drift apart.
 pub use adi_update::BUILT_VERSION as VERSION;
 
-pub use adi_agents::arguments::AgentSummaryArguments;
+pub use adi_agents::arguments::{AgentSummaryArguments, mcp_names_in_allowed_tools};
 pub use adi_agents::awaits;
 pub use adi_agents::goals;
 pub use adi_agents::launcher;

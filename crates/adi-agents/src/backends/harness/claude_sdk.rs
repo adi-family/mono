@@ -4,7 +4,7 @@
 
 use crate::arguments::{ClaudeEffort, ClaudePermissionMode, HarnessClaudeSdkArguments};
 use crate::backends::mcp::ToolScope;
-use crate::backends::{push_mcp_config, push_option, push_tool_scope};
+use crate::backends::{push_disallowed_tools, push_mcp_config, push_option, push_tool_scope};
 use crate::launch::expand_home;
 
 /// Which continuation flag a turn's command carries.
@@ -67,6 +67,7 @@ pub(crate) fn argv(
         config.effort.map(ClaudeEffort::as_str),
     );
     push_tool_scope(&mut argv, tools);
+    push_disallowed_tools(&mut argv, config.disallowed_tools.as_deref());
     push_option(
         &mut argv,
         "--fallback-model",
@@ -204,6 +205,50 @@ mod tests {
                 "plan the migration",
             ]
         );
+    }
+
+    /// ADI-57: `disallowed_tools` reaches the engine as `--disallowed-tools`, right after
+    /// `--allowed-tools` — the only argument that can withdraw one of ADI's own MCP tools, since
+    /// `--allowed-tools` never un-declares one (see `backends::mcp::scope_tools`).
+    #[test]
+    fn disallowed_tools_reaches_the_engine_as_its_own_flag() {
+        let config = HarnessClaudeSdkArguments {
+            allowed_tools: Some("Bash".into()),
+            disallowed_tools: Some("mcp__adi__Ask mcp__adi__McpAuth".into()),
+            ..HarnessClaudeSdkArguments::default()
+        };
+        let argv = argv(
+            &config,
+            Some("go"),
+            &Continuation::First {
+                session_id: "sid-1",
+            },
+            None,
+            &scope_tools(config.allowed_tools.as_deref()),
+        );
+        let at = argv
+            .iter()
+            .position(|a| a == "--disallowed-tools")
+            .expect("--disallowed-tools");
+        assert_eq!(argv[at + 1], "mcp__adi__Ask mcp__adi__McpAuth");
+        // Right after the grant it withdraws from, not reordered elsewhere in the command.
+        assert_eq!(argv[at - 2], "--allowed-tools");
+    }
+
+    /// An agent that names none keeps the bare run exactly as it was — the flag is `push_option`,
+    /// not `push_tool_scope`, so it is simply absent rather than forced on as an empty value.
+    #[test]
+    fn no_disallowed_tools_means_no_flag_at_all() {
+        let argv = argv(
+            &HarnessClaudeSdkArguments::default(),
+            Some(""),
+            &Continuation::First {
+                session_id: "sid-1",
+            },
+            None,
+            &scope_tools(None),
+        );
+        assert!(!argv.iter().any(|a| a == "--disallowed-tools"));
     }
 
     #[test]
