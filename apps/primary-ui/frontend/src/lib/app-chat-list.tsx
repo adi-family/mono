@@ -10,6 +10,7 @@ import {
 import { useQueries, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 
 import { ActiveThreadsDocument, ConversationsDocument } from "../graphql/generated/graphql";
+import { aclMeKey } from "./acl";
 import { appApiBase } from "./app-api";
 import {
   activeThreadsFromGraphql,
@@ -40,6 +41,7 @@ import {
   mergeThreadPages,
   nextOlderThreadsCursor,
   sourceHasMoreOlderThreads,
+  type ConversationFilter,
 } from "./app-chat-sidebar";
 import { useLiveEndpoints, useLiveGraphqlMany } from "./live-ws";
 import { persistedEndpointOptions, useStableList } from "./local-model-store";
@@ -147,28 +149,18 @@ function useListState() {
   const nextUndoId = useRef(0);
 
   // Agent starring is client-side (including personal overrides), so don't let the server drop
-  // chats belonging to locally starred agents — instead, pass the resolved starred agent names
-  // explicitly via `agents` so unstarred high-volume agents (e.g. cron agents) never starve the
-  // Recent threads pages or cause filtered-out infinite-scroll loops.
+  // chats belonging to locally starred agents for the per-agent index.
   const serverFilter = filter === "starred" ? "all" : filter;
+  // The Recent threads list shows chats started by the current user (pushed to SQL via `me`),
+  // never automation/subagent/other-peer runs, unless a wider filter (`all`/`mine`) was chosen.
+  const activeThreadsFilter: ConversationFilter = filter === "starred" ? "me" : filter;
 
-  const sourceSpecs = sourceList.map((source, position) => {
+  const sourceSpecs = sourceList.map((source) => {
     const key = sourceKey(source);
     const limit = indexLimits[key] ?? indexPageSize;
     const groupMoreForSource = agentMore[key];
     const agentsForSource = starredOnly ? featuredAgentsForSource(featuredAgents, source) : [];
-    const starredFromCatalog = (agentsBySource[position] ?? [])
-      .filter((agent) => agent.starred)
-      .map((agent) => agent.name);
-    const activeThreadsAgents =
-      filter === "starred"
-        ? Array.from(
-            new Set([
-              ...(starredFromCatalog.length > 0 ? starredFromCatalog : agentsForSource),
-              ...(active?.agent && active.source === source ? [active.agent] : []),
-            ]),
-          ).sort()
-        : undefined;
+    const activeThreadsAgents: string[] | undefined = undefined;
     const extraPerGroup = Object.values(groupMoreForSource ?? {}).reduce(
       (max, n) => (Number.isSafeInteger(n) && n > max ? n : max),
       0,
@@ -203,12 +195,12 @@ function useListState() {
       groupMore: agentMore[key],
     };
     const activeSavedOptions = {
-      filter: serverFilter,
+      filter: activeThreadsFilter,
       ...(includeHidden ? { hidden: "include" as const } : {}),
     };
     const activeThreadsKey = chatQueryKeys.activeThreads(
       source,
-      serverFilter,
+      activeThreadsFilter,
       includeHidden,
       ACTIVE_THREADS_MIN_COUNT,
       activeThreadsAgents,
@@ -216,9 +208,8 @@ function useListState() {
     const activeThreadsVars = {
       recentMs: ACTIVE_THREAD_RECENT_MS,
       minCount: ACTIVE_THREADS_MIN_COUNT,
-      ...(activeThreadsAgents !== undefined ? { agents: activeThreadsAgents } : {}),
       ...(includeHidden ? {} : { hidden: false }),
-      ...(serverFilter !== "all" ? { filter: serverFilter } : {}),
+      ...(activeThreadsFilter !== "all" ? { filter: activeThreadsFilter } : {}),
     };
     const activeThreadsView = activeThreadsViewId(source, activeSavedOptions);
     return {
@@ -237,7 +228,7 @@ function useListState() {
   });
 
   const activeThreadsScopeKey = JSON.stringify([
-    serverFilter,
+    activeThreadsFilter,
     includeHidden,
     sourceSpecs.map((spec) => [sourceKey(spec.source), spec.activeThreadsAgents ?? null]),
   ]);
@@ -438,6 +429,9 @@ function useListState() {
           const rows = mergeThreadPages(headRows, olderRows);
           const agents = agentsBySource[position] ?? [];
           const viewerMachine = viewerProfileResults[position];
+          const viewerSiblings = client.getQueryData<{ siblings?: string[] }>(
+            aclMeKey(spec.source),
+          )?.siblings;
           return rows
             .map((row): Conversation => {
               const owner = agents.find((agent) => agent.name === row.agent);
@@ -462,11 +456,17 @@ function useListState() {
               };
             })
             .filter((row) => {
-              const putAway =
-                !includeHidden &&
-                !row.pendingQuestion &&
-                overlays[conversationKey(row)]?.hidden === true;
-              return !putAway && matchesConversationFilter(row, filter, active, viewerMachine);
+              const putAway = !includeHidden && !row.pendingQuestion && Boolean(row.hidden);
+              return (
+                !putAway &&
+                matchesConversationFilter(
+                  row,
+                  activeThreadsFilter,
+                  active,
+                  viewerMachine,
+                  viewerSiblings,
+                )
+              );
             });
         })
         .sort((a, b) => b.lastActivity - a.lastActivity),
@@ -478,13 +478,14 @@ function useListState() {
       sourceStates,
       agentsBySource,
       viewerProfileResults,
+      client,
       hasSnapshot,
       snapshotRunning,
       snapshotPendingQuestion,
       snapshotAwaiting,
       overlays,
       includeHidden,
-      filter,
+      activeThreadsFilter,
       active,
     ],
   );
@@ -653,6 +654,20 @@ function useListState() {
           .map((row) => (conversationKey(row) === key ? { ...row, ...overlay } : row))
           .filter((row) => includeHidden || !row.hidden || row.pendingQuestion),
       );
+      setOlderActiveThreadsBySource((current) => {
+        let changed = false;
+        const updated: Record<string, Conversation[]> = {};
+        for (const [src, rows] of Object.entries(current)) {
+          const next = rows
+            .map((row) => (conversationKey(row) === key ? { ...row, ...overlay } : row))
+            .filter((row) => includeHidden || !row.hidden || row.pendingQuestion);
+          if (next.length !== rows.length || next.some((row, idx) => row !== rows[idx])) {
+            changed = true;
+          }
+          updated[src] = next;
+        }
+        return changed ? updated : current;
+      });
       const refPosition = sourceList.indexOf(ref.source);
       const invalidations: Promise<void>[] = [
         client.invalidateQueries({ queryKey: chatQueryKeys.allAgentThreads }),

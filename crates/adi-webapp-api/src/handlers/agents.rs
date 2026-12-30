@@ -1981,12 +1981,20 @@ pub(crate) fn active_thread_runs_among(
         entries.push((priority, last_activity, run_id, agent, run));
     }
 
-    let active_unstarred = entries.iter().filter(|e| !e.4.starred).count();
-    if let Some(min_unstarred) = min_count
-        && active_unstarred < min_unstarred
+    // Count only inactive unstarred threads toward `min_count` so active threads (pending
+    // question, running, awaiting) always sit on top of at least `min_count` recent chats rather
+    // than eating into the backfill budget.
+    let inactive_recent_unstarred = entries
+        .iter()
+        .filter(|e| {
+            !e.4.starred && e.4.pending_question.is_none() && !e.4.running && e.4.awaits.is_empty()
+        })
+        .count();
+    if let Some(min_inactive) = min_count
+        && inactive_recent_unstarred < min_inactive
         && !filtered_agent_names.is_empty()
     {
-        let needed = min_unstarred - active_unstarred;
+        let needed = min_inactive - inactive_recent_unstarred;
         let backfill_filter = adi_agents::store::RecentRunsFilter {
             agents: Some(&filtered_agent_names),
             hidden,

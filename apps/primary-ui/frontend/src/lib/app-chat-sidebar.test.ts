@@ -352,7 +352,7 @@ test("activeThreadConversations returns unstarred running, waiting, and recently
   );
 });
 
-test("activeThreadConversations backfills older unstarred threads up to minCount without truncating active threads", () => {
+test("activeThreadConversations backfills minCount inactive unstarred threads below live active threads", () => {
   const now = Date.UTC(2026, 11, 13, 6, 45, 0);
   const rows = [
     conversation("running-1", {
@@ -370,14 +370,15 @@ test("activeThreadConversations backfills older unstarred threads up to minCount
     conversation("old-oldest", { lastActivity: now - 72 * 60 * 60_000, agent: "slava-base" }),
   ];
 
-  // With minCount: 3, keeps the active running thread + 2 most recent older threads (skipping starred).
+  // With minCount: 2, keeps the active running thread at the top + 2 most recent older inactive
+  // threads (skipping starred), so active threads never eat into the minCount budget.
   assert.deepEqual(
-    activeThreadConversations(rows, "", now, { minCount: 3 }).map((item) => item.runId),
+    activeThreadConversations(rows, "", now, { minCount: 2 }).map((item) => item.runId),
     ["running-1", "old-newest", "old-middle"],
   );
   // Higher minCount returns all remaining older threads in descending recency order.
   assert.deepEqual(
-    activeThreadConversations(rows, "", now, { minCount: 10 }).map((item) => item.runId),
+    activeThreadConversations(rows, "", now, { minCount: 15 }).map((item) => item.runId),
     ["running-1", "old-newest", "old-middle", "old-oldest"],
   );
 });
@@ -510,11 +511,12 @@ test("nextOlderThreadsCursor, mergeThreadPages, and sourceHasMoreOlderThreads su
   assert.equal(merged[0]?.running, true);
   assert.equal(merged[merged.length - 1]?.runId, "r-0");
 
-  // sourceHasMoreOlderThreads respects exhausted flag and minCount threshold (excluding starred).
-  assert.equal(sourceHasMoreOlderThreads(head, false, 4), true); // 4 unstarred in head
-  assert.equal(sourceHasMoreOlderThreads(head, false, 5), false);
-  assert.equal(sourceHasMoreOlderThreads(head, true, 4), false);
-  assert.equal(sourceHasMoreOlderThreads(undefined, false, 4), false);
+  // sourceHasMoreOlderThreads respects exhausted flag and minCount threshold over inactive
+  // unstarred rows (excluding starred and live active threads).
+  assert.equal(sourceHasMoreOlderThreads(head, false, 3), true); // 3 inactive unstarred in head
+  assert.equal(sourceHasMoreOlderThreads(head, false, 4), false);
+  assert.equal(sourceHasMoreOlderThreads(head, true, 3), false);
+  assert.equal(sourceHasMoreOlderThreads(undefined, false, 3), false);
 });
 
 test("remote shared agents exclude other peers' runs from starred/me filters and running status", () => {

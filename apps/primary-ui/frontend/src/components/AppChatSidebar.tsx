@@ -7,7 +7,12 @@ import { Button, cn, useLocalStorageState } from "@design-system/ui";
 
 import { ActiveThreadsDocument } from "../graphql/generated/graphql";
 import { errorText } from "../lib/app-chat-errors";
-import { activeThreadsFromGraphql, getActiveThreads, type Conversation } from "../lib/app-chat";
+import {
+  activeThreadsFromGraphql,
+  getActiveThreads,
+  type Conversation,
+  type ConversationRef,
+} from "../lib/app-chat";
 import { useChatList } from "../lib/app-chat-list";
 import {
   chatQueryKeys,
@@ -76,6 +81,7 @@ import {
   pinnedChatItemKey,
   pinnedConversations,
   sourceHasMoreOlderThreads,
+  type ConversationFilter,
   type ConversationSection,
 } from "../lib/app-chat-sidebar";
 import {
@@ -86,7 +92,6 @@ import {
   sourceKey,
 } from "../lib/app-chat-sources";
 import { aclMeKey, loadMyAcl } from "../lib/acl";
-import { isLaunchedByOtherHuman } from "../lib/notifications-api";
 import { conversationHref } from "../lib/app-chat-transcript";
 
 import { AgentContextMenu, type AgentContextTarget } from "./AgentContextMenu";
@@ -623,7 +628,7 @@ export function AppChatSidebar() {
     [group, noStarredAgents, loadedActiveThreads, query, now, activeThreadsMinCount],
   );
 
-  const serverFilter = filter === "starred" ? "all" : filter;
+  const activeThreadsFilter: ConversationFilter = filter === "starred" ? "me" : filter;
   const [olderFolderThreadsBySource, setOlderFolderThreadsBySource] = useState<
     Record<string, Conversation[]>
   >({});
@@ -645,7 +650,7 @@ export function AppChatSidebar() {
         const scopeKey = JSON.stringify([
           activeFolderId,
           sourceKey(source),
-          serverFilter,
+          activeThreadsFilter,
           includeHidden,
           plan.agents ?? null,
         ]);
@@ -656,7 +661,7 @@ export function AppChatSidebar() {
           scopeKey,
           queryKey: chatQueryKeys.activeThreads(
             source,
-            serverFilter,
+            activeThreadsFilter,
             includeHidden,
             ACTIVE_THREADS_MIN_COUNT,
             plan.agents,
@@ -666,11 +671,11 @@ export function AppChatSidebar() {
             minCount: ACTIVE_THREADS_MIN_COUNT,
             ...(plan.agents !== undefined ? { agents: plan.agents } : {}),
             ...(includeHidden ? {} : { hidden: false }),
-            ...(serverFilter !== "all" ? { filter: serverFilter } : {}),
+            ...(activeThreadsFilter !== "all" ? { filter: activeThreadsFilter } : {}),
           },
         };
       }),
-    [sourceList, activeFolder, activeFolderId, agentsBySource, serverFilter, includeHidden],
+    [sourceList, activeFolder, activeFolderId, agentsBySource, activeThreadsFilter, includeHidden],
   );
 
   const folderThreadsScopeKey = folderThreadSpecs.map((spec) => spec.scopeKey).join("|");
@@ -711,7 +716,7 @@ export function AppChatSidebar() {
           recentMs: ACTIVE_THREAD_RECENT_MS,
           minCount: ACTIVE_THREADS_MIN_COUNT,
           ...(spec.plan.agents !== undefined ? { agents: spec.plan.agents } : {}),
-          filter: serverFilter,
+          filter: activeThreadsFilter,
           ...(includeHidden ? { hidden: "include" as const } : {}),
         }),
       enabled: usesDedicatedFolderThreads && spec.plan.enabled,
@@ -765,14 +770,19 @@ export function AppChatSidebar() {
                 : {}),
             };
           })
-          .filter(
-            (row) =>
-              matchesConversationFilter(row, filter, active, viewerMachine, viewerSiblings) ||
-              (activeFolderIncludedAgentKeys?.has(
-                JSON.stringify([sourceKey(row.source), row.agent]),
-              ) &&
-                !isLaunchedByOtherHuman(row, viewerMachine, viewerSiblings)),
-          );
+          .filter((row) => {
+            const putAway = !includeHidden && !row.pendingQuestion && Boolean(row.hidden);
+            return (
+              !putAway &&
+              matchesConversationFilter(
+                row,
+                activeThreadsFilter,
+                active,
+                viewerMachine,
+                viewerSiblings,
+              )
+            );
+          });
       })
       .sort((a, b) => b.lastActivity - a.lastActivity);
     return activeThreadConversations(merged, query, now, {
@@ -787,9 +797,9 @@ export function AppChatSidebar() {
     agentsBySource,
     viewerIdBySource,
     viewerSiblingsBySource,
-    filter,
+    includeHidden,
+    activeThreadsFilter,
     active,
-    activeFolderIncludedAgentKeys,
     query,
     now,
     folderThreadsMinCount,
@@ -1156,7 +1166,7 @@ export function AppChatSidebar() {
           beforeId: cursor.beforeId,
           limit: ACTIVE_THREADS_PAGE_SIZE + 1,
           ...(spec.plan.agents !== undefined ? { agents: spec.plan.agents } : {}),
-          filter: serverFilter,
+          filter: activeThreadsFilter,
           ...(includeHidden ? { hidden: "include" as const } : {}),
         });
         return { key, fetched };
@@ -1390,6 +1400,25 @@ export function AppChatSidebar() {
     setAgentContextTarget(target);
   };
 
+  const handleHideChat = async (ref: ConversationRef, hidden = true) => {
+    if (hidden && !includeHidden) {
+      const targetKey = `${sourceKey(ref.source)}:${ref.agent}:${ref.runId}`;
+      setOlderFolderThreadsBySource((current) => {
+        let changed = false;
+        const updated: Record<string, Conversation[]> = {};
+        for (const [src, rows] of Object.entries(current)) {
+          const next = rows.filter(
+            (row) => `${sourceKey(row.source)}:${row.agent}:${row.runId}` !== targetKey,
+          );
+          if (next.length !== rows.length) changed = true;
+          updated[src] = next;
+        }
+        return changed ? updated : current;
+      });
+    }
+    return hideChat(ref, hidden);
+  };
+
   const sectionActionsRef = useRef<SidebarSectionActions>({
     sectionRefs,
     suppressClickKeyRef,
@@ -1401,7 +1430,7 @@ export function AppChatSidebar() {
     openConversation,
     openAgent,
     newConversationOn,
-    hideChat,
+    hideChat: handleHideChat,
     loadMore,
   });
   sectionActionsRef.current = {
@@ -1415,7 +1444,7 @@ export function AppChatSidebar() {
     openConversation,
     openAgent,
     newConversationOn,
-    hideChat,
+    hideChat: handleHideChat,
     loadMore,
   };
 

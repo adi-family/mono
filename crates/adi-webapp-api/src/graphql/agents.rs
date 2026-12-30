@@ -917,7 +917,8 @@ impl AgentsQuery {
     /// starred, or recent).
     ///
     /// Pass `agents` to restrict results to a specific set of agents (e.g. a chat folder filter).
-    /// Pass `min_count` on the head page to backfill older unstarred threads up to `min_count`.
+    /// Pass `min_count` on the head page to backfill older inactive unstarred threads up to
+    /// `min_count` in addition to any live active threads (pending question, running, awaiting).
     /// Pass `before_last_activity` (and optional `before_id`) with `limit` to fetch only the next
     /// keyset-paginated delta page of older unstarred threads directly from SQLite.
     #[allow(clippy::too_many_arguments)]
@@ -2108,5 +2109,180 @@ mod tests {
         )
         .await;
         assert_eq!(page3["activeThreads"].as_array().expect("arr").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn active_threads_backfills_min_count_in_addition_to_active_and_filters_hidden_and_launcher()
+     {
+        let (dir, schema) = test_schema();
+        let store = store_in(&dir);
+        for name in ["alpha", "beta"] {
+            let saved = save_agent(
+                &store,
+                serde_json::to_vec(&serde_json::json!({
+                    "name": name,
+                    "backend": "harness:adi",
+                }))
+                .expect("json")
+                .as_slice(),
+                None,
+            );
+            assert_eq!(saved.status, 200, "{}", saved.body);
+        }
+
+        let sessions = SessionStore::new(store.config().module("sessions").dir());
+        let awaits = adi_agents::awaits::Awaits::with_config(store.config().clone());
+
+        // 18 finished human-started runs on alpha, 2 of which are hidden.
+        let mut hidden_ids = Vec::new();
+        for i in 0..18 {
+            let rec = sessions
+                .create_as(
+                    "alpha",
+                    Backend::from("harness:adi"),
+                    None,
+                    store.dir(),
+                    &format!("alpha human {i}"),
+                    "human",
+                )
+                .expect("create human run");
+            if i == 2 || i == 5 {
+                sessions.set_hidden("alpha", &rec.id, true).expect("hide");
+                hidden_ids.push(rec.id);
+            }
+        }
+        // Non-"me" runs on alpha (automation, subagent, other human) must be excluded by filter: "me".
+        let auto_rec = sessions
+            .create_as(
+                "alpha",
+                Backend::from("harness:adi"),
+                None,
+                store.dir(),
+                "alpha cron",
+                "automation",
+            )
+            .expect("create auto");
+        let sub_rec = sessions
+            .create_as(
+                "alpha",
+                Backend::from("harness:adi"),
+                None,
+                store.dir(),
+                "alpha subagent",
+                "agent:beta",
+            )
+            .expect("create sub");
+        let other_human = sessions
+            .create_as(
+                "alpha",
+                Backend::from("harness:adi"),
+                None,
+                store.dir(),
+                "alpha teammate",
+                "human:teammate@peer",
+            )
+            .expect("create teammate");
+        // Another agent's run (excluded when filtering by agents: ["alpha"]).
+        let beta_rec = sessions
+            .create_as(
+                "beta",
+                Backend::from("harness:adi"),
+                None,
+                store.dir(),
+                "beta human",
+                "human",
+            )
+            .expect("create beta");
+
+        // 2 active (awaiting) human runs on alpha, plus 1 hidden awaiting run that must stay hidden.
+        let mut active_ids = Vec::new();
+        for i in 0..2 {
+            let rec = sessions
+                .create_as(
+                    "alpha",
+                    Backend::from("harness:adi"),
+                    None,
+                    store.dir(),
+                    &format!("alpha awaiting {i}"),
+                    "human",
+                )
+                .expect("create awaiting");
+            adi_agents::awaits::register(
+                &awaits,
+                "alpha",
+                &rec.id,
+                &adi_agents::awaits::Request {
+                    note: format!("wait {i}"),
+                    after_seconds: Some(3600),
+                    ..Default::default()
+                },
+            )
+            .expect("create await");
+            active_ids.push(rec.id);
+        }
+        let hidden_awaiting = sessions
+            .create_as(
+                "alpha",
+                Backend::from("harness:adi"),
+                None,
+                store.dir(),
+                "alpha hidden awaiting",
+                "human",
+            )
+            .expect("create hidden awaiting");
+        sessions
+            .set_hidden("alpha", &hidden_awaiting.id, true)
+            .expect("hide awaiting");
+        adi_agents::awaits::register(
+            &awaits,
+            "alpha",
+            &hidden_awaiting.id,
+            &adi_agents::awaits::Request {
+                note: "hidden wait".into(),
+                after_seconds: Some(3600),
+                ..Default::default()
+            },
+        )
+        .expect("create hidden await");
+
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+        let res = data(
+            &schema,
+            r#"{ activeThreads(recentMs: 0, hidden: false, filter: "me", agents: ["alpha"], minCount: 15) { id agent { name } hidden launchedBy awaits } }"#,
+        )
+        .await;
+        let rows = res["activeThreads"].as_array().expect("arr");
+        // 2 active awaiting runs at the top + 15 backfilled inactive runs = 17 total.
+        assert_eq!(rows.len(), 17, "expected 2 active + 15 inactive rows");
+
+        let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().expect("id")).collect();
+        // Top 2 rows must be the 2 active awaiting runs.
+        for row in &rows[..2] {
+            assert!(
+                !row["awaits"].as_array().expect("awaits").is_empty(),
+                "top rows must be active awaiting threads"
+            );
+        }
+        for row in &rows[2..] {
+            assert!(
+                row["awaits"].as_array().expect("awaits").is_empty(),
+                "rows after active threads must be inactive recent threads"
+            );
+        }
+        for active_id in &active_ids {
+            assert!(ids[..2].contains(&active_id.as_str()));
+        }
+        // Hidden, non-me, and other-agent runs must never appear.
+        for hid in &hidden_ids {
+            assert!(!ids.contains(&hid.as_str()), "hidden run {hid} leaked");
+        }
+        assert!(!ids.contains(&hidden_awaiting.id.as_str()));
+        assert!(!ids.contains(&auto_rec.id.as_str()));
+        assert!(!ids.contains(&sub_rec.id.as_str()));
+        assert!(!ids.contains(&other_human.id.as_str()));
+        assert!(!ids.contains(&beta_rec.id.as_str()));
+        assert!(rows.iter().all(|r| r["agent"]["name"] == "alpha"));
+        assert!(rows.iter().all(|r| r["hidden"] == false));
     }
 }
