@@ -257,6 +257,8 @@ export function awaitOf(value: unknown): AgentAwait {
         ),
       )
     : undefined;
+  const targetTitle = text(item.target_title).trim();
+  const targetLastAction = text(item.target_last_action).trim();
   return {
     id: text(item.id),
     note: text(item.note),
@@ -276,6 +278,8 @@ export function awaitOf(value: unknown): AgentAwait {
     ...(typeof item.check === "string" ? { check: item.check } : {}),
     ...(mcpAuth ? { mcpAuth } : {}),
     ...(adiReport ? { adiReport } : {}),
+    ...(targetTitle ? { targetTitle } : {}),
+    ...(targetLastAction ? { targetLastAction } : {}),
   };
 }
 

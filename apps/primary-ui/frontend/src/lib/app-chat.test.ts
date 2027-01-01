@@ -1016,6 +1016,15 @@ test("cancelling an await names the conversation and returns what is still pendi
         note: "Reviewer result",
         summary: "on review.done",
         check: "private-command",
+        target_title: "  Fix auth middleware  ",
+        target_last_action: " Running unit tests ",
+      },
+      {
+        id: "legacy",
+        note: "Legacy server wait",
+        summary: "",
+        target_title: "   ",
+        target_last_action: "",
       },
     ],
   });
@@ -1023,7 +1032,15 @@ test("cancelling an await names the conversation and returns what is still pendi
   assert.equal(calls[0].url, "/api/app/node/studio/api/agents/await/ignore");
   assert.deepEqual(body(), { name: ref.agent, run_id: ref.runId, id: "build" });
   assert.deepEqual(remaining, [
-    { id: "review", note: "Reviewer result", summary: "on review.done", check: "private-command" },
+    {
+      id: "review",
+      note: "Reviewer result",
+      summary: "on review.done",
+      check: "private-command",
+      targetTitle: "Fix auth middleware",
+      targetLastAction: "Running unit tests",
+    },
+    { id: "legacy", note: "Legacy server wait", summary: "" },
   ]);
   mockResponse({ ok: false, error: "await build changed or fired before this reached it" }, 400);
   await assert.rejects(cancelAwait(ref, "build"), /changed or fired/);

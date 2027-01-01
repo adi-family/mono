@@ -1,5 +1,5 @@
 import { useRef, useState, type RefObject } from "react";
-import { ArrowUpRight, Bot, ImagePlay } from "lucide-react";
+import { ArrowUpRight, ImagePlay, MessageSquare } from "lucide-react";
 import {
   Button,
   ChatComposer,
@@ -136,7 +136,7 @@ export function ChatComposerDock({
               id: formatted.id,
               label: formatted.label,
               summaryLabel: formatted.summaryLabel,
-              detail: formatted.detail,
+              badge: formatted.lastAction,
               meta: formatted.meta,
               ...(target
                 ? {
@@ -144,13 +144,22 @@ export function ChatComposerDock({
                       <button
                         type="button"
                         data-slot="chat-waiting-target"
-                        className="bg-muted/60 hover:bg-muted text-foreground focus-visible:ring-ring/50 inline-flex items-center gap-1.5 rounded px-2 py-0.5 font-mono text-[11px] transition-colors outline-none focus-visible:ring-2"
+                        data-plain="true"
+                        title={formatted.label}
+                        className="group/target text-foreground/90 hover:bg-foreground/[0.06] hover:text-foreground focus-visible:ring-ring/50 inline-flex min-w-0 cursor-pointer items-center gap-1.5 rounded px-1.5 py-0.5 text-left text-xs leading-5 font-medium transition-colors outline-none focus-visible:ring-2"
                         onClick={() => onOpenConversation(target)}
                       >
-                        <Bot aria-hidden="true" className="size-3 shrink-0" />
-                        <span>{target.agent}</span>
-                        <span className="text-muted-foreground">{target.runId}</span>
-                        <ArrowUpRight aria-hidden="true" className="size-3 shrink-0" />
+                        <MessageSquare
+                          aria-hidden="true"
+                          strokeWidth={1.5}
+                          className="text-muted-foreground group-hover/target:text-foreground size-3.5 shrink-0 transition-colors"
+                        />
+                        <span className="min-w-0 truncate">{formatted.label}</span>
+                        <ArrowUpRight
+                          aria-hidden="true"
+                          strokeWidth={1.5}
+                          className="text-muted-foreground/70 group-hover/target:text-foreground size-3.5 shrink-0 transition-colors"
+                        />
                       </button>
                     ),
                   }

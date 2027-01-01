@@ -5,72 +5,95 @@ import { formatAwait } from "./app-chat-awaits";
 
 const NOW = 1_800_000_000;
 
-test("formats a follow_the_run agent await without prompt wall-of-text or wake boilerplate", () => {
+test("formats a watched agent run with target title, last action, compact timer, and no verbose note or runId", () => {
   const rawNote =
-    "You started agent backend-2 (run 1797216965953-0000) with:\n\n" +
-    "FOLLOW-UP to your run 1797214846057-0000 (branch `ws-digitalkassa`) — ONE CHANGE, and it is a fiscal attribute, so get it exactly right. " +
-    "IHOR RULED TODAY 14.12.2026: «НДС должен быть 0». Your current default is `vat=11` (22% inclusive), and the test receipt came back with 198.36 ₽ of VAT.\n\n" +
-    "This wake fires on any of four things: the run finishing for real, the run sending you an interim report on purpose (`adi.agents.run.reported`), " +
-    "the run stopping to ask a person something (`adi.agents.question.asked`), or a turn ending with the run still waiting on something of its own (`adi.agents.run.idle`). " +
-    "`adi-mono agents runs --agent backend-2` has the full picture either way.";
+    "You started agent bb-inpv-solver (run 1798845426734-0000) with:\n\n" +
+    "bb-inpv-solver R01 (Duo Jinja2 sandbox escape, BUGBOUNTY-2321, hyp #17447) finished/reported. " +
+    "Read `run-said 1798845426734-0000`: did it confirm the escape?\n\n" +
+    "This wake fires on any of four things: the run finishing for real, the run sending you an interim report...";
 
   const formatted = formatAwait(
     {
       id: "w-1",
       note: rawNote,
       summary:
-        "on adi.agents.run.finished, adi.agents.run.reported, adi.agents.question.asked, adi.agents.run.idle carrying agent=backend-2, run_id=1797216965953-0000",
-      events: [
-        "adi.agents.run.finished",
-        "adi.agents.run.reported",
-        "adi.agents.question.asked",
-        "adi.agents.run.idle",
-      ],
-      when: { agent: "backend-2", run_id: "1797216965953-0000" },
-      createdAt: NOW - 180,
+        "on adi.agents.run.finished, adi.agents.run.reported carrying agent=bb-inpv-solver, run_id=1798845426734-0000",
+      events: ["adi.agents.run.finished", "adi.agents.run.reported"],
+      when: { agent: "bb-inpv-solver", run_id: "1798845426734-0000" },
+      createdAt: NOW - 21 * 60,
+      targetTitle: "Duo Jinja2 sandbox escape",
+      targetLastAction: "PyCode",
     },
     "remote-node",
     NOW,
   );
 
   assert.deepEqual(formatted.target, {
-    agent: "backend-2",
-    runId: "1797216965953-0000",
+    agent: "bb-inpv-solver",
+    runId: "1798845426734-0000",
     source: "remote-node",
   });
-  assert.equal(formatted.label, "Agent backend-2");
-  assert.ok(formatted.summaryLabel.startsWith("backend-2 — FOLLOW-UP to your run"));
-  assert.ok(formatted.detail);
-  assert.ok(!formatted.detail.includes("You started agent"));
-  assert.ok(!formatted.detail.includes("This wake fires on"));
-  assert.ok(formatted.detail.length <= 145);
-  assert.equal(formatted.meta, "waiting 3m");
+  assert.equal(formatted.label, "Duo Jinja2 sandbox escape");
+  assert.equal(formatted.lastAction, "PyCode");
+  assert.equal(formatted.meta, "21m");
+  assert.equal(formatted.summaryLabel, "Duo Jinja2 sandbox escape · PyCode");
+  assert.ok(!formatted.label.includes("1798845426734-0000"));
+  assert.ok(!formatted.summaryLabel.includes("1798845426734-0000"));
+  assert.ok(!formatted.summaryLabel.includes("This wake fires on"));
 });
 
-test("detects agent target from summary or note when server omits when", () => {
+test("falls back to target agent name and omits lastAction when server omits target metadata", () => {
   const fromSummary = formatAwait(
     {
       id: "w-2",
-      note: "Check backend status",
+      note: "Check backend status with lots of extra details",
       summary: "on adi.agents.run.finished carrying agent=ops-1, run_id=42",
+      createdAt: NOW - 45,
     },
     undefined,
     NOW,
   );
   assert.deepEqual(fromSummary.target, { agent: "ops-1", runId: "42" });
-  assert.equal(fromSummary.detail, "Check backend status");
+  assert.equal(fromSummary.label, "ops-1");
+  assert.equal(fromSummary.summaryLabel, "ops-1");
+  assert.equal(fromSummary.lastAction, undefined);
+  assert.equal(fromSummary.meta, "45s");
 
   const fromNote = formatAwait(
     {
       id: "w-3",
       note: "You started agent qa-bot (run 99-0000) with:\n\nRun smoke tests\n\nThis wake fires on any of four things: ...",
       summary: "",
+      createdAt: NOW - (3600 + 5 * 60),
     },
     undefined,
     NOW,
   );
   assert.deepEqual(fromNote.target, { agent: "qa-bot", runId: "99-0000" });
-  assert.equal(fromNote.detail, "Run smoke tests");
+  assert.equal(fromNote.label, "qa-bot");
+  assert.equal(fromNote.meta, "1h 5m");
+});
+
+test("keeps lastAction visible in summaryLabel even when targetTitle is long", () => {
+  const formatted = formatAwait(
+    {
+      id: "w-long",
+      note: "",
+      summary: "",
+      when: { agent: "backend-2", run_id: "123" },
+      targetTitle:
+        "Investigate intermittent timeout during parallel database migration verification in staging",
+      targetLastAction: "Running unit tests",
+      createdAt: NOW - 3600,
+    },
+    undefined,
+    NOW,
+  );
+
+  assert.equal(formatted.lastAction, "Running unit tests");
+  assert.equal(formatted.meta, "1h");
+  assert.ok(formatted.summaryLabel.endsWith("· Running unit tests"));
+  assert.ok(formatted.summaryLabel.length <= 92);
 });
 
 test("formats event and timer awaits concisely and never leaks check commands", () => {
@@ -103,8 +126,20 @@ test("formats event and timer awaits concisely and never leaks check commands", 
     NOW,
   );
   assert.equal(timerAwait.label, "Check deployment health");
-  assert.equal(timerAwait.meta, "next in 2m · every 1m · expires in 1h");
+  assert.equal(timerAwait.meta, "in 2m · every 1m");
   assert.ok(!JSON.stringify(timerAwait).includes("topsecret"));
+
+  const dueAwait = formatAwait(
+    {
+      id: "due",
+      note: "Retry sync",
+      summary: "",
+      at: NOW - 10,
+    },
+    undefined,
+    NOW,
+  );
+  assert.equal(dueAwait.meta, "due now");
 });
 
 test("falls back cleanly when note and summary are empty", () => {

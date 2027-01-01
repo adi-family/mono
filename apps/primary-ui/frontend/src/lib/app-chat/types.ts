@@ -242,6 +242,8 @@ export interface AgentAwait {
   check?: string;
   mcpAuth?: AgentAwaitMcpAuth | null;
   adiReport?: AgentAwaitAdiReport | null;
+  targetTitle?: string;
+  targetLastAction?: string;
 }
 
 /** The server caps failure references, but the per-tool totals cover the whole chat. */

@@ -317,7 +317,7 @@ function ChatTypingIndicator({
   );
 }
 
-const rowCancelClass = "h-6 shrink-0 px-2 text-xs";
+const rowCancelClass = "h-6 shrink-0 px-2 text-xs text-muted-foreground hover:text-foreground";
 
 /** Enough of a row's text to tell its Cancel button from its neighbours'. */
 function excerpt(text: string): string {
@@ -332,7 +332,9 @@ type ChatWaitingItem = {
   summaryLabel?: string;
   /** Optional concise secondary description shown when expanded. */
   detail?: string;
-  /** Optional concise metadata (schedule, event, elapsed time) shown when expanded. */
+  /** Optional concise activity badge shown beside the row headline (e.g. latest tool or status). */
+  badge?: string;
+  /** Optional concise metadata (timer, schedule, event) shown when expanded. */
   meta?: string;
   /** Optional interactive element shown as the row headline (e.g. link to a child agent run). */
   action?: React.ReactNode;
@@ -365,8 +367,8 @@ function ChatWaitingStatus({
       {...props}
     >
       <summary className="focus-visible:ring-ring flex min-w-0 cursor-pointer list-none items-center gap-2 rounded-md px-3 py-2 outline-none focus-visible:ring-2 [&::-webkit-details-marker]:hidden">
-        <Clock3 aria-hidden="true" className="size-3.5 shrink-0" />
-        <span className="shrink-0 font-medium">
+        <Clock3 aria-hidden="true" strokeWidth={1.5} className="size-3.5 shrink-0" />
+        <span className="text-foreground/85 shrink-0 whitespace-nowrap font-medium">
           Waiting on {items.length} {items.length === 1 ? "task" : "tasks"}
         </span>
         <span className="min-w-0 flex-1 truncate group-open/waiting:hidden">
@@ -374,38 +376,60 @@ function ChatWaitingStatus({
         </span>
         <ChevronDown
           aria-hidden="true"
-          className="ml-auto size-3 shrink-0 group-open/waiting:rotate-180"
+          strokeWidth={1.5}
+          className="ml-auto size-3.5 shrink-0 group-open/waiting:rotate-180"
         />
       </summary>
       <ul
         className={cn(
-          "border-border/50 max-h-48 space-y-2 overflow-y-auto border-t pt-2 pb-2 pl-8.5 leading-5 wrap-anywhere",
-          onCancel ? "pr-1" : "pr-3",
+          "border-border/50 max-h-48 space-y-1 overflow-y-auto border-t py-1.5 pl-1.5",
+          onCancel ? "pr-1.5" : "pr-3",
         )}
       >
         {items.map((item) => {
           const content = (
-            <div className="min-w-0 flex-1 space-y-0.5 py-0.5">
-              {item.action ? (
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                  {item.action}
-                  {item.meta && <span className="text-[11px] opacity-75">{item.meta}</span>}
-                </div>
-              ) : (
-                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                  <span className="text-foreground/90">{item.label}</span>
-                  {item.meta && <span className="text-[11px] opacity-75">{item.meta}</span>}
-                </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex min-w-0 items-center gap-2">
+                {item.action ?? (
+                  <span title={item.label} className="text-foreground/90 min-w-0 truncate pl-1.5">
+                    {item.label}
+                  </span>
+                )}
+                {item.badge && (
+                  <span
+                    data-slot="chat-waiting-action"
+                    title={item.badge}
+                    className="bg-foreground/[0.07] text-foreground/75 inline-flex max-w-28 shrink-0 items-center rounded-full px-2 py-0.5 text-[11px] leading-4 sm:max-w-40"
+                  >
+                    <span className="truncate">{item.badge}</span>
+                  </span>
+                )}
+                {item.meta && (
+                  <span
+                    data-slot="chat-waiting-timer"
+                    className="text-muted-foreground shrink-0 whitespace-nowrap text-[11px] tabular-nums"
+                  >
+                    {item.meta}
+                  </span>
+                )}
+              </div>
+              {item.detail && (
+                <p className="text-muted-foreground mt-0.5 line-clamp-2 pl-1.5 wrap-anywhere">
+                  {item.detail}
+                </p>
               )}
-              {item.detail && <p className="line-clamp-2 text-muted-foreground">{item.detail}</p>}
             </div>
           );
 
           return onCancel ? (
-            <li key={item.id} className="flex min-w-0 items-start gap-2">
+            <li
+              key={item.id}
+              className={cn("flex min-w-0 gap-2", item.detail ? "items-start" : "items-center")}
+            >
               {content}
               <Button
                 data-slot="chat-waiting-cancel"
+                data-plain="true"
                 type="button"
                 size="sm"
                 variant="ghost"
@@ -419,7 +443,9 @@ function ChatWaitingStatus({
               </Button>
             </li>
           ) : (
-            <li key={item.id}>{content}</li>
+            <li key={item.id} className="min-w-0">
+              {content}
+            </li>
           );
         })}
       </ul>

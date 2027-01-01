@@ -2,13 +2,13 @@ import type { AgentAwait, ConversationRef } from "./app-chat";
 
 export interface FormattedAwait {
   id: string;
-  /** Concise label used for accessibility and non-agent row headlines. */
+  /** Concise label: chat title for watched agent runs, or short description for non-agent awaits. */
   label: string;
   /** Short one-line label shown in the collapsed waiting bar. */
   summaryLabel: string;
-  /** Optional concise secondary description shown when expanded. */
-  detail?: string;
-  /** Optional concise metadata (schedule, event, elapsed time) shown when expanded. */
+  /** Concise live activity indicator for watched runs (e.g. "PyCode", "Running unit tests"). */
+  lastAction?: string;
+  /** Compact timer or schedule metadata (e.g. "21m", "45s", "1h 5m", "in 2m", "due now"). */
   meta?: string;
   /** Clickable target conversation when this await is watching another agent run. */
   target?: ConversationRef;
@@ -17,6 +17,8 @@ export interface FormattedAwait {
 const FALLBACK_LABEL = "Waiting for a background task to finish.";
 const MAX_EXCERPT_CHARS = 140;
 const MAX_SUMMARY_CHARS = 90;
+const MAX_SUMMARY_TITLE_WITH_ACTION = 60;
+const MAX_SUMMARY_ACTION_CHARS = 28;
 
 const STARTED_AGENT_RE = /^You started agent\s+([^\s(]+)\s+\(run\s+([^)]+)\)(?:\s+with:)?\s*/i;
 const WAKE_BOILERPLATE_RE =
@@ -38,11 +40,11 @@ function truncateText(text: string, maxChars: number): string {
 function formatShortDuration(seconds: number): string {
   const s = Math.max(0, Math.round(seconds));
   if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.round(s / 60)}m`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
   if (s < 86400) {
     const hours = Math.floor(s / 3600);
-    const mins = Math.round((s % 3600) / 60);
-    return mins >= 5 && mins < 60 ? `${hours}h ${mins}m` : `${hours}h`;
+    const mins = Math.floor((s % 3600) / 60);
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
   }
   return `${Math.floor(s / 86400)}d`;
 }
@@ -78,51 +80,55 @@ function stripWakeBoilerplate(note: string): string {
   return note.trim().replace(WAKE_BOILERPLATE_RE, "").trim();
 }
 
-function extractAgentPrompt(note: string): string {
-  const stripped = stripWakeBoilerplate(note).replace(STARTED_AGENT_RE, "").trim();
-  return stripped;
+function cleanSummary(summary: string): string {
+  return compactText(summary.replace(/,\s*if the check passes$/i, ""));
 }
 
-function buildTimingMeta(
+function buildTargetTimer(item: AgentAwait, nowSec: number): string | undefined {
+  if (typeof item.at === "number") {
+    const remaining = item.at - nowSec;
+    return remaining <= 0 ? "due now" : `in ${formatShortDuration(remaining)}`;
+  }
+  if (typeof item.createdAt === "number" && item.createdAt > 0) {
+    return formatShortDuration(Math.max(0, nowSec - item.createdAt));
+  }
+  return undefined;
+}
+
+function buildNonAgentMeta(
   item: AgentAwait,
   nowSec: number,
   includeEventSummary: boolean,
 ): string | undefined {
   const parts: string[] = [];
+  const hasSchedule =
+    typeof item.at === "number" || (typeof item.every === "number" && item.every > 0);
 
   if (typeof item.at === "number") {
     const remaining = item.at - nowSec;
-    parts.push(remaining <= 0 ? "due now" : `next in ${formatShortDuration(remaining)}`);
+    parts.push(remaining <= 0 ? "due now" : `in ${formatShortDuration(remaining)}`);
   }
 
   if (typeof item.every === "number" && item.every > 0) {
     parts.push(`every ${formatShortDuration(item.every)}`);
   }
 
-  if (includeEventSummary) {
-    if (item.events && item.events.length > 0) {
-      const eventText =
-        item.events.length <= 2
-          ? item.events.join(", ")
-          : `${item.events[0]} +${item.events.length - 1}`;
-      parts.push(`on ${eventText}`);
-    } else if (item.summary.trim()) {
-      const cleanedSummary = compactText(item.summary.replace(/,\s*if the check passes$/i, ""));
-      if (cleanedSummary) parts.push(cleanedSummary);
+  if (!hasSchedule) {
+    if (includeEventSummary) {
+      if (item.events && item.events.length > 0) {
+        const eventText =
+          item.events.length <= 2
+            ? item.events.join(", ")
+            : `${item.events[0]} +${item.events.length - 1}`;
+        parts.push(`on ${eventText}`);
+      } else {
+        const cleaned = cleanSummary(item.summary);
+        if (cleaned) parts.push(cleaned);
+      }
     }
-  }
 
-  if (typeof item.createdAt === "number" && item.createdAt > 0) {
-    const elapsed = nowSec - item.createdAt;
-    if (elapsed >= 60) {
-      parts.push(`waiting ${formatShortDuration(elapsed)}`);
-    }
-  }
-
-  if (typeof item.expiresAt === "number" && item.expiresAt > nowSec) {
-    const untilExpiry = item.expiresAt - nowSec;
-    if (untilExpiry < 6 * 3600) {
-      parts.push(`expires in ${formatShortDuration(untilExpiry)}`);
+    if (typeof item.createdAt === "number" && item.createdAt > 0) {
+      parts.push(formatShortDuration(Math.max(0, nowSec - item.createdAt)));
     }
   }
 
@@ -140,19 +146,26 @@ export function formatAwait(
 ): FormattedAwait {
   const target = extractAgentTarget(item, source);
   if (target) {
-    const prompt = extractAgentPrompt(item.note);
-    const detail = prompt ? truncateText(prompt, MAX_EXCERPT_CHARS) : undefined;
-    const summaryExcerpt = prompt ? truncateText(prompt, MAX_SUMMARY_CHARS) : "";
-    const summaryLabel = summaryExcerpt
-      ? `${target.agent} — ${summaryExcerpt}`
-      : `Agent ${target.agent}`;
-    const label = `Agent ${target.agent}`;
-    const meta = buildTimingMeta(item, nowSec, false);
+    const rawTitle = item.targetTitle ? compactText(item.targetTitle) : "";
+    const title = rawTitle || target.agent;
+    const label = truncateText(title, MAX_EXCERPT_CHARS);
+    const lastAction = item.targetLastAction
+      ? compactText(item.targetLastAction) || undefined
+      : undefined;
+    const summaryTitle = truncateText(
+      title,
+      lastAction ? MAX_SUMMARY_TITLE_WITH_ACTION : MAX_SUMMARY_CHARS,
+    );
+    const summaryLabel = lastAction
+      ? `${summaryTitle} · ${truncateText(lastAction, MAX_SUMMARY_ACTION_CHARS)}`
+      : summaryTitle;
+    const meta = buildTargetTimer(item, nowSec);
+
     return {
       id: item.id,
       label,
       summaryLabel,
-      ...(detail ? { detail } : {}),
+      ...(lastAction ? { lastAction } : {}),
       ...(meta ? { meta } : {}),
       target,
     };
@@ -160,17 +173,12 @@ export function formatAwait(
 
   const cleanedNote = stripWakeBoilerplate(item.note);
   const hasNote = cleanedNote.length > 0;
-  const rawSummary = compactText(item.summary);
-  const primary = hasNote ? cleanedNote : rawSummary || FALLBACK_LABEL;
+  const cleanedSummary = cleanSummary(item.summary);
+  const primary = hasNote ? cleanedNote : cleanedSummary || FALLBACK_LABEL;
   const label = truncateText(primary, MAX_EXCERPT_CHARS);
   const summaryLabel = truncateText(primary, MAX_SUMMARY_CHARS);
-  const includeEventSummary =
-    hasNote &&
-    rawSummary.length > 0 &&
-    rawSummary !== label &&
-    typeof item.at !== "number" &&
-    typeof item.every !== "number";
-  const meta = buildTimingMeta(item, nowSec, includeEventSummary);
+  const includeEventSummary = hasNote && cleanedSummary.length > 0 && cleanedSummary !== label;
+  const meta = buildNonAgentMeta(item, nowSec, includeEventSummary);
 
   return {
     id: item.id,
