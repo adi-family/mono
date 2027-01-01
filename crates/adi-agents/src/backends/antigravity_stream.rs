@@ -113,6 +113,7 @@ pub(crate) fn parse(log: &[u8]) -> TurnContent {
         .filter(|text| !text.is_empty())
         .or(streamed_answer)
         .unwrap_or_default();
+    dedup_message_before_ask_question(&mut steps, &answer);
 
     let is_error = metrics.as_ref().is_some_and(|m| m.is_error);
     if !is_error {
@@ -428,6 +429,32 @@ fn pop_trailing_message(steps: &mut Vec<Step>) -> Option<String> {
     }
 }
 
+/// When `antigravity_acp.py` bridges a trailing `ask_question` tool call into ADI's `Ask` and
+/// suppresses `agy acp`'s `- [1]` fallback text, `result.response` carries the assistant message
+/// emitted right before `ask_question`. Drop that identical `Step::Message` so it does not render
+/// both inside collapsed steps and as the turn reply above the question card.
+fn dedup_message_before_ask_question(steps: &mut Vec<Step>, answer: &str) {
+    let trimmed = answer.trim();
+    if trimmed.is_empty() || steps.len() < 2 {
+        return;
+    }
+    let last_is_ask = matches!(
+        steps.last(),
+        Some(Step::Tool { name, .. }) if name == "ask_question"
+    );
+    if !last_is_ask {
+        return;
+    }
+    let prev_idx = steps.len() - 2;
+    let matches_answer = matches!(
+        steps.get(prev_idx),
+        Some(Step::Message { text }) if text.trim() == trimmed
+    );
+    if matches_answer {
+        steps.remove(prev_idx);
+    }
+}
+
 fn format_tool_error(err: &Value) -> String {
     if let Some(msg) = err.get("message").and_then(Value::as_str) {
         let trimmed = msg.trim();
@@ -552,6 +579,29 @@ mod tests {
             content.steps,
             vec![Step::Thinking {
                 text: "Plan: run TsCode".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn bridged_ask_question_keeps_preceding_prose_once_as_reply() {
+        let log = concat!(
+            "{\"event\":\"init\",\"conversation_id\":\"c-ask\",\"init\":{}}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"c-ask\",\"step_index\":0,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"Let us clarify two choices:\"}}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"c-ask\",\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"ask_question\",\"tool_info\":{\"name\":\"ask_question\",\"parameters\":{\"questions\":[{\"question\":\"Which?\",\"options\":[\"A\",\"B\"]}]}}}}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"c-ask\",\"step_index\":1,\"state\":\"DONE\",\"step_type\":\"tool\",\"tool_name\":\"ask_question\",\"tool_info\":{\"name\":\"ask_question\",\"parameters\":{\"questions\":[{\"question\":\"Which?\",\"options\":[\"A\",\"B\"]}]},\"output\":\"asked q-1 — 1 question(s)\"}}}\n",
+            "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c-ask\",\"status\":\"SUCCESS\",\"response\":\"Let us clarify two choices:\"}}\n",
+        );
+        let content = parse(log.as_bytes());
+        assert_eq!(content.text, "Let us clarify two choices:");
+        assert_eq!(
+            content.steps,
+            vec![Step::Tool {
+                name: "ask_question".into(),
+                input: "{\"questions\":[{\"options\":[\"A\",\"B\"],\"question\":\"Which?\"}]}"
+                    .into(),
+                status: ToolStatus::Ok,
+                output: "asked q-1 — 1 question(s)".into(),
             }]
         );
     }
