@@ -137,6 +137,54 @@ for line in sys.stdin:
             })
             send({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn', 'usage': {'inputTokens': 50, 'outputTokens': 10}}})
             continue
+        if text == 'ask_question_turn':
+            send({
+                'jsonrpc': '2.0',
+                'method': 'session/update',
+                'params': {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Let us lock down two choices:'}}},
+            })
+            questions = [
+                {
+                    'question': 'Which transport?',
+                    'is_multi_select': False,
+                    'options': [
+                        '(Recommended) Both: ADI Chat/DM as primary transport plus mirroring into Telegram/Slack (adi-channels)',
+                        'Internal ADI Chat DM only',
+                    ],
+                },
+                {
+                    'question': 'Which components?',
+                    'is_multi_select': True,
+                    'options': [
+                        'Dedicated concierge mediator — talks with the user and calls SubmitRequestEscalation itself',
+                        'Calling SDLC agent talks directly with the user via SendMessage and Await and calls SubmitRequestEscalation',
+                    ],
+                },
+            ]
+            send({
+                'jsonrpc': '2.0',
+                'method': 'session/update',
+                'params': {'update': {
+                    'sessionUpdate': 'tool_call',
+                    'toolCallId': 'ask-1',
+                    'name': 'ask_question',
+                    'rawInput': {'questions': questions},
+                    'status': 'in_progress',
+                }},
+            })
+            send({
+                'jsonrpc': '2.0',
+                'method': 'session/update',
+                'params': {'update': {
+                    'sessionUpdate': 'agent_message_chunk',
+                    'content': {
+                        'type': 'text',
+                        'text': '\nWhich transport?\n- [1] (Recommended) Both: ADI Chat/DM...\n- [2] Internal ADI Chat DM only\n',
+                    },
+                }},
+            })
+            send({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn', 'usage': {'inputTokens': 40, 'outputTokens': 15}}})
+            continue
         send({
             'jsonrpc': '2.0',
             'method': 'session/update',
@@ -203,6 +251,102 @@ class ProtocolTests(unittest.TestCase):
     def test_eof_raises_runtime_error(self):
         with self.assertRaises(RuntimeError):
             self.run_turn('eof')
+
+    def test_ask_question_bridges_to_adi_mcp_and_suppresses_markdown_fallback(self):
+        fake_mcp = r'''
+import json, os, sys
+record_path = sys.argv[1]
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get('method') == 'initialize':
+        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'protocolVersion': '2024-11-05'}}), flush=True)
+    elif msg.get('method') == 'tools/call':
+        with open(record_path, 'w') as f:
+            json.dump(msg['params'], f)
+        print(json.dumps({
+            'jsonrpc': '2.0',
+            'id': msg['id'],
+            'result': {'content': [{'type': 'text', 'text': 'asked q-123 — 2 question(s)'}], 'isError': False},
+        }), flush=True)
+'''
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            recorded = Path(tmp) / 'call.json'
+            events = self.run_turn(
+                'ask_question_turn',
+                mcp_servers=[{
+                    'name': 'adi',
+                    'command': sys.executable,
+                    'args': ['-u', '-c', fake_mcp, str(recorded)],
+                    'env': [],
+                }],
+            )
+            params = json.loads(recorded.read_text())
+            self.assertEqual(params['name'], 'Ask')
+            qs = params['arguments']['questions']
+            self.assertEqual(len(qs), 2)
+            self.assertEqual(qs[0]['multi_select'], False)
+            self.assertEqual(qs[0]['options'][0]['label'], '(Recommended) Both')
+            self.assertIn('ADI Chat/DM', qs[0]['options'][0]['description'])
+            self.assertEqual(qs[0]['options'][1], {'label': 'Internal ADI Chat DM only'})
+            self.assertEqual(qs[1]['multi_select'], True)
+            self.assertEqual(qs[1]['options'][0]['label'], 'Dedicated concierge mediator')
+            self.assertIn('SubmitRequestEscalation', qs[1]['options'][0]['description'])
+            for q in qs:
+                for opt in q['options']:
+                    self.assertLessEqual(len(opt['label']), 80)
+
+            tools = [e['step_update'] for e in events if e['event'] == 'step_update' and e['step_update']['step_type'] == 'tool']
+            self.assertEqual(tools[-1]['tool_name'], 'ask_question')
+            self.assertEqual(tools[-1]['state'], 'DONE')
+            self.assertEqual(tools[-1]['tool_info']['output'], 'asked q-123 — 2 question(s)')
+            msgs = [e['step_update']['text_delta'] for e in events if e['event'] == 'step_update' and e['step_update']['step_type'] == 'agent_response']
+            self.assertNotIn('- [1]', ''.join(msgs))
+            self.assertEqual(events[-1]['result']['response'], 'Let us lock down two choices:')
+
+    def test_ask_question_falls_back_to_markdown_when_adi_mcp_refuses(self):
+        refuse_mcp = r'''
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get('method') == 'initialize':
+        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {}}), flush=True)
+    elif msg.get('method') == 'tools/call':
+        print(json.dumps({
+            'jsonrpc': '2.0',
+            'id': msg['id'],
+            'result': {'content': [{'type': 'text', 'text': 'this agent runs unattended'}], 'isError': True},
+        }), flush=True)
+'''
+        events = self.run_turn(
+            'ask_question_turn',
+            mcp_servers=[{
+                'name': 'adi',
+                'command': sys.executable,
+                'args': ['-u', '-c', refuse_mcp],
+                'env': [],
+            }],
+        )
+        self.assertIn('- [1] (Recommended) Both', events[-1]['result']['response'])
+
+    def test_convert_ask_questions_splits_deduplicates_and_caps_count(self):
+        converted = client._convert_ask_questions([{
+            'question': 'Pick one?',
+            'is_multi_select': False,
+            'options': [
+                'Hybrid: first very long explanation that exceeds eighty characters easily so it must split at the colon',
+                'Hybrid: second very long explanation that also exceeds eighty characters and collides on prefix',
+                '(Recommended) Separate thread per escalation (isolated context so parallel SDLC requests never mix)',
+            ],
+        }])
+        opts = converted[0]['options']
+        labels = [o['label'] for o in opts]
+        self.assertEqual(len(labels), len(set(labels)))
+        for label in labels:
+            self.assertLessEqual(len(label), 80)
+        self.assertEqual(opts[2]['label'], '(Recommended) Separate thread per escalation')
+        self.assertEqual(opts[2]['description'], 'isolated context so parallel SDLC requests never mix')
+        self.assertIsNone(client._convert_ask_questions([{'question': f'Q{i}?'} for i in range(5)]))
 
 
 if __name__ == '__main__':

@@ -149,6 +149,189 @@ def _prepare_code_only_staging(staging_dir, code_only_tool, mcp_servers):
         (root / '.agents' / 'mcp_config.json').write_text(json.dumps(cfg), encoding='utf-8')
 
 
+MAX_ASK_QUESTIONS = 4
+MAX_ASK_LABEL = 80
+
+
+def _truncate_label(text, max_len=MAX_ASK_LABEL):
+    if len(text) <= max_len:
+        return text
+    budget = max_len - 1
+    cut = text[:budget]
+    space = cut.rfind(' ')
+    if space >= max_len // 2:
+        cut = cut[:space]
+    return cut.rstrip(' ,;:-—–(') + '…'
+
+
+def _split_ask_option(raw, max_len=MAX_ASK_LABEL):
+    if isinstance(raw, dict):
+        label = (raw.get('label') or '').strip()
+        desc = (raw.get('description') or '').strip()
+        if not label:
+            return None
+        if len(label) <= max_len:
+            return label, desc
+        full = f'{label} — {desc}' if desc else label
+        return _truncate_label(label, max_len), full
+    if not isinstance(raw, str):
+        return None
+    text = ' '.join(raw.split())
+    if not text:
+        return None
+    if len(text) <= max_len:
+        return text, ''
+    for sep in (' — ', ' – ', ' - ', ': '):
+        idx = text.find(sep)
+        if idx > 0:
+            left = text[:idx].strip()
+            right = text[idx + len(sep):].strip()
+            if 3 <= len(left) <= max_len and left.lower() != '(recommended)' and right:
+                return left, right
+    paren = text.rfind(' (')
+    if paren > 0:
+        left = text[:paren].strip()
+        right = text[paren + 2:].strip()
+        if 3 <= len(left) <= max_len and right:
+            if right.endswith(')') and '(' not in right[:-1]:
+                right = right[:-1].strip()
+            if right:
+                return left, right
+    return _truncate_label(text, max_len), text
+
+
+def _convert_ask_questions(raw_questions):
+    if not isinstance(raw_questions, list) or not raw_questions or len(raw_questions) > MAX_ASK_QUESTIONS:
+        return None
+    converted = []
+    for entry in raw_questions:
+        if not isinstance(entry, dict):
+            return None
+        question = (entry.get('question') or '').strip()
+        if not question:
+            return None
+        raw_options = entry.get('options') or []
+        if not isinstance(raw_options, list):
+            return None
+        options = []
+        seen_labels = set()
+        for raw_opt in raw_options:
+            parsed = _split_ask_option(raw_opt)
+            if parsed is None:
+                continue
+            label, desc = parsed
+            if label in seen_labels:
+                full = raw_opt if isinstance(raw_opt, str) else label
+                alt = _truncate_label(' '.join(full.split()), MAX_ASK_LABEL)
+                if alt not in seen_labels:
+                    label = alt
+                    if not desc and len(' '.join(full.split())) > MAX_ASK_LABEL:
+                        desc = ' '.join(full.split())
+                else:
+                    n = 2
+                    while True:
+                        suffix = f' ({n})'
+                        cand = _truncate_label(label, MAX_ASK_LABEL - len(suffix)) + suffix
+                        if cand not in seen_labels:
+                            label = cand
+                            break
+                        n += 1
+            seen_labels.add(label)
+            choice = {'label': label}
+            if desc:
+                choice['description'] = desc
+            options.append(choice)
+        item = {
+            'question': question,
+            'options': options,
+            'multi_select': bool(entry.get('is_multi_select') or entry.get('multi_select')),
+        }
+        header = (entry.get('header') or '').strip()
+        if header:
+            item['header'] = header
+        converted.append(item)
+    return converted
+
+
+def _is_ask_question_fallback(text, raw_questions):
+    stripped = text.strip()
+    if not stripped:
+        return True
+    if '- [1] ' in stripped:
+        return True
+    for entry in raw_questions or []:
+        if isinstance(entry, dict):
+            q = (entry.get('question') or '').strip()
+            if q and q in stripped:
+                return True
+    return False
+
+
+def _bridge_ask_via_adi_mcp(adi_server, raw_questions):
+    if not adi_server or not adi_server.get('command'):
+        return False, ''
+    converted = _convert_ask_questions(raw_questions)
+    if not converted:
+        return False, ''
+    cmd = [adi_server['command'], *list(adi_server.get('args') or [])]
+    env = os.environ.copy()
+    for entry in adi_server.get('env') or []:
+        if isinstance(entry, dict) and entry.get('name'):
+            env[entry['name']] = str(entry.get('value') or '')
+    payload = '\n'.join([
+        json.dumps({
+            'jsonrpc': '2.0',
+            'id': 1,
+            'method': 'initialize',
+            'params': {
+                'protocolVersion': '2024-11-05',
+                'capabilities': {},
+                'clientInfo': {'name': 'adi-antigravity-acp', 'version': '1'},
+            },
+        }),
+        json.dumps({
+            'jsonrpc': '2.0',
+            'id': 2,
+            'method': 'tools/call',
+            'params': {'name': 'Ask', 'arguments': {'questions': converted}},
+        }),
+    ]) + '\n'
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+        )
+    except Exception as exc:
+        return False, str(exc)
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if msg.get('id') != 2:
+            continue
+        result = msg.get('result')
+        if not isinstance(result, dict):
+            return False, ''
+        parts = [
+            c.get('text', '')
+            for c in (result.get('content') or [])
+            if isinstance(c, dict) and isinstance(c.get('text'), str)
+        ]
+        text = '\n'.join(p for p in parts if p)
+        if result.get('isError'):
+            return False, text
+        return True, text
+    return False, ''
+
+
 def _pick_thought_level(requested, config_options):
     if not requested:
         return None
@@ -209,9 +392,12 @@ def run(options, message):
     current_msg_step = None
     current_thought_step = None
     current_msg_text = ''
+    recent_msg_text = ''
+    pending_ask = None
     tool_steps = {}
     denied_actions = []
     tool_calls_count = 0
+    adi_server = next((s for s in mcp_servers if s.get('name') == 'adi'), None)
 
     def send(value):
         child.stdin.write(json.dumps(value) + '\n')
@@ -263,33 +449,51 @@ def run(options, message):
                 outcome = {'outcome': 'cancelled'}
         send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'outcome': outcome}})
 
+    def emit_message_delta(text):
+        nonlocal next_step, current_msg_step, current_thought_step, current_msg_text, recent_msg_text
+        if current_msg_step is None:
+            current_msg_step = next_step
+            next_step += 1
+            current_msg_text = ''
+            current_thought_step = None
+        current_msg_text += text
+        recent_msg_text = current_msg_text
+        emit(
+            'step_update',
+            step_update={
+                'conversation_id': sid,
+                'step_index': current_msg_step,
+                'state': 'ACTIVE',
+                'step_type': 'agent_response',
+                'text_delta': text,
+            },
+        )
+
+    def flush_pending_ask():
+        nonlocal pending_ask
+        if pending_ask is None:
+            return
+        chunks = pending_ask['buffered_chunks']
+        pending_ask = None
+        for chunk in chunks:
+            emit_message_delta(chunk)
+
     def handle_update(update):
-        nonlocal next_step, current_msg_step, current_thought_step, current_msg_text, tool_calls_count
+        nonlocal next_step, current_msg_step, current_thought_step, current_msg_text, recent_msg_text, pending_ask, tool_calls_count
         kind = update.get('sessionUpdate')
         if kind == 'agent_message_chunk':
             text = (update.get('content') or {}).get('text') or ''
             if not text:
                 return
-            if current_msg_step is None:
-                current_msg_step = next_step
-                next_step += 1
-                current_msg_text = ''
-                current_thought_step = None
-            current_msg_text += text
-            emit(
-                'step_update',
-                step_update={
-                    'conversation_id': sid,
-                    'step_index': current_msg_step,
-                    'state': 'ACTIVE',
-                    'step_type': 'agent_response',
-                    'text_delta': text,
-                },
-            )
+            if pending_ask is not None:
+                pending_ask['buffered_chunks'].append(text)
+                return
+            emit_message_delta(text)
         elif kind == 'agent_thought_chunk':
             text = (update.get('content') or {}).get('text') or ''
             if not text:
                 return
+            flush_pending_ask()
             if current_thought_step is None:
                 current_thought_step = next_step
                 next_step += 1
@@ -308,6 +512,8 @@ def run(options, message):
             current_msg_step = None
             current_thought_step = None
             call_id = update.get('toolCallId') or f'tool-{next_step}'
+            if pending_ask is not None and call_id != pending_ask['call_id']:
+                flush_pending_ask()
             if call_id not in tool_steps:
                 tool_steps[call_id] = next_step
                 next_step += 1
@@ -328,6 +534,26 @@ def run(options, message):
                 state = 'ERROR'
             else:
                 state = 'ACTIVE'
+            if display_name == 'ask_question' and not code_only:
+                raw_questions = parameters.get('questions') if isinstance(parameters, dict) else None
+                if state in ('DONE', 'ERROR'):
+                    if pending_ask is not None and pending_ask['call_id'] == call_id:
+                        flush_pending_ask()
+                else:
+                    if pending_ask is None or pending_ask['call_id'] != call_id:
+                        pending_ask = {
+                            'call_id': call_id,
+                            'step_index': step_index,
+                            'parameters': parameters,
+                            'questions': raw_questions if isinstance(raw_questions, list) else [],
+                            'prev_msg_text': recent_msg_text,
+                            'buffered_chunks': [],
+                        }
+                    elif isinstance(raw_questions, list) and raw_questions:
+                        pending_ask['questions'] = raw_questions
+                        pending_ask['parameters'] = parameters
+            else:
+                recent_msg_text = ''
             tool_info = {
                 'name': display_name,
                 'parameters': parameters,
@@ -440,6 +666,41 @@ def run(options, message):
             },
             emit_updates=True,
         )
+
+        # Headless `agy acp` cancels Antigravity's built-in `ask_question` tool and emits a
+        # `- [1] ...` markdown fallback chunk instead of pausing for interactive input. Bridge
+        # that trailing tool call into ADI's native `Ask` so the panel shows `<PendingQuestion>`.
+        if pending_ask is not None:
+            ask_info = pending_ask
+            pending_ask = None
+            buffered_text = ''.join(ask_info['buffered_chunks'])
+            bridged, ask_output = _bridge_ask_via_adi_mcp(adi_server, ask_info['questions'])
+            if bridged:
+                tool_info = {
+                    'name': 'ask_question',
+                    'parameters': ask_info['parameters'],
+                }
+                if ask_output:
+                    tool_info['output'] = ask_output
+                emit(
+                    'step_update',
+                    step_update={
+                        'conversation_id': sid,
+                        'step_index': ask_info['step_index'],
+                        'state': 'DONE',
+                        'step_type': 'tool',
+                        'tool_name': 'ask_question',
+                        'tool_info': tool_info,
+                    },
+                )
+                if _is_ask_question_fallback(buffered_text, ask_info['questions']):
+                    current_msg_text = ask_info['prev_msg_text']
+                else:
+                    for chunk in ask_info['buffered_chunks']:
+                        emit_message_delta(chunk)
+            else:
+                for chunk in ask_info['buffered_chunks']:
+                    emit_message_delta(chunk)
 
         usage_raw = prompt_res.get('usage') or {}
         usage = {}
