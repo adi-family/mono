@@ -9548,6 +9548,10 @@ pub struct AgentAwait {
     pub mcp_auth: Option<AgentAwaitMcpAuth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adi_report: Option<AgentAwaitAdiReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_last_action: Option<String>,
 }
 ```
 

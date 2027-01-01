@@ -466,6 +466,15 @@ pub struct AgentAwait {
     /// `ReportToAdi` bug/feedback/feature report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adi_report: Option<AgentAwaitAdiReport>,
+    /// Display title of the watched target conversation when this await targets another agent run
+    /// (`when.agent` + `when.run_id`): custom title, else agent title, else opening message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_title: Option<String>,
+    /// Brief summary of what the watched target run is currently doing (or last did): its live
+    /// `session.status` phrase if set, else its current/latest tool or step, or a lifecycle label
+    /// (`Starting`, `Waiting for answer`, `Finished`, `Failed`, `Idle`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_last_action: Option<String>,
 }
 
 /// `POST /api/agents/adi-report/approve` and `/decline` request body.

@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-228 structs · 66 enums · 10 type aliases across 76 files.
+229 structs · 66 enums · 10 type aliases across 76 files.
 
 ## Index
 
@@ -41,7 +41,7 @@
 - [`src/knowledge.rs`](#srcknowledgers) — `RunKnowledge`
 - [`src/launcher.rs`](#srclauncherrs) — `HumanCaller`, `OwnedHumanCaller`
 - [`src/lease.rs`](#srcleasers) — `LeaseRef`, `LeaseCapability`, `Readiness`
-- [`src/lib.rs`](#srclibrs) — `TurnGuard`, `Started`, `Advanced`, `Agents`, `AgentsStatusSnapshot`, `Pending`, `TaskSessionSummary`, `TaskConversationSummary`, `SimBlock`, `SimResult`, `SimTurn`, `PreparedLaunch`, `AsyncLaunchJob`
+- [`src/lib.rs`](#srclibrs) — `TurnGuard`, `Started`, `Advanced`, `Agents`, `AgentsStatusSnapshot`, `Pending`, `TaskSessionSummary`, `TaskConversationSummary`, `SimBlock`, `SimResult`, `SimTurn`, `PreparedLaunch`, `AsyncLaunchJob`, `AwaitTargetInfo`
 - [`src/limits.rs`](#srclimitsrs) — `RunLimits`, `SpawnPolicy`, `RunLoad`
 - [`src/llm/backend.rs`](#srcllmbackendrs) — `LimitClass`, `HoldScope`, `Resume`, `LimitRule`, `Probe`, `BackendKind`, `LlmBackendManifest`, `LlmBackend`, `Renamed`, `LlmBackends`, `Find`, `Users`
 - [`src/llm/chain.rs`](#srcllmchainrs) — `AgentBackendEntry`, `StartAt`, `ResolvedBackend`, `ResolvedChain`, `PinnedChain`
@@ -2420,6 +2420,18 @@ struct AsyncLaunchJob {
     markers: Vec<Marker>,
     lease: Option<lease::LeaseRef>,
     caller: Option<awaits::Caller>,
+}
+```
+
+### struct `AwaitTargetInfo`
+
+Brief identity and live activity of a conversation watched by an `awaits::Await`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AwaitTargetInfo {
+    pub title: Option<String>,
+    pub last_action: Option<String>,
 }
 ```
 

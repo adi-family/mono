@@ -5296,6 +5296,66 @@ impl Agents {
         Ok(self.sessions().get(name, run_id))
     }
 
+    /// Brief title and latest activity for a conversation watched by an [`awaits::Await`].
+    ///
+    /// Read-only (never advances queues or settles turns) and memoized on the target log's
+    /// size/mtime, so polling an open chat's await bar stays cheap.
+    #[must_use]
+    pub fn await_target_info(&self, name: &str, run_id: &str) -> Option<AwaitTargetInfo> {
+        validate_name(name).ok()?;
+        let sessions = self.sessions();
+        let record = sessions.get(name, run_id)?;
+
+        let title = record
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                record
+                    .agent_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .or_else(|| compact_title_from_message(&record.message));
+
+        let last_action = if self.pending_question(name, run_id).is_some() {
+            Some("Waiting for answer".to_string())
+        } else {
+            let runner = runner_of(&record);
+            let session = sessions.session(name, run_id);
+            let running = Self::still_launching(&record)
+                || runner.as_ref().is_some_and(|r| r.is_alive(&session));
+            if running {
+                let mut steps = runner
+                    .as_ref()
+                    .map(|r| live_content(&self.config, r.as_ref(), &session, true).steps)
+                    .unwrap_or_default();
+                let events = sessions.live_events(name, run_id);
+                if !events.is_empty() {
+                    steps = store::splice_events(steps, events);
+                }
+                last_action_from_steps(&steps, true).or_else(|| Some("Starting".to_string()))
+            } else if let Some(outcome) = record.outcome.as_ref() {
+                Some(if outcome.is_error {
+                    "Failed".to_string()
+                } else {
+                    "Finished".to_string()
+                })
+            } else {
+                sessions
+                    .last_turn(name, run_id)
+                    .and_then(|turn| last_action_from_steps(&turn.steps, false))
+                    .or_else(|| Some("Idle".to_string()))
+            }
+        };
+
+        Some(AwaitTargetInfo { title, last_action })
+    }
+
     /// Stops a run, returning whether one was found.
     ///
     /// # Errors
@@ -6179,6 +6239,117 @@ struct AsyncLaunchJob {
     markers: Vec<Marker>,
     lease: Option<lease::LeaseRef>,
     caller: Option<awaits::Caller>,
+}
+
+/// Brief identity and live activity of a conversation watched by an [`awaits::Await`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AwaitTargetInfo {
+    /// Display title for the target conversation: custom title, else agent title, else the
+    /// opening message trimmed to one line.
+    pub title: Option<String>,
+    /// Short description of what the target run is currently doing (or last did): its live
+    /// `session.status` phrase when set, else its current/latest tool or step, or a lifecycle
+    /// label (`Starting`, `Waiting for answer`, `Finished`, `Failed`, `Idle`).
+    pub last_action: Option<String>,
+}
+
+fn compact_title_from_message(message: &str) -> Option<String> {
+    const MAX_CHARS: usize = 120;
+    let body = marker::split(message).1;
+    let first_line = body.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let collapsed = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() <= MAX_CHARS {
+        return Some(collapsed);
+    }
+    let head: String = collapsed.chars().take(MAX_CHARS).collect();
+    Some(format!("{}…", head.trim_end()))
+}
+
+fn short_tool_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.contains(char::is_whitespace) {
+        return trimmed.to_string();
+    }
+    trimmed
+        .split("__")
+        .flat_map(|seg| seg.split(['.', ':', '/']))
+        .filter(|seg| !seg.is_empty())
+        .last()
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn last_action_from_steps(steps: &[progress::Step], running: bool) -> Option<String> {
+    let mut live_status: Option<String> = None;
+    for step in steps {
+        match step {
+            progress::Step::Message { .. } => live_status = None,
+            progress::Step::Event {
+                event_type, name, ..
+            } if event_type == "session.status" => {
+                let trimmed = name.trim();
+                live_status = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+            _ => {}
+        }
+    }
+    if let Some(status) = live_status {
+        return Some(status);
+    }
+
+    if running
+        && let Some(progress::Step::Tool { name, .. }) = steps.iter().rev().find(|s| {
+            matches!(
+                s,
+                progress::Step::Tool {
+                    status: progress::ToolStatus::Running,
+                    ..
+                }
+            )
+        })
+    {
+        let label = short_tool_name(name);
+        if !label.is_empty() {
+            return Some(label);
+        }
+    }
+
+    for step in steps.iter().rev() {
+        match step {
+            progress::Step::Tool { name, .. } => {
+                let label = short_tool_name(name);
+                if !label.is_empty() {
+                    return Some(label);
+                }
+            }
+            progress::Step::Thinking { .. } => return Some("Thinking".to_string()),
+            progress::Step::Event {
+                event_type, name, ..
+            } => {
+                if matches!(
+                    event_type.as_str(),
+                    "session.status" | "message.reaction" | "agent.stopped" | "agent.updated"
+                ) {
+                    continue;
+                }
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+                if !event_type.is_empty() {
+                    return Some(event_type.clone());
+                }
+            }
+            progress::Step::Message { .. } => {
+                return Some(if running { "Responding" } else { "Replied" }.to_string());
+            }
+            progress::Step::Unknown => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]

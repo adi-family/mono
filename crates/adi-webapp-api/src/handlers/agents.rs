@@ -2550,11 +2550,13 @@ impl Awaiting {
     fn of(store: &Agents) -> Self {
         let mut by_conversation: std::collections::HashMap<(String, String), Vec<AgentAwait>> =
             std::collections::HashMap::new();
+        let mut targets = std::collections::HashMap::new();
         for a in adi_agents::awaits::Awaits::with_config(store.config().clone()).list() {
+            let target = resolve_await_target(store, &a, &mut targets);
             by_conversation
                 .entry((a.agent.clone(), a.conv.clone()))
                 .or_default()
-                .push(agent_await(&a));
+                .push(agent_await(&a, target));
         }
         Self(by_conversation)
     }
@@ -2575,11 +2577,38 @@ impl Awaiting {
 /// list the tab has to remember to refresh: a wake registered from anywhere appears within a poll,
 /// and one that fires disappears the same way.
 fn awaits_of(store: &Agents, agent: &str, run_id: &str) -> Vec<AgentAwait> {
+    let mut targets = std::collections::HashMap::new();
     adi_agents::awaits::Awaits::with_config(store.config().clone())
         .for_conversation(agent, run_id)
         .iter()
-        .map(agent_await)
+        .map(|a| {
+            let target = resolve_await_target(store, a, &mut targets);
+            agent_await(a, target)
+        })
         .collect()
+}
+
+fn resolve_await_target(
+    store: &Agents,
+    a: &adi_agents::awaits::Await,
+    cache: &mut std::collections::HashMap<(String, String), Option<adi_agents::AwaitTargetInfo>>,
+) -> Option<adi_agents::AwaitTargetInfo> {
+    let agent = a
+        .when
+        .get("agent")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let run_id = a
+        .when
+        .get("run_id")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    cache
+        .entry((agent.to_string(), run_id.to_string()))
+        .or_insert_with(|| store.await_target_info(agent, run_id))
+        .clone()
 }
 
 /// One stored await as the wire sees it. `summary` is rendered here rather than on the client
@@ -2588,7 +2617,14 @@ fn awaits_of(store: &Agents, agent: &str, run_id: &str) -> Vec<AgentAwait> {
 ///
 /// The stable form, not the countdown: this rides every run record the panel polls, and a summary
 /// that changed each second made every waiting conversation's row redraw on every poll.
-fn agent_await(a: &adi_agents::awaits::Await) -> AgentAwait {
+fn agent_await(
+    a: &adi_agents::awaits::Await,
+    target: Option<adi_agents::AwaitTargetInfo>,
+) -> AgentAwait {
+    let (target_title, target_last_action) = match target {
+        Some(info) => (info.title, info.last_action),
+        None => (None, None),
+    };
     AgentAwait {
         id: a.id.clone(),
         note: a.note.clone(),
@@ -2620,6 +2656,8 @@ fn agent_await(a: &adi_agents::awaits::Await) -> AgentAwait {
                 component: r.component.clone(),
                 context: r.context.clone(),
             }),
+        target_title,
+        target_last_action,
     }
 }
 
@@ -6338,6 +6376,120 @@ mod tests {
 
         // A body missing the pair that names a conversation is a 400, not a 404 on an id.
         assert_eq!(ignore_await(&store, b"{}").status, 400);
+
+        let _ = std::fs::remove_dir_all(store.config().root());
+    }
+
+    #[test]
+    fn agent_await_carries_target_title_and_last_action_for_watched_runs() {
+        let store = scratch("await-target");
+        for name in ["parent", "child"] {
+            assert_eq!(
+                save_agent(
+                    &store,
+                    serde_json::json!({ "name": name, "backend": "harness:adi" })
+                        .to_string()
+                        .as_bytes(),
+                    None,
+                )
+                .status,
+                200
+            );
+        }
+        let sessions =
+            adi_agents::store::SessionStore::new(store.config().module("sessions").dir());
+        let parent_run = sessions
+            .create(
+                "parent",
+                adi_agents::Backend::from("harness:adi"),
+                "/tmp",
+                "coordinate",
+            )
+            .expect("create parent")
+            .id;
+        let child_run = sessions
+            .create(
+                "child",
+                adi_agents::Backend::from("harness:adi"),
+                "/tmp",
+                "Audit Gitaly git transport",
+            )
+            .expect("create child")
+            .id;
+        sessions
+            .append_turn(
+                "child",
+                &child_run,
+                adi_agents::store::user_turn("Audit Gitaly git transport"),
+            )
+            .expect("user turn");
+        sessions
+            .append_turn(
+                "child",
+                &child_run,
+                adi_agents::store::Turn {
+                    role: "assistant".to_string(),
+                    text: String::new(),
+                    at: 1,
+                    steps: vec![adi_agents::progress::Step::Tool {
+                        name: "PyCode".to_string(),
+                        input: String::new(),
+                        status: adi_agents::progress::ToolStatus::Ok,
+                        output: String::new(),
+                    }],
+                    ..adi_agents::store::user_turn("")
+                },
+            )
+            .expect("assistant turn");
+        sessions
+            .set_agent_title("child", &child_run, Some("R07 Gitaly escape"))
+            .expect("agent title");
+        store
+            .push_event(
+                "child",
+                &child_run,
+                "Replaying git-am".to_string(),
+                "session.status",
+                serde_json::json!({ "status": "Replaying git-am" }),
+            )
+            .expect("push status");
+
+        let pending = adi_agents::awaits::Awaits::with_config(store.config().clone());
+        adi_agents::awaits::register(
+            &pending,
+            "parent",
+            &parent_run,
+            &adi_agents::awaits::Request {
+                note: "child finished".to_string(),
+                events: vec![AgentRunFinished::NAME.to_string()],
+                when: [
+                    ("agent".to_string(), "child".to_string()),
+                    ("run_id".to_string(), child_run.clone()),
+                ]
+                .into_iter()
+                .collect(),
+                ..adi_agents::awaits::Request::default()
+            },
+        )
+        .expect("register");
+
+        let peek_resp = peek_run(
+            &store,
+            serde_json::json!({ "name": "parent", "run_id": parent_run, "fold": true })
+                .to_string()
+                .as_bytes(),
+        );
+        assert_eq!(peek_resp.status, 200);
+        let peek: AgentPeek = serde_json::from_str(&peek_resp.body).expect("peek json");
+        assert_eq!(peek.awaits.len(), 1);
+        assert_eq!(
+            peek.awaits[0].target_title.as_deref(),
+            Some("R07 Gitaly escape")
+        );
+        assert_eq!(
+            peek.awaits[0].target_last_action.as_deref(),
+            Some("Replaying git-am")
+        );
 
         let _ = std::fs::remove_dir_all(store.config().root());
     }

@@ -9180,3 +9180,139 @@ fn task_conversation_summaries_report_running_agents_for_linked_tasks() {
     assert!(s1_settled.running_agents.is_empty());
     let _ = idle;
 }
+
+#[test]
+fn await_target_info_reports_title_precedence_and_last_action() {
+    let store = scratch("await-target-info");
+    let sessions = store.sessions();
+
+    // 1. Launching session with live session.status event and agent_title.
+    let child = sessions
+        .create(
+            "worker",
+            Backend::ProcessClaude,
+            "/tmp",
+            "Investigate sandbox escape\nSecond line ignored",
+        )
+        .expect("create child");
+    sessions
+        .append_turn(
+            "worker",
+            &child.id,
+            store::user_turn("Investigate sandbox escape"),
+        )
+        .expect("user turn");
+    sessions
+        .mark_launching("worker", &child.id)
+        .expect("mark launching");
+    let initial = store
+        .await_target_info("worker", &child.id)
+        .expect("target info");
+    assert_eq!(initial.title.as_deref(), Some("Investigate sandbox escape"));
+    assert_eq!(initial.last_action.as_deref(), Some("Starting"));
+
+    store
+        .push_event(
+            "worker",
+            &child.id,
+            "Running unit tests".to_string(),
+            "session.status",
+            serde_json::json!({ "status": "Running unit tests" }),
+        )
+        .expect("push status");
+    sessions
+        .set_agent_title("worker", &child.id, Some("R01 Duo sandbox"))
+        .expect("agent title");
+    let with_status = store
+        .await_target_info("worker", &child.id)
+        .expect("target info");
+    assert_eq!(with_status.title.as_deref(), Some("R01 Duo sandbox"));
+    assert_eq!(
+        with_status.last_action.as_deref(),
+        Some("Running unit tests")
+    );
+
+    // Custom user title overrides agent_title.
+    sessions
+        .set_title("worker", &child.id, Some("Pinned custom name"))
+        .expect("custom title");
+    let with_custom = store
+        .await_target_info("worker", &child.id)
+        .expect("target info");
+    assert_eq!(with_custom.title.as_deref(), Some("Pinned custom name"));
+
+    // Settled session with outcome reports Finished / Failed.
+    sessions
+        .clear_launching("worker", &child.id)
+        .expect("clear launching");
+    sessions
+        .record_outcome(
+            "worker",
+            &child.id,
+            &store::RunOutcome {
+                is_error: false,
+                ..store::RunOutcome::default()
+            },
+        )
+        .expect("record outcome");
+    let finished = store
+        .await_target_info("worker", &child.id)
+        .expect("target info");
+    assert_eq!(finished.last_action.as_deref(), Some("Finished"));
+
+    // Invalid agent names fail closed without panicking.
+    assert!(store.await_target_info("../escape", &child.id).is_none());
+    let _ = std::fs::remove_dir_all(store.config().root());
+}
+
+#[test]
+fn last_action_from_steps_prefers_status_then_running_tool_and_shortens_names() {
+    use crate::progress::{Step, ToolStatus};
+
+    let steps = vec![
+        Step::Tool {
+            name: "mcp__adi__Bash".into(),
+            input: String::new(),
+            status: ToolStatus::Ok,
+            output: String::new(),
+        },
+        Step::Tool {
+            name: "default_api:read_file".into(),
+            input: String::new(),
+            status: ToolStatus::Running,
+            output: String::new(),
+        },
+    ];
+    assert_eq!(
+        last_action_from_steps(&steps, true).as_deref(),
+        Some("read_file")
+    );
+
+    let with_status = vec![
+        steps[0].clone(),
+        Step::Event {
+            name: "Checking auth middleware".into(),
+            event_type: "session.status".into(),
+            metadata: serde_json::Value::Null,
+        },
+        steps[1].clone(),
+    ];
+    assert_eq!(
+        last_action_from_steps(&with_status, true).as_deref(),
+        Some("Checking auth middleware")
+    );
+
+    let after_message = vec![
+        with_status[1].clone(),
+        Step::Message {
+            text: "Done".into(),
+        },
+        Step::Thinking {
+            text: "Next".into(),
+        },
+    ];
+    assert_eq!(
+        last_action_from_steps(&after_message, true).as_deref(),
+        Some("Thinking")
+    );
+}
