@@ -18,7 +18,14 @@ import type { ChatMarkdown } from "../components/ChatMarkdown";
 import { useChatList } from "./app-chat-list";
 import { chatQueryKeys } from "./app-chat-queries";
 import { AppChatProvider } from "./app-chat-state";
-import { useCustomChatComposer, useMessageMentions } from "./custom-chat-composer";
+import {
+  useCustomChatComposer,
+  useCustomChatComposerActions,
+  useCustomChatComposerSelector,
+  useMessageMentions,
+  visiblePendingMessages,
+  type PendingCustomChatMessage,
+} from "./custom-chat-composer";
 import type { CustomChatMessage, CustomChatRoomView } from "./custom-chats";
 
 const roomA = "/chats/custom/a";
@@ -26,11 +33,13 @@ const roomB = "/chats/custom/b";
 const normalChat = "/chats/run-1";
 const empty = {
   draft: "",
-  reply: undefined,
-  editing: undefined,
-  context: undefined,
-  error: null,
+  reply: undefined as string | undefined,
+  editing: undefined as string | undefined,
+  context: undefined as string | undefined,
+  error: null as string | null,
+  savingEdit: false,
   sending: false,
+  pending: [] as Array<{ text: string; status: string; error?: string; replyTo?: string }>,
 };
 
 const said = (id: string): CustomChatMessage => ({
@@ -59,15 +68,13 @@ const refused = () => Response.json({ ok: false, error: "no route to hub" }, { s
 /**
  * Opens room a in the real chat providers, on a server that holds each message until the test
  * answers it. As in the app, one page serves all rooms and goes away when a normal chat is opened.
- * `window` and the container hold the few fields that the providers and React read to run
- * components that draw nothing.
  */
 async function openRooms(t: TestContext) {
   let composer: ReturnType<typeof useCustomChatComposer> | null = null;
   let navigate: ReturnType<typeof useNavigate>;
   let mention: (handle: string) => void;
   let chats: object[] = [];
-  const count = { draws: 0, parsed: 0 };
+  const count = { pageDraws: 0, dockDraws: 0, parsed: 0 };
   const requests: {
     url: string;
     body: Record<string, unknown>;
@@ -116,12 +123,20 @@ async function openRooms(t: TestContext) {
     count.parsed++;
     return null;
   });
+
+  function Dock({ roomId, source }: { roomId: string; source?: string }) {
+    composer = useCustomChatComposer(roomId, source);
+    count.dockDraws++;
+    return null;
+  }
+
   function Room() {
     const { roomId = "" } = useParams();
     const [search] = useSearchParams();
     const source = search.get("node") ?? undefined;
-    composer = useCustomChatComposer(roomId, source);
-    const { send, setDraft, setAppContext } = composer;
+    const { send, setDraft, setAppContext } = useCustomChatComposerActions(roomId, source);
+    useCustomChatComposerSelector(roomId, source, (state) => state.editingMessage?.id);
+    useCustomChatComposerSelector(roomId, source, (state) => state.pendingMessages);
     useChatList();
     const queryKey = chatQueryKeys.customChat(roomId, source);
     const room = useQuery<CustomChatRoomView>({ queryKey, queryFn: skipToken }).data?.room;
@@ -138,18 +153,23 @@ async function openRooms(t: TestContext) {
     });
     mention = insertMentionHandle;
     const sendSnippet = useCallback((text: string) => send(text, { fromComposer: false }), [send]);
-    count.draws++;
-    return room?.messages.map(({ id, text }) => (
-      <Message
-        key={id}
-        mentions={mentions}
-        onMentionClick={insertMentionHandle}
-        onSendMessage={sendSnippet}
-        onUpdateModelContext={setAppContext}
-      >
-        {text}
-      </Message>
-    ));
+    count.pageDraws++;
+    return (
+      <>
+        {room?.messages.map(({ id, text }) => (
+          <Message
+            key={id}
+            mentions={mentions}
+            onMentionClick={insertMentionHandle}
+            onSendMessage={sendSnippet}
+            onUpdateModelContext={setAppContext}
+          >
+            {text}
+          </Message>
+        ))}
+        <Dock roomId={roomId} source={source} />
+      </>
+    );
   }
   function NormalChat() {
     composer = null;
@@ -191,6 +211,7 @@ async function openRooms(t: TestContext) {
   );
 
   const page = {
+    cache,
     requests,
     /** The drafts that a click on a mention has left, in order. */
     inserted: [] as string[],
@@ -207,11 +228,10 @@ async function openRooms(t: TestContext) {
         chats = [{ name: "designer", runs: [{ run_id: "run-1", title }] }];
         await cache.invalidateQueries({ queryKey: chatQueryKeys.allIndexes });
       }),
-    /** How often `step` draws the page, and how many messages are parsed for that. */
+    /** How often `step` draws the page / dock, and how many messages are parsed for that. */
     async drawnBy(step: () => Promise<unknown>) {
-      count.draws = count.parsed = 0;
+      count.pageDraws = count.dockDraws = count.parsed = 0;
       await step();
-      // React Query passes new data on in a timer, which was set before this one.
       await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
       return { ...count };
     },
@@ -221,14 +241,30 @@ async function openRooms(t: TestContext) {
     },
     /** What the open room shows. */
     get shown() {
-      const { draft, replyingTo, editingMessage, appContext, error, sending } = page.composer;
+      const {
+        draft,
+        replyingTo,
+        editingMessage,
+        appContext,
+        error,
+        savingEdit,
+        sending,
+        pendingMessages,
+      } = page.composer;
       return {
         draft,
         reply: replyingTo?.id,
         editing: editingMessage?.id,
         context: appContext?.text,
         error,
+        savingEdit,
         sending,
+        pending: pendingMessages.map((m) => ({
+          text: m.text,
+          status: m.status,
+          ...(m.error ? { error: m.error } : {}),
+          ...(m.replyTo ? { replyTo: m.replyTo.id } : {}),
+        })),
       };
     },
     go: (path: string) => act(async () => navigate(path)),
@@ -265,7 +301,6 @@ test("what is prepared in a room is still there after a visit to another chat", 
   const prepared = { ...empty, draft: "half a mess", reply: "m1", context: "3 rows" };
   assert.deepEqual(page.shown, prepared);
 
-  // A room of another machine is another room, also when it has the same id.
   for (const other of [roomB, `${roomA}?node=studio`]) {
     await page.go(other);
     assert.deepEqual(page.shown, empty, other);
@@ -277,116 +312,130 @@ test("what is prepared in a room is still there after a visit to another chat", 
   assert.deepEqual(page.shown, prepared, "after a normal chat");
 });
 
-test("a message that fails after a switch goes back to its own room", async (t) => {
+test("rapid consecutive sends queue in strict FIFO order without blocking the composer", async (t) => {
   const page = await openRooms(t);
-  await page.change(({ setReplyingTo, setAppContext }) => {
-    setReplyingTo(said("m1"));
-    setAppContext(context("3 rows"));
-  });
-  const { ended } = await page.send("for a only");
-  assert.deepEqual(page.shown, { ...empty, sending: true });
+  await page.change(({ setReplyingTo }) => setReplyingTo(said("m1")));
+  const first = await page.send("first message");
+  assert.equal(await first.ended, null, "composer send resolves immediately upon enqueueing");
+  assert.equal(page.shown.draft, "");
+  assert.equal(page.shown.reply, undefined);
+  assert.equal(page.shown.savingEdit, false);
+  assert.equal(page.requests.length, 1);
 
-  await page.go(roomB);
-  assert.deepEqual(page.shown, empty, "a pending message holds up its own room only");
-  await page.change(({ setDraft }) => setDraft("for b"));
-  await page.answer(0, refused());
-  assert.equal(await ended, "no route to hub", "whoever sent the message learns of the failure");
-  assert.deepEqual(page.shown, { ...empty, draft: "for b" });
+  // Immediately send a second and third message while #1 is still in flight.
+  await page.change(({ setReplyingTo }) => setReplyingTo(said("m2")));
+  const second = await page.send("second message");
+  const third = await page.send("third message");
+  assert.equal(await second.ended, null);
+  assert.equal(await third.ended, null);
 
-  await page.go(roomA);
-  assert.deepEqual(page.shown, {
-    draft: "for a only",
-    reply: "m1",
-    editing: undefined,
-    context: "3 rows",
-    error: "no route to hub",
-    sending: false,
-  });
-  await page.send(page.composer.draft);
+  // Only #1 has been posted so far; #2 and #3 wait in FIFO order behind it.
+  assert.equal(page.requests.length, 1);
+  assert.deepEqual(page.shown.pending, [
+    { text: "first message", status: "sending", replyTo: "m1" },
+    { text: "second message", status: "queued", replyTo: "m2" },
+    { text: "third message", status: "queued" },
+  ]);
+
+  // Settle #1 -> #2 automatically starts sending.
+  await page.answer(0, saved("a"));
+  assert.equal(page.requests.length, 2);
   assert.deepEqual(page.requests[1].body, {
     id: "a",
-    text: "[Context from MCP App chart (stats)]\n3 rows\n\nfor a only",
-    reply_to_id: "m1",
+    text: "second message",
+    reply_to_id: "m2",
   });
-  assert.deepEqual(page.requests[1].body, page.requests[0].body, "sent again as it was");
+  assert.deepEqual(page.shown.pending, [
+    { text: "second message", status: "sending", replyTo: "m2" },
+    { text: "third message", status: "queued" },
+  ]);
+
+  // Settle #2 -> #3 automatically starts sending.
+  await page.answer(1, saved("a"));
+  assert.equal(page.requests.length, 3);
+  assert.deepEqual(page.requests[2].body, {
+    id: "a",
+    text: "third message",
+  });
+  assert.deepEqual(page.shown.pending, [{ text: "third message", status: "sending" }]);
+
+  // Settle #3 -> queue is completely drained.
+  await page.answer(2, saved("a"));
+  assert.deepEqual(page.shown, empty);
 });
 
-test("a message is not lost with the connection, or when it cannot even be sent", async (t) => {
-  const page = await openRooms(t);
-  const { ended } = await page.send("for a only");
-  await page.go(normalChat);
-  await page.answer(0, new TypeError("Failed to fetch"));
-  await ended;
-  await page.go(roomA);
-  assert.equal(page.shown.draft, "for a only");
-  assert.ok(page.shown.error);
-  assert.equal(page.shown.sending, false);
-
-  await page.go(`${roomA}?node=no.such.name`);
-  assert.equal(await (await page.send("for nobody")).ended, "Choose a valid paired machine.");
-  assert.equal(page.requests.length, 1);
-  assert.deepEqual(page.shown, {
-    ...empty,
-    draft: "for nobody",
-    error: "Choose a valid paired machine.",
-  });
-});
-
-test("a failed message goes above what was written since", async (t) => {
+test("a failed message stays failed in its own room, does not clobber active draft, and can be retried or dismissed", async (t) => {
   const page = await openRooms(t);
   await page.change(({ setReplyingTo, setAppContext }) => {
     setReplyingTo(said("m1"));
     setAppContext(context("3 rows"));
   });
-  await page.send("the first one");
+  await page.send("for a only");
+
+  // User starts typing a new draft in room A while #1 is in flight.
   await page.change(({ setDraft, setReplyingTo, setAppContext }) => {
-    setDraft("@writer ");
+    setDraft("@writer next thought");
     setReplyingTo(said("m2"));
     setAppContext(context("4 rows"));
   });
+
+  await page.go(roomB);
+  assert.deepEqual(page.shown, empty, "a pending message belongs to its own room only");
+  await page.change(({ setDraft }) => setDraft("for b"));
+
+  // #1 fails while viewing room B.
   await page.answer(0, refused());
-  assert.deepEqual(page.shown, {
-    draft: "the first one\n\n@writer ",
-    reply: "m2",
-    editing: undefined,
-    context: "4 rows",
-    error: "no route to hub",
-    sending: false,
-  });
+  assert.deepEqual(page.shown, { ...empty, draft: "for b" });
+
+  // Returning to room A shows the failed message inline and leaves the new draft untouched.
+  await page.go(roomA);
+  assert.equal(page.shown.draft, "@writer next thought");
+  assert.equal(page.shown.reply, "m2");
+  assert.equal(page.shown.context, "4 rows");
+  assert.equal(page.shown.pending.length, 1);
+  assert.equal(page.shown.pending[0]?.status, "failed");
+  assert.equal(page.shown.pending[0]?.error, "no route to hub");
+
+  // Retry re-sends the exact original payload (with original reply_to_id and MCP app context).
+  const failedId = page.composer.pendingMessages[0]!.clientId;
+  await page.change(({ retryPendingMessage }) => retryPendingMessage(failedId));
+  assert.equal(page.requests.length, 2);
+  assert.deepEqual(page.requests[1].body, page.requests[0].body);
+  assert.equal(page.shown.pending[0]?.status, "sending");
+
+  // If retry fails again, dismissing removes it without touching the composer draft.
+  await page.answer(1, refused());
+  assert.equal(page.shown.pending[0]?.status, "failed");
+  await page.change(({ dismissPendingMessage }) => dismissPendingMessage(failedId));
+  assert.equal(page.shown.pending.length, 0);
+  assert.equal(page.shown.draft, "@writer next thought");
 });
 
-test("a room sends one message at a time and keeps the next one", async (t) => {
+test("a message is not lost on network drop or invalid machine target", async (t) => {
   const page = await openRooms(t);
-  await page.send("the first one");
-  await page.go(roomB);
+  await page.send("for a only");
+  await page.go(normalChat);
+  await page.answer(0, new TypeError("Failed to fetch"));
   await page.go(roomA);
-  await page.change(({ setDraft, setReplyingTo }) => {
-    setDraft("the second one");
-    setReplyingTo(said("m2"));
-  });
-  const next = { ...empty, draft: "the second one", reply: "m2" };
-  const second = await page.send("the second one");
-  assert.equal(await second.ended, "A message is already being sent.");
-  assert.deepEqual(page.shown, { ...next, sending: true });
+  assert.equal(page.shown.pending.length, 1);
+  assert.equal(page.shown.pending[0]?.text, "for a only");
+  assert.equal(page.shown.pending[0]?.status, "failed");
+  assert.ok(page.shown.pending[0]?.error);
 
-  await page.answer(0, saved("a"));
-  assert.deepEqual(page.shown, next);
-  await page.send("the second one");
-  assert.deepEqual(
-    page.requests.map(({ body }) => body),
-    [
-      { id: "a", text: "the first one" },
-      { id: "a", text: "the second one", reply_to_id: "m2" },
-    ],
-  );
+  await page.go(`${roomA}?node=no.such.name`);
+  await page.send("for nobody");
+  await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+  assert.equal(page.requests.length, 1);
+  assert.equal(page.shown.pending.length, 1);
+  assert.equal(page.shown.pending[0]?.status, "failed");
+  assert.equal(page.shown.pending[0]?.error, "Choose a valid paired machine.");
 });
 
 test("agents that could not be asked are named in the room of the message", async (t) => {
   const page = await openRooms(t);
-  const { ended } = await page.send("for a only");
+  await page.send("for a only");
   await page.go(roomB);
   await page.answer(0, saved("a", { dispatch_errors: ["designer: offline", "writer: busy"] }));
-  assert.equal(await ended, null);
   assert.deepEqual(page.shown, empty);
   await page.go(roomA);
   assert.deepEqual(page.shown, {
@@ -395,20 +444,30 @@ test("agents that could not be asked are named in the room of the message", asyn
   });
 });
 
-test("a message that is not from the composer leaves the composer as it is", async (t) => {
+test("a message that is not from the composer leaves the composer as it is and awaits delivery", async (t) => {
   const page = await openRooms(t);
   await page.change(({ setDraft, setReplyingTo, setAppContext }) => {
     setDraft("half a mess");
     setReplyingTo(said("m1"));
     setAppContext(context("3 rows"));
   });
-  const prepared = { ...empty, draft: "half a mess", reply: "m1", context: "3 rows" };
   const { ended } = await page.send("Show the chart", false);
   assert.deepEqual(page.requests[0].body, { id: "a", text: "Show the chart" });
-  assert.deepEqual(page.shown, { ...prepared, sending: true });
+  assert.equal(page.shown.draft, "half a mess");
+  assert.equal(page.shown.reply, "m1");
+  assert.equal(page.shown.context, "3 rows");
+  assert.equal(page.shown.sending, true);
+  assert.deepEqual(page.shown.pending, [{ text: "Show the chart", status: "sending" }]);
+
   await page.answer(0, refused());
   assert.equal(await ended, "no route to hub");
-  assert.deepEqual(page.shown, { ...prepared, error: "no route to hub" });
+  assert.deepEqual(page.shown, {
+    ...empty,
+    draft: "half a mess",
+    reply: "m1",
+    context: "3 rows",
+    error: "no route to hub",
+  });
 });
 
 test("what was started in a room still belongs to it after a switch", async (t) => {
@@ -416,7 +475,6 @@ test("what was started in a room still belongs to it after a switch", async (t) 
   const { setDraft, setError } = page.composer;
   await page.go(roomB);
   await page.change(() => {
-    // Dictation can bring several pieces before the page is drawn again.
     for (const words of ["one", "two"]) setDraft((current) => `${current} ${words}`.trim());
     setError("The name could not be saved.");
   });
@@ -431,42 +489,41 @@ test("what was started in a room still belongs to it after a switch", async (t) 
 
 test("a deleted room leaves nothing behind, also when its last message fails", async (t) => {
   const page = await openRooms(t);
-  const { ended } = await page.send("too late");
+  await page.send("too late");
   await page.change(({ setDraft, discard }) => {
     setDraft("never sent");
     discard();
   });
   assert.deepEqual(page.shown, empty);
   await page.answer(0, refused());
-  assert.equal(await ended, "no route to hub");
   assert.deepEqual(page.shown, empty);
 });
 
-test("a message is parsed when it arrives, and not each time the page is drawn", async (t) => {
+test("typing in the composer does not re-render the room page or re-parse messages", async (t) => {
   const page = await openRooms(t);
   const agents = ["designer", "writer"];
-  const steps = {
-    "the room is read": () => page.receive(50, ...agents),
-    "somebody types": () => page.change(({ setDraft }) => setDraft("Which one")),
-    "the chat list changes": () => page.list("New"),
-    "a mention is clicked": () => page.mention("writer"),
-    "a message arrives": () => page.receive(51, ...agents),
-    "an agent joins": () => page.receive(51, ...agents, "editor"),
-  };
-  const parsed: Record<string, number> = {};
-  for (const [what, step] of Object.entries(steps)) {
-    const drawn = await page.drawnBy(step);
-    assert.ok(drawn.draws > 0, `the page is drawn when ${what}`);
-    parsed[what] = drawn.parsed;
-  }
-  assert.deepEqual(parsed, {
-    "the room is read": 50,
-    "somebody types": 0,
-    "the chat list changes": 0,
-    "a mention is clicked": 0,
-    "a message arrives": 1,
-    "an agent joins": 51,
-  });
+
+  const load = await page.drawnBy(() => page.receive(50, ...agents));
+  assert.equal(load.parsed, 50);
+
+  // Typing only redraws the Dock — ZERO Room page draws and ZERO Message parses!
+  const typing = await page.drawnBy(() => page.change(({ setDraft }) => setDraft("Which one")));
+  assert.equal(typing.pageDraws, 0, "typing must not re-render the CustomChat page");
+  assert.ok(typing.dockDraws > 0, "typing updates the composer dock");
+  assert.equal(typing.parsed, 0, "typing must not re-parse messages");
+
+  const listChange = await page.drawnBy(() => page.list("New"));
+  assert.equal(listChange.parsed, 0);
+
+  const mentionClick = await page.drawnBy(() => page.mention("writer"));
+  assert.equal(mentionClick.pageDraws, 0);
+  assert.equal(mentionClick.parsed, 0);
+
+  const newMsg = await page.drawnBy(() => page.receive(51, ...agents));
+  assert.equal(newMsg.parsed, 1);
+
+  const newAgent = await page.drawnBy(() => page.receive(51, ...agents, "editor"));
+  assert.equal(newAgent.parsed, 51);
 });
 
 test("a click on a mention adds it to the draft of the open room", async (t) => {
@@ -516,7 +573,6 @@ test("editing a message stashes draft, skips unchanged saves, and posts edits", 
     editing: "m1",
   });
 
-  // Switching to edit another message preserves the original stashed draft.
   await page.change(({ startEditing }) => startEditing(other));
   assert.deepEqual(page.shown, {
     ...empty,
@@ -524,18 +580,15 @@ test("editing a message stashes draft, skips unchanged saves, and posts edits", 
     editing: "m2",
   });
 
-  // Cancelling restores the stashed draft.
   await page.change(({ cancelEditing }) => cancelEditing());
   assert.deepEqual(page.shown, { ...empty, draft: "unsent draft" });
 
-  // Starting edit and submitting unchanged text skips the network request and restores draft.
   await page.change(({ startEditing }) => startEditing(original));
   const noop = await page.send("  Typo here  ");
   assert.equal(await noop.ended, null);
   assert.equal(page.requests.length, 0);
   assert.deepEqual(page.shown, { ...empty, draft: "unsent draft" });
 
-  // Submitting modified text sends to /custom-chats/message/edit and restores stashed draft.
   await page.change(({ startEditing }) => startEditing(original));
   const { ended } = await page.send("Fixed typo");
   assert.equal(page.requests.length, 1);
@@ -545,6 +598,7 @@ test("editing a message stashes draft, skips unchanged saves, and posts edits", 
     message_id: "m1",
     text: "Fixed typo",
   });
+  assert.equal(page.shown.savingEdit, true);
   await page.answer(0, saved("a"));
   assert.equal(await ended, null);
   assert.deepEqual(page.shown, { ...empty, draft: "unsent draft" });
@@ -566,14 +620,12 @@ test("a failed edit restores edit state in its own room and keeps programmatic s
     startEditing(original);
   });
 
-  // Programmatic send does not disturb open edit mode.
   const programmatic = await page.send("Snippet action", false);
   assert.ok(page.requests[0].url.endsWith("/custom-chats/message"));
   await page.answer(0, saved("a"));
   assert.equal(await programmatic.ended, null);
   assert.deepEqual(page.shown, { ...empty, draft: "Before", editing: "m1" });
 
-  // Failed edit after switching rooms restores edit mode and text back in room A.
   const failed = await page.send("After edit");
   await page.go(roomB);
   await page.answer(1, refused());
@@ -588,44 +640,55 @@ test("a failed edit restores edit state in its own room and keeps programmatic s
     error: "no route to hub",
   });
 
-  // Replying to a message while editing exits edit mode and restores the stashed draft.
   await page.change(({ setReplyingTo }) => setReplyingTo(said("m2")));
   assert.deepEqual(page.shown, { ...empty, draft: "keep me", reply: "m2" });
 });
 
-test("sending a sticker carries reply_to while keeping the unsent text draft intact", async (t) => {
+test("sending stickers queues consecutively while keeping the unsent text draft intact", async (t) => {
   const page = await openRooms(t);
   await page.change(({ setDraft, setReplyingTo }) => {
     setDraft("still typing");
     setReplyingTo(said("m1"));
   });
 
-  let ended!: Promise<string | null>;
   await act(async () => {
-    ended = page.composer.sendSticker("[sticker:vibe-ship-it]").then(
-      () => null,
-      (error: Error) => error.message,
-    );
+    await page.composer.sendSticker("[sticker:vibe-ship-it]");
+    await page.composer.sendSticker("[sticker:vibe-thumbs-up]");
   });
+
+  assert.equal(page.requests.length, 1);
   assert.deepEqual(page.requests[0].body, {
     id: "a",
     text: "[sticker:vibe-ship-it]",
     reply_to_id: "m1",
   });
-  assert.deepEqual(page.shown, { ...empty, draft: "still typing", sending: true });
+  assert.equal(page.shown.draft, "still typing");
+  assert.deepEqual(page.shown.pending, [
+    { text: "[sticker:vibe-ship-it]", status: "sending", replyTo: "m1" },
+    { text: "[sticker:vibe-thumbs-up]", status: "queued" },
+  ]);
 
-  // If delivery fails, reply_to is restored and the text draft stays untouched.
+  // First sticker fails -> marked failed inline, second sticker still advances, draft untouched!
   await page.answer(0, refused());
-  assert.equal(await ended, "no route to hub");
-  assert.deepEqual(page.shown, {
-    ...empty,
-    draft: "still typing",
-    reply: "m1",
-    error: "no route to hub",
+  assert.equal(page.shown.draft, "still typing");
+  assert.equal(page.requests.length, 2);
+  assert.deepEqual(page.requests[1].body, {
+    id: "a",
+    text: "[sticker:vibe-thumbs-up]",
   });
+  assert.deepEqual(page.shown.pending, [
+    { text: "[sticker:vibe-ship-it]", status: "failed", error: "no route to hub", replyTo: "m1" },
+    { text: "[sticker:vibe-thumbs-up]", status: "sending" },
+  ]);
+
+  // Second sticker succeeds -> removed, first remains failed for Retry/Dismiss.
+  await page.answer(1, saved("a"));
+  assert.deepEqual(page.shown.pending, [
+    { text: "[sticker:vibe-ship-it]", status: "failed", error: "no route to hub", replyTo: "m1" },
+  ]);
 });
 
-test("staged files upload per room, send without text, and restore on delivery failure", async (t) => {
+test("staged files upload per room, send without text, and can be retried after failure", async (t) => {
   const page = await openRooms(t);
   const file = new File(["hello"], "report.pdf", { type: "application/pdf" });
 
@@ -635,35 +698,79 @@ test("staged files upload per room, send without text, and restore on delivery f
   assert.equal(page.composer.attachments.length, 1);
   assert.equal(page.composer.attachments[0]?.status, "ready");
 
-  // Staged attachments stay in room A across switches to room B and back.
   await page.go(roomB);
   assert.equal(page.composer.attachments.length, 0);
   await page.go(roomA);
   assert.equal(page.composer.attachments.length, 1);
 
-  // Sending a file-only message works and passes the uploaded attachment id.
-  const sent = await page.send("");
+  await page.send("");
   assert.deepEqual(page.requests[0].body, {
     id: "a",
     text: "",
     attachments: ["att-report-pdf"],
   });
   assert.equal(page.composer.attachments.length, 0);
+  assert.equal(page.composer.pendingMessages.length, 1);
+  assert.equal(page.composer.pendingMessages[0]?.attachments?.[0]?.id, "att-report-pdf");
 
-  // Failed delivery restores the staged file back into room A.
+  // Failed delivery keeps the pending item with its attachments ready for Retry.
   await page.answer(0, refused());
-  assert.equal(await sent.ended, "no route to hub");
-  assert.equal(page.composer.attachments.length, 1);
-  assert.equal(page.composer.attachments[0]?.name, "report.pdf");
+  assert.equal(page.composer.pendingMessages[0]?.status, "failed");
+  const failedId = page.composer.pendingMessages[0]!.clientId;
 
-  // Retry succeeds and clears the staged file.
-  const retry = await page.send("See attached");
+  await page.change(({ retryPendingMessage }) => retryPendingMessage(failedId));
   assert.deepEqual(page.requests[1].body, {
     id: "a",
-    text: "See attached",
+    text: "",
     attachments: ["att-report-pdf"],
   });
   await page.answer(1, saved("a"));
-  assert.equal(await retry.ended, null);
-  assert.equal(page.composer.attachments.length, 0);
+  assert.equal(page.composer.pendingMessages.length, 0);
+});
+
+test("visiblePendingMessages deduplicates in-flight WS arrivals without hiding queued duplicates", () => {
+  const ownMsg = (id: string, text: string): CustomChatMessage => ({
+    id,
+    sender_kind: "user",
+    sender_id: "local",
+    sender_label: "You",
+    text,
+    at: 10,
+  });
+
+  const serverBefore = [ownMsg("m1", "ok")];
+  const pending: PendingCustomChatMessage[] = [
+    {
+      clientId: "p1",
+      text: "ok",
+      at: 20,
+      status: "sending",
+      fromComposer: true,
+      baselineLastMessageId: "m1",
+    },
+    {
+      clientId: "p2",
+      text: "ok",
+      at: 21,
+      status: "queued",
+      fromComposer: true,
+      baselineLastMessageId: "m1",
+    },
+  ];
+
+  // Before WS push: both p1 and p2 are visible even though an older "ok" exists at m1.
+  const beforeWs = visiblePendingMessages(serverBefore, pending, { viewerId: "local" });
+  assert.deepEqual(
+    beforeWs.map((m) => m.clientId),
+    ["p1", "p2"],
+  );
+
+  // WS push delivers m2 ("ok") before POST resolves: p1 is deduplicated, p2 stays visible!
+  const afterWs = visiblePendingMessages([...serverBefore, ownMsg("m2", "ok")], pending, {
+    viewerId: "local",
+  });
+  assert.deepEqual(
+    afterWs.map((m) => m.clientId),
+    ["p2"],
+  );
 });

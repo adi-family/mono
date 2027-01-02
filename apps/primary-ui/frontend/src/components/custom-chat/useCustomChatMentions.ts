@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 
 import type { ChatMentionTarget } from "../ChatMarkdown";
 import { serializeRichComposer } from "../RichComposerInput";
@@ -6,7 +6,7 @@ import { useMessageMentions } from "../../lib/custom-chat-composer";
 import {
   detectCustomChatAtMention,
   participantMentionHandle,
-  type CustomChatRoom,
+  type CustomChatParticipant,
 } from "../../lib/custom-chats";
 import { resolveUserDisplay, type UserProfile } from "../../lib/user-profiles";
 
@@ -19,16 +19,31 @@ export interface MentionOption {
   avatar?: string;
 }
 
+interface ActiveAtMention {
+  start: number;
+  end: number;
+  query: string;
+}
+
 /**
  * Compute the caret's character offset in the serialized plain text of `RichComposerInput`.
- * Falls back to `fallbackLength` when the selection is outside the editor.
+ * Fast-paths single text nodes without DOM cloning and falls back to `fallbackLength` when the
+ * selection is outside the editor.
  */
-function richComposerCaretOffset(root: HTMLElement | null, fallbackLength: number): number {
+export function richComposerCaretOffset(root: HTMLElement | null, fallbackLength: number): number {
   if (!root) return fallbackLength;
   const selection = window.getSelection();
   if (!selection || selection.rangeCount === 0) return fallbackLength;
   const range = selection.getRangeAt(0);
   if (!root.contains(range.endContainer)) return fallbackLength;
+  if (
+    root.childNodes.length === 1 &&
+    root.firstChild?.nodeType === 3 &&
+    range.endContainer === root.firstChild
+  ) {
+    const raw = (root.firstChild.nodeValue ?? "").slice(0, range.endOffset);
+    return raw.includes("\u200B") ? raw.replace(/\u200B/g, "").length : raw.length;
+  }
   try {
     const prefixRange = root.ownerDocument.createRange();
     prefixRange.setStart(root, 0);
@@ -41,99 +56,34 @@ function richComposerCaretOffset(root: HTMLElement | null, fallbackLength: numbe
   }
 }
 
-export function useCustomChatMentions({
-  roomId,
-  source,
-  room,
-  draft,
-  setDraft,
-  composerRef,
-  focusComposer,
+function sameMention(a: ActiveAtMention | null, b: ActiveAtMention | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.start === b.start && a.end === b.end && a.query === b.query;
+}
+
+/**
+ * Read-only mention metadata for rendering messages and inserting a clicked `@mention` into the
+ * composer. Depends only on room participants/profiles (never on draft or caret), so typing in the
+ * composer never invalidates message rows.
+ */
+export function useCustomChatRoomMentions({
+  participants,
   profilesById,
   effectiveViewerId,
   askingUser,
+  setDraft,
+  focusComposer,
 }: {
-  roomId: string;
-  source?: string;
-  room: CustomChatRoom | undefined;
-  draft: string;
-  setDraft: (value: string | ((prev: string) => string)) => void;
-  composerRef: RefObject<HTMLDivElement | null>;
-  focusComposer: () => void;
+  participants: readonly CustomChatParticipant[];
   profilesById: ReadonlyMap<string, UserProfile>;
   effectiveViewerId: string | null;
   askingUser: string | null;
+  setDraft: (value: string | ((prev: string) => string)) => void;
+  focusComposer: () => void;
 }) {
-  const [caretOffset, setCaretOffset] = useState(0);
-  const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
-  const [mentionIndex, setMentionIndex] = useState(0);
-
-  useEffect(() => {
-    setCaretOffset(0);
-    setDismissedMentionKey(null);
-    setMentionIndex(0);
-  }, [roomId, source]);
-
-  const syncCaretFromDom = useCallback(() => {
-    const editable = composerRef.current?.querySelector<HTMLElement>(
-      "[data-slot=chat-composer-input]",
-    );
-    setCaretOffset(richComposerCaretOffset(editable ?? null, draft.length));
-  }, [composerRef, draft.length]);
-
-  useEffect(() => {
-    const onSelectionChange = () => {
-      const editable = composerRef.current?.querySelector<HTMLElement>(
-        "[data-slot=chat-composer-input]",
-      );
-      if (!editable || document.activeElement !== editable) return;
-      setCaretOffset(richComposerCaretOffset(editable, draft.length));
-    };
-    document.addEventListener("selectionchange", onSelectionChange);
-    return () => document.removeEventListener("selectionchange", onSelectionChange);
-  }, [composerRef, draft.length]);
-
-  const mentionOptions = useMemo<MentionOption[]>(() => {
-    if (!room) return [];
-    const options: MentionOption[] = [];
-    const roomAgents = room.participants.filter((p) => p.kind === "agent");
-    if (roomAgents.length > 1) {
-      options.push({
-        handle: "all",
-        label: "All agents",
-        kind: "all",
-        subtitle: `Ask all ${roomAgents.length} agents to reply`,
-      });
-    }
-    for (const p of room.participants) {
-      if (p.kind === "user") {
-        const profile = profilesById.get(p.id.toLowerCase());
-        const resolved = resolveUserDisplay(p.id, p.label, profile);
-        const handle = resolved.username || p.id;
-        options.push({
-          handle,
-          label: resolved.displayName,
-          kind: "user",
-          userId: p.id,
-          ...(resolved.avatar ? { avatar: resolved.avatar } : {}),
-          subtitle: `${resolved.displayName} · User`,
-        });
-        continue;
-      }
-      const handle = participantMentionHandle(p, room.participants);
-      const label = p.label || p.id;
-      options.push({
-        handle,
-        label,
-        kind: p.kind,
-        ...(label.toLowerCase() !== handle.toLowerCase() ? { subtitle: label } : {}),
-      });
-    }
-    return options;
-  }, [room, profilesById]);
-
   const mentionTargets = useMemo<ChatMentionTarget[]>(() => {
-    if (!room) return [];
+    if (participants.length === 0) return [];
     const targets: ChatMentionTarget[] = [];
     const seenIds = new Set<string>();
     const viewerProfile = effectiveViewerId
@@ -145,8 +95,8 @@ export function useCustomChatMentions({
         .filter((v) => v && v !== "local"),
     );
 
-    const roomAgentsList = room.participants.filter((p) => p.kind === "agent");
-    if (roomAgentsList.length > 1 || room.participants.length > 1) {
+    const roomAgentsList = participants.filter((p) => p.kind === "agent");
+    if (roomAgentsList.length > 1 || participants.length > 1) {
       targets.push({
         handle: "all",
         id: "all",
@@ -155,7 +105,7 @@ export function useCustomChatMentions({
         highlight: true,
       });
     }
-    for (const p of room.participants) {
+    for (const p of participants) {
       const idLower = p.id.toLowerCase();
       if (p.kind === "user") {
         const profile = profilesById.get(idLower);
@@ -178,7 +128,7 @@ export function useCustomChatMentions({
       }
       seenIds.add(`${p.kind}:${idLower}`);
       targets.push({
-        handle: participantMentionHandle(p, room.participants),
+        handle: participantMentionHandle(p, participants),
         id: p.id,
         label: p.label || p.id,
         kind: p.kind,
@@ -215,13 +165,12 @@ export function useCustomChatMentions({
       });
     }
     return targets;
-  }, [room, effectiveViewerId, askingUser, profilesById]);
+  }, [participants, effectiveViewerId, askingUser, profilesById]);
 
   const { mentions: markdownMentions, insertMentionHandle } = useMessageMentions({
     targets: mentionTargets,
     setDraft,
-    onInsert: (next) => {
-      setCaretOffset(next.length);
+    onInsert: () => {
       focusComposer();
     },
   });
@@ -238,10 +187,171 @@ export function useCustomChatMentions({
     return handles;
   }, [markdownMentions]);
 
-  const rawActiveMention = useMemo(
-    () => detectCustomChatAtMention(draft, caretOffset),
-    [draft, caretOffset],
+  return {
+    markdownMentions,
+    highlightedMentionHandles,
+    insertMentionHandle,
+  };
+}
+
+/**
+ * Interactive `@mention` autocomplete and caret tracking scoped to the composer dock.
+ * - Registers `selectionchange` once (never re-subscribing on `draft.length`).
+ * - Short-circuits with zero DOM work whenever the draft contains no `@`.
+ * - Tracks caret offset in a ref so moving the caret without an active `@` never triggers React
+ *   re-renders.
+ */
+export function useCustomChatMentionAutocomplete({
+  roomId,
+  source,
+  participants,
+  draft,
+  setDraft,
+  composerRef,
+  focusComposer,
+  profilesById,
+}: {
+  roomId: string;
+  source?: string;
+  participants: readonly CustomChatParticipant[];
+  draft: string;
+  setDraft: (value: string | ((prev: string) => string)) => void;
+  composerRef: RefObject<HTMLDivElement | null>;
+  focusComposer: () => void;
+  profilesById: ReadonlyMap<string, UserProfile>;
+}) {
+  const [rawActiveMention, setRawActiveMention] = useState<ActiveAtMention | null>(null);
+  const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const caretOffsetRef = useRef(draft.length);
+
+  useEffect(() => {
+    caretOffsetRef.current = draftRef.current.length;
+    setRawActiveMention(null);
+    setDismissedMentionKey(null);
+    setMentionIndex(0);
+  }, [roomId, source]);
+
+  const readEditable = useCallback(
+    () =>
+      composerRef.current?.querySelector<HTMLElement>("[data-slot=chat-composer-input]") ?? null,
+    [composerRef],
   );
+
+  const updateMentionForText = useCallback(
+    (text: string, explicitOffset?: number) => {
+      if (!text.includes("@")) {
+        setRawActiveMention((prev) => (prev === null ? prev : null));
+        return;
+      }
+      const offset = explicitOffset ?? richComposerCaretOffset(readEditable(), text.length);
+      caretOffsetRef.current = offset;
+      const next = detectCustomChatAtMention(text, offset);
+      setRawActiveMention((prev) => (sameMention(prev, next) ? prev : next));
+    },
+    [readEditable],
+  );
+
+  // Sync mention popup synchronously during input without scheduling a second rAF render.
+  const syncFromValue = useCallback(
+    (nextDraft: string) => {
+      draftRef.current = nextDraft;
+      if (!nextDraft.includes("@")) {
+        caretOffsetRef.current = nextDraft.length;
+        setRawActiveMention((prev) => (prev === null ? prev : null));
+        return;
+      }
+      updateMentionForText(nextDraft);
+    },
+    [updateMentionForText],
+  );
+
+  // Keep mention menu closed if draft was cleared or updated externally (e.g. after send).
+  useEffect(() => {
+    if (!draft.includes("@")) {
+      caretOffsetRef.current = draft.length;
+      setRawActiveMention((prev) => (prev === null ? prev : null));
+      setDismissedMentionKey(null);
+    }
+  }, [draft]);
+
+  // Listen for caret moves (arrow keys, mouse clicks) once per mount; skip all DOM work unless
+  // the current draft contains `@`.
+  useEffect(() => {
+    const onSelectionChange = () => {
+      const currentDraft = draftRef.current;
+      if (!currentDraft.includes("@")) return;
+      const editable = composerRef.current?.querySelector<HTMLElement>(
+        "[data-slot=chat-composer-input]",
+      );
+      if (!editable || document.activeElement !== editable) return;
+      const offset = richComposerCaretOffset(editable, currentDraft.length);
+      caretOffsetRef.current = offset;
+      const next = detectCustomChatAtMention(currentDraft, offset);
+      setRawActiveMention((prev) => (sameMention(prev, next) ? prev : next));
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => document.removeEventListener("selectionchange", onSelectionChange);
+  }, [composerRef]);
+
+  /** Capture current caret position on demand (e.g. before opening the emoji/GIF picker). */
+  const snapshotCaret = useCallback((): number => {
+    const currentDraft = draftRef.current;
+    const editable = readEditable();
+    if (editable && document.activeElement === editable) {
+      const offset = richComposerCaretOffset(editable, currentDraft.length);
+      caretOffsetRef.current = offset;
+      return offset;
+    }
+    return Math.max(0, Math.min(caretOffsetRef.current, currentDraft.length));
+  }, [readEditable]);
+
+  const setCaretOffset = useCallback((offset: number) => {
+    caretOffsetRef.current = offset;
+  }, []);
+
+  const mentionOptions = useMemo<MentionOption[]>(() => {
+    if (participants.length === 0) return [];
+    const options: MentionOption[] = [];
+    const roomAgents = participants.filter((p) => p.kind === "agent");
+    if (roomAgents.length > 1) {
+      options.push({
+        handle: "all",
+        label: "All agents",
+        kind: "all",
+        subtitle: `Ask all ${roomAgents.length} agents to reply`,
+      });
+    }
+    for (const p of participants) {
+      if (p.kind === "user") {
+        const profile = profilesById.get(p.id.toLowerCase());
+        const resolved = resolveUserDisplay(p.id, p.label, profile);
+        const handle = resolved.username || p.id;
+        options.push({
+          handle,
+          label: resolved.displayName,
+          kind: "user",
+          userId: p.id,
+          ...(resolved.avatar ? { avatar: resolved.avatar } : {}),
+          subtitle: `${resolved.displayName} · User`,
+        });
+        continue;
+      }
+      const handle = participantMentionHandle(p, participants);
+      const label = p.label || p.id;
+      options.push({
+        handle,
+        label,
+        kind: p.kind,
+        ...(label.toLowerCase() !== handle.toLowerCase() ? { subtitle: label } : {}),
+      });
+    }
+    return options;
+  }, [participants, profilesById]);
+
   const activeMentionKey = rawActiveMention
     ? `${rawActiveMention.start}:${rawActiveMention.query}`
     : null;
@@ -269,16 +379,18 @@ export function useCustomChatMentions({
   const applyMention = useCallback(
     (option: MentionOption) => {
       if (!activeMention) return;
-      const prefix = draft.slice(0, activeMention.start);
-      const suffix = draft.slice(activeMention.end);
+      const currentDraft = draftRef.current;
+      const prefix = currentDraft.slice(0, activeMention.start);
+      const suffix = currentDraft.slice(activeMention.end);
       const insertion = `@${option.handle} `;
       const nextDraft = `${prefix}${insertion}${suffix.startsWith(" ") ? suffix.slice(1) : suffix}`;
       setDraft(nextDraft);
-      setCaretOffset(prefix.length + insertion.length);
+      caretOffsetRef.current = prefix.length + insertion.length;
+      setRawActiveMention(null);
       setDismissedMentionKey(null);
       focusComposer();
     },
-    [activeMention, draft, setDraft, focusComposer],
+    [activeMention, setDraft, focusComposer],
   );
 
   const dismissActiveMention = useCallback(() => {
@@ -286,16 +398,13 @@ export function useCustomChatMentions({
   }, [activeMentionKey]);
 
   return {
-    caretOffset,
-    setCaretOffset,
-    syncCaretFromDom,
     mentionIndex,
     setMentionIndex,
     filteredMentions,
     applyMention,
     dismissActiveMention,
-    markdownMentions,
-    insertMentionHandle,
-    highlightedMentionHandles,
+    syncFromValue,
+    snapshotCaret,
+    setCaretOffset,
   };
 }

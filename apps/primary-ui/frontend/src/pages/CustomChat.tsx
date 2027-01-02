@@ -12,7 +12,7 @@ import { CustomChatBanners } from "../components/custom-chat/CustomChatBanners";
 import { CustomChatComposerDock } from "../components/custom-chat/CustomChatComposerDock";
 import { CustomChatHeader } from "../components/custom-chat/CustomChatHeader";
 import { CustomChatMessageRow } from "../components/custom-chat/CustomChatMessageRow";
-import { useCustomChatMentions } from "../components/custom-chat/useCustomChatMentions";
+import { useCustomChatRoomMentions } from "../components/custom-chat/useCustomChatMentions";
 import { useCustomChatParticipants } from "../components/custom-chat/useCustomChatParticipants";
 import { useCustomChatRoomActions } from "../components/custom-chat/useCustomChatRoomActions";
 import { appApiBase } from "../lib/app-api";
@@ -23,9 +23,13 @@ import { customChatFailure } from "../lib/app-chat-model";
 import { chatQueryKeys } from "../lib/app-chat-queries";
 import { useChatSelection } from "../lib/app-chat-selection";
 import { callRoomKeyForCustomChat } from "../lib/call-protocol";
-import { gifMarkdown, type GifItem } from "../lib/chat-gifs";
 import { useChatUnread } from "../lib/chat-unread";
-import { useCustomChatComposer } from "../lib/custom-chat-composer";
+import {
+  useCustomChatComposerActions,
+  useCustomChatComposerSelector,
+  visiblePendingMessages,
+  type PendingCustomChatMessage,
+} from "../lib/custom-chat-composer";
 import {
   agentRunningKey,
   customChatHref,
@@ -38,12 +42,48 @@ import {
   roomViewFromWire,
   savedCustomChat,
   type CustomChatMessage,
+  type CustomChatParticipant,
 } from "../lib/custom-chats";
 import { focusComposerInput, scheduleFocusFrame, shouldAutoFocusComposer } from "../lib/focus";
-import { areGifsEnabledFor, useGifPreferences, type GifSendBehavior } from "../lib/gif-preferences";
+import { areGifsEnabledFor, useGifPreferences } from "../lib/gif-preferences";
 import { useLinkedMessageScroll } from "../lib/linked-message-scroll";
 import { useLiveEndpoint } from "../lib/live-ws";
-import { stickerToken, type MessengerSticker } from "../lib/messenger-stickers";
+import { useStableList } from "../lib/local-model-store";
+
+const EMPTY_MESSAGES: readonly CustomChatMessage[] = [];
+const EMPTY_PARTICIPANTS: readonly CustomChatParticipant[] = [];
+const EMPTY_STRINGS: readonly string[] = [];
+
+function copiedActionForMessage(
+  copiedKey: string | null,
+  messageId: string,
+): "copy" | "link" | "ref" | null {
+  if (!copiedKey) return null;
+  if (copiedKey === `copy:${messageId}`) return "copy";
+  if (copiedKey === `link:${messageId}`) return "link";
+  if (copiedKey === `ref:${messageId}`) return "ref";
+  return null;
+}
+
+function pendingToDisplayMessage(
+  pending: PendingCustomChatMessage,
+  viewerId: string | null,
+  source?: string,
+): CustomChatMessage {
+  const senderId = viewerId?.trim() || (source ? "you" : "local");
+  return {
+    id: pending.clientId,
+    sender_kind: "user",
+    sender_id: senderId,
+    sender_label: "You",
+    text: pending.text,
+    at: pending.at,
+    ...(pending.replyTo ? { reply_to: pending.replyTo } : {}),
+    ...(pending.attachments && pending.attachments.length > 0
+      ? { attachments: pending.attachments }
+      : {}),
+  };
+}
 
 export function CustomChat() {
   const { roomId = "" } = useParams();
@@ -55,21 +95,33 @@ export function CustomChat() {
   const { conversations } = useChatList();
   const { roomUnread, markRoomRead } = useChatUnread();
 
-  const composer = useCustomChatComposer(roomId, source);
+  // Stable composer actions (never subscribe to draft) + narrow state slices that do not change on
+  // keystrokes, so typing in the composer never re-renders the page or message list.
+  const composerActions = useCustomChatComposerActions(roomId, source);
   const {
-    draft,
     setDraft,
     addFiles,
     setReplyingTo,
-    editingMessage,
     startEditing,
     setAppContext,
     setError: setSendError,
-    sending,
     send,
-    sendSticker,
+    retryPendingMessage,
+    dismissPendingMessage,
     discard: discardComposer,
-  } = composer;
+  } = composerActions;
+
+  const editingMessageId = useCustomChatComposerSelector(
+    roomId,
+    source,
+    (state) => state.editingMessage?.id,
+  );
+  const savingEdit = useCustomChatComposerSelector(roomId, source, (state) => state.savingEdit);
+  const pendingMessages = useCustomChatComposerSelector(
+    roomId,
+    source,
+    (state) => state.pendingMessages,
+  );
 
   const [gifPrefs] = useGifPreferences();
   const gifsEnabled = areGifsEnabledFor(gifPrefs, "messenger");
@@ -78,8 +130,6 @@ export function CustomChat() {
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [knownViewerId, setKnownViewerId] = useState<string | null>(null);
 
-  const openRoomRef = useRef(roomId);
-  openRoomRef.current = roomId;
   const composerRef = useRef<HTMLDivElement>(null);
   const highlightedMessageId = hash.startsWith("#") ? hash.slice(1) : "";
 
@@ -149,10 +199,24 @@ export function CustomChat() {
 
   const view = roomQuery.data;
   const room = isNotFound ? undefined : view?.room;
-  const runningAgents = view?.running_agents ?? [];
+  const runningAgents = view?.running_agents ?? EMPTY_STRINGS;
   const pendingQuestions = view?.pending_questions ?? [];
-  const syncErrors = view?.sync_errors ?? [];
+  const syncErrors = view?.sync_errors ?? EMPTY_STRINGS;
   const effectiveViewerId = view?.viewer_id ?? knownViewerId;
+
+  // Stabilize collections across polls and WS pushes so unchanged CustomChatMessageRow items keep
+  // their exact object references and skip re-rendering.
+  const stableMessages = useStableList(room?.messages ?? EMPTY_MESSAGES, (msg) => msg.id);
+  const stableParticipants = useStableList(
+    room?.participants ?? EMPTY_PARTICIPANTS,
+    participantKey,
+  );
+  const stableViewerSiblings = useStableList(view?.viewer_siblings ?? EMPTY_STRINGS, (id) => id);
+
+  const roomMessagesRef = useRef<readonly CustomChatMessage[]>(stableMessages);
+  roomMessagesRef.current = stableMessages;
+
+  const refetchRoom = useCallback(() => roomQuery.refetch(), [roomQuery.refetch]);
 
   const actions = useCustomChatRoomActions({
     roomId,
@@ -160,7 +224,7 @@ export function CustomChat() {
     room,
     runningAgents,
     effectiveViewerId,
-    refetchRoom: () => roomQuery.refetch(),
+    refetchRoom,
     discardComposer,
     setSendError,
   });
@@ -207,7 +271,7 @@ export function CustomChat() {
     });
   }, [room?.id, source, highlightedMessageId]);
 
-  const latestRoomMessage = room?.messages[room.messages.length - 1];
+  const latestRoomMessage = stableMessages[stableMessages.length - 1];
   const currentRoomUnread = room ? roomUnread(room.id, source) : 0;
   const lastMarkedRoomRef = useRef<string>("");
 
@@ -249,8 +313,8 @@ export function CustomChat() {
   ]);
 
   const followsLatest = useLinkedMessageScroll({
-    link: room?.messages.some((msg) => msg.id === highlightedMessageId)
-      ? `${source ?? ""}:${room.id}#${highlightedMessageId}`
+    link: stableMessages.some((msg) => msg.id === highlightedMessageId)
+      ? `${source ?? ""}:${room?.id ?? ""}#${highlightedMessageId}`
       : "",
     settled: roomQuery.isFetchedAfterMount,
     scroll: () =>
@@ -269,17 +333,13 @@ export function CustomChat() {
     });
   }, []);
 
-  const mentions = useCustomChatMentions({
-    roomId,
-    source,
-    room,
-    draft,
-    setDraft,
-    composerRef,
-    focusComposer,
+  const roomMentions = useCustomChatRoomMentions({
+    participants: stableParticipants,
     profilesById: participants.profilesById,
     effectiveViewerId,
     askingUser,
+    setDraft,
+    focusComposer,
   });
 
   const agentsByKey = useMemo(
@@ -287,64 +347,94 @@ export function CustomChat() {
     [newChatAgents],
   );
 
-  function startReplyTo(msg: CustomChatMessage) {
-    setReplyingTo(msg);
-    focusComposer();
-  }
+  const startReplyTo = useCallback(
+    (msg: CustomChatMessage) => {
+      setReplyingTo(msg);
+      focusComposer();
+    },
+    [setReplyingTo, focusComposer],
+  );
 
-  function startEditMessage(msg: CustomChatMessage) {
-    startEditing(msg);
-    mentions.setCaretOffset(msg.text.length);
-    focusComposerEnd();
-  }
-
-  function appendDraftText(text: string) {
-    setDraft((current) => {
-      const next = [current.trimEnd(), text.trim()].filter(Boolean).join(" ");
-      // The draft stays that of this room, but the caret is that of the room on the page: a spoken
-      // reply can be refused after another one was opened.
-      if (openRoomRef.current === roomId) mentions.setCaretOffset(next.length);
-      return next;
-    });
-  }
-
-  function handleInsertEmoji(emoji: string) {
-    setDraft((current) => {
-      const pos = Math.max(0, Math.min(mentions.caretOffset, current.length));
-      const next = `${current.slice(0, pos)}${emoji}${current.slice(pos)}`;
-      if (openRoomRef.current === roomId) mentions.setCaretOffset(pos + emoji.length);
-      return next;
-    });
-  }
-
-  function handleSelectSticker(sticker: MessengerSticker) {
-    void sendSticker(stickerToken(sticker.id)).catch(() => {});
-  }
-
-  function handleSelectGif(gif: GifItem, mode: GifSendBehavior) {
-    const markdown = gifMarkdown(gif);
-    if (mode === "send" && !editingMessage) {
-      void sendSticker(markdown).catch(() => {});
-      return;
-    }
-    setDraft((current) => {
-      const pos = Math.max(0, Math.min(mentions.caretOffset, current.length));
-      const needsLeadSpace = pos > 0 && !/\s$/.test(current.slice(0, pos));
-      const snippet = `${needsLeadSpace ? " " : ""}${markdown}`;
-      const next = `${current.slice(0, pos)}${snippet}${current.slice(pos)}`;
-      if (openRoomRef.current === roomId) mentions.setCaretOffset(pos + snippet.length);
-      return next;
-    });
-  }
-
-  const handleComposerSend = useCallback(
-    (message: string) => send(message, { fromComposer: true }),
-    [send],
+  const startEditMessage = useCallback(
+    (msg: CustomChatMessage) => {
+      startEditing(msg);
+      focusComposerEnd();
+    },
+    [startEditing, focusComposerEnd],
   );
 
   const handleSnippetSend = useCallback(
     (message: string) => send(message, { fromComposer: false }),
     [send],
+  );
+
+  const handleToggleReaction = useCallback(
+    (id: string, emoji: string) => {
+      void actions.handleToggleReaction(id, emoji);
+    },
+    [actions.handleToggleReaction],
+  );
+
+  const handleStopRunningAgents = useCallback(() => {
+    void actions.handleStopRunningAgents();
+  }, [actions.handleStopRunningAgents]);
+
+  const handleSaveTitle = useCallback(
+    (next: string) => {
+      void actions.handleSaveTitle(next);
+    },
+    [actions.handleSaveTitle],
+  );
+
+  const handleRefreshRoom = useCallback(() => {
+    void refetchRoom();
+  }, [refetchRoom]);
+
+  const handleToggleHidden = useCallback(() => {
+    void actions.handleToggleHidden();
+  }, [actions.handleToggleHidden]);
+
+  const handleDeleteRoom = useCallback(() => {
+    void actions.handleDeleteRoom();
+  }, [actions.handleDeleteRoom]);
+
+  const handleToggleParticipantRef = useRef(participants.handleToggleParticipant);
+  handleToggleParticipantRef.current = participants.handleToggleParticipant;
+  const handleToggleParticipant = useCallback((p: CustomChatParticipant) => {
+    void handleToggleParticipantRef.current(p);
+  }, []);
+
+  const visiblePending = useMemo(
+    () =>
+      visiblePendingMessages(stableMessages, pendingMessages, {
+        viewerId: effectiveViewerId,
+        viewerSiblings: stableViewerSiblings,
+        source,
+        askingUser,
+      }),
+    [stableMessages, pendingMessages, effectiveViewerId, stableViewerSiblings, source, askingUser],
+  );
+
+  const pendingDisplayRows = useMemo(
+    () =>
+      visiblePending.map((pending) => ({
+        pending,
+        msg: pendingToDisplayMessage(pending, effectiveViewerId, source),
+      })),
+    [visiblePending, effectiveViewerId, source],
+  );
+
+  const currentParticipantKeys = useMemo(
+    () => new Set(stableParticipants.map((p) => participantKey(p))),
+    [stableParticipants],
+  );
+
+  const pendingQuestionByAgentKey = useMemo(
+    () =>
+      new Map(
+        pendingQuestions.map((pq) => [agentRunningKey(pq.agent, pq.source).toLowerCase(), pq]),
+      ),
+    [pendingQuestions],
   );
 
   if (!roomId) {
@@ -384,11 +474,7 @@ export function CustomChat() {
     );
   }
 
-  const currentParticipantKeys = new Set(room.participants.map((p) => participantKey(p)));
-  const pendingQuestionByAgentKey = new Map(
-    pendingQuestions.map((pq) => [agentRunningKey(pq.agent, pq.source).toLowerCase(), pq]),
-  );
-  const roomAgents = room.participants.filter((p) => p.kind === "agent");
+  const roomAgents = stableParticipants.filter((p) => p.kind === "agent");
   const isDirectUserChat = Boolean(directUserInfo);
   const directUser = directUserInfo?.participant;
   const directUserNode = directUser
@@ -406,6 +492,8 @@ export function CustomChat() {
         (key) => key.toLowerCase() === agentRunningKey(link.agent, link.source).toLowerCase(),
       ),
     );
+  const hasAnyMessages = stableMessages.length > 0 || pendingDisplayRows.length > 0;
+  const dragBlocked = Boolean(editingMessageId) || savingEdit || voiceBusy;
 
   return (
     <main
@@ -413,24 +501,14 @@ export function CustomChat() {
       aria-label={roomDisplayTitle}
       className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col"
       onDragEnter={(event) => {
-        if (
-          editingMessage ||
-          sending ||
-          voiceBusy ||
-          !Array.from(event.dataTransfer.types).includes("Files")
-        ) {
+        if (dragBlocked || !Array.from(event.dataTransfer.types).includes("Files")) {
           return;
         }
         dragDepthRef.current += 1;
         setDraggingFiles(true);
       }}
       onDragOver={(event) => {
-        if (
-          editingMessage ||
-          sending ||
-          voiceBusy ||
-          !Array.from(event.dataTransfer.types).includes("Files")
-        ) {
+        if (dragBlocked || !Array.from(event.dataTransfer.types).includes("Files")) {
           return;
         }
         event.preventDefault();
@@ -443,7 +521,7 @@ export function CustomChat() {
       onDrop={(event) => {
         dragDepthRef.current = 0;
         setDraggingFiles(false);
-        if (event.defaultPrevented || editingMessage || sending || voiceBusy) return;
+        if (event.defaultPrevented || dragBlocked) return;
         if (event.dataTransfer.files.length > 0) {
           event.preventDefault();
           addFiles(Array.from(event.dataTransfer.files));
@@ -489,14 +567,14 @@ export function CustomChat() {
         fleetUsersStatus={participants.fleetUsersStatus}
         onSetManagingParticipants={participants.setManagingParticipants}
         onParticipantSearchChange={participants.setParticipantSearch}
-        onToggleParticipant={(p) => void participants.handleToggleParticipant(p)}
-        onInsertMentionHandle={mentions.insertMentionHandle}
-        onStopRunningAgents={() => void actions.handleStopRunningAgents()}
-        onSaveTitle={(next) => void actions.handleSaveTitle(next)}
+        onToggleParticipant={handleToggleParticipant}
+        onInsertMentionHandle={roomMentions.insertMentionHandle}
+        onStopRunningAgents={handleStopRunningAgents}
+        onSaveTitle={handleSaveTitle}
         onCopyLink={actions.flashCopied}
-        onRefreshRoom={() => void roomQuery.refetch()}
-        onToggleHidden={() => void actions.handleToggleHidden()}
-        onDeleteRoom={() => void actions.handleDeleteRoom()}
+        onRefreshRoom={handleRefreshRoom}
+        onToggleHidden={handleToggleHidden}
+        onDeleteRoom={handleDeleteRoom}
       />
 
       <CustomChatBanners
@@ -504,7 +582,7 @@ export function CustomChat() {
         escalationId={room.escalation_id}
         showRefreshError={roomQuery.isError && !isNotFound}
         roomErrorText={roomErrorText}
-        onRetryRefresh={() => void roomQuery.refetch()}
+        onRetryRefresh={handleRefreshRoom}
         syncErrors={syncErrors}
         pendingQuestions={pendingQuestions}
       />
@@ -519,7 +597,7 @@ export function CustomChat() {
         aria-live="off"
         contentClassName="mx-auto w-full max-w-4xl gap-0 px-1 py-4 sm:px-3"
       >
-        {room.messages.length === 0 ? (
+        {!hasAnyMessages ? (
           <div className="border-border/70 bg-muted/20 mx-3 my-8 rounded-xl border border-dashed p-6 text-center">
             {directUser && directUserInfo ? (
               <UserAvatar
@@ -541,7 +619,7 @@ export function CustomChat() {
             <p className="text-sm font-medium">{roomDisplayTitle}</p>
             <p className="text-muted-foreground mt-1 text-xs">
               {roomAgents.length > 0
-                ? roomReplyRuleHint(room.participants)
+                ? roomReplyRuleHint(stableParticipants)
                 : "No messages yet. Say hello!"}
             </p>
             {roomAgents.length > 1 && (
@@ -549,18 +627,18 @@ export function CustomChat() {
                 <button
                   type="button"
                   className="border-border bg-background hover:bg-accent rounded-full border px-2.5 py-1 text-xs font-medium"
-                  onClick={() => mentions.insertMentionHandle("all")}
+                  onClick={() => roomMentions.insertMentionHandle("all")}
                 >
                   Ask @all
                 </button>
                 {roomAgents.map((a) => {
-                  const handle = participantMentionHandle(a, room.participants);
+                  const handle = participantMentionHandle(a, stableParticipants);
                   return (
                     <button
                       key={participantKey(a)}
                       type="button"
                       className="border-border bg-background hover:bg-accent rounded-full border px-2.5 py-1 text-xs font-medium"
-                      onClick={() => mentions.insertMentionHandle(handle)}
+                      onClick={() => roomMentions.insertMentionHandle(handle)}
                     >
                       Ask @{handle}
                     </button>
@@ -570,42 +648,90 @@ export function CustomChat() {
             )}
           </div>
         ) : (
-          room.messages.map((msg, index) => (
-            <CustomChatMessageRow
-              key={msg.id}
-              msg={msg}
-              prevMsg={index > 0 ? room.messages[index - 1] : undefined}
-              index={index}
-              room={room}
-              source={source}
-              roomUrl={roomUrl}
-              roomDisplayTitle={roomDisplayTitle}
-              isDirectUserChat={isDirectUserChat}
-              effectiveViewerId={effectiveViewerId}
-              viewerSiblings={view?.viewer_siblings}
-              askingUser={askingUser}
-              agentsByKey={agentsByKey}
-              profilesById={participants.profilesById}
-              localAvatarFallback={participants.localAvatarFallback}
-              markdownMentions={mentions.markdownMentions}
-              highlightedMentionHandles={mentions.highlightedMentionHandles}
-              editingMessageId={editingMessage?.id}
-              highlightedMessageId={highlightedMessageId}
-              flashedMessageId={actions.flashedMessageId}
-              reactingMessageId={actions.reactingMessageId}
-              copiedKey={actions.copiedKey}
-              autoEmbedGifUrls={gifPrefs.autoEmbedUrls}
-              onSetReactingMessageId={actions.setReactingMessageId}
-              onToggleReaction={(id, emoji) => void actions.handleToggleReaction(id, emoji)}
-              onStartReplyTo={startReplyTo}
-              onStartEditMessage={startEditMessage}
-              onScrollToMessage={actions.scrollToMessage}
-              onInsertMentionHandle={mentions.insertMentionHandle}
-              onFlashCopied={actions.flashCopied}
-              onSnippetSend={handleSnippetSend}
-              onUpdateModelContext={setAppContext}
-            />
-          ))
+          <>
+            {stableMessages.map((msg, index) => (
+              <CustomChatMessageRow
+                key={msg.id}
+                msg={msg}
+                prevMsg={index > 0 ? stableMessages[index - 1] : undefined}
+                index={index}
+                participants={stableParticipants}
+                source={source}
+                roomUrl={roomUrl}
+                roomDisplayTitle={roomDisplayTitle}
+                isDirectUserChat={isDirectUserChat}
+                effectiveViewerId={effectiveViewerId}
+                viewerSiblings={stableViewerSiblings}
+                askingUser={askingUser}
+                agentsByKey={agentsByKey}
+                profilesById={participants.profilesById}
+                localAvatarFallback={participants.localAvatarFallback}
+                markdownMentions={roomMentions.markdownMentions}
+                highlightedMentionHandles={roomMentions.highlightedMentionHandles}
+                isEditing={editingMessageId === msg.id}
+                isHighlighted={
+                  highlightedMessageId === msg.id || actions.flashedMessageId === msg.id
+                }
+                isReacting={actions.reactingMessageId === msg.id}
+                copiedAction={copiedActionForMessage(actions.copiedKey, msg.id)}
+                autoEmbedGifUrls={gifPrefs.autoEmbedUrls}
+                onSetReactingMessageId={actions.setReactingMessageId}
+                onToggleReaction={handleToggleReaction}
+                onStartReplyTo={startReplyTo}
+                onStartEditMessage={startEditMessage}
+                onScrollToMessage={actions.scrollToMessage}
+                onInsertMentionHandle={roomMentions.insertMentionHandle}
+                onFlashCopied={actions.flashCopied}
+                onSnippetSend={handleSnippetSend}
+                onUpdateModelContext={setAppContext}
+              />
+            ))}
+            {pendingDisplayRows.map(({ pending, msg }, pendingIndex) => {
+              const prevMsg =
+                pendingIndex > 0
+                  ? pendingDisplayRows[pendingIndex - 1]!.msg
+                  : stableMessages[stableMessages.length - 1];
+              return (
+                <CustomChatMessageRow
+                  key={pending.clientId}
+                  msg={msg}
+                  prevMsg={prevMsg}
+                  index={stableMessages.length + pendingIndex}
+                  participants={stableParticipants}
+                  source={source}
+                  roomUrl={roomUrl}
+                  roomDisplayTitle={roomDisplayTitle}
+                  isDirectUserChat={isDirectUserChat}
+                  effectiveViewerId={effectiveViewerId}
+                  viewerSiblings={stableViewerSiblings}
+                  askingUser={askingUser}
+                  agentsByKey={agentsByKey}
+                  profilesById={participants.profilesById}
+                  localAvatarFallback={participants.localAvatarFallback}
+                  markdownMentions={roomMentions.markdownMentions}
+                  highlightedMentionHandles={roomMentions.highlightedMentionHandles}
+                  isEditing={false}
+                  isHighlighted={false}
+                  isReacting={false}
+                  copiedAction={null}
+                  autoEmbedGifUrls={gifPrefs.autoEmbedUrls}
+                  deliveryStatus={pending.status}
+                  deliveryError={pending.error}
+                  onRetryPending={retryPendingMessage}
+                  onDismissPending={dismissPendingMessage}
+                  onSetReactingMessageId={actions.setReactingMessageId}
+                  onToggleReaction={handleToggleReaction}
+                  onStartReplyTo={startReplyTo}
+                  onStartEditMessage={startEditMessage}
+                  onScrollToMessage={actions.scrollToMessage}
+                  onInsertMentionHandle={roomMentions.insertMentionHandle}
+                  onFlashCopied={actions.flashCopied}
+                  onSnippetSend={handleSnippetSend}
+                  onUpdateModelContext={setAppContext}
+                />
+              );
+            })}
+          </>
         )}
 
         {runningAgents.length > 0 && (
@@ -629,7 +755,7 @@ export function CustomChat() {
                   className="h-6 gap-1 px-2 text-[11px]"
                   disabled={actions.stopping}
                   disabledReason="Stopping running agents…"
-                  onClick={() => void actions.handleStopRunningAgents()}
+                  onClick={handleStopRunningAgents}
                 >
                   <Square aria-hidden="true" className="size-2.5 fill-current" />
                   Stop
@@ -641,30 +767,21 @@ export function CustomChat() {
       </ChatThread>
 
       <CustomChatComposerDock
-        room={room}
+        roomId={roomId}
         source={source}
+        participants={stableParticipants}
+        profilesById={participants.profilesById}
         roomDisplayTitle={roomDisplayTitle}
+        roomMessagesRef={roomMessagesRef}
         composerRef={composerRef}
-        composer={composer}
         voiceBusy={voiceBusy}
         onVoiceBusyChange={setVoiceBusy}
         gifsEnabled={gifsEnabled}
-        filteredMentions={mentions.filteredMentions}
-        mentionIndex={mentions.mentionIndex}
-        onSetMentionIndex={mentions.setMentionIndex}
-        onApplyMention={mentions.applyMention}
-        onDismissMention={mentions.dismissActiveMention}
-        onSyncCaretFromDom={mentions.syncCaretFromDom}
         onFocusComposer={focusComposer}
         onStartEditMessage={startEditMessage}
-        onAppendDraftText={appendDraftText}
-        onInsertEmoji={handleInsertEmoji}
-        onSelectSticker={handleSelectSticker}
-        onSelectGif={handleSelectGif}
-        onComposerSend={handleComposerSend}
         onSnippetSend={handleSnippetSend}
         effectiveViewerId={effectiveViewerId}
-        viewerSiblings={view?.viewer_siblings}
+        viewerSiblings={stableViewerSiblings}
         askingUser={askingUser}
       />
     </main>

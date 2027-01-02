@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Link } from "react-router-dom";
 import {
   AlertCircle,
@@ -5,11 +6,15 @@ import {
   AtSign,
   Bot,
   Check,
+  Clock,
   Copy,
   Link2,
+  LoaderCircle,
   Pencil,
   Reply,
+  RotateCw,
   SmilePlus,
+  X,
 } from "lucide-react";
 
 import { cn } from "@design-system/ui";
@@ -26,13 +31,14 @@ import type { Agent } from "../../lib/app-chat";
 import { conversationHref } from "../../lib/app-chat-transcript";
 import { parseStandaloneGifMessage } from "../../lib/chat-gifs";
 import { copyText } from "../../lib/copy-text";
+import type { PendingCustomChatMessageStatus } from "../../lib/custom-chat-composer";
 import type { McpAppModelContext } from "../../lib/mcp-apps";
 import {
   agentRunningKey,
   isOwnCustomChatMessage,
   participantMentionHandle,
   type CustomChatMessage,
-  type CustomChatRoom,
+  type CustomChatParticipant,
 } from "../../lib/custom-chats";
 import {
   formatAgentReactorLabel,
@@ -58,43 +64,11 @@ import {
 } from "../../lib/messenger-stickers";
 import { resolveUserDisplay, type UserProfile } from "../../lib/user-profiles";
 
-export function CustomChatMessageRow({
-  msg,
-  prevMsg,
-  index,
-  room,
-  source,
-  roomUrl,
-  roomDisplayTitle,
-  isDirectUserChat,
-  effectiveViewerId,
-  viewerSiblings,
-  askingUser,
-  agentsByKey,
-  profilesById,
-  localAvatarFallback,
-  markdownMentions,
-  highlightedMentionHandles,
-  editingMessageId,
-  highlightedMessageId,
-  flashedMessageId,
-  reactingMessageId,
-  copiedKey,
-  autoEmbedGifUrls,
-  onSetReactingMessageId,
-  onToggleReaction,
-  onStartReplyTo,
-  onStartEditMessage,
-  onScrollToMessage,
-  onInsertMentionHandle,
-  onFlashCopied,
-  onSnippetSend,
-  onUpdateModelContext,
-}: {
+export interface CustomChatMessageRowProps {
   msg: CustomChatMessage;
   prevMsg: CustomChatMessage | undefined;
   index: number;
-  room: CustomChatRoom;
+  participants: readonly CustomChatParticipant[];
   source?: string;
   roomUrl: string;
   roomDisplayTitle: string;
@@ -107,12 +81,15 @@ export function CustomChatMessageRow({
   localAvatarFallback?: string;
   markdownMentions: readonly ChatMentionTarget[];
   highlightedMentionHandles: readonly string[];
-  editingMessageId?: string;
-  highlightedMessageId: string;
-  flashedMessageId: string | null;
-  reactingMessageId: string | null;
-  copiedKey: string | null;
+  isEditing: boolean;
+  isHighlighted: boolean;
+  isReacting: boolean;
+  copiedAction: "copy" | "link" | "ref" | null;
   autoEmbedGifUrls: boolean;
+  deliveryStatus?: PendingCustomChatMessageStatus;
+  deliveryError?: string;
+  onRetryPending?: (clientId: string) => void;
+  onDismissPending?: (clientId: string) => void;
   onSetReactingMessageId: (updater: (cur: string | null) => string | null) => void;
   onToggleReaction: (messageId: string, emoji: string) => void;
   onStartReplyTo: (msg: CustomChatMessage) => void;
@@ -122,7 +99,44 @@ export function CustomChatMessageRow({
   onFlashCopied: (key: string) => void;
   onSnippetSend: (message: string) => Promise<void> | void;
   onUpdateModelContext: (ctx: McpAppModelContext | null) => void;
-}) {
+}
+
+export const CustomChatMessageRow = memo(function CustomChatMessageRow({
+  msg,
+  prevMsg,
+  index,
+  participants,
+  source,
+  roomUrl,
+  roomDisplayTitle,
+  isDirectUserChat,
+  effectiveViewerId,
+  viewerSiblings,
+  askingUser,
+  agentsByKey,
+  profilesById,
+  localAvatarFallback,
+  markdownMentions,
+  highlightedMentionHandles,
+  isEditing,
+  isHighlighted,
+  isReacting,
+  copiedAction,
+  autoEmbedGifUrls,
+  deliveryStatus,
+  deliveryError,
+  onRetryPending,
+  onDismissPending,
+  onSetReactingMessageId,
+  onToggleReaction,
+  onStartReplyTo,
+  onStartEditMessage,
+  onScrollToMessage,
+  onInsertMentionHandle,
+  onFlashCopied,
+  onSnippetSend,
+  onUpdateModelContext,
+}: CustomChatMessageRowProps) {
   const showDayDivider =
     msg.at > 0 && (!prevMsg || prevMsg.at <= 0 || !sameCalendarDay(prevMsg.at, msg.at));
 
@@ -154,20 +168,26 @@ export function CustomChatMessageRow({
     );
   }
 
+  const isPending = deliveryStatus !== undefined;
+  const isInFlight = deliveryStatus === "queued" || deliveryStatus === "sending";
+  const isFailed = deliveryStatus === "failed";
+
   const grouped = !showDayDivider && shouldGroupWithPrevious(prevMsg, msg);
   const isAgent = msg.sender_kind === "agent";
-  const isOwnUser = isOwnCustomChatMessage(msg, {
-    viewerId: effectiveViewerId,
-    viewerSiblings,
-    source,
-    askingUser,
-  });
+  const isOwnUser =
+    isPending ||
+    isOwnCustomChatMessage(msg, {
+      viewerId: effectiveViewerId,
+      viewerSiblings,
+      source,
+      askingUser,
+    });
   const msgHandle = agentRunningKey(msg.sender_id, msg.sender_source);
   const effectiveAgentSource = msg.sender_source ?? source;
   const agentMeta = isAgent
     ? agentsByKey.get(agentRunningKey(msg.sender_id, effectiveAgentSource))
     : undefined;
-  const participantMatch = room.participants.find(
+  const participantMatch = participants.find(
     (p) =>
       p.kind === msg.sender_kind &&
       p.id.toLowerCase() === msg.sender_id.toLowerCase() &&
@@ -185,7 +205,7 @@ export function CustomChatMessageRow({
     !isAgent && resolvedSender?.username
       ? resolvedSender.username
       : participantMatch
-        ? participantMentionHandle(participantMatch, room.participants)
+        ? participantMentionHandle(participantMatch, participants)
         : msgHandle;
   const traceHref =
     isAgent && msg.run_id
@@ -196,9 +216,7 @@ export function CustomChatMessageRow({
         })
       : null;
   const msgLink = `${roomUrl}#${msg.id}`;
-  const isBeingEdited = editingMessageId === msg.id;
-  const isHighlighted =
-    highlightedMessageId === msg.id || flashedMessageId === msg.id || isBeingEdited;
+  const highlighted = isHighlighted || isEditing;
   const affectsMe = shouldHighlightMessageRow({
     isOwnUser,
     isDirectUserChat,
@@ -237,9 +255,11 @@ export function CustomChatMessageRow({
         data-slot="messenger-message"
         data-grouped={grouped ? "true" : "false"}
         data-own={isOwnUser ? "true" : "false"}
-        data-editing={isBeingEdited ? "true" : undefined}
+        data-editing={isEditing ? "true" : undefined}
+        data-delivery-status={deliveryStatus}
         data-affects-me={affectsMe ? "true" : undefined}
         onDoubleClick={(event) => {
+          if (isPending) return;
           if (window.getSelection()?.toString()) return;
           if (
             (event.target as HTMLElement | null)?.closest(
@@ -256,7 +276,7 @@ export function CustomChatMessageRow({
             ? "bg-amber-500/[0.04] hover:bg-amber-500/[0.07] shadow-[inset_2px_0_0_0_rgb(245_158_11/0.45)]"
             : "hover:bg-foreground/[0.035]",
           grouped ? "py-[3px]" : "mt-2.5 pt-1.5 pb-[3px] first:mt-0",
-          isHighlighted && "bg-primary/10 ring-1 ring-primary/40",
+          highlighted && "bg-primary/10 ring-1 ring-primary/40",
         )}
       >
         {/* 36px left avatar / hover-timestamp gutter */}
@@ -335,7 +355,10 @@ export function CustomChatMessageRow({
                 <time
                   dateTime={new Date(msg.at).toISOString()}
                   title={fullTime}
-                  className="text-muted-foreground/70 ml-auto shrink-0 font-mono text-[11px] leading-4 transition-opacity select-none group-focus-within/msg:opacity-0 group-hover/msg:opacity-0"
+                  className={cn(
+                    "text-muted-foreground/70 ml-auto shrink-0 font-mono text-[11px] leading-4 transition-opacity select-none",
+                    !isPending && "group-focus-within/msg:opacity-0 group-hover/msg:opacity-0",
+                  )}
                 >
                   {clock}
                 </time>
@@ -361,39 +384,102 @@ export function CustomChatMessageRow({
           )}
 
           {/* Message body */}
-          {sticker ? (
-            <MessengerStickerView sticker={sticker} />
-          ) : standaloneGif ? (
-            <ChatGifPlayer
-              url={resolveMarkdownImageSrc(
-                standaloneGif.url,
-                isOwnUser ? source : effectiveAgentSource,
+          <div className={cn(isInFlight && "opacity-75")}>
+            {sticker ? (
+              <MessengerStickerView sticker={sticker} />
+            ) : standaloneGif ? (
+              <ChatGifPlayer
+                url={resolveMarkdownImageSrc(
+                  standaloneGif.url,
+                  isOwnUser ? source : effectiveAgentSource,
+                )}
+                rawUrl={standaloneGif.url}
+                title={standaloneGif.title}
+                surface="messenger"
+                standalone
+              />
+            ) : emojiOnly ? (
+              <p data-slot="messenger-jumboji" className="my-0.5 text-4xl leading-snug select-text">
+                {msg.text.trim()}
+              </p>
+            ) : hasText ? (
+              <div className="text-foreground text-[14px] leading-[1.45] [&_img]:max-h-96 [&_img]:rounded-xl [&_img]:border [&_img]:border-border/40">
+                <ChatMarkdown
+                  source={isOwnUser ? source : effectiveAgentSource}
+                  allowSnippets={isAgent}
+                  gifSurface="messenger"
+                  mentions={markdownMentions}
+                  onMentionClick={onInsertMentionHandle}
+                  onSendMessage={isAgent ? onSnippetSend : undefined}
+                  onUpdateModelContext={isAgent ? onUpdateModelContext : undefined}
+                >
+                  {msg.text}
+                </ChatMarkdown>
+              </div>
+            ) : null}
+            {hasAttachments && (
+              <MessengerAttachments attachments={msg.attachments} source={source} />
+            )}
+          </div>
+
+          {isInFlight && (
+            <p
+              data-slot="messenger-delivery-status"
+              className="text-muted-foreground/80 mt-0.5 inline-flex items-center gap-1 text-[11px] select-none"
+            >
+              {deliveryStatus === "sending" ? (
+                <>
+                  <LoaderCircle
+                    aria-hidden="true"
+                    strokeWidth={1.5}
+                    className="size-3 shrink-0 motion-safe:animate-spin"
+                  />
+                  <span>Sending…</span>
+                </>
+              ) : (
+                <>
+                  <Clock aria-hidden="true" strokeWidth={1.5} className="size-3 shrink-0" />
+                  <span>Queued</span>
+                </>
               )}
-              rawUrl={standaloneGif.url}
-              title={standaloneGif.title}
-              surface="messenger"
-              standalone
-            />
-          ) : emojiOnly ? (
-            <p data-slot="messenger-jumboji" className="my-0.5 text-4xl leading-snug select-text">
-              {msg.text.trim()}
             </p>
-          ) : hasText ? (
-            <div className="text-foreground text-[14px] leading-[1.45] [&_img]:max-h-96 [&_img]:rounded-xl [&_img]:border [&_img]:border-border/40">
-              <ChatMarkdown
-                source={isOwnUser ? source : effectiveAgentSource}
-                allowSnippets={isAgent}
-                gifSurface="messenger"
-                mentions={markdownMentions}
-                onMentionClick={onInsertMentionHandle}
-                onSendMessage={isAgent ? onSnippetSend : undefined}
-                onUpdateModelContext={isAgent ? onUpdateModelContext : undefined}
-              >
-                {msg.text}
-              </ChatMarkdown>
+          )}
+
+          {isFailed && (
+            <div
+              role="alert"
+              data-slot="messenger-delivery-failed"
+              className="mt-1 flex flex-wrap items-center gap-2 text-xs"
+            >
+              <span className="text-destructive inline-flex items-center gap-1">
+                <AlertCircle aria-hidden="true" strokeWidth={1.5} className="size-3.5 shrink-0" />
+                <span>{deliveryError || "Message could not be sent."}</span>
+              </span>
+              {onRetryPending && (
+                <button
+                  type="button"
+                  data-slot="messenger-retry-pending"
+                  className="text-foreground hover:bg-accent inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors"
+                  onClick={() => onRetryPending(msg.id)}
+                >
+                  <RotateCw aria-hidden="true" strokeWidth={1.5} className="size-3" />
+                  <span>Retry</span>
+                </button>
+              )}
+              {onDismissPending && (
+                <button
+                  type="button"
+                  data-slot="messenger-dismiss-pending"
+                  className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors"
+                  onClick={() => onDismissPending(msg.id)}
+                >
+                  <X aria-hidden="true" strokeWidth={1.5} className="size-3" />
+                  <span>Dismiss</span>
+                </button>
+              )}
             </div>
-          ) : null}
-          {hasAttachments && <MessengerAttachments attachments={msg.attachments} source={source} />}
+          )}
+
           {msg.edited_at && (
             <span
               data-slot="messenger-message-edited"
@@ -422,7 +508,7 @@ export function CustomChatMessageRow({
                   .map((userId) => {
                     const parsedAgent = parseAgentReactorId(userId);
                     if (parsedAgent) {
-                      const agentParticipant = room.participants.find(
+                      const agentParticipant = participants.find(
                         (p) =>
                           p.kind === "agent" &&
                           p.id.trim().toLowerCase() === parsedAgent.id.toLowerCase() &&
@@ -442,7 +528,7 @@ export function CustomChatMessageRow({
                     const lower = userId.trim().toLowerCase();
                     if (viewerLower && lower === viewerLower) return "You";
                     const profile = profilesById.get(lower);
-                    const participant = room.participants.find(
+                    const participant = participants.find(
                       (p) => p.kind === "user" && p.id.trim().toLowerCase() === lower,
                     );
                     return resolveUserDisplay(userId, participant?.label || userId, profile)
@@ -496,157 +582,159 @@ export function CustomChatMessageRow({
           )}
         </div>
 
-        {/* Floating hover action toolbar (zero layout height at rest) */}
-        <div
-          data-slot="messenger-message-actions"
-          className={cn(
-            "bg-popover/95 border-border/80 absolute top-1 right-2.5 z-10 flex items-center gap-0.5 rounded-lg border px-1 py-0.5 text-[11px] shadow-sm backdrop-blur-sm transition-opacity",
-            reactingMessageId === msg.id
-              ? "pointer-events-auto z-30 opacity-100"
-              : "pointer-events-none opacity-0 group-focus-within/msg:pointer-events-auto group-focus-within/msg:opacity-100 group-hover/msg:pointer-events-auto group-hover/msg:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100",
-          )}
-        >
-          <div className="relative">
+        {/* Floating hover action toolbar (zero layout height at rest; omitted for unsent pending items) */}
+        {!isPending && (
+          <div
+            data-slot="messenger-message-actions"
+            className={cn(
+              "bg-popover/95 border-border/80 absolute top-1 right-2.5 z-10 flex items-center gap-0.5 rounded-lg border px-1 py-0.5 text-[11px] shadow-sm backdrop-blur-sm transition-opacity",
+              isReacting
+                ? "pointer-events-auto z-30 opacity-100"
+                : "pointer-events-none opacity-0 group-focus-within/msg:pointer-events-auto group-focus-within/msg:opacity-100 group-hover/msg:pointer-events-auto group-hover/msg:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100",
+            )}
+          >
+            <div className="relative">
+              <button
+                type="button"
+                title="Add reaction"
+                aria-label="Add reaction"
+                aria-expanded={isReacting}
+                data-slot="messenger-react-trigger"
+                className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex size-6 items-center justify-center rounded transition-colors"
+                onClick={() => onSetReactingMessageId((cur) => (cur === msg.id ? null : msg.id))}
+              >
+                <SmilePlus aria-hidden="true" className="size-3.5" />
+              </button>
+              {isReacting && (
+                <MessageReactionPicker
+                  placement={index < 2 ? "bottom" : "top"}
+                  activeEmojis={
+                    new Set(
+                      (msg.reactions ?? [])
+                        .filter((r) => {
+                          const viewerLower = (effectiveViewerId || (source ? "" : "local"))
+                            .trim()
+                            .toLowerCase();
+                          return (
+                            Boolean(viewerLower) &&
+                            r.users.some(
+                              (u) => !isAgentReactorId(u) && u.trim().toLowerCase() === viewerLower,
+                            )
+                          );
+                        })
+                        .map((r) => r.emoji),
+                    )
+                  }
+                  onSelect={(emoji) => onToggleReaction(msg.id, emoji)}
+                  onClose={() => onSetReactingMessageId((cur) => (cur === msg.id ? null : cur))}
+                />
+              )}
+            </div>
             <button
               type="button"
-              title="Add reaction"
-              aria-label="Add reaction"
-              aria-expanded={reactingMessageId === msg.id}
-              data-slot="messenger-react-trigger"
-              className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex size-6 items-center justify-center rounded transition-colors"
-              onClick={() => onSetReactingMessageId((cur) => (cur === msg.id ? null : msg.id))}
+              title="Reply"
+              aria-label="Reply to message"
+              className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-1 rounded px-1.5 transition-colors"
+              onClick={() => onStartReplyTo(msg)}
             >
-              <SmilePlus aria-hidden="true" className="size-3.5" />
+              <Reply aria-hidden="true" className="size-3" />
+              <span className="hidden sm:inline">Reply</span>
             </button>
-            {reactingMessageId === msg.id && (
-              <MessageReactionPicker
-                placement={index < 2 ? "bottom" : "top"}
-                activeEmojis={
-                  new Set(
-                    (msg.reactions ?? [])
-                      .filter((r) => {
-                        const viewerLower = (effectiveViewerId || (source ? "" : "local"))
-                          .trim()
-                          .toLowerCase();
-                        return (
-                          Boolean(viewerLower) &&
-                          r.users.some(
-                            (u) => !isAgentReactorId(u) && u.trim().toLowerCase() === viewerLower,
-                          )
-                        );
-                      })
-                      .map((r) => r.emoji),
-                  )
-                }
-                onSelect={(emoji) => onToggleReaction(msg.id, emoji)}
-                onClose={() => onSetReactingMessageId((cur) => (cur === msg.id ? null : cur))}
-              />
+            {isOwnUser && !sticker && (
+              <button
+                type="button"
+                title="Edit message"
+                aria-label="Edit message"
+                className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-1 rounded px-1.5 transition-colors"
+                onClick={() => onStartEditMessage(msg)}
+              >
+                <Pencil aria-hidden="true" className="size-3" />
+                <span className="hidden sm:inline">Edit</span>
+              </button>
+            )}
+            {hasText && (
+              <button
+                type="button"
+                title="Copy message"
+                aria-label="Copy message"
+                className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex size-6 items-center justify-center rounded transition-colors"
+                onClick={() => {
+                  void copyText(msg.text);
+                  onFlashCopied(`copy:${msg.id}`);
+                }}
+              >
+                {copiedAction === "copy" ? (
+                  <Check aria-hidden="true" className="size-3 text-emerald-500" />
+                ) : (
+                  <Copy aria-hidden="true" className="size-3" />
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              title="Copy link to message"
+              aria-label="Copy link to message"
+              className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex size-6 items-center justify-center rounded transition-colors"
+              onClick={() => {
+                void copyText(msgLink);
+                onFlashCopied(`link:${msg.id}`);
+              }}
+            >
+              {copiedAction === "link" ? (
+                <Check aria-hidden="true" className="size-3 text-emerald-500" />
+              ) : (
+                <Link2 aria-hidden="true" className="size-3" />
+              )}
+            </button>
+            {!isOwnUser && (
+              <button
+                type="button"
+                title={`Mention @${replyHandle}`}
+                aria-label={`Mention @${replyHandle}`}
+                className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex size-6 items-center justify-center rounded transition-colors"
+                onClick={() => onInsertMentionHandle(replyHandle)}
+              >
+                <AtSign aria-hidden="true" className="size-3" />
+              </button>
+            )}
+            {isAgent && msg.run_id && (
+              <button
+                type="button"
+                title="Copy ADI chat reference"
+                aria-label="Copy ADI chat reference"
+                className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-1 rounded px-1.5 transition-colors"
+                onClick={() => {
+                  void copyAdiRef({
+                    kind: "chat",
+                    agent: msg.sender_id,
+                    runId: msg.run_id!,
+                    ...(effectiveAgentSource ? { source: effectiveAgentSource } : {}),
+                    label: `${msg.sender_label} · ${roomDisplayTitle}`,
+                  });
+                  onFlashCopied(`ref:${msg.id}`);
+                }}
+              >
+                {copiedAction === "ref" ? (
+                  <Check aria-hidden="true" className="size-3 text-emerald-500" />
+                ) : (
+                  <Copy aria-hidden="true" className="size-3 opacity-75" />
+                )}
+                <span>Ref</span>
+              </button>
+            )}
+            {traceHref && (
+              <Link
+                to={traceHref}
+                title="Open agent trace"
+                className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-0.5 rounded px-1.5 transition-colors"
+              >
+                <span>Trace</span>
+                <ArrowUpRight aria-hidden="true" className="size-3" />
+              </Link>
             )}
           </div>
-          <button
-            type="button"
-            title="Reply"
-            aria-label="Reply to message"
-            className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-1 rounded px-1.5 transition-colors"
-            onClick={() => onStartReplyTo(msg)}
-          >
-            <Reply aria-hidden="true" className="size-3" />
-            <span className="hidden sm:inline">Reply</span>
-          </button>
-          {isOwnUser && !sticker && (
-            <button
-              type="button"
-              title="Edit message"
-              aria-label="Edit message"
-              className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-1 rounded px-1.5 transition-colors"
-              onClick={() => onStartEditMessage(msg)}
-            >
-              <Pencil aria-hidden="true" className="size-3" />
-              <span className="hidden sm:inline">Edit</span>
-            </button>
-          )}
-          {hasText && (
-            <button
-              type="button"
-              title="Copy message"
-              aria-label="Copy message"
-              className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex size-6 items-center justify-center rounded transition-colors"
-              onClick={() => {
-                void copyText(msg.text);
-                onFlashCopied(`copy:${msg.id}`);
-              }}
-            >
-              {copiedKey === `copy:${msg.id}` ? (
-                <Check aria-hidden="true" className="size-3 text-emerald-500" />
-              ) : (
-                <Copy aria-hidden="true" className="size-3" />
-              )}
-            </button>
-          )}
-          <button
-            type="button"
-            title="Copy link to message"
-            aria-label="Copy link to message"
-            className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex size-6 items-center justify-center rounded transition-colors"
-            onClick={() => {
-              void copyText(msgLink);
-              onFlashCopied(`link:${msg.id}`);
-            }}
-          >
-            {copiedKey === `link:${msg.id}` ? (
-              <Check aria-hidden="true" className="size-3 text-emerald-500" />
-            ) : (
-              <Link2 aria-hidden="true" className="size-3" />
-            )}
-          </button>
-          {!isOwnUser && (
-            <button
-              type="button"
-              title={`Mention @${replyHandle}`}
-              aria-label={`Mention @${replyHandle}`}
-              className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex size-6 items-center justify-center rounded transition-colors"
-              onClick={() => onInsertMentionHandle(replyHandle)}
-            >
-              <AtSign aria-hidden="true" className="size-3" />
-            </button>
-          )}
-          {isAgent && msg.run_id && (
-            <button
-              type="button"
-              title="Copy ADI chat reference"
-              aria-label="Copy ADI chat reference"
-              className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-1 rounded px-1.5 transition-colors"
-              onClick={() => {
-                void copyAdiRef({
-                  kind: "chat",
-                  agent: msg.sender_id,
-                  runId: msg.run_id!,
-                  ...(effectiveAgentSource ? { source: effectiveAgentSource } : {}),
-                  label: `${msg.sender_label} · ${roomDisplayTitle}`,
-                });
-                onFlashCopied(`ref:${msg.id}`);
-              }}
-            >
-              {copiedKey === `ref:${msg.id}` ? (
-                <Check aria-hidden="true" className="size-3 text-emerald-500" />
-              ) : (
-                <Copy aria-hidden="true" className="size-3 opacity-75" />
-              )}
-              <span>Ref</span>
-            </button>
-          )}
-          {traceHref && (
-            <Link
-              to={traceHref}
-              title="Open agent trace"
-              className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-0.5 rounded px-1.5 transition-colors"
-            >
-              <span>Trace</span>
-              <ArrowUpRight aria-hidden="true" className="size-3" />
-            </Link>
-          )}
-        </div>
+        )}
       </article>
     </div>
   );
-}
+});

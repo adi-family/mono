@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
   ArrowLeft,
@@ -47,7 +47,7 @@ import type { CandidateParticipantItem } from "./useCustomChatParticipants";
 const MENU_ITEM_CLASS =
   "hover:bg-accent focus:bg-accent flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs outline-none disabled:opacity-50";
 
-export function CustomChatHeader({
+export const CustomChatHeader = memo(function CustomChatHeader({
   room,
   source,
   roomDisplayTitle,
@@ -567,4 +567,4 @@ export function CustomChatHeader({
       )}
     </header>
   );
-}
+});

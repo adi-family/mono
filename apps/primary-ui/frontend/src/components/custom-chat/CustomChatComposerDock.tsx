@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { AppWindow, Bot, ImagePlay, Pencil, Reply, Smile, User, Users, X } from "lucide-react";
 
 import { Button, ChatComposer, cn } from "@design-system/ui";
@@ -7,89 +7,65 @@ import { ChatMicrophone } from "../ChatMicrophone";
 import { MessengerMediaPicker, type MessengerMediaPickerTab } from "../MessengerMediaPicker";
 import { RichComposerInput } from "../RichComposerInput";
 import { UserAvatar } from "../UserAvatar";
-import { type GifItem } from "../../lib/chat-gifs";
-import type { useCustomChatComposer } from "../../lib/custom-chat-composer";
+import { gifMarkdown, type GifItem } from "../../lib/chat-gifs";
+import { useCustomChatComposer } from "../../lib/custom-chat-composer";
 import {
   formatAttachmentsPreview,
   isOwnCustomChatMessage,
   roomReplyRuleHint,
   type CustomChatMessage,
-  type CustomChatRoom,
+  type CustomChatParticipant,
 } from "../../lib/custom-chats";
 import type { GifSendBehavior } from "../../lib/gif-preferences";
 import { replyPreviewText, senderAccent, senderAccentKey } from "../../lib/messenger-format";
 import {
   formatMessengerPreview,
   parseStickerMessage,
+  stickerToken,
   type MessengerSticker,
 } from "../../lib/messenger-stickers";
+import type { UserProfile } from "../../lib/user-profiles";
 import { renderRoomMessagesContext } from "../../lib/voice-realtime";
-import type { MentionOption } from "./useCustomChatMentions";
+import { useCustomChatMentionAutocomplete } from "./useCustomChatMentions";
 
-type ComposerState = ReturnType<typeof useCustomChatComposer>;
-
-export function CustomChatComposerDock({
-  room,
-  source,
-  roomDisplayTitle,
-  composerRef,
-  composer,
-  voiceBusy,
-  onVoiceBusyChange,
-  gifsEnabled,
-  filteredMentions,
-  mentionIndex,
-  onSetMentionIndex,
-  onApplyMention,
-  onDismissMention,
-  onSyncCaretFromDom,
-  onFocusComposer,
-  onStartEditMessage,
-  onAppendDraftText,
-  onInsertEmoji,
-  onSelectSticker,
-  onSelectGif,
-  onComposerSend,
-  onSnippetSend,
-  effectiveViewerId,
-  viewerSiblings,
-  askingUser,
-}: {
-  room: CustomChatRoom;
+export interface CustomChatComposerDockProps {
+  roomId: string;
   source?: string;
+  participants: readonly CustomChatParticipant[];
+  profilesById: ReadonlyMap<string, UserProfile>;
   roomDisplayTitle: string;
+  roomMessagesRef: RefObject<readonly CustomChatMessage[]>;
   composerRef: RefObject<HTMLDivElement | null>;
-  composer: ComposerState;
   voiceBusy: boolean;
   onVoiceBusyChange: (busy: boolean) => void;
   gifsEnabled: boolean;
-  filteredMentions: readonly MentionOption[];
-  mentionIndex: number;
-  onSetMentionIndex: (updater: (i: number) => number) => void;
-  onApplyMention: (option: MentionOption) => void;
-  onDismissMention: () => void;
-  onSyncCaretFromDom: () => void;
   onFocusComposer: () => void;
   onStartEditMessage: (msg: CustomChatMessage) => void;
-  onAppendDraftText: (text: string) => void;
-  onInsertEmoji: (emoji: string) => void;
-  onSelectSticker: (sticker: MessengerSticker) => void;
-  onSelectGif: (gif: GifItem, mode: GifSendBehavior) => void;
-  onComposerSend: (message: string) => Promise<void> | void;
   onSnippetSend: (message: string) => Promise<void> | void;
   effectiveViewerId: string | null;
   viewerSiblings?: readonly string[];
   askingUser: string | null;
-}) {
-  const [mediaPickerOpen, setMediaPickerOpen] = useState(false);
-  const [mediaPickerTab, setMediaPickerTab] = useState<MessengerMediaPickerTab>("emoji");
-  const mediaPickerTriggerRef = useRef<HTMLButtonElement>(null);
-  const gifPickerTriggerRef = useRef<HTMLButtonElement>(null);
+}
 
-  useEffect(() => {
-    setMediaPickerOpen(false);
-  }, [room.id, source]);
-
+export const CustomChatComposerDock = memo(function CustomChatComposerDock({
+  roomId,
+  source,
+  participants,
+  profilesById,
+  roomDisplayTitle,
+  roomMessagesRef,
+  composerRef,
+  voiceBusy,
+  onVoiceBusyChange,
+  gifsEnabled,
+  onFocusComposer,
+  onStartEditMessage,
+  onSnippetSend,
+  effectiveViewerId,
+  viewerSiblings,
+  askingUser,
+}: CustomChatComposerDockProps) {
+  const composer = useCustomChatComposer(roomId, source);
   const {
     draft,
     setDraft,
@@ -104,17 +80,116 @@ export function CustomChatComposerDock({
     appContext,
     setAppContext,
     error: sendError,
-    sending,
+    savingEdit,
+    enqueueFromComposer,
+    send,
+    sendSticker,
   } = composer;
 
-  const roomAgents = room.participants.filter((p) => p.kind === "agent");
+  const [mediaPickerOpen, setMediaPickerOpen] = useState(false);
+  const [mediaPickerTab, setMediaPickerTab] = useState<MessengerMediaPickerTab>("emoji");
+  const mediaPickerTriggerRef = useRef<HTMLButtonElement>(null);
+  const gifPickerTriggerRef = useRef<HTMLButtonElement>(null);
+  const openRoomRef = useRef(roomId);
+  openRoomRef.current = roomId;
+  const editingMessageRef = useRef(editingMessage);
+  editingMessageRef.current = editingMessage;
+
+  useEffect(() => {
+    setMediaPickerOpen(false);
+  }, [roomId, source]);
+
+  const mentions = useCustomChatMentionAutocomplete({
+    roomId,
+    source,
+    participants,
+    draft,
+    setDraft,
+    composerRef,
+    focusComposer: onFocusComposer,
+    profilesById,
+  });
+
+  const roomAgents = useMemo(() => participants.filter((p) => p.kind === "agent"), [participants]);
+
+  // Only block the composer while dictating or saving an edit; normal outgoing sends run in a
+  // background FIFO queue so consecutive messages are never blocked.
   const composerDisabledReason = voiceBusy
     ? "Finish dictation before sending your message."
-    : sending
-      ? editingMessage
-        ? "Saving edit."
-        : "Sending message."
+    : savingEdit
+      ? "Saving edit."
       : "";
+
+  const handleComposerSend = useCallback(
+    (message: string) => {
+      if (editingMessageRef.current) {
+        return send(message, { fromComposer: true });
+      }
+      enqueueFromComposer(message);
+    },
+    [enqueueFromComposer, send],
+  );
+
+  const handleAppendDraftText = useCallback(
+    (text: string) => {
+      setDraft((current) => {
+        const next = [current.trimEnd(), text.trim()].filter(Boolean).join(" ");
+        if (openRoomRef.current === roomId) mentions.setCaretOffset(next.length);
+        return next;
+      });
+    },
+    [mentions, roomId, setDraft],
+  );
+
+  const handleInsertEmoji = useCallback(
+    (emoji: string) => {
+      const posSnapshot = mentions.snapshotCaret();
+      setDraft((current) => {
+        const pos = Math.max(0, Math.min(posSnapshot, current.length));
+        const next = `${current.slice(0, pos)}${emoji}${current.slice(pos)}`;
+        if (openRoomRef.current === roomId) mentions.setCaretOffset(pos + emoji.length);
+        return next;
+      });
+    },
+    [mentions, roomId, setDraft],
+  );
+
+  const handleSelectSticker = useCallback(
+    (sticker: MessengerSticker) => {
+      void sendSticker(stickerToken(sticker.id)).catch(() => {});
+    },
+    [sendSticker],
+  );
+
+  const handleSelectGif = useCallback(
+    (gif: GifItem, mode: GifSendBehavior) => {
+      const markdown = gifMarkdown(gif);
+      if (mode === "send" && !editingMessageRef.current) {
+        void sendSticker(markdown).catch(() => {});
+        return;
+      }
+      const posSnapshot = mentions.snapshotCaret();
+      setDraft((current) => {
+        const pos = Math.max(0, Math.min(posSnapshot, current.length));
+        const needsLeadSpace = pos > 0 && !/\s$/.test(current.slice(0, pos));
+        const snippet = `${needsLeadSpace ? " " : ""}${markdown}`;
+        const next = `${current.slice(0, pos)}${snippet}${current.slice(pos)}`;
+        if (openRoomRef.current === roomId) mentions.setCaretOffset(pos + snippet.length);
+        return next;
+      });
+    },
+    [mentions, roomId, sendSticker, setDraft],
+  );
+
+  const handleValueChange = useCallback(
+    (next: string) => {
+      setDraft(next);
+      mentions.syncFromValue(next);
+    },
+    [mentions, setDraft],
+  );
+
+  const replyHint = useMemo(() => roomReplyRuleHint(participants), [participants]);
 
   return (
     <>
@@ -141,28 +216,28 @@ export function CustomChatComposerDock({
       <div
         ref={composerRef}
         className="relative mx-auto w-full max-w-4xl shrink-0 px-3 pt-2 pb-3 sm:px-4 sm:pb-4"
-        onKeyUp={onSyncCaretFromDom}
-        onClick={onSyncCaretFromDom}
       >
-        {filteredMentions.length > 0 && (
+        {mentions.filteredMentions.length > 0 && (
           <div
             role="listbox"
             aria-label="Mention participant"
             className="bg-popover text-popover-foreground border-border absolute right-3 bottom-full left-3 z-30 mb-1.5 max-h-48 overflow-y-auto rounded-lg border p-1 shadow-lg sm:right-4 sm:left-4"
           >
-            {filteredMentions.map((option, idx) => (
+            {mentions.filteredMentions.map((option, idx) => (
               <button
                 key={`${option.kind}:${option.handle}`}
                 type="button"
                 role="option"
-                aria-selected={idx === mentionIndex}
+                aria-selected={idx === mentions.mentionIndex}
                 className={cn(
                   "flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors",
-                  idx === mentionIndex ? "bg-accent text-accent-foreground" : "hover:bg-accent/60",
+                  idx === mentions.mentionIndex
+                    ? "bg-accent text-accent-foreground"
+                    : "hover:bg-accent/60",
                 )}
                 onMouseDown={(event) => {
                   event.preventDefault();
-                  onApplyMention(option);
+                  mentions.applyMention(option);
                 }}
               >
                 {option.kind === "agent" ? (
@@ -281,22 +356,19 @@ export function CustomChatComposerDock({
             initialTab={mediaPickerTab}
             gifsEnabled={gifsEnabled}
             onClose={() => setMediaPickerOpen(false)}
-            onSelectEmoji={onInsertEmoji}
-            onSelectSticker={onSelectSticker}
-            onSelectGif={onSelectGif}
+            onSelectEmoji={handleInsertEmoji}
+            onSelectSticker={handleSelectSticker}
+            onSelectGif={handleSelectGif}
             triggerRef={
               mediaPickerTab === "gifs" && gifsEnabled ? gifPickerTriggerRef : mediaPickerTriggerRef
             }
             source={source}
           />
           <ChatComposer
-            key={`${source ?? ""}:${room.id}`}
+            key={`${source ?? ""}:${roomId}`}
             value={draft}
-            onValueChange={(next) => {
-              setDraft(next);
-              window.requestAnimationFrame(onSyncCaretFromDom);
-            }}
-            onSend={onComposerSend}
+            onValueChange={handleValueChange}
+            onSend={handleComposerSend}
             attachments={editingMessage ? [] : attachments}
             attachmentsBusy={
               !editingMessage && attachments.some((item) => item.status === "uploading")
@@ -317,8 +389,9 @@ export function CustomChatComposerDock({
             renderInput={(inputProps) => (
               <RichComposerInput
                 {...inputProps}
+                source={source}
                 onKeyDownIntercept={(event) => {
-                  if (filteredMentions.length === 0) {
+                  if (mentions.filteredMentions.length === 0) {
                     if (event.key === "Escape" && editingMessage) {
                       event.preventDefault();
                       cancelEditing();
@@ -335,7 +408,7 @@ export function CustomChatComposerDock({
                       !editingMessage &&
                       !replyingTo
                     ) {
-                      const lastOwn = [...room.messages].reverse().find(
+                      const lastOwn = [...(roomMessagesRef.current ?? [])].reverse().find(
                         (msg) =>
                           msg.sender_id !== "system" &&
                           !parseStickerMessage(msg.text) &&
@@ -356,25 +429,29 @@ export function CustomChatComposerDock({
                   }
                   if (event.key === "ArrowDown") {
                     event.preventDefault();
-                    onSetMentionIndex((i) => (i + 1) % filteredMentions.length);
+                    mentions.setMentionIndex((i) => (i + 1) % mentions.filteredMentions.length);
                     return true;
                   }
                   if (event.key === "ArrowUp") {
                     event.preventDefault();
-                    onSetMentionIndex(
-                      (i) => (i - 1 + filteredMentions.length) % filteredMentions.length,
+                    mentions.setMentionIndex(
+                      (i) =>
+                        (i - 1 + mentions.filteredMentions.length) %
+                        mentions.filteredMentions.length,
                     );
                     return true;
                   }
                   if (event.key === "Enter" || event.key === "Tab") {
                     event.preventDefault();
-                    const chosen = filteredMentions[mentionIndex] ?? filteredMentions[0];
-                    if (chosen) onApplyMention(chosen);
+                    const chosen =
+                      mentions.filteredMentions[mentions.mentionIndex] ??
+                      mentions.filteredMentions[0];
+                    if (chosen) mentions.applyMention(chosen);
                     return true;
                   }
                   if (event.key === "Escape") {
                     event.preventDefault();
-                    onDismissMention();
+                    mentions.dismissActiveMention();
                     return true;
                   }
                   return false;
@@ -393,8 +470,11 @@ export function CustomChatComposerDock({
               aria-expanded={mediaPickerOpen && mediaPickerTab !== "gifs"}
               aria-haspopup="dialog"
               data-slot="messenger-media-trigger"
-              disabled={sending}
-              disabledReason="Sending message."
+              disabled={savingEdit}
+              disabledReason="Saving edit."
+              onMouseDown={() => {
+                mentions.snapshotCaret();
+              }}
               onClick={() => {
                 if (mediaPickerOpen && mediaPickerTab !== "gifs") {
                   setMediaPickerOpen(false);
@@ -418,8 +498,11 @@ export function CustomChatComposerDock({
                 aria-expanded={mediaPickerOpen && mediaPickerTab === "gifs"}
                 aria-haspopup="dialog"
                 data-slot="messenger-gif-trigger"
-                disabled={sending}
-                disabledReason="Sending message."
+                disabled={savingEdit}
+                disabledReason="Saving edit."
+                onMouseDown={() => {
+                  mentions.snapshotCaret();
+                }}
                 onClick={() => {
                   if (mediaPickerOpen && mediaPickerTab === "gifs") {
                     setMediaPickerOpen(false);
@@ -433,25 +516,23 @@ export function CustomChatComposerDock({
               </Button>
             )}
             <ChatMicrophone
-              key={`${source ?? ""}:${room.id}`}
-              onText={onAppendDraftText}
+              key={`${source ?? ""}:${roomId}`}
+              onText={handleAppendDraftText}
               chat={{
                 agent: roomDisplayTitle,
-                context: () => renderRoomMessagesContext(room.messages),
+                context: () => renderRoomMessagesContext(roomMessagesRef.current ?? []),
                 onCommit: onSnippetSend,
               }}
-              disabledReason={sending ? "Sending message." : ""}
+              disabledReason={savingEdit ? "Saving edit." : ""}
               onBusyChange={onVoiceBusyChange}
             />
           </ChatComposer>
         </div>
 
         {roomAgents.length > 0 && (
-          <p className="text-muted-foreground mt-1.5 px-1 text-[11px]">
-            {roomReplyRuleHint(room.participants)}
-          </p>
+          <p className="text-muted-foreground mt-1.5 px-1 text-[11px]">{replyHint}</p>
         )}
       </div>
     </>
   );
-}
+});

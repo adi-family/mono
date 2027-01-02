@@ -221,6 +221,14 @@ function getSerializedCaretOffset(root: HTMLElement): number {
   if (!selection || selection.rangeCount === 0) return serializeRichComposer(root).length;
   const range = selection.getRangeAt(0);
   if (!root.contains(range.startContainer)) return serializeRichComposer(root).length;
+  if (
+    root.childNodes.length === 1 &&
+    root.firstChild?.nodeType === 3 &&
+    range.startContainer === root.firstChild
+  ) {
+    const raw = (root.firstChild.nodeValue ?? "").slice(0, range.startOffset);
+    return raw.includes("\u200B") ? raw.replace(/\u200B/g, "").length : raw.length;
+  }
   try {
     const prefix = root.ownerDocument.createRange();
     prefix.selectNodeContents(root);
@@ -883,8 +891,13 @@ export function RichComposerInput({
   }, []);
 
   const syncDomFromValue = useCallback((el: HTMLDivElement, nextValue: string) => {
+    if (lastSerializedRef.current === nextValue) {
+      el.dataset.empty = nextValue.length === 0 ? "true" : "false";
+      return;
+    }
     const current = serializeRichComposer(el);
     if (current === nextValue && lastSerializedRef.current !== null) {
+      lastSerializedRef.current = nextValue;
       el.dataset.empty = nextValue.length === 0 ? "true" : "false";
       return;
     }
@@ -894,7 +907,7 @@ export function RichComposerInput({
     lastSerializedRef.current = nextValue;
     setRefTrigger(null);
     setEmojiTrigger(null);
-    if (wasFocused && nextValue.length > 0) {
+    if (wasFocused) {
       placeCaretAtEnd(el);
     }
   }, []);

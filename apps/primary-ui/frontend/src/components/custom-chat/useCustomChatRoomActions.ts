@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 
@@ -47,6 +47,31 @@ export function useCustomChatRoomActions({
   const copyTimerRef = useRef<number | null>(null);
   const flashTimerRef = useRef<number | null>(null);
 
+  // Keep latest values in refs so callbacks passed to memoized message rows and header stay
+  // referentially stable across polls and state updates.
+  const latestRef = useRef({
+    room,
+    source,
+    runningAgents,
+    effectiveViewerId,
+    stopping,
+    savingMeta,
+    refetchRoom,
+    discardComposer,
+    setSendError,
+  });
+  latestRef.current = {
+    room,
+    source,
+    runningAgents,
+    effectiveViewerId,
+    stopping,
+    savingMeta,
+    refetchRoom,
+    discardComposer,
+    setSendError,
+  };
+
   useEffect(() => {
     setStopping(false);
     setFlashedMessageId(null);
@@ -61,16 +86,16 @@ export function useCustomChatRoomActions({
     [],
   );
 
-  function flashCopied(key: string) {
+  const flashCopied = useCallback((key: string) => {
     setCopiedKey(key);
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     copyTimerRef.current = window.setTimeout(() => {
       setCopiedKey((current) => (current === key ? null : current));
       copyTimerRef.current = null;
     }, 1500);
-  }
+  }, []);
 
-  function scrollToMessage(id: string) {
+  const scrollToMessage = useCallback((id: string) => {
     const target = document.getElementById(id);
     if (!target) return;
     target.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -80,24 +105,32 @@ export function useCustomChatRoomActions({
       setFlashedMessageId((current) => (current === id ? null : current));
       flashTimerRef.current = null;
     }, 1800);
-  }
+  }, []);
 
-  async function handleStopRunningAgents() {
-    if (!room || stopping || runningAgents.length === 0) return;
-    const runningSet = new Set(runningAgents.map((key) => key.toLowerCase()));
-    const linksToStop = (room.agent_links ?? []).filter((link) =>
+  const handleStopRunningAgents = useCallback(async () => {
+    const {
+      room: curRoom,
+      stopping: curStopping,
+      runningAgents: curRunning,
+      source: curSource,
+      refetchRoom: curRefetch,
+      setSendError: curSetSendError,
+    } = latestRef.current;
+    if (!curRoom || curStopping || curRunning.length === 0) return;
+    const runningSet = new Set(curRunning.map((key) => key.toLowerCase()));
+    const linksToStop = (curRoom.agent_links ?? []).filter((link) =>
       runningSet.has(agentRunningKey(link.agent, link.source).toLowerCase()),
     );
     if (linksToStop.length === 0) return;
     setStopping(true);
-    setSendError(null);
+    curSetSendError(null);
     try {
       const results = await Promise.allSettled(
         linksToStop.map((link) =>
           stopConversation({
             agent: link.agent,
             runId: link.run_id,
-            source: link.source ?? source,
+            source: link.source ?? curSource,
           }),
         ),
       );
@@ -105,94 +138,125 @@ export function useCustomChatRoomActions({
         .filter((res): res is PromiseRejectedResult => res.status === "rejected")
         .map((res) => errorText(res.reason));
       if (failures.length > 0) {
-        setSendError(`Could not stop all running agents: ${failures.join("; ")}`);
+        curSetSendError(`Could not stop all running agents: ${failures.join("; ")}`);
       }
-      await refetchRoom();
-      void queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
+      await curRefetch();
+      void queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(curSource) });
     } finally {
       setStopping(false);
     }
-  }
+  }, [queryClient]);
 
-  async function handleToggleReaction(messageId: string, emoji: string) {
-    if (!room) return;
-    const trimmedEmoji = emoji.trim();
-    if (!trimmedEmoji) return;
-    const targetRoomId = room.id;
-    const targetSource = source;
-    const queryKey = chatQueryKeys.customChat(targetRoomId, targetSource);
-    const previous = queryClient.getQueryData<CustomChatRoomView>(queryKey);
-    const viewer = effectiveViewerId || (targetSource ? "" : "local");
-    if (previous && viewer) {
-      queryClient.setQueryData(
-        queryKey,
-        toggleMessageReactionOptimistically(previous, messageId, trimmedEmoji, viewer),
-      );
-    }
-    setSendError(null);
-    try {
-      const updated = await reactToCustomChatMessage(
-        { id: targetRoomId, message_id: messageId, emoji: trimmedEmoji },
-        targetSource,
-      );
-      queryClient.setQueryData(queryKey, updated);
-    } catch (error) {
-      if (previous) queryClient.setQueryData(queryKey, previous);
-      setSendError(errorText(error));
-    }
-  }
+  const handleToggleReaction = useCallback(
+    async (messageId: string, emoji: string) => {
+      const {
+        room: curRoom,
+        source: curSource,
+        effectiveViewerId: curViewerId,
+        setSendError: curSetSendError,
+      } = latestRef.current;
+      if (!curRoom) return;
+      const trimmedEmoji = emoji.trim();
+      if (!trimmedEmoji) return;
+      const targetRoomId = curRoom.id;
+      const targetSource = curSource;
+      const queryKey = chatQueryKeys.customChat(targetRoomId, targetSource);
+      const previous = queryClient.getQueryData<CustomChatRoomView>(queryKey);
+      const viewer = curViewerId || (targetSource ? "" : "local");
+      if (previous && viewer) {
+        queryClient.setQueryData(
+          queryKey,
+          toggleMessageReactionOptimistically(previous, messageId, trimmedEmoji, viewer),
+        );
+      }
+      curSetSendError(null);
+      try {
+        const updated = await reactToCustomChatMessage(
+          { id: targetRoomId, message_id: messageId, emoji: trimmedEmoji },
+          targetSource,
+        );
+        queryClient.setQueryData(queryKey, updated);
+      } catch (error) {
+        if (previous) queryClient.setQueryData(queryKey, previous);
+        curSetSendError(errorText(error));
+      }
+    },
+    [queryClient],
+  );
 
-  async function handleSaveTitle(nextTitle: string) {
-    if (!room || savingMeta) return;
-    const next = nextTitle.trim();
-    if (next && next === room.title) return;
+  const handleSaveTitle = useCallback(
+    async (nextTitle: string) => {
+      const {
+        room: curRoom,
+        source: curSource,
+        savingMeta: curSavingMeta,
+        setSendError: curSetSendError,
+      } = latestRef.current;
+      if (!curRoom || curSavingMeta) return;
+      const next = nextTitle.trim();
+      if (next && next === curRoom.title) return;
+      setSavingMeta(true);
+      curSetSendError(null);
+      try {
+        const updated = await updateCustomChat({ id: curRoom.id, title: next }, curSource);
+        queryClient.setQueryData(chatQueryKeys.customChat(curRoom.id, curSource), updated);
+        void queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(curSource) });
+      } catch (error) {
+        curSetSendError(errorText(error));
+      } finally {
+        setSavingMeta(false);
+      }
+    },
+    [queryClient],
+  );
+
+  const handleToggleHidden = useCallback(async () => {
+    const {
+      room: curRoom,
+      source: curSource,
+      savingMeta: curSavingMeta,
+      setSendError: curSetSendError,
+    } = latestRef.current;
+    if (!curRoom || curSavingMeta) return;
+    const nextHidden = !curRoom.hidden;
     setSavingMeta(true);
-    setSendError(null);
+    curSetSendError(null);
     try {
-      const updated = await updateCustomChat({ id: room.id, title: next }, source);
-      queryClient.setQueryData(chatQueryKeys.customChat(room.id, source), updated);
-      void queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
-    } catch (error) {
-      setSendError(errorText(error));
-    } finally {
-      setSavingMeta(false);
-    }
-  }
-
-  async function handleToggleHidden() {
-    if (!room || savingMeta) return;
-    const nextHidden = !room.hidden;
-    setSavingMeta(true);
-    setSendError(null);
-    try {
-      const updated = await updateCustomChat({ id: room.id, hidden: nextHidden }, source);
-      queryClient.setQueryData(chatQueryKeys.customChat(room.id, source), updated);
-      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
+      const updated = await updateCustomChat({ id: curRoom.id, hidden: nextHidden }, curSource);
+      queryClient.setQueryData(chatQueryKeys.customChat(curRoom.id, curSource), updated);
+      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(curSource) });
       if (nextHidden) navigate("/chats", { replace: true });
     } catch (error) {
-      setSendError(errorText(error));
+      curSetSendError(errorText(error));
     } finally {
       setSavingMeta(false);
     }
-  }
+  }, [navigate, queryClient]);
 
-  async function handleDeleteRoom() {
-    if (!room || savingMeta) return;
+  const handleDeleteRoom = useCallback(async () => {
+    const {
+      room: curRoom,
+      source: curSource,
+      savingMeta: curSavingMeta,
+      discardComposer: curDiscard,
+      setSendError: curSetSendError,
+    } = latestRef.current;
+    if (!curRoom || curSavingMeta) return;
     setSavingMeta(true);
-    setSendError(null);
+    curSetSendError(null);
     try {
-      await deleteCustomChat(room.id, source);
-      removeSavedCustomChat(room.id, source);
-      discardComposer();
-      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
+      await deleteCustomChat(curRoom.id, curSource);
+      removeSavedCustomChat(curRoom.id, curSource);
+      curDiscard();
+      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(curSource) });
       navigate("/chats", { replace: true });
       // Dropped any earlier, the chat would be asked for again by this page, which still shows it.
-      queryClient.removeQueries({ queryKey: chatQueryKeys.customChat(room.id, source) });
+      queryClient.removeQueries({ queryKey: chatQueryKeys.customChat(curRoom.id, curSource) });
     } catch (error) {
-      setSendError(errorText(error));
+      curSetSendError(errorText(error));
       setSavingMeta(false);
     }
-  }
+  }, [navigate, queryClient]);
 
   return {
     stopping,

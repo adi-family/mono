@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { AlertCircle, ArrowUpRight, HelpCircle } from "lucide-react";
 
@@ -42,7 +42,7 @@ function escalationDotClass(status: EscalationStatus): string {
   }
 }
 
-export function CustomChatBanners({
+export const CustomChatBanners = memo(function CustomChatBanners({
   source,
   escalationId,
   showRefreshError,
@@ -107,7 +107,10 @@ export function CustomChatBanners({
               <span className="inline-flex items-center gap-1.5 font-medium">
                 <span
                   aria-hidden="true"
-                  className={cn("inline-block size-1.5 rounded-full", escalationDotClass(escalation.status))}
+                  className={cn(
+                    "inline-block size-1.5 rounded-full",
+                    escalationDotClass(escalation.status),
+                  )}
                 />
                 {escalationStatusLabel(escalation.status)}
               </span>
@@ -116,7 +119,8 @@ export function CustomChatBanners({
                 To <span className="text-foreground">{escalation.recipient}</span>
                 {escalation.handler_agent ? (
                   <>
-                    {" · "}Handler <span className="text-foreground">{escalation.handler_agent}</span>
+                    {" · "}Handler{" "}
+                    <span className="text-foreground">{escalation.handler_agent}</span>
                   </>
                 ) : null}
               </span>
@@ -137,7 +141,8 @@ export function CustomChatBanners({
           </div>
           {escalation.criteria && escalation.status === "open" && (
             <p className="text-muted-foreground">
-              <span className="text-foreground/80 font-medium">Required:</span> {escalation.criteria}
+              <span className="text-foreground/80 font-medium">Required:</span>{" "}
+              {escalation.criteria}
             </p>
           )}
           {escalation.status !== "open" && escalation.resolution_summary && (
@@ -218,4 +223,4 @@ export function CustomChatBanners({
       )}
     </>
   );
-}
+});

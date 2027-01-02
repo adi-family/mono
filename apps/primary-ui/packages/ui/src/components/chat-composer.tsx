@@ -127,13 +127,13 @@ function ChatComposer({
     event.currentTarget
       .querySelector<HTMLElement>("[data-slot=chat-composer-input]")
       ?.focus({ preventScroll: true });
-    inFlight.current = true;
-    setSending(true);
     setFailed(false);
     currentValue.current = "";
     onValueChange("");
+
+    let result: void | Promise<void>;
     try {
-      await onSend(message);
+      result = onSend(message);
     } catch {
       if (mounted.current) {
         if (!currentValue.current) {
@@ -142,9 +142,26 @@ function ChatComposer({
         }
         setFailed(true);
       }
-    } finally {
-      inFlight.current = false;
-      if (mounted.current) setSending(false);
+      return;
+    }
+
+    if (result && typeof (result as PromiseLike<void>).then === "function") {
+      inFlight.current = true;
+      setSending(true);
+      try {
+        await result;
+      } catch {
+        if (mounted.current) {
+          if (!currentValue.current) {
+            currentValue.current = draft;
+            onValueChange(draft);
+          }
+          setFailed(true);
+        }
+      } finally {
+        inFlight.current = false;
+        if (mounted.current) setSending(false);
+      }
     }
   }
 

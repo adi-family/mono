@@ -230,11 +230,13 @@ async function openChat(context: TestContext, address: string) {
   const box = () => at("a box", (n) => n.attributes["data-slot"] === "chat-composer-input");
   /** Waits until `done`, and one task more, in which the page hears of the last answer. */
   const until = async (done: () => boolean) => {
-    let waiting: boolean;
+    let settled = false;
     do {
-      waiting = !done();
+      const before = done();
+      const queries = cache.getQueryCache().getAll().length;
       await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
-    } while (waiting);
+      settled = before && done() && cache.getQueryCache().getAll().length === queries;
+    } while (!settled);
   };
   const isIdle = () => cache.isFetching() === 0;
   const settle = async (error?: string) => {
