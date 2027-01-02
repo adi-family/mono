@@ -434,6 +434,17 @@ impl<Args: Serialize> AgentManifest<Args> {
     }
 }
 
+impl<Args> AgentManifest<Args> {
+    /// Whether this agent has escalation tools (`EscalateRequest`, `SendMessage`,
+    /// `SubmitRequestEscalation`) enabled via its opt-in `bin_tools` list.
+    #[must_use]
+    pub fn escalations_enabled(&self) -> bool {
+        self.bin_tools
+            .iter()
+            .any(|id| id == adi_tools::SYS_ESCALATIONS || id == "adi-escalations")
+    }
+}
+
 impl AgentManifest<RawAgentArguments> {
     /// # Errors
     /// Returns [`Error::Arguments`] when the stored object does not match `Args`.

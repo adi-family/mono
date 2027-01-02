@@ -98,6 +98,9 @@ const SERVED: &[&str] = &[
     "McpAuth",
     "React",
     "ReportToAdi",
+    "EscalateRequest",
+    "SendMessage",
+    "SubmitRequestEscalation",
 ];
 
 /// The `--mcp-config` value that gives a Claude engine ADI's own tools: this binary, re-entered as
@@ -404,6 +407,9 @@ pub(crate) struct Standing {
     pub(crate) code: CodeTools,
     /// Resolved policy for `ReportToAdi` (disabled / auto / confirm).
     pub(crate) adi_reports: crate::feedback::EffectiveAdiReports,
+    /// Whether opt-in escalation tools (`EscalateRequest`, `SendMessage`,
+    /// `SubmitRequestEscalation`) are enabled for this run.
+    pub(crate) allow_escalations: bool,
     /// The agent's own MCP servers, when this server is their client: a code-only agent's (see
     /// the module docs). Empty for every other agent, whose engine was handed them.
     pub(crate) mcp: Hub,
@@ -447,6 +453,7 @@ pub(crate) fn serve(
         code: standing.code,
         mcp: standing.mcp,
         adi_reports: standing.adi_reports,
+        allow_escalations: standing.allow_escalations,
     };
 
     for line in input.lines() {
@@ -478,9 +485,9 @@ fn answer(request: &Value, ctx: &Ctx<'_>) -> Option<String> {
     let result = match method {
         "initialize" => Ok(initialize(request)),
         "ping" => Ok(json!({})),
-        "tools/list" => {
-            Ok(json!({ "tools": served_tools(ctx.code, ctx.adi_reports.is_enabled()) }))
-        }
+        "tools/list" => Ok(json!({
+            "tools": served_tools(ctx.code, ctx.adi_reports.is_enabled(), ctx.allow_escalations)
+        })),
         "tools/call" => call(request, ctx),
         other => Err(format!("no method {other}")),
     };
@@ -516,8 +523,8 @@ fn initialize(request: &Value) -> Value {
 /// What of [`SERVED`] an agent with these switches has, in MCP's shape. The description and schema
 /// are the ones the adi loop advertises, untouched — the whole point of serving the shared table
 /// rather than a second one.
-fn served_tools(code: CodeTools, allow_report_to_adi: bool) -> Vec<Value> {
-    tools::declarations_for(code, allow_report_to_adi)
+fn served_tools(code: CodeTools, allow_report_to_adi: bool, allow_escalations: bool) -> Vec<Value> {
+    tools::declarations_for_opts(code, allow_report_to_adi, allow_escalations)
         .into_iter()
         .filter(|tool| SERVED.contains(&tool.name.as_str()))
         .map(|tool| {
@@ -541,10 +548,12 @@ fn call(request: &Value, ctx: &Ctx<'_>) -> std::result::Result<Value, String> {
         .pointer("/params/name")
         .and_then(Value::as_str)
         .ok_or_else(|| "a tools/call needs params.name".to_string())?;
-    // A code tool or disabled ReportToAdi tool is no tool at all, exactly as it was not listed.
+    // A code tool, disabled ReportToAdi, or disabled escalation tool is no tool at all,
+    // exactly as it was not listed.
     if !SERVED.contains(&name)
         || !ctx.code.offers(name)
         || (name == "ReportToAdi" && !ctx.adi_reports.is_enabled())
+        || (tools::is_escalation_tool(name) && !ctx.allow_escalations)
     {
         return Err(format!("no tool named {name}"));
     }
@@ -600,6 +609,7 @@ mod tests {
                 unattended: false,
                 code,
                 adi_reports: crate::feedback::EffectiveAdiReports::Auto,
+                allow_escalations: false,
                 mcp: Hub::default(),
             },
             std::io::Cursor::new(requests.as_bytes()),
@@ -816,7 +826,19 @@ mod tests {
                 "ReportToAdi"
             ]
         );
-        assert_eq!(names(CodeTools::BOTH), SERVED);
+        assert_eq!(
+            names(CodeTools::BOTH),
+            [
+                "Bash",
+                "PyCode",
+                "TsCode",
+                "Await",
+                "Ask",
+                "McpAuth",
+                "React",
+                "ReportToAdi"
+            ]
+        );
 
         let call = |name: &str| {
             json!({
@@ -1341,6 +1363,7 @@ mod tests {
                 unattended: false,
                 code: CodeTools::default(),
                 adi_reports: crate::feedback::EffectiveAdiReports::Disabled,
+                allow_escalations: false,
                 mcp: Hub::default(),
             },
             std::io::Cursor::new(reqs.as_bytes()),
@@ -1361,5 +1384,44 @@ mod tests {
             .collect();
         assert!(!listed.contains(&"ReportToAdi"), "{listed:?}");
         assert_eq!(replies[1]["error"]["code"], -32601, "{:?}", replies[1]);
+    }
+
+    #[test]
+    fn escalation_tools_are_opt_in_on_mcp_server() {
+        let dir = scratch("escalations-opt-in");
+        let list_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n";
+        let run_list = |allow_escalations: bool| -> Vec<String> {
+            let mut out = Vec::new();
+            serve(
+                "watcher",
+                "conv-1",
+                &dir,
+                &SessionStore::new(dir.join("sessions")),
+                Standing {
+                    unattended: true,
+                    code: CodeTools::default(),
+                    adi_reports: crate::feedback::EffectiveAdiReports::Disabled,
+                    allow_escalations,
+                    mcp: Hub::default(),
+                },
+                std::io::Cursor::new(list_req.as_bytes()),
+                &mut out,
+            )
+            .expect("serve");
+            let reply: Value = serde_json::from_str(&String::from_utf8(out).unwrap()).unwrap();
+            reply["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(ToString::to_string))
+                .collect()
+        };
+        let off = run_list(false);
+        assert!(!off.iter().any(|n| n == "EscalateRequest"), "{off:?}");
+        let on = run_list(true);
+        assert!(on.iter().any(|n| n == "EscalateRequest"), "{on:?}");
+        assert!(on.iter().any(|n| n == "SendMessage"), "{on:?}");
+        assert!(on.iter().any(|n| n == "SubmitRequestEscalation"), "{on:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

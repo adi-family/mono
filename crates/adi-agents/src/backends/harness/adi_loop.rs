@@ -172,11 +172,18 @@ pub(crate) fn run_turn(
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let agent_dir = store.agent_dir(&agent.name);
+    let open_config = adi_config::Config::open();
+    let allow_escalations = agent.manifest.escalations_enabled()
+        || adi_escalations::Escalations::with_config(open_config.clone())
+            .store()
+            .is_active_handler(&agent.name, conv_id)
+            .unwrap_or(false);
     let ctx = tools::Ctx::for_conversation(
         &agent.name,
         agent.manifest.unattended,
         agent.manifest.code_tools(),
-        crate::feedback::resolve(&adi_config::Config::open(), agent.manifest.adi_reports),
+        crate::feedback::resolve(&open_config, agent.manifest.adi_reports),
+        allow_escalations,
         // This loop has no engine to hand an agent's MCP servers to, so the only ones that ever
         // reach it are a code-only agent's, which its scripts call through this process.
         crate::backends::mcp_hub::Hub::new(mcp_servers, &cwd),
@@ -452,7 +459,11 @@ impl<'a> RunCtx<'a> {
 
     /// The same round, declared the tools the agent behind `ctx` has.
     fn offering(mut self, ctx: &tools::Ctx<'_>) -> Self {
-        self.tools = tools::declarations_for(ctx.code, ctx.adi_reports.is_enabled());
+        self.tools = tools::declarations_for_opts(
+            ctx.code,
+            ctx.adi_reports.is_enabled(),
+            ctx.allow_escalations,
+        );
         self
     }
 

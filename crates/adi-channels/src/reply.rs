@@ -45,6 +45,48 @@ pub fn handle(
     RouterApi::new(router_url).send(&node_token, &connection.id, Some(&thread), text)
 }
 
+/// Post `text` directly through a named connection (and optional provider thread key).
+///
+/// Used by the `adi-channel` per-device delivery preset when forwarding escalation messages
+/// through an existing linked Telegram/Slack connection.
+///
+/// # Errors
+/// [`Error::NotFound`] if `connection_id` does not exist; [`Error::Router`] if the connection is
+/// unlinked, has no node token on file, or the router rejects the post.
+pub fn send_direct(
+    connections: &Connections,
+    secrets: &adi_secrets::Secrets,
+    router_url: &str,
+    connection_id: &str,
+    thread: Option<&str>,
+    text: &str,
+) -> Result<()> {
+    let connection = connections.require(connection_id)?;
+    if connection.manifest.paused {
+        return Ok(());
+    }
+    if !connection.manifest.linked {
+        return Err(Error::Router(format!(
+            "connection {connection_id} is not linked yet"
+        )));
+    }
+    let node_token = token::load(secrets, &connection.manifest.provider)?.ok_or_else(|| {
+        Error::Router(format!(
+            "no node token on file for provider {}",
+            connection.manifest.provider
+        ))
+    })?;
+    let resolved_thread = thread.map(str::trim).filter(|s| !s.is_empty()).or_else(|| {
+        connection
+            .manifest
+            .threads
+            .keys()
+            .next()
+            .map(String::as_str)
+    });
+    RouterApi::new(router_url).send(&node_token, &connection.id, resolved_thread, text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

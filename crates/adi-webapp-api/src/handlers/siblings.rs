@@ -589,6 +589,7 @@ mod tests {
             messages: Vec::new(),
             agent_links: Vec::new(),
             hidden: false,
+            escalation_id: None,
             created_at: 1,
             updated_at: 1,
         };

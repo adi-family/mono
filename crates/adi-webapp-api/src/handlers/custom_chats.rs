@@ -2048,6 +2048,7 @@ pub fn custom_chat_summary_with_unread(
         last_message: room.messages.last().cloned(),
         running_agents,
         hidden: room.hidden,
+        escalation_id: room.escalation_id.clone(),
         created_at: room.created_at,
         updated_at: room.updated_at,
     }
@@ -2163,6 +2164,7 @@ pub fn custom_chat_create(store: &Agents, body: &[u8]) -> Response {
         messages: Vec::new(),
         agent_links: Vec::new(),
         hidden: false,
+        escalation_id: None,
         created_at: now,
         updated_at: now,
     };
@@ -2994,6 +2996,7 @@ mod tests {
                 },
             ],
             hidden: false,
+            escalation_id: None,
             created_at: now,
             updated_at: now,
         };
@@ -3035,6 +3038,7 @@ mod tests {
             messages: Vec::new(),
             agent_links: Vec::new(),
             hidden: false,
+            escalation_id: None,
             created_at: now,
             updated_at: now,
         };
@@ -3090,6 +3094,7 @@ mod tests {
             messages,
             agent_links: Vec::new(),
             hidden: false,
+            escalation_id: None,
             created_at: now,
             updated_at: now,
         };
@@ -3164,6 +3169,7 @@ mod tests {
                 messages: Vec::new(),
                 agent_links: Vec::new(),
                 hidden: false,
+                escalation_id: None,
                 created_at: 1,
                 updated_at: 1,
             })
@@ -3544,6 +3550,7 @@ mod tests {
                 last_prompted_msg_idx: 1,
             }],
             hidden: false,
+            escalation_id: None,
             created_at: 1_000,
             updated_at: 1_000,
         };

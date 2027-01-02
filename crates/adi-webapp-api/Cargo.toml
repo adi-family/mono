@@ -36,6 +36,7 @@ server = [
     # sits behind this feature and never reaches the wasm frontend.
     "dep:adi-db",
     "dep:adi-tasks",
+    "dep:adi-escalations",
     "dep:adi-tools",
     "dep:adi-mcp",
     "dep:adi-agents",
@@ -126,6 +127,7 @@ adi-projects = { workspace = true, optional = true }
 adi-secrets = { workspace = true, optional = true }
 adi-db = { workspace = true, optional = true }
 adi-tasks = { workspace = true, optional = true }
+adi-escalations = { workspace = true, optional = true }
 adi-tools = { workspace = true, optional = true }
 adi-mcp = { workspace = true, optional = true }
 adi-agents = { workspace = true, optional = true }

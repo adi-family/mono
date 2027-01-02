@@ -4,7 +4,7 @@
 
 > The wire contract and server handlers for the adi webapp: serde DTO types (compiled everywhere, incl. wasm) plus the /api/* logic over adi-ports-manager behind the `server` feature.
 
-563 structs · 30 enums · 3 type aliases across 40 files.
+571 structs · 30 enums · 3 type aliases across 42 files.
 
 ## Index
 
@@ -13,9 +13,11 @@
 - [`src/graphql/knowledge.rs`](#srcgraphqlknowledgers) — `KnowledgeBaseGql`, `KnowledgeProviderGql`, `KnowledgeStateGql`, `KnowledgeNoteGql`, `KnowledgeNotesGql`, `KnowledgeHitGql`, `KnowledgeResultsGql`, `KnowledgeSavedGql`, `KnowledgeReembedGql`, `KnowledgeSimilarResponseGql`, `KnowledgeSimilarPairGql`, `KnowledgeSimilarPairsResponseGql`, `KnowledgeSimilarityPointGql`, `KnowledgeSimilarityEdgeGql`, `KnowledgeSimilarityMapResponseGql`, `CreateKnowledgeBaseInput`, `AddKnowledgeNoteInput`, `EditKnowledgeNoteInput`, `SearchKnowledgeInput`, `SimilarKnowledgeNotesInput`, `SimilarKnowledgePairsInput`, `KnowledgeSimilarityMapInput`, `KnowledgeQuery`, `KnowledgeMutation`
 - [`src/graphql/mod.rs`](#srcgraphqlmodrs) — `AppSchema`, `QueryRoot`, `MutationRoot`, `GraphqlContext`, `GraphqlCaller`, `LiveQueryCadence`, `HealthGql`, `ProjectGql`, `TaskGql`, `TaskConversationCountGql`, `TaskConversationGql`, `TaskActivityGql`, `TaskCommentGql`, `TaskDetailGql`, `CreateProjectInput`, `CreateTaskInput`, `UpdateTaskInput`, `CoreQuery`, `CoreMutation`
 - [`src/handlers/agents.rs`](#srchandlersagentsrs) — `FleetSender`, `RunCaps`, `Counted`, `RunFilter`, `ActiveThreadCursor`, `ActiveThreadRun`, `ActiveThreadRunsResult`, `RunGroupKind`, `ProjectGrouping`, `Waiting`, `Awaiting`
+- [`src/handlers/channels.rs`](#srchandlerschannelsrs) — `ChannelSendRequest`
 - [`src/handlers/chat_reads.rs`](#srchandlerschat_readsrs) — `ChatReadCursor`, `ChatReadState`
 - [`src/handlers/custom_chats.rs`](#srchandlerscustom_chatsrs) — `CustomChatPendingQuestion`, `CustomChatRoomViewEnvelope`, `ParsedAgentReaction`
 - [`src/handlers/embedding_backends.rs`](#srchandlersembedding_backendsrs) — `InFlightGuard`
+- [`src/handlers/escalations.rs`](#srchandlersescalationsrs) — `CreateEscalationBody`, `SendMessageBody`, `ReplyEscalationBody`, `SubmitEscalationBody`, `CancelEscalationBody`, `SaveMessagingConfigBody`, `TestMessagingBody`
 - [`src/handlers/files.rs`](#srchandlersfilesrs) — `Saved`
 - [`src/handlers/fleet.rs`](#srchandlersfleetrs) — `DroppedSources`, `DroppedSource`
 - [`src/handlers/guides.rs`](#srchandlersguidesrs) — `Guide`, `Shipped`
@@ -1165,6 +1167,22 @@ struct Awaiting(std::collections::HashMap<(String, String), Vec<AgentAwait>>);
 
 ---
 
+## `src/handlers/channels.rs`
+
+### struct `ChannelSendRequest`
+
+```rust
+#[derive(serde::Deserialize)]
+struct ChannelSendRequest {
+    connection: String,
+    #[serde(default)]
+    thread: Option<String>,
+    text: String,
+}
+```
+
+---
+
 ## `src/handlers/chat_reads.rs`
 
 ### struct `ChatReadCursor`
@@ -1266,6 +1284,129 @@ One run's claim on its consumer, given up when dropped.
 
 ```rust
 struct InFlightGuard(String);
+```
+
+---
+
+## `src/handlers/escalations.rs`
+
+### struct `CreateEscalationBody`
+
+```rust
+#[derive(Deserialize)]
+struct CreateEscalationBody {
+    to: String,
+    message: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    criteria: Option<String>,
+    #[serde(default)]
+    context: Option<Value>,
+    #[serde(default)]
+    output_schema: Option<Value>,
+    #[serde(default)]
+    caller_agent: Option<String>,
+    #[serde(default)]
+    caller_run_id: Option<String>,
+    #[serde(default)]
+    handler_agent: Option<String>,
+    #[serde(default)]
+    workflow_run: Option<String>,
+    #[serde(default)]
+    step_key: Option<String>,
+    #[serde(default)]
+    timeout_seconds: Option<u64>,
+    #[serde(default)]
+    default_payload: Option<Value>,
+}
+```
+
+### struct `SendMessageBody`
+
+```rust
+#[derive(Deserialize)]
+struct SendMessageBody {
+    #[serde(default)]
+    to: String,
+    message: String,
+    #[serde(default)]
+    escalation_id: Option<String>,
+    #[serde(default)]
+    sender_agent: Option<String>,
+    #[serde(default)]
+    sender_run_id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    context: Option<Value>,
+}
+```
+
+### struct `ReplyEscalationBody`
+
+```rust
+#[derive(Deserialize)]
+struct ReplyEscalationBody {
+    escalation_id: String,
+    #[serde(default)]
+    sender: Option<String>,
+    text: String,
+    #[serde(default)]
+    source_channel: Option<String>,
+}
+```
+
+### struct `SubmitEscalationBody`
+
+```rust
+#[derive(Deserialize)]
+struct SubmitEscalationBody {
+    escalation_id: String,
+    #[serde(default)]
+    outcome: Option<String>,
+    #[serde(default)]
+    payload: Option<Value>,
+    summary: String,
+    #[serde(default)]
+    submitted_by: Option<String>,
+}
+```
+
+### struct `CancelEscalationBody`
+
+```rust
+#[derive(Deserialize)]
+struct CancelEscalationBody {
+    escalation_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    by: Option<String>,
+}
+```
+
+### struct `SaveMessagingConfigBody`
+
+```rust
+#[derive(Deserialize)]
+struct SaveMessagingConfigBody {
+    #[serde(default)]
+    device: Option<String>,
+    channels: Vec<DeliveryChannel>,
+}
+```
+
+### struct `TestMessagingBody`
+
+```rust
+#[derive(Deserialize)]
+struct TestMessagingBody {
+    #[serde(default)]
+    device: Option<String>,
+    #[serde(default)]
+    channel_id: Option<String>,
+}
 ```
 
 ---
@@ -3706,6 +3847,8 @@ pub struct CustomChatRoom {
     pub agent_links: Vec<CustomChatAgentLink>,
     #[serde(default)]
     pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_id: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -3732,6 +3875,8 @@ pub struct CustomChatSummary {
     pub running_agents: Vec<String>,
     #[serde(default)]
     pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_id: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
 }

@@ -310,6 +310,15 @@ fn collect_tagged_in_chats(
                         &settings.tagged_in_chats.everyone_mention,
                         format!("{} mentioned @all in {}", msg.sender_label, room.title),
                     )
+                } else if room.escalation_id.is_some()
+                    && msg.sender_kind == CustomChatParticipantKind::Agent
+                    && settings.tagged_in_chats.direct_message.enabled
+                {
+                    (
+                        "direct_message",
+                        &settings.tagged_in_chats.direct_message,
+                        format!("{} escalated: {}", msg.sender_label, room.title),
+                    )
                 } else if is_direct_user_room
                     && msg.sender_kind == CustomChatParticipantKind::User
                     && settings.tagged_in_chats.direct_message.enabled
@@ -1395,6 +1404,7 @@ mod tests {
                 ],
                 agent_links: vec![],
                 hidden: false,
+                escalation_id: None,
                 created_at: now - 10_000,
                 updated_at: now,
             },
@@ -1427,6 +1437,7 @@ mod tests {
                 }],
                 agent_links: vec![],
                 hidden: false,
+                escalation_id: None,
                 created_at: now - 10_000,
                 updated_at: now,
             },

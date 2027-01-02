@@ -73,6 +73,10 @@ pub(crate) struct Ctx<'a> {
     pub mcp: Hub,
     /// Resolved policy for `ReportToAdi` (disabled / auto-send / ask confirmation).
     pub adi_reports: crate::feedback::EffectiveAdiReports,
+    /// Whether the escalation tools (`EscalateRequest`, `SendMessage`, `SubmitRequestEscalation`)
+    /// are enabled for this run (either opted-in on the agent via `sys-escalations`, or because
+    /// this run is the active handler of an open escalation).
+    pub allow_escalations: bool,
 }
 
 /// Which of the code tools — `PyCode`, `TsCode` — an agent has.
@@ -159,20 +163,36 @@ fn is_code_tool(name: &str) -> bool {
     matches!(name, "PyCode" | "TsCode")
 }
 
-/// The tools code can call as functions: every row of the table but the code tools themselves.
+/// Whether `name` is one of the opt-in escalation tools.
+pub(crate) fn is_escalation_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "EscalateRequest" | "SendMessage" | "SubmitRequestEscalation"
+    )
+}
+
+/// The tools code can call as functions: every row of the table but the code tools themselves
+/// (and opt-in escalation tools, which are reached via `adi-escalations` or explicit tool calls).
 /// What a code-only agent has instead of a tool list.
 #[cfg(unix)]
 pub(crate) fn inner() -> impl Iterator<Item = &'static ToolSpec> {
-    TOOLS.iter().filter(|spec| !is_code_tool(spec.name))
+    TOOLS
+        .iter()
+        .filter(|spec| !is_code_tool(spec.name) && !is_escalation_tool(spec.name))
 }
 
-/// The tools an agent with these switches and `allow_report_to_adi` policy has.
+/// The tools an agent with these switches, `allow_report_to_adi` policy, and `allow_escalations`
+/// flag has.
 pub(crate) fn offered_for(
     code: CodeTools,
     allow_report_to_adi: bool,
+    allow_escalations: bool,
 ) -> impl Iterator<Item = &'static ToolSpec> {
     TOOLS.iter().filter(move |spec| {
         if spec.name == "ReportToAdi" && !allow_report_to_adi {
+            return false;
+        }
+        if is_escalation_tool(spec.name) && !allow_escalations {
             return false;
         }
         code.offers(spec.name)
@@ -702,6 +722,132 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
             })
         },
     },
+    ToolSpec {
+        name: "EscalateRequest",
+        description: "Escalate a decision, approval, or clarification request to a human user in a \
+             dedicated chat (e.g. `to: \"Ihor\"`). Always delivers to a separate ADI chat room \
+             plus any additional channels configured on the recipient's device (presets or custom \
+             scripts). By default you handle the follow-up conversation yourself: finish your turn \
+             after calling this, and you will be woken automatically when the user replies in chat \
+             so you can either send a follow-up via `SendMessage` or finalize via \
+             `SubmitRequestEscalation` once the answer is sufficient. Pass `handler_agent` to \
+             delegate the conversation to another agent instead; in that mode you will be woken \
+             once that agent submits the final resolution.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "description": "Recipient name, `@username`, fleet device petname, or `local` (e.g. `Ihor`)."
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Opening message sent to the recipient explaining what is needed."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Short title for the escalation and its dedicated chat room."
+                    },
+                    "criteria": {
+                        "type": "string",
+                        "description": "What constitutes a sufficient answer before calling `SubmitRequestEscalation`."
+                    },
+                    "context": {
+                        "type": "object",
+                        "description": "Optional structured SDLC context (PR URL, branch, diff summary, task id, links)."
+                    },
+                    "output_schema": {
+                        "type": "object",
+                        "description": "Optional JSON Schema that `SubmitRequestEscalation`'s `payload` must satisfy."
+                    },
+                    "handler_agent": {
+                        "type": "string",
+                        "description": "Optional agent name assigned to converse with the user and submit the escalation. Omit to handle it yourself (default)."
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "description": "Optional deadline in seconds after which the escalation times out."
+                    },
+                    "default_payload": {
+                        "description": "Optional fallback payload recorded if `timeout_seconds` elapses."
+                    }
+                },
+                "required": ["to", "message"],
+            })
+        },
+    },
+    ToolSpec {
+        name: "SendMessage",
+        description: "Send a chat message to a human recipient via their per-device delivery \
+             settings (ADI chat is always enabled, plus any configured presets or custom scripts). \
+             When following up on an open escalation, pass `escalation_id` so the message posts \
+             into that escalation's chat room and re-arms your wake for the user's next reply. \
+             Omit `escalation_id` to send a standalone direct message in a new chat.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "description": "Recipient name, `@username`, fleet device petname, or `local` (e.g. `Ihor`)."
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Message text to send."
+                    },
+                    "escalation_id": {
+                        "type": "string",
+                        "description": "Open escalation id when sending a follow-up question or update in its chat."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Optional title when creating a standalone direct chat (ignored when `escalation_id` is set)."
+                    },
+                    "context": {
+                        "type": "object",
+                        "description": "Optional structured metadata forwarded to per-device presets/scripts."
+                    },
+                    "wait_for_reply": {
+                        "type": "boolean",
+                        "description": "When `escalation_id` is set, automatically register an await for the user's next reply (default true)."
+                    }
+                },
+                "required": ["to", "message"],
+            })
+        },
+    },
+    ToolSpec {
+        name: "SubmitRequestEscalation",
+        description: "Finalize an open escalation once the user's chat replies are sufficient. \
+             Validates `payload` against the escalation's `output_schema` (if one was declared), \
+             atomically marks the escalation resolved or rejected, posts a confirmation notice to \
+             the escalation chat, and emits `adi.escalations.resolved` to wake any waiting caller \
+             or workflow.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "escalation_id": {
+                        "type": "string",
+                        "description": "The id of the open escalation to finalize (e.g. `esc-...`)."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Concise human-readable summary of the confirmed decision or answer."
+                    },
+                    "outcome": {
+                        "type": "string",
+                        "description": "Outcome label: e.g. `approved`, `answered`, `resolved` (default), or `rejected`."
+                    },
+                    "payload": {
+                        "description": "Structured JSON payload matching the escalation's `output_schema` (required when `output_schema` is set and outcome is not `rejected`)."
+                    }
+                },
+                "required": ["escalation_id", "summary"],
+            })
+        },
+    },
 ];
 
 /// How long a tool's description may be and still reach a model whole.
@@ -784,10 +930,20 @@ pub fn declarations(code: CodeTools) -> Vec<ToolDeclaration> {
     declarations_for(code, true)
 }
 
-/// Declarations filtered by both `code` and whether `ReportToAdi` is enabled for this run.
+/// Declarations filtered by `code` and whether `ReportToAdi` is enabled for this run.
 #[must_use]
 pub fn declarations_for(code: CodeTools, allow_report_to_adi: bool) -> Vec<ToolDeclaration> {
-    offered_for(code, allow_report_to_adi)
+    declarations_for_opts(code, allow_report_to_adi, false)
+}
+
+/// Declarations filtered by `code`, `allow_report_to_adi`, and opt-in `allow_escalations`.
+#[must_use]
+pub fn declarations_for_opts(
+    code: CodeTools,
+    allow_report_to_adi: bool,
+    allow_escalations: bool,
+) -> Vec<ToolDeclaration> {
+    offered_for(code, allow_report_to_adi, allow_escalations)
         .map(|t| ToolDeclaration {
             name: t.name.to_string(),
             description: described(t, code),
@@ -825,6 +981,7 @@ impl<'a> Ctx<'a> {
         unattended: bool,
         code: CodeTools,
         adi_reports: crate::feedback::EffectiveAdiReports,
+        allow_escalations: bool,
         mcp: Hub,
         cwd: &'a Path,
         conv: &'a str,
@@ -843,6 +1000,7 @@ impl<'a> Ctx<'a> {
             code,
             mcp,
             adi_reports,
+            allow_escalations,
         }
     }
 }
@@ -861,16 +1019,20 @@ pub(crate) fn execute(
     // tool for a code-only agent, is answered as any name it was never given is — which is what
     // these are to it.
     let allow_report_to_adi = ctx.adi_reports.is_enabled();
+    let allow_escalations = ctx.allow_escalations;
     let absent = || {
         format!(
             "no tool named {name} — the tools you have are: {}",
-            offered_for(ctx.code, allow_report_to_adi)
+            offered_for(ctx.code, allow_report_to_adi, allow_escalations)
                 .map(|t| t.name)
                 .collect::<Vec<_>>()
                 .join(", ")
         )
     };
-    if !ctx.code.offers(name) || (name == "ReportToAdi" && !allow_report_to_adi) {
+    if !ctx.code.offers(name)
+        || (name == "ReportToAdi" && !allow_report_to_adi)
+        || (is_escalation_tool(name) && !allow_escalations)
+    {
         return Err(absent());
     }
     match name {
@@ -983,6 +1145,9 @@ fn plain(
         "Report" => report(input, ctx),
         "React" => react(input, ctx),
         "ReportToAdi" => report_to_adi(input, ctx),
+        "EscalateRequest" => escalate_request(input, ctx),
+        "SendMessage" => send_message(input, ctx),
+        "SubmitRequestEscalation" => submit_request_escalation(input, ctx),
         _ => return None,
     })
 }
@@ -2050,6 +2215,241 @@ fn report_to_adi(input: &Value, ctx: &Ctx<'_>) -> std::result::Result<String, St
     }
 }
 
+fn escalate_request(input: &Value, ctx: &Ctx<'_>) -> std::result::Result<String, String> {
+    if !ctx.allow_escalations {
+        return Err(
+            "EscalateRequest is disabled for this agent — enable the `adi-escalations` tool first."
+                .to_string(),
+        );
+    }
+    let recipient = arg_str(input, "to")?.trim().to_string();
+    let message = arg_str(input, "message")?.trim().to_string();
+    let title = input
+        .get("title")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let criteria = input
+        .get("criteria")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let context = input.get("context").filter(|v| !v.is_null()).cloned();
+    let output_schema = input.get("output_schema").filter(|v| !v.is_null()).cloned();
+    let handler_agent = input
+        .get("handler_agent")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let timeout_seconds = arg_u64(input, "timeout_seconds");
+    let default_payload = input
+        .get("default_payload")
+        .filter(|v| !v.is_null())
+        .cloned();
+
+    let service = adi_escalations::Escalations::with_config(ctx.awaits.config().clone());
+    let created = service
+        .escalate(&adi_escalations::CreateEscalation {
+            recipient: recipient.clone(),
+            title,
+            message,
+            criteria,
+            context,
+            output_schema,
+            caller_agent: Some(ctx.agent.to_string()),
+            caller_run_id: Some(ctx.conv.to_string()),
+            handler_agent,
+            workflow_run: None,
+            step_key: None,
+            timeout_seconds,
+            default_payload,
+        })
+        .map_err(|e| e.to_string())?;
+
+    let esc = &created.escalation;
+    let mut when = std::collections::BTreeMap::new();
+    when.insert("escalation_id".to_string(), esc.id.clone());
+
+    let (events, note) = if esc.is_delegated() {
+        let handler = esc.handler_agent.as_deref().unwrap_or("assigned agent");
+        (
+            vec![
+                adi_escalations::ESCALATION_RESOLVED.to_string(),
+                adi_escalations::ESCALATION_TIMED_OUT.to_string(),
+            ],
+            format!(
+                "Delegated escalation {} (\"{}\", handled by {}) finished. Inspect the submitted \
+                 outcome/payload and continue.",
+                esc.id, esc.title, handler
+            ),
+        )
+    } else {
+        when.insert("direction".to_string(), "inbound".to_string());
+        (
+            vec![
+                adi_escalations::ESCALATION_MESSAGE.to_string(),
+                adi_escalations::ESCALATION_TIMED_OUT.to_string(),
+            ],
+            format!(
+                "{} replied on escalation {} (\"{}\"). Evaluate whether the answer satisfies your \
+                 criteria. If more info is needed, call `SendMessage` with `escalation_id: \"{}\"` \
+                 and end your turn; once sufficient, call `SubmitRequestEscalation`.",
+                esc.recipient, esc.id, esc.title, esc.id
+            ),
+        )
+    };
+
+    let await_req = Request {
+        note,
+        events,
+        when,
+        after_seconds: None,
+        every_seconds: None,
+        check: None,
+        expires_in_seconds: timeout_seconds,
+        cwd: ctx.cwd.display().to_string(),
+        baseline_seq: None,
+    };
+    let registered = awaits::register(&ctx.awaits, ctx.agent, ctx.conv, &await_req)
+        .map_err(|e| e.to_string())?;
+
+    let result = json!({
+        "escalation_id": esc.id,
+        "status": esc.status,
+        "recipient": esc.recipient,
+        "title": esc.title,
+        "chat_room_id": esc.chat_room_id,
+        "handler_agent": esc.handler_agent,
+        "delegated": esc.is_delegated(),
+        "await_id": registered.id,
+        "deliveries": created.deliveries,
+        "next_step": if esc.is_delegated() {
+            "End your turn; you will be woken automatically when the assigned handler submits the escalation."
+        } else {
+            "End your turn; you will be woken automatically when the user replies in chat."
+        },
+    });
+    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
+}
+
+fn send_message(input: &Value, ctx: &Ctx<'_>) -> std::result::Result<String, String> {
+    if !ctx.allow_escalations {
+        return Err(
+            "SendMessage is disabled for this agent — enable the `adi-escalations` tool first."
+                .to_string(),
+        );
+    }
+    let recipient = arg_str(input, "to")?.trim().to_string();
+    let message = arg_str(input, "message")?.trim().to_string();
+    let escalation_id = input
+        .get("escalation_id")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let title = input
+        .get("title")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let context = input.get("context").filter(|v| !v.is_null()).cloned();
+    let wait_for_reply = input
+        .get("wait_for_reply")
+        .and_then(Value::as_bool)
+        .unwrap_or(escalation_id.is_some());
+
+    let service = adi_escalations::Escalations::with_config(ctx.awaits.config().clone());
+    let sent = service
+        .send_message(
+            &recipient,
+            &message,
+            escalation_id.as_deref(),
+            ctx.agent,
+            Some(ctx.conv),
+            title.as_deref(),
+            context.as_ref(),
+        )
+        .map_err(|e| e.to_string())?;
+
+    let mut await_id = None;
+    if wait_for_reply && let Some(esc_id) = &sent.escalation_id {
+        let mut when = std::collections::BTreeMap::new();
+        when.insert("escalation_id".to_string(), esc_id.clone());
+        when.insert("direction".to_string(), "inbound".to_string());
+        let await_req = Request {
+            note: format!(
+                "{} replied on escalation {esc_id}. Evaluate whether the answer is now sufficient; \
+                 call `SendMessage` to clarify further or `SubmitRequestEscalation` to finalize.",
+                sent.recipient
+            ),
+            events: vec![
+                adi_escalations::ESCALATION_MESSAGE.to_string(),
+                adi_escalations::ESCALATION_TIMED_OUT.to_string(),
+            ],
+            when,
+            after_seconds: None,
+            every_seconds: None,
+            check: None,
+            expires_in_seconds: None,
+            cwd: ctx.cwd.display().to_string(),
+            baseline_seq: None,
+        };
+        if let Ok(reg) = awaits::register(&ctx.awaits, ctx.agent, ctx.conv, &await_req) {
+            await_id = Some(reg.id);
+        }
+    }
+
+    let result = json!({
+        "escalation_id": sent.escalation_id,
+        "chat_room_id": sent.chat_room_id,
+        "message_id": sent.message_id,
+        "recipient": sent.recipient,
+        "deliveries": sent.deliveries,
+        "await_id": await_id,
+    });
+    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
+}
+
+fn submit_request_escalation(input: &Value, ctx: &Ctx<'_>) -> std::result::Result<String, String> {
+    if !ctx.allow_escalations {
+        return Err(
+            "SubmitRequestEscalation is disabled for this agent — enable the `adi-escalations` \
+             tool first."
+                .to_string(),
+        );
+    }
+    let escalation_id = arg_str(input, "escalation_id")?.trim().to_string();
+    let summary = arg_str(input, "summary")?.trim().to_string();
+    let outcome = input
+        .get("outcome")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let payload = input.get("payload").filter(|v| !v.is_null()).cloned();
+
+    let service = adi_escalations::Escalations::with_config(ctx.awaits.config().clone());
+    let resolved = service
+        .submit(
+            &escalation_id,
+            &adi_escalations::SubmitEscalation {
+                outcome,
+                payload,
+                summary,
+                submitted_by: Some(ctx.agent.to_string()),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+    let result = json!({
+        "escalation_id": resolved.id,
+        "status": resolved.status,
+        "outcome": resolved.resolution_outcome,
+        "summary": resolved.resolution_summary,
+        "payload": resolved.resolution_payload,
+        "chat_room_id": resolved.chat_room_id,
+    });
+    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
+}
+
 fn resolve(path: &str, cwd: &Path) -> PathBuf {
     let p = Path::new(path);
     if p.is_absolute() {
@@ -2445,6 +2845,7 @@ mod tests {
             code: CodeTools::BOTH,
             mcp: Hub::default(),
             adi_reports: crate::feedback::EffectiveAdiReports::Auto,
+            allow_escalations: false,
         }
     }
 
@@ -2491,6 +2892,7 @@ mod tests {
                 code: CodeTools::BOTH,
                 mcp: Hub::default(),
                 adi_reports: crate::feedback::EffectiveAdiReports::Auto,
+                allow_escalations: false,
             }
         }
     }
@@ -4533,5 +4935,86 @@ print(','.join(offered), '|', said.split('\\n')[0], '|', counted['calls'], '|', 
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escalation_tools_respect_opt_in_and_drive_full_sdlc_flow() {
+        let conv = Conversation::open("escalations");
+        let mut ctx = conv.ctx();
+        ctx.unattended = true; // Background SDLC agent!
+
+        // Disabled by default.
+        let err = execute(
+            "EscalateRequest",
+            &json!({ "to": "Ihor", "message": "Approve?" }),
+            &ctx,
+        )
+        .expect_err("disabled by default");
+        assert!(err.contains("no tool named EscalateRequest"), "{err}");
+
+        // Opt-in enables EscalateRequest, SendMessage, and SubmitRequestEscalation.
+        ctx.allow_escalations = true;
+        let created_raw = execute(
+            "EscalateRequest",
+            &json!({
+                "to": "Ihor",
+                "title": "Approve prod release",
+                "message": "Ship v2.5?",
+                "criteria": "Explicit yes/no",
+                "output_schema": {
+                    "type": "object",
+                    "properties": { "approved": { "type": "boolean" } },
+                    "required": ["approved"]
+                }
+            }),
+            &ctx,
+        )
+        .expect("EscalateRequest");
+        let created: Value = serde_json::from_str(&created_raw).unwrap();
+        let esc_id = created["escalation_id"].as_str().unwrap().to_string();
+        assert_eq!(created["delegated"], false);
+        assert!(created["await_id"].as_str().is_some());
+
+        // Follow-up via SendMessage.
+        let sent_raw = execute(
+            "SendMessage",
+            &json!({
+                "to": "Ihor",
+                "escalation_id": esc_id,
+                "message": "Quick follow-up: confirm rollback window?"
+            }),
+            &ctx,
+        )
+        .expect("SendMessage");
+        let sent: Value = serde_json::from_str(&sent_raw).unwrap();
+        assert_eq!(sent["escalation_id"], esc_id);
+
+        // SubmitRequestEscalation rejects missing schema field, then succeeds with valid payload.
+        let bad = execute(
+            "SubmitRequestEscalation",
+            &json!({
+                "escalation_id": esc_id,
+                "summary": "Approved",
+                "payload": {}
+            }),
+            &ctx,
+        )
+        .expect_err("missing required field");
+        assert!(bad.contains("approved"), "{bad}");
+
+        let ok_raw = execute(
+            "SubmitRequestEscalation",
+            &json!({
+                "escalation_id": esc_id,
+                "outcome": "approved",
+                "summary": "Approved by Ihor",
+                "payload": { "approved": true }
+            }),
+            &ctx,
+        )
+        .expect("SubmitRequestEscalation");
+        let ok: Value = serde_json::from_str(&ok_raw).unwrap();
+        assert_eq!(ok["status"], "resolved");
+        assert_eq!(ok["payload"]["approved"], true);
     }
 }
