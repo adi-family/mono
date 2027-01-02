@@ -510,6 +510,27 @@ pub struct AgentsStatusSnapshot {
     pub pending_wake_agents: std::collections::HashSet<String>,
 }
 
+/// One stopped headless run whose ending [`Agents::reconcile_unfinished_runs`] just recorded and
+/// announced on the event bus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciledRun {
+    pub agent: String,
+    pub run_id: String,
+    pub is_error: bool,
+    pub terminal_reason: Option<String>,
+}
+
+impl ReconciledRun {
+    fn of(agent: &str, run_id: &str, outcome: &store::RunOutcome) -> Self {
+        Self {
+            agent: agent.to_string(),
+            run_id: run_id.to_string(),
+            is_error: outcome.is_error,
+            terminal_reason: outcome.terminal_reason.clone(),
+        }
+    }
+}
+
 struct Pending {
     /// Conversations with a pending [`awaits::Await`] — a background job is one, since
     /// [`crate::backends::jobs`] registers its wake the same way.
@@ -4515,12 +4536,135 @@ impl Agents {
             .into_iter()
             .map(|record| Self::record_to_run_info(&store, runner.as_ref(), record))
             .collect();
-        let mut pending = Pending {
+        let pending = Pending {
             awaiting: awaiting.clone(),
             asked: asked.clone(),
             queued: queued.clone(),
         };
-        self.note_finished(agent, &mut runs, &pending);
+        let _ =
+            self.reconcile_agent_runs(agent, &store, runner.as_ref(), &keys, &mut runs, pending);
+        runs
+    }
+
+    /// Reconcile every headless session whose outcome has not yet been recorded: notice stopped
+    /// runs (writing `outcome` and publishing `adi.agents.run.finished`), advance any queued
+    /// messages waiting behind an ended turn, and publish `adi.agents.run.idle` for runs parked
+    /// on an await, question, or queue.
+    ///
+    /// Called by `adi-app`'s 1-second background loop so child runs (whose `launched_by` is
+    /// excluded by human-only sidebar filters, and whose `pid` may already have been cleared by
+    /// `forget_child` or `clear_stale_pid`) and runs on headless machines still finish and wake
+    /// their parents promptly instead of waiting for somebody to list that agent's runs.
+    ///
+    /// Reads only rows where `outcome IS NULL` via the partial `sessions_unfinished` index, so an
+    /// idle sweep touches only the handful of active or waiting sessions. Returns only the runs
+    /// whose endings this call actually claimed and announced.
+    #[must_use]
+    pub fn reconcile_unfinished_runs(&self) -> Vec<ReconciledRun> {
+        struct Batch {
+            agent: StoredAgent,
+            runner: Box<dyn Runner>,
+            keys: Vec<(String, String)>,
+            runs: Vec<RunInfo>,
+        }
+
+        let store = self.sessions();
+        let records = store.list_unfinished_for_runs();
+        if records.is_empty() {
+            return Vec::new();
+        }
+        let mut grouped: std::collections::BTreeMap<String, Vec<store::SessionRecord>> =
+            std::collections::BTreeMap::new();
+        for rec in records {
+            grouped.entry(rec.agent.clone()).or_default().push(rec);
+        }
+
+        // Resolve existing headless agents and check liveness BEFORE reading pending state,
+        // matching `Self::runs`: a run that registers an await or queue item and exits in the gap
+        // is then seen as either still running here or present in `pending` below — never falsely
+        // marked finished.
+        let mut batches: Vec<Batch> = Vec::new();
+        for (agent_name, agent_records) in grouped {
+            let Ok(Some(agent)) = self.get(&agent_name) else {
+                continue;
+            };
+            let Some(runner) = runner_for(agent.manifest.runtime()) else {
+                continue;
+            };
+            if runner.as_terminal().is_some() {
+                continue;
+            }
+            let keys = agent_records
+                .iter()
+                .map(|r| (r.agent.clone(), r.id.clone()))
+                .collect();
+            let runs = agent_records
+                .into_iter()
+                .map(|record| Self::record_to_run_info(&store, runner.as_ref(), record))
+                .collect();
+            batches.push(Batch {
+                agent,
+                runner,
+                keys,
+                runs,
+            });
+        }
+        if batches.is_empty() {
+            return Vec::new();
+        }
+
+        // Read pending state once across all candidate agents in the same safe order `Pending::of`
+        // uses: awaits -> questions -> queue, so a transition moving work into the queue is never
+        // missed in both snapshots.
+        let all_awaiting: std::collections::HashSet<(String, String)> =
+            awaits::Awaits::with_config(self.config.clone())
+                .list()
+                .into_iter()
+                .map(|a| (a.agent, a.conv))
+                .collect();
+        let all_asked: std::collections::HashSet<(String, String)> = store
+            .all_pending_questions()
+            .into_iter()
+            .map(|a| (a.agent, a.conv))
+            .collect();
+        let all_queued = store.all_sessions_with_queue();
+
+        let for_agent = |set: &std::collections::HashSet<(String, String)>, name: &str| {
+            set.iter()
+                .filter(|(a, _)| a == name)
+                .map(|(_, c)| c.clone())
+                .collect()
+        };
+
+        let mut reconciled = Vec::new();
+        for mut batch in batches {
+            let pending = Pending {
+                awaiting: for_agent(&all_awaiting, &batch.agent.name),
+                asked: for_agent(&all_asked, &batch.agent.name),
+                queued: for_agent(&all_queued, &batch.agent.name),
+            };
+            reconciled.extend(self.reconcile_agent_runs(
+                &batch.agent,
+                &store,
+                batch.runner.as_ref(),
+                &batch.keys,
+                &mut batch.runs,
+                pending,
+            ));
+        }
+        reconciled
+    }
+
+    fn reconcile_agent_runs(
+        &self,
+        agent: &StoredAgent,
+        store: &SessionStore,
+        runner: &dyn Runner,
+        keys: &[(String, String)],
+        runs: &mut Vec<RunInfo>,
+        mut pending: Pending,
+    ) -> Vec<ReconciledRun> {
+        let reconciled = self.note_finished(agent, runs, &pending);
         let idle: Vec<String> = runs
             .iter()
             .filter(|r| !r.running && pending.queued.contains(&r.run_id))
@@ -4538,18 +4682,18 @@ impl Agents {
             }
         }
         if started {
-            let refreshed = store.list_for_runs_by_keys(&keys);
-            runs = refreshed
+            *runs = store
+                .list_for_runs_by_keys(keys)
                 .into_iter()
-                .map(|record| Self::record_to_run_info(&store, runner.as_ref(), record))
+                .map(|record| Self::record_to_run_info(store, runner, record))
                 .collect();
-            pending = Pending::of(&self.config, &store, &agent.name);
+            pending = Pending::of(&self.config, store, &agent.name);
         }
-        for run in &mut runs {
+        for run in runs.iter_mut() {
             run.state = pending.state_of(run.running, &run.run_id);
         }
-        self.note_idle_runs(agent, &store, &runs, &busy);
-        runs
+        self.note_idle_runs(agent, store, runs, &busy);
+        reconciled
     }
 
     /// One agent's sessions as run history, newest first — the store's records with each one's
@@ -4633,8 +4777,14 @@ impl Agents {
     /// read off its log at all: its grace ran out with no pid ever written — nobody is left to
     /// report how it ended, because nothing ever started, and [`LAUNCH_LOST`] says exactly that
     /// instead of whatever an empty log would otherwise be read as.
-    fn note_finished(&self, agent: &StoredAgent, runs: &mut [RunInfo], pending: &Pending) {
+    fn note_finished(
+        &self,
+        agent: &StoredAgent,
+        runs: &mut [RunInfo],
+        pending: &Pending,
+    ) -> Vec<ReconciledRun> {
         let store = self.sessions();
+        let mut reconciled = Vec::new();
         for run in runs
             .iter_mut()
             .filter(|r| !r.running && r.outcome.is_none() && !pending.blocks(&r.run_id))
@@ -4652,7 +4802,9 @@ impl Agents {
             }
             if record.launching {
                 let outcome = launch_lost_outcome(record.started_at);
-                self.record_and_announce(&store, &agent.name, &run.run_id, &outcome);
+                if self.record_and_announce(&store, &agent.name, &run.run_id, &outcome) {
+                    reconciled.push(ReconciledRun::of(&agent.name, &run.run_id, &outcome));
+                }
                 run.outcome = Some(outcome);
                 continue;
             }
@@ -4674,7 +4826,9 @@ impl Agents {
                 outcome.terminal_reason = Some(EXITED_WITHOUT_RESULT.to_string());
             }
             let recorded = self.record_and_announce(&store, &agent.name, &run.run_id, &outcome);
+            Self::clear_stale_pid(&store, &record);
             if recorded {
+                reconciled.push(ReconciledRun::of(&agent.name, &run.run_id, &outcome));
                 // Hung off the same `true`, and that is the point: the one process that recorded the
                 // ending is the one that acts on it, so sixteen watchers of a spent backend produce
                 // one hold, one switch and one notice rather than sixteen.
@@ -4682,6 +4836,7 @@ impl Agents {
             }
             run.outcome = Some(outcome);
         }
+        reconciled
     }
 
     /// Claim the one write of `outcome` onto `run_id` and publish `adi.agents.run.finished` for

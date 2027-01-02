@@ -9316,3 +9316,118 @@ fn last_action_from_steps_prefers_status_then_running_tool_and_shortens_names() 
         Some("Thinking")
     );
 }
+
+/// Regression test for agent-spawned child runs whose `pid` was already cleared from
+/// `runner_state` (by `clear_stale_pid` or `forget_child`) before anyone listed that agent's
+/// runs: `reconcile_unfinished_runs` must still notice the stopped child via `outcome IS NULL`,
+/// record its outcome, and emit `adi.agents.run.finished`, while leaving a run parked on its own
+/// pending await unfinished (and announcing `adi.agents.run.idle` for it).
+#[test]
+fn reconcile_unfinished_runs_finishes_a_stopped_child_after_pid_was_cleared() {
+    let store = scratch("reconcile-unfinished-child");
+    store
+        .save("worker", spec("harness:claude-sdk"))
+        .expect("save worker");
+    let sessions = store.sessions();
+
+    // Child run launched by another agent, with a completed log and a dead pid.
+    let child = sessions
+        .create_as(
+            "worker",
+            Backend::HarnessClaudeSdk,
+            None,
+            "/tmp",
+            "write report",
+            "agent:parent",
+        )
+        .expect("create child");
+    sessions
+        .clear_launching("worker", &child.id)
+        .expect("clear launching");
+    sessions
+        .set_runner_state(
+            "worker",
+            &child.id,
+            serde_json::json!({ "pid": dead_pid(), "session_id": "s-child" }),
+        )
+        .expect("set dead pid");
+    std::fs::write(
+        sessions.session("worker", &child.id).log_path(),
+        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"all done\",\"duration_api_ms\":120,\"total_cost_usd\":0.01}\n",
+    )
+    .expect("write child log");
+
+    // Second run parked on its own await: must stay unfinished and only emit `run.idle`.
+    let waiting = sessions
+        .create("worker", Backend::HarnessClaudeSdk, "/tmp", "waiter")
+        .expect("create waiting");
+    sessions
+        .clear_launching("worker", &waiting.id)
+        .expect("clear launching");
+    sessions
+        .set_runner_state(
+            "worker",
+            &waiting.id,
+            serde_json::json!({ "session_id": "s-wait" }),
+        )
+        .expect("set waiting state");
+    let pending = awaits::Awaits::with_config(store.config().clone());
+    awaits::register(
+        &pending,
+        "worker",
+        &waiting.id,
+        &awaits::Request {
+            note: "still waiting on someone else".into(),
+            events: vec!["adi.tasks.*".into()],
+            ..awaits::Request::default()
+        },
+    )
+    .expect("register await");
+
+    // Simulate `status_snapshot` / `run_load` wiping the dead pid before any listing sees it.
+    assert_eq!(store.run_load().total(), 0);
+    assert!(
+        sessions.list_potentially_live().is_empty(),
+        "dead pid was stripped before reconcile ran"
+    );
+    assert!(
+        sessions
+            .get("worker", &child.id)
+            .expect("child")
+            .outcome
+            .is_none()
+    );
+
+    let reconciled = store.reconcile_unfinished_runs();
+    assert_eq!(reconciled.len(), 1, "only the stopped child finished");
+    assert_eq!(reconciled[0].agent, "worker");
+    assert_eq!(reconciled[0].run_id, child.id);
+    assert!(!reconciled[0].is_error);
+
+    let child_after = sessions.get("worker", &child.id).expect("child after");
+    assert!(
+        child_after.outcome.is_some(),
+        "child outcome must be recorded"
+    );
+    let waiting_after = sessions.get("worker", &waiting.id).expect("waiting after");
+    assert!(
+        waiting_after.outcome.is_none(),
+        "waiting run must not be marked finished"
+    );
+
+    let events = run_events(&store);
+    assert!(
+        events.iter().any(|name| name == "adi.agents.run.finished"),
+        "expected adi.agents.run.finished in {events:?}"
+    );
+    assert!(
+        events.iter().any(|name| name == "adi.agents.run.idle"),
+        "expected adi.agents.run.idle for waiting run in {events:?}"
+    );
+
+    assert!(
+        store.reconcile_unfinished_runs().is_empty(),
+        "second sweep must be a no-op"
+    );
+    let _ = std::fs::remove_dir_all(store.config().root());
+}

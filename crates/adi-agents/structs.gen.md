@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-231 structs · 66 enums · 10 type aliases across 77 files.
+232 structs · 66 enums · 10 type aliases across 77 files.
 
 ## Index
 
@@ -41,7 +41,7 @@
 - [`src/knowledge.rs`](#srcknowledgers) — `RunKnowledge`
 - [`src/launcher.rs`](#srclauncherrs) — `HumanCaller`, `OwnedHumanCaller`
 - [`src/lease.rs`](#srcleasers) — `LeaseRef`, `LeaseCapability`, `Readiness`
-- [`src/lib.rs`](#srclibrs) — `TurnGuard`, `Started`, `Advanced`, `Agents`, `AgentsStatusSnapshot`, `Pending`, `TaskSessionSummary`, `TaskConversationSummary`, `SimBlock`, `SimResult`, `SimTurn`, `PreparedLaunch`, `AsyncLaunchJob`, `AwaitTargetInfo`
+- [`src/lib.rs`](#srclibrs) — `TurnGuard`, `Started`, `Advanced`, `Agents`, `AgentsStatusSnapshot`, `ReconciledRun`, `Pending`, `TaskSessionSummary`, `TaskConversationSummary`, `SimBlock`, `SimResult`, `SimTurn`, `PreparedLaunch`, `AsyncLaunchJob`, `AwaitTargetInfo`
 - [`src/limits.rs`](#srclimitsrs) — `RunLimits`, `SpawnPolicy`, `RunLoad`
 - [`src/llm/backend.rs`](#srcllmbackendrs) — `LimitClass`, `HoldScope`, `Resume`, `LimitRule`, `Probe`, `BackendKind`, `LlmBackendManifest`, `LlmBackend`, `Renamed`, `LlmBackends`, `Find`, `Users`
 - [`src/llm/chain.rs`](#srcllmchainrs) — `AgentBackendEntry`, `StartAt`, `ResolvedBackend`, `ResolvedChain`, `PinnedChain`
@@ -2316,6 +2316,20 @@ pub struct AgentsStatusSnapshot {
     pub load: RunLoad,
     pub running_agents: std::collections::HashSet<String>,
     pub pending_wake_agents: std::collections::HashSet<String>,
+}
+```
+
+### struct `ReconciledRun`
+
+One stopped headless run whose ending `Agents::reconcile_unfinished_runs` just recorded and announced on the event bus.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciledRun {
+    pub agent: String,
+    pub run_id: String,
+    pub is_error: bool,
+    pub terminal_reason: Option<String>,
 }
 ```
 
