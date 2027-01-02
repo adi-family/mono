@@ -144,6 +144,11 @@ fn run(agents: &Agents, workflows: &WorkflowEngine, rx: &Receiver<Posted>) {
             // Whatever an earlier pass could not record — the store it records into was the
             // thing failing — is recorded by the first pass that can.
             supervise::flush(&store);
+            // Notice stopped headless runs, publish `adi.agents.run.finished` /
+            // `adi.agents.run.idle`, and advance queues before awaits/goals/dispatch tick so
+            // parent awaits wake and task dispatch sees freshly-ended runs on the same pass —
+            // even with no UI open or a human-only sidebar filter active.
+            report_reconciled(&isolated("runs-tick").run(|| agents.reconcile_unfinished_runs()));
             report(&isolated("awaits-tick").run(|| awaits::tick(agents)));
             report_settled(&isolated("questions-tick").run(|| questions::tick(agents)));
             let esc_store = adi_escalations::Escalations::with_config(agents.config().clone());
@@ -202,6 +207,18 @@ impl Isolated<'_> {
                 Vec::new()
             }
         }
+    }
+}
+
+fn report_reconciled(reconciled: &[adi_agents::ReconciledRun]) {
+    for r in reconciled {
+        info!(
+            agent = %r.agent,
+            run_id = %r.run_id,
+            is_error = r.is_error,
+            terminal_reason = r.terminal_reason.as_deref().unwrap_or(""),
+            "reconciled a finished run"
+        );
     }
 }
 
@@ -598,5 +615,86 @@ mod tests {
         assert!(!store.claim(&on_timer.id));
 
         let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// A child run that already exited and had its `pid` cleared from `runner_state` must still
+    /// be reconciled by the background loop's `runs-tick`, emit `adi.agents.run.finished`, and
+    /// wake the parent's await — without any UI poll or `agents.runs()` call.
+    #[test]
+    fn reconcile_tick_wakes_a_parent_await_after_child_pid_is_cleared() {
+        let config = scratch("reconcile-wakes-parent");
+        let agents = Agents::with_config(config.clone());
+        let manifest = adi_agents::StoredAgentManifest {
+            backend: Some(adi_agents::Backend::HarnessClaudeSdk),
+            ..adi_agents::StoredAgentManifest::default()
+        };
+        agents.save("worker", manifest).expect("save worker");
+
+        let sessions = agents.sessions();
+        let child = sessions
+            .create_as(
+                "worker",
+                adi_agents::Backend::HarnessClaudeSdk,
+                None,
+                "/tmp",
+                "child task",
+                "agent:parent",
+            )
+            .expect("create child");
+        sessions
+            .set_runner_state(
+                "worker",
+                &child.id,
+                serde_json::json!({ "session_id": "child-sess" }),
+            )
+            .expect("set pidless runner state");
+        std::fs::write(
+            sessions.log_path("worker", &child.id),
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\"duration_api_ms\":50,\"total_cost_usd\":0.001}\n",
+        )
+        .expect("write child log");
+        assert!(sessions.list_potentially_live().is_empty());
+
+        let store = Awaits::with_config(config.clone());
+        let parent_wait = awaits::register(
+            &store,
+            "parent",
+            "parent-conv",
+            &Request {
+                note: "child finished".into(),
+                events: vec![AgentRunFinished::NAME.into()],
+                when: [
+                    ("agent".to_string(), "worker".to_string()),
+                    ("run_id".to_string(), child.id.clone()),
+                ]
+                .into_iter()
+                .collect(),
+                ..Request::default()
+            },
+        )
+        .expect("register parent await");
+
+        let _observer = start(agents.clone(), WorkflowEngine::with_config(config.clone()));
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline && !store.list().is_empty() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        assert!(
+            sessions
+                .get("worker", &child.id)
+                .expect("child row")
+                .outcome
+                .is_some(),
+            "background runs-tick must record the child's outcome"
+        );
+        assert!(
+            store.list().is_empty(),
+            "parent await must fire after runs-tick emits adi.agents.run.finished; pending: {:?}",
+            store.list()
+        );
+        assert!(!store.claim(&parent_wait.id));
+
+        let _ = std::fs::remove_dir_all(config.root());
     }
 }

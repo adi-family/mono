@@ -780,6 +780,33 @@ impl SessionStore {
             .unwrap_or_default()
     }
 
+    /// Headless sessions whose [`SessionRecord::outcome`] has not been written yet, loaded with
+    /// the run-listing projection (skipping `chain`, `lease`, and `tool_help`) via the partial
+    /// `sessions_unfinished` index.
+    ///
+    /// Used by the background run-reconciliation sweep so stopped runs still get their outcome
+    /// recorded, `adi.agents.run.finished` / `adi.agents.run.idle` published, and queued messages
+    /// advanced — even after `pid` has already been cleared from `runner_state` and regardless of
+    /// whether any UI tab is polling or which sidebar filter it uses.
+    #[must_use]
+    pub fn list_unfinished_for_runs(&self) -> Vec<SessionRecord> {
+        self.read(|conn| {
+            let Ok(mut stmt) = conn.prepare_cached(&format!(
+                "SELECT {RECORD_COLUMNS_LIGHT} FROM sessions
+                 WHERE outcome IS NULL
+                   AND backend NOT LIKE 'pty%'",
+                RECORD_COLUMNS_LIGHT = "agent, id, backend, cwd, message, started_at, last_activity, \
+                                        hidden, runner_state, outcome, runner, starred, launched_by, \
+                                        overrides, title, NULL, 0, NULL, launching, agent_title"
+            )) else {
+                return Vec::new();
+            };
+            stmt.query_map([], record::from_row)
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default()
+        })
+    }
+
     /// Fetch specific `(agent, id)` sessions with the run-listing projection (skipping `chain`,
     /// `lease`, and `tool_help`). Used to hydrate a small set of pending-question / awaiting
     /// sessions without scanning whole agent histories.

@@ -324,6 +324,11 @@ const MIGRATIONS: &[&str] = &[
          ON sessions (last_activity DESC, id DESC, agent, hidden, launched_by, runner,
                       overrides, title, agent_title, launching)
          WHERE starred = 1",
+    // Partial index for the background run-reconciliation sweep: finds the handful of sessions
+    // whose outcome has not been recorded yet without scanning finished history.
+    "CREATE INDEX IF NOT EXISTS sessions_unfinished
+         ON sessions (agent, id)
+         WHERE outcome IS NULL",
     // Covering indexes for fast per-conversation unread counting without reading `turns.json`.
     "CREATE INDEX IF NOT EXISTS turns_role_at
          ON turns (role, at, agent, session, seq)",
