@@ -79,6 +79,7 @@ export interface CustomChatRoom {
   messages: CustomChatMessage[];
   agent_links?: CustomChatAgentLink[];
   hidden?: boolean;
+  escalation_id?: string;
   created_at: number;
   updated_at: number;
 }
@@ -92,6 +93,7 @@ export interface CustomChatSummary {
   last_message?: CustomChatMessage;
   running_agents: string[];
   hidden?: boolean;
+  escalation_id?: string;
   created_at: number;
   updated_at: number;
   /** Paired remote machine hosting this custom chat; `undefined` means this machine. */
@@ -515,6 +517,7 @@ function summaryOf(value: unknown): CustomChatSummary {
   const item = object(value);
   const lastRaw = item.last_message;
   const unreadCount = Math.max(0, Math.floor(number(item.unread_count)));
+  const escalationId = optionalText(item.escalation_id);
   return {
     id: requiredText(item.id),
     title: optionalText(item.title) ?? "Custom chat",
@@ -524,6 +527,7 @@ function summaryOf(value: unknown): CustomChatSummary {
     ...(lastRaw && typeof lastRaw === "object" ? { last_message: messageOf(lastRaw) } : {}),
     running_agents: stringListOf(item.running_agents),
     ...(item.hidden === true ? { hidden: true } : {}),
+    ...(escalationId ? { escalation_id: escalationId } : {}),
     created_at: number(item.created_at),
     updated_at: number(item.updated_at),
   };
@@ -563,6 +567,7 @@ function roomOf(value: unknown): CustomChatRoom {
   const links = Array.isArray(item.agent_links)
     ? item.agent_links.map(agentLinkOf).filter((link): link is CustomChatAgentLink => link !== null)
     : undefined;
+  const escalationId = optionalText(item.escalation_id);
   return {
     id: requiredText(item.id),
     title: optionalText(item.title) ?? "Custom chat",
@@ -570,6 +575,7 @@ function roomOf(value: unknown): CustomChatRoom {
     messages: array(item.messages).map(messageOf),
     ...(links && links.length > 0 ? { agent_links: links } : {}),
     ...(item.hidden === true ? { hidden: true } : {}),
+    ...(escalationId ? { escalation_id: escalationId } : {}),
     created_at: number(item.created_at),
     updated_at: number(item.updated_at),
   };

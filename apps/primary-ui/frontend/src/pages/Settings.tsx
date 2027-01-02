@@ -14,6 +14,7 @@ import {
   Network,
   Package,
   Plug,
+  Send,
   Server,
   SlidersHorizontal,
   Sparkles,
@@ -37,6 +38,7 @@ import { HomeSettings } from "../components/settings/HomeSettings";
 import { LlmBackendsSettings } from "../components/settings/LlmBackendsSettings";
 import { McpAccessSettings } from "../components/settings/McpAccessSettings";
 import { MeshSettings } from "../components/settings/MeshSettings";
+import { MessagingDeliverySettings } from "../components/settings/MessagingDeliverySettings";
 import { NotificationsSettings } from "../components/settings/NotificationsSettings";
 import { PortsSettings } from "../components/settings/PortsSettings";
 import { PreferencesSettings } from "../components/settings/PreferencesSettings";
@@ -180,6 +182,13 @@ const sections: Section[] = [
     label: "Notifications",
     icon: Bell,
     element: <NotificationsSettings />,
+    anyPermission: ["user:self", "settings:read"],
+  },
+  {
+    id: "escalation-delivery",
+    label: "Escalation delivery",
+    icon: Send,
+    element: <MessagingDeliverySettings />,
     anyPermission: ["user:self", "settings:read"],
   },
   {

@@ -501,6 +501,7 @@ export function CustomChat() {
 
       <CustomChatBanners
         source={source}
+        escalationId={room.escalation_id}
         showRefreshError={roomQuery.isError && !isNotFound}
         roomErrorText={roomErrorText}
         onRetryRefresh={() => void roomQuery.refetch()}
