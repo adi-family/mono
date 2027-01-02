@@ -8,6 +8,7 @@ mod channels;
 mod db;
 mod dns;
 mod embeddings;
+mod escalations;
 mod events;
 mod facts;
 mod format;
@@ -40,6 +41,7 @@ use crate::channels::{ChannelsCommand, run_channels};
 use crate::db::{DbCommand, run_db};
 use crate::dns::DnsCommand;
 use crate::embeddings::{EmbeddingsCommand, run_embeddings};
+use crate::escalations::{EscalationsCommand, run_escalations};
 use crate::events::{EventsCommand, run_events};
 use crate::facts::{FactsCommand, run_facts};
 use crate::format::{print_bun, print_json, print_report, print_service};
@@ -190,6 +192,11 @@ enum Command {
     Workflows {
         #[command(subcommand)]
         command: WorkflowsCommand,
+    },
+    /// Human-in-the-loop escalation requests, per-device message delivery, and submission.
+    Escalations {
+        #[command(subcommand)]
+        command: EscalationsCommand,
     },
     /// Knowledge base commands: scoped collections of text notes, embedded so they can be
     /// searched by meaning. Global, per-project, or per-agent.
@@ -369,6 +376,9 @@ fn llm_help_requested(command: &Command) -> Option<&'static llm_help::Group> {
         Command::Workflows {
             command: WorkflowsCommand::Llm(_),
         } => "workflows",
+        Command::Escalations {
+            command: EscalationsCommand::Llm(_),
+        } => "escalations",
         Command::Knowledge {
             command: KnowledgeCommand::Llm(_),
             ..
@@ -560,6 +570,7 @@ fn dispatch_command(adi: Adi, command: Command) -> i32 {
         Command::Sessions { command } => finish_cli(run_sessions(adi, command)),
         Command::Triggers { command } => finish_cli(run_triggers(adi, command)),
         Command::Workflows { command } => finish_cli(run_workflows(adi, command)),
+        Command::Escalations { command } => finish_cli(run_escalations(adi, command)),
         // Not `finish_cli`: `reembed` has a second failure shape (busy, not broken) that needs
         // its own exit code, which `finish_cli`'s uniform "anything Err is a 1" can't carry.
         Command::Knowledge {

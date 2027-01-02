@@ -1471,6 +1471,63 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
             &req.body,
             user_scope(projects, fleet_sender(req)).as_deref(),
         ),
+        ("GET", "/api/escalations") => handlers::escalations_list(
+            agents.config(),
+            req.query_param("status").as_deref(),
+            req.query_param("recipient").as_deref(),
+            req.query_param("limit").and_then(|s| s.parse().ok()),
+        ),
+        ("GET", "/api/escalations/get") => handlers::escalation_get(
+            agents.config(),
+            req.query_param("id").as_deref().unwrap_or(""),
+        ),
+        ("POST", "/api/escalations/create") => {
+            handlers::escalation_create(agents.config(), &req.body)
+        }
+        ("POST", "/api/escalations/send") => handlers::escalation_send(agents.config(), &req.body),
+        ("POST", "/api/escalations/reply") => {
+            let default_sender = fleet_sender(req).map(|s| s.petname).unwrap_or("local");
+            match handlers::escalation_reply_record(agents.config(), &req.body, default_sender) {
+                Ok((esc, msg)) => {
+                    if esc.is_delegated() {
+                        let service =
+                            adi_escalations::Escalations::with_config(agents.config().clone());
+                        custom_chats::dispatch_delegated_escalation_reply(
+                            agents, &service, &esc, &msg,
+                        );
+                    }
+                    handlers::ok_json(&serde_json::json!({
+                        "escalation": esc,
+                        "message": msg,
+                    }))
+                }
+                Err(resp) => resp,
+            }
+        }
+        ("POST", "/api/escalations/submit") => {
+            handlers::escalation_submit(agents.config(), &req.body)
+        }
+        ("POST", "/api/escalations/cancel") => {
+            handlers::escalation_cancel(agents.config(), &req.body)
+        }
+        ("GET", "/api/messaging/devices") => handlers::messaging_devices(agents.config()),
+        ("GET", "/api/messaging/presets") => handlers::messaging_presets(),
+        ("GET", "/api/messaging/config") => handlers::messaging_config_get(
+            agents.config(),
+            req.query_param("device")
+                .as_deref()
+                .or_else(|| fleet_sender(req).map(|s| s.petname)),
+        ),
+        ("PUT" | "POST", "/api/messaging/config") => handlers::messaging_config_save(
+            agents.config(),
+            &req.body,
+            fleet_sender(req).map(|s| s.petname),
+        ),
+        ("POST", "/api/messaging/test") => handlers::messaging_test(
+            agents.config(),
+            &req.body,
+            fleet_sender(req).map(|s| s.petname),
+        ),
         ("GET", "/api/chats/unread") => handlers::chats_unread(agents, fleet_sender(req)),
         ("POST", "/api/chats/read") => {
             handlers::chats_mark_read(agents, &req.body, fleet_sender(req))

@@ -540,6 +540,7 @@ fn answer(message: &Value, ctx: &Ctx<'_>, deadline: Instant) -> Value {
         code: ctx.code,
         mcp: ctx.mcp.clone(),
         adi_reports: ctx.adi_reports,
+        allow_escalations: ctx.allow_escalations,
     };
     match tools::execute_inner(name, &input, &inner, deadline) {
         Ok(text) => json!({ "ok": true, "text": text }),

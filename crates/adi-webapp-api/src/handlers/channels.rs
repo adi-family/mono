@@ -156,6 +156,45 @@ pub fn reply_channel(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ChannelSendRequest {
+    connection: String,
+    #[serde(default)]
+    thread: Option<String>,
+    text: String,
+}
+
+impl FromBody for ChannelSendRequest {
+    const EXPECTED: &'static str =
+        "expected JSON body { \"connection\": \"…\", \"text\": \"…\", \"thread\"?: \"…\" }";
+
+    fn is_complete(&self) -> bool {
+        !self.connection.trim().is_empty() && !self.text.trim().is_empty()
+    }
+}
+
+/// `POST /api/channels/send` — post a message directly through a linked channel connection.
+#[must_use]
+pub fn send_channel(
+    connections: &Connections,
+    secrets: &Secrets,
+    router_url: &str,
+    body: &[u8],
+) -> Response {
+    let req = require!(body, ChannelSendRequest);
+    match adi_channels::reply::send_direct(
+        connections,
+        secrets,
+        router_url,
+        &req.connection,
+        req.thread.as_deref(),
+        &req.text,
+    ) {
+        Ok(()) => ok_json(&serde_json::json!({ "ok": true })),
+        Err(e) => Response::from(&e),
+    }
+}
+
 fn connection_dto(connection: adi_channels::Connection) -> ChannelConnectionDto {
     ChannelConnectionDto {
         id: connection.id,

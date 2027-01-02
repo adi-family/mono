@@ -1362,6 +1362,7 @@ pub(crate) struct Ctx<'a> {
     pub code: CodeTools,
     pub mcp: Hub,
     pub adi_reports: crate::feedback::EffectiveAdiReports,
+    pub allow_escalations: bool,
 }
 ```
 
@@ -1539,6 +1540,7 @@ pub(crate) struct Standing {
     pub(crate) unattended: bool,
     pub(crate) code: CodeTools,
     pub(crate) adi_reports: crate::feedback::EffectiveAdiReports,
+    pub(crate) allow_escalations: bool,
     pub(crate) mcp: Hub,
 }
 ```

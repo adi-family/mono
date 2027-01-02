@@ -30,6 +30,7 @@ mod db;
 mod diagnostics;
 /// The registry of embedding backends the indexer, knowledge and facts stores resolve through.
 mod embedding_backends;
+mod escalations;
 mod files;
 mod fleet;
 mod fs;
@@ -88,6 +89,7 @@ pub use dashboards::*;
 pub use db::*;
 pub use diagnostics::*;
 pub use embedding_backends::*;
+pub use escalations::*;
 pub use files::*;
 pub use fleet::*;
 pub use fs::*;

@@ -24,6 +24,7 @@ adi-pty = { workspace = true }
 # agent events) in `event_catalog`, so it needs the `adi.tasks.*` payload types + `event_types`.
 # It is the lowest crate that can see every producer's payload type (adi-events sits below both).
 adi-tasks = { workspace = true }
+adi-escalations = { workspace = true }
 # The first thing in this crate that logs, and deliberately: every other best-effort path here
 # swallows its failure with `.ok()`, which is fine when what is lost is a nicety. A memory the
 # operator switched on and that could not be created is not a nicety — the agent would run

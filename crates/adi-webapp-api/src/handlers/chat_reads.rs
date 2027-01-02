@@ -640,6 +640,7 @@ mod tests {
             ],
             agent_links: Vec::new(),
             hidden: false,
+            escalation_id: None,
             created_at: 1000,
             updated_at: 3000,
         };
@@ -777,6 +778,7 @@ mod tests {
             messages: vec![msg("m1", CustomChatParticipantKind::User, "alice", 2000)],
             agent_links: Vec::new(),
             hidden: false,
+            escalation_id: None,
             created_at: 2000,
             updated_at: 2000,
         };
@@ -898,6 +900,7 @@ mod tests {
                 last_prompted_msg_idx: 0,
             }],
             hidden: false,
+            escalation_id: None,
             created_at: 1000,
             updated_at: 2300,
         };

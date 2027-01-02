@@ -1,0 +1,29 @@
+[package]
+name = "adi-escalations"
+description = "Human-in-the-loop escalation requests, per-device chat delivery routing, and structured submission for SDLC agents and workflows."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+adi-config = { workspace = true }
+adi-events = { workspace = true }
+
+anyhow = { workspace = true }
+jsonschema = { workspace = true }
+rusqlite = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

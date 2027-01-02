@@ -4061,6 +4061,13 @@ impl Agents {
                 .map(|a| a.manifest.adi_reports)
                 .unwrap_or_default(),
         );
+        let allow_escalations = definition
+            .as_ref()
+            .is_some_and(|a| a.manifest.escalations_enabled())
+            || adi_escalations::Escalations::with_config(self.config.clone())
+                .store()
+                .is_active_handler(agent, conv)
+                .unwrap_or(false);
         // A code-only agent's MCP servers are this process's to talk to: its engine was told
         // about none of them (see `backends::mcp`'s module docs).
         let servers = definition
@@ -4077,6 +4084,7 @@ impl Agents {
                 unattended,
                 code,
                 adi_reports,
+                allow_escalations,
                 mcp: backends::mcp_hub::Hub::new(servers, cwd),
             },
             stdin.lock(),
@@ -5548,11 +5556,17 @@ impl Agents {
 
         let cwd = session_dir(&self.config, &record);
         let agent_dir = store.agent_dir(name);
+        let allow_escalations = agent.manifest.escalations_enabled()
+            || adi_escalations::Escalations::with_config(self.config.clone())
+                .store()
+                .is_active_handler(name, run_id)
+                .unwrap_or(false);
         let ctx = backends::harness::tools::Ctx::for_conversation(
             name,
             agent.manifest.unattended,
             agent.manifest.code_tools(),
             feedback::resolve(&self.config, agent.manifest.adi_reports),
+            allow_escalations,
             backends::mcp_hub::Hub::new(self.code_only_servers(&agent), &cwd),
             &cwd,
             run_id,

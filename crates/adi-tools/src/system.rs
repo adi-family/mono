@@ -41,6 +41,13 @@ pub const SYS_FACTS: &str = "sys-facts";
 /// agents, and a setting it cannot reach would be a setting that does nothing.
 pub const SYS_AGENTS: &str = "sys-agents";
 
+/// The escalations CLI + agent tools' stable id.
+///
+/// Opt-in per agent via `bin_tools`: enabling this tool on any agent (especially background SDLC
+/// agents) unlocks both the `adi-escalations` CLI shim and the structured `EscalateRequest`,
+/// `SendMessage`, and `SubmitRequestEscalation` tools across every engine.
+pub const SYS_ESCALATIONS: &str = "sys-escalations";
+
 /// One built-in system tool: a stable id, the name agents invoke it by, a one-line description,
 /// and the `adi-mono` subcommand it forwards to.
 pub(crate) struct SystemTool {
@@ -152,5 +159,11 @@ pub(crate) const SYSTEM_TOOLS: &[SystemTool] = &[
         name: "adi-facts",
         description: "Record what somebody said, one plain sentence per fact (add/tx/stale/near/get/refresh/bases). `add` stages facts and prints the near pairs it wants ruled on — coexist, merge, supersede or drop — and nothing lands until every one is decided. It never merges on similarity: the closest pair in a real base was a carve-out that a merge would have deleted.",
         subcommand: "facts",
+    },
+    SystemTool {
+        id: SYS_ESCALATIONS,
+        name: "adi-escalations",
+        description: "Escalate decisions to a human in chat and submit structured resolutions (create/send/reply/submit/list/show/cancel/config/presets/test). Enabling this tool also unlocks the structured EscalateRequest, SendMessage, and SubmitRequestEscalation agent tools.",
+        subcommand: "escalations",
     },
 ];

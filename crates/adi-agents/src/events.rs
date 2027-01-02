@@ -621,6 +621,7 @@ pub fn event_types() -> Vec<EventType> {
 #[must_use]
 pub fn event_catalog() -> Vec<EventType> {
     let mut all = adi_tasks::event_types();
+    all.extend(adi_escalations::event_types());
     all.extend(event_types());
     all
 }

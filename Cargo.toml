@@ -22,6 +22,7 @@ default-members = [
     "crates/adi-db",
     "crates/adi-dns",
     "crates/adi-embeddings",
+    "crates/adi-escalations",
     "crates/adi-events",
     "crates/adi-facts",
     "crates/adi-fs",
@@ -89,6 +90,7 @@ adi-mcp-server = { path = "crates/adi-mcp-server" }
 adi-core = { path = "crates/adi-core" }
 adi-db = { path = "crates/adi-db" }
 adi-embeddings = { path = "crates/adi-embeddings" }
+adi-escalations = { path = "crates/adi-escalations" }
 adi-events = { path = "crates/adi-events" }
 adi-facts = { path = "crates/adi-facts" }
 adi-fs = { path = "crates/adi-fs" }

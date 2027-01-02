@@ -197,6 +197,9 @@ pub struct CustomChatRoom {
     pub agent_links: Vec<CustomChatAgentLink>,
     #[serde(default)]
     pub hidden: bool,
+    /// When this room was created for an escalation request, its canonical escalation id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_id: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -219,6 +222,8 @@ pub struct CustomChatSummary {
     pub running_agents: Vec<String>,
     #[serde(default)]
     pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_id: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
 }

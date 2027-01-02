@@ -187,6 +187,9 @@ impl Service {
             ("POST", "/api/channels/reply") => {
                 handlers::reply_channel(store, &self.secrets, &self.router_url, &req.body)
             }
+            ("POST", "/api/channels/send") => {
+                handlers::send_channel(store, &self.secrets, &self.router_url, &req.body)
+            }
             ("GET", path) if path.starts_with("/api/channels/") => {
                 handlers::channel(store, &path["/api/channels/".len()..])
             }

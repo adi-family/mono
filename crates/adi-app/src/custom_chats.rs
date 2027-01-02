@@ -1037,6 +1037,58 @@ pub(crate) async fn message(
     handlers::claim_custom_chat_attachments(&app.agents, &room.id, &attachments);
     reset_relay_state(&room);
 
+    // Escalation chat rooms route replies through `adi-escalations` instead of generic
+    // `agent_links` turn mirroring so internal SDLC turns never leak into the user's chat.
+    if let Some(esc_id) = room.escalation_id.clone() {
+        if let Err(e) =
+            handlers::merge_and_save_custom_chat_room(app.agents.config(), &base_before_sync, &room)
+        {
+            return error(500, &e);
+        }
+        let sender_name = room
+            .messages
+            .last()
+            .map(|m| m.sender_label.clone())
+            .unwrap_or_else(|| "User".to_string());
+        let escalations = adi_escalations::Escalations::with_config(app.agents.config().clone());
+        match escalations.record_reply(&esc_id, &sender_name, text, "adi", false) {
+            Ok((esc, msg)) => {
+                if esc.is_delegated() {
+                    dispatch_delegated_escalation_reply(&app.agents, &escalations, &esc, &msg);
+                }
+            }
+            Err(adi_escalations::Error::AlreadySettled { .. }) => {
+                // Allow trailing messages in a settled room without re-opening or erroring.
+            }
+            Err(e) => {
+                warn!(escalation = %esc_id, error = %e, "failed to record escalation reply");
+            }
+        }
+        let viewer_id = handlers::custom_chat_viewer_id(sender);
+        let canonical_id = handlers::canonical_sibling_viewer_id(app.agents.config(), sender);
+        let viewer_siblings = handlers::sibling_member_ids(app.agents.config(), sender);
+        if let Some(last) = room.messages.last() {
+            let _ = handlers::record_custom_chat_read(
+                app.agents.config(),
+                &canonical_id,
+                &room.id,
+                Some(last.id.clone()),
+                last.at,
+            );
+        }
+        return ok_json(&CustomChatRoomViewEnvelope {
+            view: CustomChatRoomView {
+                room,
+                running_agents: Vec::new(),
+            },
+            dispatch_errors: Vec::new(),
+            sync_errors: sync.sync_errors,
+            pending_questions: Vec::new(),
+            viewer_id: Some(viewer_id),
+            viewer_siblings,
+        });
+    }
+
     let triggered = handlers::select_triggered_agents(&room.participants, text);
     let triggered_count = triggered.len();
     let markers = handlers::custom_chat_sender_markers(sender);
@@ -1316,6 +1368,102 @@ pub(crate) async fn delete(
     resp
 }
 
+/// Dispatch an inbound human reply on a **delegated** escalation (`handler_agent != caller_agent`)
+/// to its assigned handler agent. Launches a dedicated run on the first reply and continues that
+/// same run on subsequent follow-up replies.
+pub(crate) fn dispatch_delegated_escalation_reply(
+    agents: &Agents,
+    escalations: &adi_escalations::Escalations,
+    esc: &adi_escalations::Escalation,
+    msg: &adi_escalations::EscalationMessage,
+) {
+    let Some(handler) = esc.handler_agent.as_deref() else {
+        return;
+    };
+    let follow_up_prompt = format!(
+        "User {} replied on escalation `{}` ({}):\n\n{}\n\n\
+         Evaluate whether this answer satisfies the escalation criteria. If more detail is \
+         needed, call `SendMessage` with `to: {:?}` and `escalation_id: {:?}`. Once sufficient, \
+         call `SubmitRequestEscalation` with `escalation_id: {:?}`.",
+        msg.sender, esc.id, esc.title, msg.text, esc.recipient, esc.id, esc.id
+    );
+
+    if let Some(run_id) = esc.handler_run_id.as_deref() {
+        match agents.reply_as(
+            handler,
+            run_id,
+            &follow_up_prompt,
+            &[],
+            &[],
+            adi_agents::store::QueueMode::Asap,
+        ) {
+            Ok(_) => return,
+            Err(adi_agents::Error::NotFound(_)) => {
+                // Previous handler run was pruned; fall through to start a fresh run.
+            }
+            Err(e) => {
+                warn!(
+                    escalation = %esc.id,
+                    handler = %handler,
+                    run_id = %run_id,
+                    error = %e,
+                    "failed to forward escalation reply to handler run"
+                );
+                return;
+            }
+        }
+    }
+
+    let mut opening = format!(
+        "You have been assigned to handle escalation `{}` (`{}`).\n\
+         - Recipient: {}\n\
+         - Initial question sent to recipient: {}\n",
+        esc.id, esc.title, esc.recipient, esc.message
+    );
+    if let Some(criteria) = &esc.criteria {
+        opening.push_str(&format!("- Sufficiency criteria: {criteria}\n"));
+    }
+    if let Some(schema) = &esc.output_schema {
+        opening.push_str(&format!("- Required output_schema: {schema}\n"));
+    }
+    if let Some(context) = &esc.context {
+        opening.push_str(&format!("- Context: {context}\n"));
+    }
+    opening.push_str(&format!(
+        "\nLatest reply from {} (via {}):\n{}\n\n\
+         Decide whether the reply is sufficient. If you need clarification, call `SendMessage` \
+         with `to: {:?}` and `escalation_id: {:?}`. When you have a sufficient answer, call \
+         `SubmitRequestEscalation` with `escalation_id: {:?}`.",
+        msg.sender, msg.source_channel, msg.text, esc.recipient, esc.id, esc.id
+    ));
+
+    match agents.launch(
+        handler,
+        &opening,
+        &adi_agents::LaunchOptions {
+            launched_by: Some(adi_agents::launcher::AUTOMATION),
+            ..adi_agents::LaunchOptions::default()
+        },
+    ) {
+        Ok(adi_agents::Launch::Process { run_id, .. }) => {
+            if let Err(e) = escalations.store().set_handler_run(&esc.id, &run_id) {
+                warn!(escalation = %esc.id, error = %e, "couldn't persist handler_run_id");
+            }
+        }
+        Ok(adi_agents::Launch::Pty { .. }) => {
+            warn!(escalation = %esc.id, handler = %handler, "delegated handler is a pty agent");
+        }
+        Err(e) => {
+            warn!(
+                escalation = %esc.id,
+                handler = %handler,
+                error = %e,
+                "couldn't launch delegated escalation handler agent"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1356,6 +1504,7 @@ mod tests {
             }],
             agent_links: Vec::new(),
             hidden: false,
+            escalation_id: None,
             created_at: 1,
             updated_at: 1,
         }

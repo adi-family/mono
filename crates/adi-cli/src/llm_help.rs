@@ -86,6 +86,11 @@ pub(crate) const GROUPS: &[Group] = &[
         text: Text::Intro(INTRO_TASKS),
     },
     Group {
+        name: "escalations",
+        prog: "adi-escalations",
+        text: Text::Intro(INTRO_ESCALATIONS),
+    },
+    Group {
         name: "tools",
         prog: "adi-tools",
         text: Text::Intro(INTRO_TOOLS),
@@ -282,6 +287,12 @@ const INTRO_AGENTS: &str = r#"adi-agents (adi-mono agents) — agent definitions
   stays. Read `show <NAME>` before changing an agent.
   `questions` lists runs waiting on a person; `answer` replies to one.
 "#;
+
+const INTRO_ESCALATIONS: &str = r"adi-escalations (adi-mono escalations) — human-in-the-loop escalation requests, per-device
+message delivery (`adi` always enabled + optional presets/custom scripts), and structured
+submission. Enabling `adi-escalations` (`sys-escalations`) on any agent also unlocks the
+`EscalateRequest`, `SendMessage`, and `SubmitRequestEscalation` tools.
+";
 
 const INTRO_LLM: &str = r"adi-mono llm — LLM backends. A backend is one way to answer a turn: a runtime, a login,
 a model and its dials. An agent lists backend ids in order (`agents save <NAME> --llm <ID>`):

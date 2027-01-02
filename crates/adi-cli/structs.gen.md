@@ -4,7 +4,7 @@
 
 > The adi platform CLI — a thin argv adapter over adi-core's command surface.
 
-16 structs · 41 enums across 27 files.
+16 structs · 42 enums across 28 files.
 
 ## Index
 
@@ -14,6 +14,7 @@
 - [`src/db.rs`](#srcdbrs) — `DbCommand`
 - [`src/dns.rs`](#srcdnsrs) — `DnsCommand`
 - [`src/embeddings.rs`](#srcembeddingsrs) — `EmbeddingsCommand`
+- [`src/escalations.rs`](#srcescalationsrs) — `EscalationsCommand`
 - [`src/events.rs`](#srceventsrs) — `EventsCommand`
 - [`src/facts.rs`](#srcfactsrs) — `FactsCommand`, `TxCommand`
 - [`src/goals.rs`](#srcgoalsrs) — `GoalsCommand`
@@ -595,6 +596,139 @@ pub(crate) enum EmbeddingsCommand {
         json: bool,
     },
     Seed {
+        #[arg(long)]
+        json: bool,
+    },
+    Llm(crate::llm_help::LlmHelp),
+}
+```
+
+---
+
+## `src/escalations.rs`
+
+### enum `EscalationsCommand`
+
+```rust
+#[derive(Debug, Subcommand)]
+pub enum EscalationsCommand {
+    Create {
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        message: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        criteria: Option<String>,
+        #[arg(long)]
+        context: Option<String>,
+        #[arg(long)]
+        output_schema: Option<String>,
+        #[arg(long)]
+        handler_agent: Option<String>,
+        #[arg(long)]
+        timeout_seconds: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    Send {
+        #[arg(long, default_value = "")]
+        to: String,
+        #[arg(long)]
+        message: String,
+        #[arg(long)]
+        escalation: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Reply {
+        id: String,
+        #[arg(long, default_value = "local")]
+        from: String,
+        #[arg(long)]
+        text: String,
+        #[arg(long, default_value = "cli")]
+        source: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Submit {
+        id: String,
+        #[arg(long)]
+        summary: String,
+        #[arg(long, default_value = "resolved")]
+        outcome: String,
+        #[arg(long)]
+        payload: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Cancel {
+        id: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    List {
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        recipient: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Config {
+        #[arg(long, default_value = "local")]
+        device: String,
+        #[arg(long)]
+        set_json: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Devices {
+        #[arg(long)]
+        json: bool,
+    },
+    Presets {
+        #[arg(long)]
+        json: bool,
+    },
+    AddChannel {
+        #[arg(long, default_value = "local")]
+        device: String,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        preset: Option<String>,
+        #[arg(long)]
+        runtime: Option<String>,
+        #[arg(long)]
+        code: Option<String>,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long = "set")]
+        settings: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Test {
+        #[arg(long, default_value = "local")]
+        device: String,
+        #[arg(long)]
+        channel: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1350,6 +1484,10 @@ enum Command {
     Workflows {
         #[command(subcommand)]
         command: WorkflowsCommand,
+    },
+    Escalations {
+        #[command(subcommand)]
+        command: EscalationsCommand,
     },
     Knowledge {
         #[arg(long, value_name = "AGENT")]

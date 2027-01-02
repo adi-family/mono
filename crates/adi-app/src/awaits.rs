@@ -146,6 +146,10 @@ fn run(agents: &Agents, workflows: &WorkflowEngine, rx: &Receiver<Posted>) {
             supervise::flush(&store);
             report(&isolated("awaits-tick").run(|| awaits::tick(agents)));
             report_settled(&isolated("questions-tick").run(|| questions::tick(agents)));
+            let esc_store = adi_escalations::Escalations::with_config(agents.config().clone());
+            report_escalations_timed_out(
+                &isolated("escalations-tick").run(|| esc_store.tick_timeouts()),
+            );
             // Awaits and question defaults may wake a conversation before its goal check.
             report_nudged(&isolated("goals-tick").run(|| goals::tick(agents)));
             // Last: a task just finished by a goal check above is exactly the kind of "not
@@ -246,6 +250,16 @@ fn report_dispatched(dispatched: &[dispatch::Dispatched]) {
 fn report_workflows_started(started: &[StartedRun]) {
     for s in started {
         info!(run_key = %s.run_key, workflow = %s.workflow, "a workflow starter poured a new run");
+    }
+}
+
+fn report_escalations_timed_out(timed_out: &[adi_escalations::Escalation]) {
+    for esc in timed_out {
+        info!(
+            escalation = %esc.id,
+            recipient = %esc.recipient,
+            "escalation timed out before a sufficient reply arrived"
+        );
     }
 }
 
