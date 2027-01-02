@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-229 structs · 66 enums · 10 type aliases across 76 files.
+231 structs · 66 enums · 10 type aliases across 77 files.
 
 ## Index
 
@@ -58,6 +58,7 @@
 - [`src/mcp_servers.rs`](#srcmcp_serversrs) — `ResolvedMcpServer`, `ResolvedTransport`, `ResolvedHeader`
 - [`src/memo.rs`](#srcmemors) — `Stamp`, `Entry`, `Memo`
 - [`src/migrations.rs`](#srcmigrationsrs) — `Step`, `Pending`, `Plan`, `Applied`
+- [`src/notices.rs`](#srcnoticesrs) — `Notice`, `Collector`
 - [`src/overrides.rs`](#srcoverridesrs) — `RunOverrides`
 - [`src/prelude.rs`](#srcpreluders) — `Ran`
 - [`src/progress.rs`](#srcprogressrs) — `Step`, `ToolStatus`, `TurnMetrics`, `TurnContent`, `BackendCapabilities`
@@ -3400,6 +3401,33 @@ pub struct Applied {
     pub notes: Vec<String>,
     pub held: BTreeMap<String, String>,
     pub ahead: BTreeMap<String, u32>,
+}
+```
+
+---
+
+## `src/notices.rs`
+
+### struct `Notice`
+
+One platform notice recorded during a tool call.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Notice {
+    #[serde(default)]
+    dedup_key: String,
+    text: String,
+}
+```
+
+### struct `Collector`
+
+Per-tool-call collector owning one temporary sideband path.
+
+```rust
+pub(crate) struct Collector {
+    path: PathBuf,
 }
 ```
 

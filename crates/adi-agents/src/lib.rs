@@ -53,6 +53,7 @@ pub mod mcp_client;
 mod mcp_servers;
 mod memo;
 pub mod migrations;
+pub(crate) mod notices;
 pub mod overrides;
 mod prelude;
 pub mod progress;

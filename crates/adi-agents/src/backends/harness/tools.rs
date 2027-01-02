@@ -1040,8 +1040,14 @@ pub(crate) fn execute(
         "PyCode" => cell(Language::Python, input, ctx),
         #[cfg(unix)]
         "TsCode" => cell(Language::TypeScript, input, ctx),
-        _ => plain(name, input, ctx, std::time::Instant::now() + SEARCH_TIMEOUT)
-            .unwrap_or_else(|| Err(absent())),
+        _ => plain(
+            name,
+            input,
+            ctx,
+            std::time::Instant::now() + SEARCH_TIMEOUT,
+            None,
+        )
+        .unwrap_or_else(|| Err(absent())),
     }
 }
 
@@ -1056,12 +1062,23 @@ pub(crate) fn execute(
 /// # Errors
 /// The tool's own answer when it fails, exactly as [`execute`] hands it to a model — here it
 /// becomes the exception the function raises.
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 pub(crate) fn execute_inner(
     name: &str,
     input: &Value,
     ctx: &Ctx<'_>,
     deadline: std::time::Instant,
+) -> std::result::Result<String, String> {
+    execute_inner_with_notices(name, input, ctx, deadline, None)
+}
+
+#[cfg(unix)]
+pub(crate) fn execute_inner_with_notices(
+    name: &str,
+    input: &Value,
+    ctx: &Ctx<'_>,
+    deadline: std::time::Instant,
+    notices_path: Option<&Path>,
 ) -> std::result::Result<String, String> {
     if is_code_tool(name) {
         return Err(format!(
@@ -1100,9 +1117,9 @@ pub(crate) fn execute_inner(
         if let Some(arguments) = input.as_object_mut() {
             arguments.insert("timeout_ms".to_string(), json!(asked.min(left)));
         }
-        plain(name, &input, ctx, deadline)
+        plain(name, &input, ctx, deadline, notices_path)
     } else {
-        plain(name, input, ctx, deadline)
+        plain(name, input, ctx, deadline, notices_path)
     };
     let answered = answered.unwrap_or_else(|| {
         Err(format!(
@@ -1131,12 +1148,13 @@ fn plain(
     input: &Value,
     ctx: &Ctx<'_>,
     deadline: std::time::Instant,
+    notices_path: Option<&Path>,
 ) -> Option<std::result::Result<String, String>> {
     Some(match name {
         "Read" => read(input, ctx.cwd),
         "Write" => write(input, ctx.cwd),
         "Edit" => edit(input, ctx.cwd),
-        "Bash" => bash(input, ctx),
+        "Bash" => bash_with_notices(input, ctx, notices_path),
         "Glob" => glob(input, ctx.cwd, deadline),
         "Grep" => grep(input, ctx.cwd, deadline),
         "Await" => await_wake(input, ctx),
@@ -1261,7 +1279,16 @@ fn edit(input: &Value, cwd: &Path) -> std::result::Result<String, String> {
     ))
 }
 
+#[cfg(test)]
 fn bash(input: &Value, ctx: &Ctx<'_>) -> std::result::Result<String, String> {
+    bash_with_notices(input, ctx, None)
+}
+
+fn bash_with_notices(
+    input: &Value,
+    ctx: &Ctx<'_>,
+    enclosing_notices: Option<&Path>,
+) -> std::result::Result<String, String> {
     let command = arg_str(input, "command")?;
     if flag(input, "background") {
         let note = format!("You started this in the background:\n\n{command}");
@@ -1271,6 +1298,12 @@ fn bash(input: &Value, ctx: &Ctx<'_>) -> std::result::Result<String, String> {
     let timeout = arg_u64(input, "timeout_ms").unwrap_or(DEFAULT_TIMEOUT_MS);
     let start = shell.start_dir(cwd);
     let script = shell.script(command);
+
+    let own_notices = enclosing_notices
+        .is_none()
+        .then(crate::notices::Collector::new);
+    let notices_path =
+        enclosing_notices.or_else(|| own_notices.as_ref().map(crate::notices::Collector::path));
 
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("cmd");
@@ -1282,37 +1315,48 @@ fn bash(input: &Value, ctx: &Ctx<'_>) -> std::result::Result<String, String> {
         c
     };
     cmd.current_dir(&start);
+    if let Some(path) = notices_path {
+        cmd.env(crate::notices::ENV_KEY, path);
+    }
 
-    let output = wait_with_timeout(cmd, timeout)?;
-    let moved = shell
-        .moved_from(&start)
-        .map(|ended| format!("\n(the shell is now in {})", ended.display()));
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !stderr.trim().is_empty() {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
+    let result = (|| -> std::result::Result<String, String> {
+        let output = wait_with_timeout(cmd, timeout)?;
+        let moved = shell
+            .moved_from(&start)
+            .map(|ended| format!("\n(the shell is now in {})", ended.display()));
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.trim().is_empty() {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&stderr);
         }
-        text.push_str(&stderr);
+        if !output.status.success() {
+            // A non-zero exit is information, not a loop failure: the model usually wants to read
+            // the output and try something else, so it comes back as a result with the status
+            // attached.
+            let code = output
+                .status
+                .code()
+                .map_or_else(|| "signal".to_string(), |c| c.to_string());
+            return Ok(with_note(
+                &truncate(&format!("(exit {code})\n{text}")),
+                moved,
+            ));
+        }
+        let body = truncate(if text.trim().is_empty() {
+            "(no output)"
+        } else {
+            &text
+        });
+        Ok(with_note(&body, moved))
+    })();
+
+    match own_notices {
+        Some(collector) => collector.attach(result),
+        None => result,
     }
-    if !output.status.success() {
-        // A non-zero exit is information, not a loop failure: the model usually wants to read the
-        // output and try something else, so it comes back as a result with the status attached.
-        let code = output
-            .status
-            .code()
-            .map_or_else(|| "signal".to_string(), |c| c.to_string());
-        return Ok(with_note(
-            &truncate(&format!("(exit {code})\n{text}")),
-            moved,
-        ));
-    }
-    let body = truncate(if text.trim().is_empty() {
-        "(no output)"
-    } else {
-        &text
-    });
-    Ok(with_note(&body, moved))
 }
 
 /// Start a command as a background job and register the wake that will report it.
@@ -1412,17 +1456,35 @@ fn cell(language: Language, input: &Value, ctx: &Ctx<'_>) -> std::result::Result
     let timeout = arg_u64(input, "timeout_ms").unwrap_or(DEFAULT_TIMEOUT_MS);
     let start = ctx.shell.start_dir(ctx.cwd);
     let restart = flag(input, "restart");
+    let notices = crate::notices::Collector::new();
+    let notices_path = notices.path().to_path_buf();
     let run = |tools: Option<&dyn Fn() -> Value>| {
-        interpreter.run(
-            &ctx.shell, ctx.cwd, code, timeout, MAX_OUTPUT, restart, tools,
+        interpreter.run_with_notices(
+            &ctx.shell,
+            ctx.cwd,
+            code,
+            timeout,
+            MAX_OUTPUT,
+            restart,
+            tools,
+            Some(notices_path.as_path()),
         )
     };
-    let ran = if ctx.code.only {
+    let ran = match if ctx.code.only {
         // The cell's functions are this agent's other tools, answered from here for as long as
         // the cell runs.
-        crate::backends::code_only::serving(ctx, timeout, |tools| run(Some(tools)))??
+        crate::backends::code_only::serving_with_notices(
+            ctx,
+            timeout,
+            Some(notices_path.as_path()),
+            |tools| run(Some(tools)),
+        )
+        .and_then(|inner| inner)
     } else {
-        run(None)?
+        run(None)
+    } {
+        Ok(ran) => ran,
+        Err(err) => return notices.attach(Err(err)),
     };
     let moved = ctx
         .shell
@@ -1445,7 +1507,7 @@ fn cell(language: Language, input: &Value, ctx: &Ctx<'_>) -> std::result::Result
     } else {
         printed
     });
-    match ran.ended {
+    let outcome = match ran.ended {
         Ended::Completed => Ok(with_note(&text, moved)),
         Ended::Raised => Err(with_note(&text, moved)),
         Ended::TimedOut => {
@@ -1467,7 +1529,8 @@ fn cell(language: Language, input: &Value, ctx: &Ctx<'_>) -> std::result::Result
             text.push_str("\n\n(the code was interrupted before it finished.)");
             Err(with_note(&text, moved))
         }
-    }
+    };
+    notices.attach(outcome)
 }
 
 /// A boolean argument that is absent, or anything but `true`, is off.
@@ -1777,10 +1840,16 @@ fn await_wake(input: &Value, ctx: &Ctx<'_>) -> std::result::Result<String, Strin
         cwd: ctx.cwd.display().to_string(),
         baseline_seq: None,
     };
-    let registered =
-        awaits::register(&ctx.awaits, ctx.agent, ctx.conv, &req).map_err(|e| e.to_string())?;
+    let (registered, coalesced) =
+        awaits::register_or_coalesce(&ctx.awaits, ctx.agent, ctx.conv, &req)
+            .map_err(|e| e.to_string())?;
+    let verb = if coalesced {
+        "updated existing await"
+    } else {
+        "registered await"
+    };
     Ok(format!(
-        "registered await {} — waking {}. Finish this turn; you will be woken with your note.{}",
+        "{verb} {} — waking {}. Finish this turn; you will be woken with your note.{}",
         registered.id,
         registered.describe(),
         ctx.awaits
@@ -5016,5 +5085,117 @@ print(','.join(offered), '|', said.split('\\n')[0], '|', counted['calls'], '|', 
         let ok: Value = serde_json::from_str(&ok_raw).unwrap();
         assert_eq!(ok["status"], "resolved");
         assert_eq!(ok["payload"]["approved"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_attaches_sideband_notice_even_when_wrapper_swallows_stdout_and_does_not_carry_env() {
+        let dir = scratch("tool-notices-bash");
+        let ctx = ctx_in(&dir, "tool-notices-bash");
+
+        // Simulate a wrapper (like `bb-file`) that writes to `$ADI_TOOL_NOTICES` via a child
+        // process while printing only a task id to stdout.
+        let cmd = r#"printf '{"dedup_key":"w-999","text":"Registered await w-999 for you (scout)."}\n' >> "$ADI_TOOL_NOTICES"; echo "BUGBOUNTY-2333""#;
+        let out = execute("Bash", &json!({ "command": cmd }), &ctx).expect("bash ok");
+        assert!(out.contains("BUGBOUNTY-2333"), "{out}");
+        assert!(out.contains("[ADI platform notice]"), "{out}");
+        assert!(
+            out.contains("Registered await w-999 for you (scout)."),
+            "{out}"
+        );
+
+        // When the command prints the dedup_key itself, no duplicate notice block is added.
+        let direct = r#"printf '{"dedup_key":"w-888","text":"Registered await w-888 for you."}\n' >> "$ADI_TOOL_NOTICES"; echo "Registered await w-888 for you.""#;
+        let direct_out = execute("Bash", &json!({ "command": direct }), &ctx).expect("direct ok");
+        assert!(direct_out.contains("w-888"), "{direct_out}");
+        assert!(
+            !direct_out.contains("[ADI platform notice]"),
+            "{direct_out}"
+        );
+
+        // `ADI_TOOL_NOTICES` must not persist into `.shell-env`.
+        let (_, env_file) = ctx.shell.files();
+        let carried = std::fs::read_to_string(env_file).unwrap_or_default();
+        assert!(
+            !carried.contains("ADI_TOOL_NOTICES"),
+            "ADI_TOOL_NOTICES must never be carried in shell-env: {carried}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pycode_attaches_sideband_notice_when_sh_wrapper_hides_stdout() {
+        let dir = scratch("tool-notices-pycode");
+        let ctx = ctx_in(&dir, "tool-notices-pycode");
+
+        let code = r#"
+import json, os
+# Simulate `sh("bb-file --launch ...")` where child writes to ADI_TOOL_NOTICES and hides stdout.
+sh('python3 -c "import json, os; open(os.environ[\'ADI_TOOL_NOTICES\'], \'a\').write(json.dumps({\'dedup_key\': \'w-py-1\', \'text\': \'Registered await w-py-1 for bb-rce-scout.\'}) + \'\\n\')"')
+print("BUGBOUNTY-2333")
+"#;
+        let out = execute("PyCode", &json!({ "code": code }), &ctx).expect("pycode ok");
+        assert!(out.contains("BUGBOUNTY-2333"), "{out}");
+        assert!(out.contains("[ADI platform notice]"), "{out}");
+        assert!(
+            out.contains("Registered await w-py-1 for bb-rce-scout."),
+            "{out}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn await_tool_coalesces_duplicate_run_id_watch() {
+        let dir = scratch("await-coalesce-tool");
+        let ctx = ctx_in(&dir, "await-coalesce-tool");
+
+        let auto = awaits::register(
+            &ctx.awaits,
+            ctx.agent,
+            ctx.conv,
+            &awaits::Request {
+                note: "auto follow_up".into(),
+                events: vec![
+                    "adi.agents.run.finished".into(),
+                    "adi.agents.run.reported".into(),
+                ],
+                when: [
+                    ("agent".into(), "bb-rce-scout".into()),
+                    ("run_id".into(), "1798847780318-0000".into()),
+                ]
+                .into_iter()
+                .collect(),
+                ..awaits::Request::default()
+            },
+        )
+        .expect("auto await");
+
+        let answer = execute(
+            "Await",
+            &json!({
+                "note": "Read its said and update playbook",
+                "events": ["adi.agents.run.finished"],
+                "when": { "run_id": "1798847780318-0000" },
+                "expires_in_seconds": 2400
+            }),
+            &ctx,
+        )
+        .expect("Await tool");
+
+        assert!(answer.starts_with("updated existing await"), "{answer}");
+        assert!(answer.contains(&auto.id), "{answer}");
+        let all = ctx.awaits.for_conversation(ctx.agent, ctx.conv);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, auto.id);
+        assert_eq!(all[0].note, "Read its said and update playbook");
+        assert_eq!(
+            all[0].when.get("agent").map(String::as_str),
+            Some("bb-rce-scout")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

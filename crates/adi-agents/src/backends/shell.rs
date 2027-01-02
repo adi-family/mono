@@ -237,7 +237,7 @@ impl Shell {
 const CARRIED: &str = r#"
 $0 == "__adi_end" { ends++; next }
 !ends { baseline[$0]; next }
-$0 in baseline || /^(export|declare -x) (-a )?(PWD|OLDPWD|SHLVL|_|SHELLOPTS|BASHOPTS|BASH_VERSINFO|UID|EUID|PPID)=/ { next }
+$0 in baseline || /^(export|declare -x) (-a )?(PWD|OLDPWD|SHLVL|_|SHELLOPTS|BASHOPTS|BASH_VERSINFO|UID|EUID|PPID|ADI_TOOL_NOTICES)=/ { next }
 { carried = carried $0 "\n" }
 END { if (ends != 2) exit 1; printf "%s", carried }"#;
 

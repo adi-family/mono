@@ -45,6 +45,7 @@ import types
 UNCARRIED = (
     "PWD", "OLDPWD", "SHLVL", "_",
     "SHELLOPTS", "BASHOPTS", "BASH_VERSINFO", "UID", "EUID", "PPID",
+    "ADI_TOOL_NOTICES",
 )
 
 # How much of one stream `sh()` keeps. Output is data here — it gets parsed, not just read — so

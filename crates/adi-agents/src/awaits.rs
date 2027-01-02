@@ -1015,6 +1015,83 @@ fn register_inner(
     Ok(record)
 }
 
+/// Register a wake like [`register`], or update an already-pending run-lifecycle wake in place
+/// when the conversation is already watching the same `run_id`.
+///
+/// Prevents double-wakes when a launch wrapper (like `bb-file`) already triggered [`follow_up`]
+/// and the model then registers its own `Await` for `adi.agents.run.finished` on the same `run_id`
+/// to attach custom wake instructions (`note`) or a deadline (`expires_in_seconds`).
+///
+/// Returns `(await, coalesced)` where `coalesced == true` means an existing await was updated in
+/// place rather than creating a duplicate.
+///
+/// # Errors
+/// Same as [`register`] / [`update`].
+pub fn register_or_coalesce(
+    store: &Awaits,
+    agent: &str,
+    conv: &str,
+    req: &Request,
+) -> Result<(Await, bool)> {
+    if let Some(existing) = find_coalescible_run_watch(store, agent, conv, req) {
+        let change = Change {
+            note: Some(req.note.clone()),
+            expires_in_seconds: req.expires_in_seconds,
+            ..Change::default()
+        };
+        if let Ok(updated) = update(store, agent, conv, &existing.id, &change) {
+            return Ok((updated, true));
+        }
+    }
+    register(store, agent, conv, req).map(|record| (record, false))
+}
+
+fn find_coalescible_run_watch(
+    store: &Awaits,
+    agent: &str,
+    conv: &str,
+    req: &Request,
+) -> Option<Await> {
+    let run_id = req
+        .when
+        .get("run_id")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if req.events.is_empty()
+        || req.after_seconds.is_some()
+        || req.every_seconds.is_some()
+        || req.check.as_deref().is_some_and(|c| !c.trim().is_empty())
+    {
+        return None;
+    }
+    if !req
+        .events
+        .iter()
+        .all(|e| is_agent_run_lifecycle_event(e.trim()))
+    {
+        return None;
+    }
+
+    store.for_conversation(agent, conv).into_iter().find(|a| {
+        a.mcp_auth.is_none()
+            && a.adi_report.is_none()
+            && a.check.is_none()
+            && a.at.is_none()
+            && a.every.is_none()
+            && a.when.get("run_id").map(String::as_str) == Some(run_id)
+            && req
+                .when
+                .iter()
+                .all(|(k, v)| a.when.get(k).map(String::as_str) == Some(v.as_str()))
+            && req.events.iter().all(|e| a.wants_event(e.trim()))
+    })
+}
+
+fn is_agent_run_lifecycle_event(event: &str) -> bool {
+    event.starts_with("adi.agents.run.") || event == "adi.agents.question.asked"
+}
+
 /// The conversation a command was invoked *from*, read out of the environment every turn gives its
 /// commands.
 ///
@@ -1075,21 +1152,27 @@ pub fn follow_up(store: &Awaits, who: &Caller, req: &Request) -> String {
     match register(store, &who.agent, &who.conv, &req) {
         Ok(registered) => {
             supersede_enclosing_job(store, who, &registered.id, enclosing_job().as_deref());
-            format!(
+            let msg = format!(
                 "Registered await {id} for you — you will be woken here {what}. Finish your turn; \
                  don't poll for it.\n  don't want it:  adi-mono agents awaits ignore {id}\n  change \
                  it:      adi-mono agents awaits update {id} --note '…'{stalled}",
                 id = registered.id,
                 what = registered.describe(),
                 stalled = store.scheduler().warning(now_unix()).unwrap_or_default(),
-            )
+            );
+            crate::notices::emit(&registered.id, &msg);
+            msg
         }
         // The work is already running and only the wake is missing. Say which is which, the way a
         // background job does, so the run corrects the right half.
-        Err(e) => format!(
-            "Nothing will wake you when this ends: {e}\nIt is running either way — look in on it \
-             yourself, or register your own wake once you have room."
-        ),
+        Err(e) => {
+            let msg = format!(
+                "Nothing will wake you when this ends: {e}\nIt is running either way — look in on \
+                 it yourself, or register your own wake once you have room."
+            );
+            crate::notices::emit(&msg, &msg);
+            msg
+        }
     }
 }
 
@@ -3322,6 +3405,153 @@ mod tests {
             .expect("emit a task after the await existed");
         let woken = on_event(&agents, "adi.tasks.created", r#"{"id":"new-task"}"#);
         assert_eq!(woken.len(), 1, "the new task is exactly what it asked for");
+
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    #[test]
+    fn register_or_coalesce_updates_existing_run_watch_instead_of_duplicating() {
+        let store = scratch("coalesce-run-watch");
+        let existing = register(
+            &store,
+            "doer",
+            "conv-1",
+            &Request {
+                note: "You started agent bb-rce-scout (run 1798847780318-0000)".into(),
+                events: vec![
+                    "adi.agents.run.finished".into(),
+                    "adi.agents.run.reported".into(),
+                    "adi.agents.question.asked".into(),
+                    "adi.agents.run.idle".into(),
+                ],
+                when: [
+                    ("agent".into(), "bb-rce-scout".into()),
+                    ("run_id".into(), "1798847780318-0000".into()),
+                ]
+                .into_iter()
+                .collect(),
+                ..Request::default()
+            },
+        )
+        .expect("register follow_up");
+
+        // Manual Await with only `when.run_id` and `adi.agents.run.finished` coalesces into
+        // `existing`, keeping its id, full events, and `when.agent`, while updating note & expiry.
+        let (updated, coalesced) = register_or_coalesce(
+            &store,
+            "doer",
+            "conv-1",
+            &Request {
+                note: "Custom follow-up instructions for Shopify scout".into(),
+                events: vec!["adi.agents.run.finished".into()],
+                when: [("run_id".into(), "1798847780318-0000".into())]
+                    .into_iter()
+                    .collect(),
+                expires_in_seconds: Some(3600),
+                ..Request::default()
+            },
+        )
+        .expect("coalesce");
+
+        assert!(coalesced, "duplicate run_id await should coalesce");
+        assert_eq!(updated.id, existing.id);
+        assert_eq!(
+            updated.note,
+            "Custom follow-up instructions for Shopify scout"
+        );
+        assert_eq!(
+            updated.when.get("agent").map(String::as_str),
+            Some("bb-rce-scout")
+        );
+        assert_eq!(updated.events.len(), 4);
+        assert!(updated.expiry_wakes);
+        assert_eq!(store.for_conversation("doer", "conv-1").len(), 1);
+
+        // A different run_id or a request with a custom `check` registers separately.
+        let (other, other_coalesced) = register_or_coalesce(
+            &store,
+            "doer",
+            "conv-1",
+            &Request {
+                note: "different run".into(),
+                events: vec!["adi.agents.run.finished".into()],
+                when: [("run_id".into(), "1798847780999-0000".into())]
+                    .into_iter()
+                    .collect(),
+                ..Request::default()
+            },
+        )
+        .expect("separate run");
+        assert!(!other_coalesced);
+        assert_ne!(other.id, existing.id);
+
+        let (checked, checked_coalesced) = register_or_coalesce(
+            &store,
+            "doer",
+            "conv-1",
+            &Request {
+                note: "checked".into(),
+                events: vec!["adi.agents.run.finished".into()],
+                when: [("run_id".into(), "1798847780318-0000".into())]
+                    .into_iter()
+                    .collect(),
+                check: Some("test -f /tmp/ready".into()),
+                ..Request::default()
+            },
+        )
+        .expect("checked await");
+        assert!(!checked_coalesced);
+        assert_ne!(checked.id, existing.id);
+        assert_eq!(store.for_conversation("doer", "conv-1").len(), 3);
+
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    #[test]
+    fn register_or_coalesce_works_even_at_max_per_conversation() {
+        let store = scratch("coalesce-at-cap");
+        let mut first_id = String::new();
+        for i in 0..MAX_PER_CONVERSATION {
+            let rec = register(
+                &store,
+                "doer",
+                "conv-cap",
+                &Request {
+                    note: format!("run {i}"),
+                    events: vec!["adi.agents.run.finished".into()],
+                    when: [
+                        ("agent".into(), "solver".into()),
+                        ("run_id".into(), format!("run-{i}")),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    ..Request::default()
+                },
+            )
+            .expect("register up to cap");
+            if i == 0 {
+                first_id = rec.id;
+            }
+        }
+        let (updated, coalesced) = register_or_coalesce(
+            &store,
+            "doer",
+            "conv-cap",
+            &Request {
+                note: "updated note at cap".into(),
+                events: vec!["adi.agents.run.finished".into()],
+                when: [("run_id".into(), "run-0".into())].into_iter().collect(),
+                ..Request::default()
+            },
+        )
+        .expect("coalescing should succeed at cap");
+        assert!(coalesced);
+        assert_eq!(updated.id, first_id);
+        assert_eq!(updated.note, "updated note at cap");
+        assert_eq!(
+            store.for_conversation("doer", "conv-cap").len(),
+            MAX_PER_CONVERSATION
+        );
 
         let _ = std::fs::remove_dir_all(store.dir());
     }

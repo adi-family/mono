@@ -366,9 +366,19 @@ const TOOL_GRACE: Duration = Duration::from_secs(1);
 ///
 /// # Errors
 /// A message for the model when the door cannot be opened at all.
+#[cfg(test)]
 pub(crate) fn serving<T>(
     ctx: &Ctx<'_>,
     timeout_ms: u64,
+    run: impl FnOnce(&dyn Fn() -> Value) -> T,
+) -> Result<T, String> {
+    serving_with_notices(ctx, timeout_ms, None, run)
+}
+
+pub(crate) fn serving_with_notices<T>(
+    ctx: &Ctx<'_>,
+    timeout_ms: u64,
+    notices_path: Option<&Path>,
     run: impl FnOnce(&dyn Fn() -> Value) -> T,
 ) -> Result<T, String> {
     let door = Door::open()?;
@@ -411,7 +421,7 @@ pub(crate) fn serving<T>(
                 // A thread per call: a cell is free to start several at once, and a slow MCP
                 // server must not stand in front of a `Read`.
                 let deadline = deadline();
-                scope.spawn(move || answer_on(conn, ctx, deadline));
+                scope.spawn(move || answer_on(conn, ctx, deadline, notices_path));
             }
         });
         let ran = run(&|| {
@@ -454,7 +464,7 @@ fn readable(listener: &UnixListener, wait: Duration) -> bool {
 }
 
 /// One connection: a request line in, an answer line out.
-fn answer_on(mut conn: UnixStream, ctx: &Ctx<'_>, deadline: Instant) {
+fn answer_on(mut conn: UnixStream, ctx: &Ctx<'_>, deadline: Instant, notices_path: Option<&Path>) {
     let _ = conn.set_read_timeout(Some(REQUEST_WAIT));
     let mut line = String::new();
     let read = conn
@@ -464,7 +474,7 @@ fn answer_on(mut conn: UnixStream, ctx: &Ctx<'_>, deadline: Instant) {
         return;
     }
     let reply = match serde_json::from_str::<Value>(&line) {
-        Ok(message) => answer(&message, ctx, deadline),
+        Ok(message) => answer(&message, ctx, deadline, notices_path),
         Err(e) => failed(&format!("that was not a tool call: {e}")),
     };
     // Whoever asked may have stopped waiting — a cell past its deadline hangs up. Then there is
@@ -477,7 +487,7 @@ fn failed(text: &str) -> Value {
 }
 
 /// Run what one request asks for: a tool of the platform's, or one of an MCP server's.
-fn answer(message: &Value, ctx: &Ctx<'_>, deadline: Instant) -> Value {
+fn answer(message: &Value, ctx: &Ctx<'_>, deadline: Instant, notices_path: Option<&Path>) -> Value {
     let input = message
         .get("input")
         .filter(|input| !input.is_null())
@@ -542,7 +552,7 @@ fn answer(message: &Value, ctx: &Ctx<'_>, deadline: Instant) -> Value {
         adi_reports: ctx.adi_reports,
         allow_escalations: ctx.allow_escalations,
     };
-    match tools::execute_inner(name, &input, &inner, deadline) {
+    match tools::execute_inner_with_notices(name, &input, &inner, deadline, notices_path) {
         Ok(text) => json!({ "ok": true, "text": text }),
         Err(text) => failed(&text),
     }

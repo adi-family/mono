@@ -65,6 +65,7 @@ const UNCARRIED = new Set([
   "UID",
   "EUID",
   "PPID",
+  "ADI_TOOL_NOTICES",
 ]);
 
 /** How much of one stream `sh()` keeps — far above what a call may print; output here is data. */

@@ -309,6 +309,7 @@ impl Interpreter {
     /// machine, or it would not start), or when the one that ran the cell had to be ended or died
     /// under it. A cell that *raised* is not an error here — it ran, and [`Ran::ended`] says how
     /// it went.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)] // one cell's whole request, each part from somewhere else
     pub(crate) fn run(
         &self,
@@ -319,6 +320,25 @@ impl Interpreter {
         max_output: usize,
         restart: bool,
         tools: Option<&dyn Fn() -> Value>,
+    ) -> Result<Ran, String> {
+        self.run_with_notices(
+            shell, home, code, timeout_ms, max_output, restart, tools, None,
+        )
+    }
+
+    /// Like [`Self::run`], optionally injecting [`crate::notices::ENV_KEY`] into the cell's
+    /// environment so platform commands run inside the cell can emit out-of-band notices.
+    #[allow(clippy::too_many_arguments)] // one cell's whole request, each part from somewhere else
+    pub(crate) fn run_with_notices(
+        &self,
+        shell: &Shell,
+        home: &Path,
+        code: &str,
+        timeout_ms: u64,
+        max_output: usize,
+        restart: bool,
+        tools: Option<&dyn Fn() -> Value>,
+        notices_path: Option<&Path>,
     ) -> Result<Ran, String> {
         let name = self.language.name();
         // Asked before anything is started or stopped: a state file with nobody behind it is the
@@ -333,11 +353,20 @@ impl Interpreter {
         };
         let replaced = started && had && !restart;
 
+        let mut env = launch_environment();
+        if let Some(path) = notices_path
+            && let Value::Object(ref mut map) = env
+        {
+            map.insert(
+                crate::notices::ENV_KEY.to_string(),
+                Value::String(path.display().to_string()),
+            );
+        }
         let mut request = json!({
             "code": code,
             "timeout_ms": timeout_ms,
             "max_output": max_output,
-            "env": launch_environment(),
+            "env": env,
         });
         if let Some(tools) = tools {
             request["tools"] = tools();
