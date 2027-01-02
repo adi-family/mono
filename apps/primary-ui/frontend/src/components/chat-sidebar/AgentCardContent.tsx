@@ -34,7 +34,7 @@ export function AgentCardContent({
           >
             {agent.displayName}
           </span>
-          {(agent.attentionCount > 0 || agent.activeCount > 0 || unreadCount > 0) && (
+          {(agent.attentionCount > 0 || unreadCount > 0) && (
             <span className="flex shrink-0 items-center gap-1">
               {unreadCount > 0 && (
                 <span
@@ -54,19 +54,6 @@ export function AgentCardContent({
                   aria-label={interactive ? `${agent.attentionCount} needing answer` : undefined}
                 >
                   {agent.attentionCount}
-                </span>
-              )}
-              {agent.activeCount > 0 && (
-                <span
-                  data-slot={interactive ? "app-agent-active-badge" : undefined}
-                  className={cn(
-                    "flex h-4.5 min-w-4.5 items-center justify-center rounded-full px-1 text-[10px] font-semibold text-white",
-                    agent.status === "awaiting" ? "bg-zinc-500" : "bg-blue-500",
-                  )}
-                  title={interactive ? `${agent.activeCount} running or waiting` : undefined}
-                  aria-label={interactive ? `${agent.activeCount} running or waiting` : undefined}
-                >
-                  {agent.activeCount}
                 </span>
               )}
             </span>
