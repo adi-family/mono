@@ -34,10 +34,12 @@ import { isGifMarkdownImage, isGifUrl, parseGifAlt } from "../lib/chat-gifs";
 import { areGifsEnabledFor, useGifPreferences } from "../lib/gif-preferences";
 import { setFilesSource } from "../lib/files-source";
 import type { McpAppModelContext } from "../lib/mcp-apps";
+import { rehypeSafeHtml } from "../lib/rehype-safe-html";
 import { remarkAdiRefs } from "../lib/remark-adi-refs";
 import { remarkMentions } from "../lib/remark-mentions";
 import { parseFencedSnippetBlock, type ExtractedSnippet } from "../lib/ui-snippets";
 import { ChatGifPlayer } from "./ChatGifPlayer";
+import { MarkdownDetails, MarkdownSummary } from "./MarkdownDetails";
 import { InlineSnippetFrame, ToolSnippetFrame } from "./McpAppFrame";
 import { AdiRefChip, ResourceBlock } from "./ResourceBlock";
 import { ResourceLabel, splitResourcePath } from "./ResourceLabel";
@@ -601,6 +603,10 @@ function MarkdownImage({ node: _node, src, alt, ...props }: ComponentProps<"img"
  * Module-level stable React Markdown component map. Reading host callbacks via context ensures
  * interactive elements (like sandboxed `adi-ui` snippet iframes) never unmount on parent re-renders.
  */
+const MARKDOWN_REHYPE_PLUGINS = [rehypeSafeHtml] as ComponentProps<
+  typeof Markdown
+>["rehypePlugins"];
+
 const MARKDOWN_COMPONENTS: Components & Record<string, unknown> = {
   "adi-ref": MarkdownAdiRef,
   "adi-mention": MarkdownAdiMention,
@@ -609,6 +615,8 @@ const MARKDOWN_COMPONENTS: Components & Record<string, unknown> = {
   code: MarkdownInlineCode,
   table: MarkdownTable,
   img: MarkdownImage,
+  details: MarkdownDetails,
+  summary: MarkdownSummary,
 };
 
 function extractSelectionWithAdiTokens(root: HTMLElement): string | null {
@@ -723,6 +731,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
       <MarkdownHostContext.Provider value={hostContext}>
         <Markdown
           remarkPlugins={remarkPlugins}
+          rehypePlugins={MARKDOWN_REHYPE_PLUGINS}
           remarkRehypeOptions={{ clobberPrefix: `message-${id.replace(/:/g, "")}-` }}
           components={MARKDOWN_COMPONENTS}
         >

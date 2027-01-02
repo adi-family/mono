@@ -295,3 +295,138 @@ describe("ChatMarkdown GIF rendering and disable controls", () => {
     });
   });
 });
+
+describe("ChatMarkdown safe HTML and <details>/<summary>/<code> support", () => {
+  it("renders <details><summary><code> cleanly with styled disclosure slots", () => {
+    const html = renderMarkdown(
+      [
+        "<details>",
+        "<summary>Inspect <code>bun test</code> output</summary>",
+        "",
+        "All **42** checks passed.",
+        "",
+        "```ts",
+        "export const answer = 42;",
+        "```",
+        "",
+        "</details>",
+      ].join("\n"),
+    );
+
+    assert.ok(html.includes('data-slot="markdown-details"'));
+    assert.ok(html.includes('data-slot="markdown-summary"'));
+    assert.ok(html.includes('data-slot="markdown-details-chevron"'));
+    assert.ok(html.includes('data-slot="markdown-details-body"'));
+    assert.ok(html.includes("<code>bun test</code>"));
+    assert.ok(html.includes("<strong>42</strong>"));
+    assert.ok(html.includes('data-slot="chat-markdown-code"'));
+    assert.ok(html.includes('data-slot="chat-markdown-code-copy"'));
+    assert.ok(!html.includes("&lt;details&gt;"));
+    assert.ok(!html.includes("&lt;summary&gt;"));
+  });
+
+  it("supports <details open> and nested <details>", () => {
+    const html = renderMarkdown(
+      [
+        "<details open>",
+        "<summary>Outer <code>level-1</code></summary>",
+        "",
+        "<details>",
+        "<summary>Inner <code>level-2</code></summary>",
+        "",
+        "Nested body",
+        "",
+        "</details>",
+        "",
+        "</details>",
+      ].join("\n"),
+    );
+
+    assert.ok(html.includes('<details open=""'));
+    assert.equal((html.match(/data-slot="markdown-details"/g) ?? []).length, 2);
+    assert.ok(html.includes("<code>level-1</code>"));
+    assert.ok(html.includes("<code>level-2</code>"));
+    assert.ok(html.includes("Nested body"));
+  });
+
+  it("preserves ADI refs, @mentions, store file chips, and adi-ui snippets inside <details>", () => {
+    const mentions = [{ handle: "alpha", id: "alpha", label: "Alpha", kind: "agent" as const }];
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ChatMarkdown mentions={mentions} allowSnippets>
+          {[
+            "<details open>",
+            "<summary>Context for <code>docs/guide.mdx</code></summary>",
+            "",
+            "Check [[adi:task:T-42|Ship it]], ping @alpha, and open `agents/adi-agent.toml`.",
+            "",
+            '```adi-ui title="Mini Card"',
+            "<div>Snippet body</div>",
+            "```",
+            "",
+            "</details>",
+          ].join("\n")}
+        </ChatMarkdown>
+      </MemoryRouter>,
+    );
+
+    assert.ok(html.includes('data-slot="markdown-details"'));
+    assert.ok(html.includes('data-resource-kind="task"'));
+    assert.ok(html.includes('href="/tasks/T-42"'));
+    assert.ok(html.includes('data-mention-handle="alpha"'));
+    assert.ok(html.includes('data-file-path="agents/adi-agent.toml"'));
+    assert.ok(html.includes('data-slot="chat-markdown-snippet"'));
+    assert.ok(html.includes("Mini Card"));
+  });
+
+  it("auto-links store .mdx paths in inline code and preserves <br> inside tables and inline HTML tags", () => {
+    const html = renderMarkdown(
+      [
+        'See `guides/intro.mdx`, press <kbd>⌘</kbd>+<kbd>K</kbd>, H<sub>2</sub>O<sup>+</sup>, <mark>focus</mark>, <ins>added</ins>, <del>gone</del>, <abbr title="ADI">ADI</abbr>.',
+        "",
+        "| Col | Value |",
+        "| --- | --- |",
+        "| A | line 1<br>line 2 |",
+      ].join("\n"),
+    );
+
+    assert.ok(html.includes('data-file-path="guides/intro.mdx"'));
+    assert.ok(html.includes("<kbd>⌘</kbd>+<kbd>K</kbd>"));
+    assert.ok(html.includes("<sub>2</sub>"));
+    assert.ok(html.includes("<sup>+</sup>"));
+    assert.ok(html.includes("<mark>focus</mark>"));
+    assert.ok(html.includes("<ins>added</ins>"));
+    assert.ok(html.includes("<del>gone</del>"));
+    assert.ok(html.includes('<abbr title="ADI">ADI</abbr>'));
+    assert.ok(html.includes("line 1<br/>line 2"));
+  });
+
+  it("sanitizes XSS vectors in raw HTML while keeping safe content", () => {
+    const html = renderMarkdown(
+      [
+        '<details open ontoggle="alert(1)"><summary onclick="alert(2)">Title</summary>',
+        "",
+        '<script>alert("xss")</script>',
+        '<iframe src="https://evil.test"></iframe>',
+        '<a href="javascript:alert(3)">click me</a>',
+        '<img src="javascript:alert(4)" alt="blocked" onerror="alert(5)" />',
+        '<div style="color:red" class="fixed inset-0">safe text</div>',
+        "",
+        "</details>",
+      ].join("\n"),
+    );
+
+    assert.ok(!html.includes("<script"));
+    assert.ok(!html.includes("<iframe"));
+    assert.ok(!html.includes("alert("));
+    assert.ok(!html.includes("javascript:"));
+    assert.ok(!html.includes("ontoggle"));
+    assert.ok(!html.includes("onclick"));
+    assert.ok(!html.includes("onerror"));
+    assert.ok(!html.includes("style="));
+    assert.ok(!html.includes("fixed inset-0"));
+    assert.ok(html.includes("<span>click me</span>"));
+    assert.ok(html.includes("<span>blocked</span>"));
+    assert.ok(html.includes("safe text"));
+  });
+});

@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { createContext, useContext, useRef, type ComponentProps } from "react";
 import {
   Bold,
   CheckSquare,
@@ -17,6 +17,13 @@ import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 
 import { Button, CodeEditor, cn } from "@design-system/ui";
+import { rehypeSafeHtml } from "../../lib/rehype-safe-html";
+import { MarkdownDetails, MarkdownSummary } from "../MarkdownDetails";
+
+const InsidePreContext = createContext(false);
+const MARKDOWN_VIEWER_REHYPE_PLUGINS = [rehypeSafeHtml] as ComponentProps<
+  typeof Markdown
+>["rehypePlugins"];
 
 interface MarkdownViewerProps {
   path: string;
@@ -36,6 +43,25 @@ function toggleTaskCheckbox(source: string, checkboxIndex: number): string {
   });
 }
 
+function MarkdownViewerCode({ className, children, ...props }: ComponentProps<"code">) {
+  const insidePre = useContext(InsidePreContext);
+  if (insidePre || className) {
+    return (
+      <code className={cn("font-mono text-xs", className)} {...props}>
+        {children}
+      </code>
+    );
+  }
+  return (
+    <code
+      className="bg-foreground/[0.07] rounded px-1.5 py-0.5 font-mono text-xs font-normal"
+      {...props}
+    >
+      {children}
+    </code>
+  );
+}
+
 function RenderedMarkdown({
   content,
   interactiveCheckboxes,
@@ -48,9 +74,10 @@ function RenderedMarkdown({
   let checkboxCounter = 0;
 
   return (
-    <div className="prose prose-sm dark:prose-invert max-w-none space-y-3 text-sm leading-relaxed">
+    <div className="prose prose-sm dark:prose-invert max-w-none space-y-3 text-sm leading-relaxed [&_[data-slot=markdown-details-body]]:space-y-2.5">
       <Markdown
         remarkPlugins={[remarkGfm, remarkBreaks]}
+        rehypePlugins={MARKDOWN_VIEWER_REHYPE_PLUGINS}
         components={{
           h1: ({ children }) => (
             <h1 className="border-border mt-4 mb-2 border-b pb-1.5 text-2xl font-bold tracking-tight first:mt-0">
@@ -66,31 +93,67 @@ function RenderedMarkdown({
           p: ({ children }) => <p className="leading-relaxed">{children}</p>,
           ul: ({ children }) => <ul className="list-disc space-y-1 pl-5">{children}</ul>,
           ol: ({ children }) => <ol className="list-decimal space-y-1 pl-5">{children}</ol>,
+          dl: ({ children }) => <dl className="space-y-1">{children}</dl>,
+          dt: ({ children }) => <dt className="mt-2 font-semibold first:mt-0">{children}</dt>,
+          dd: ({ children }) => <dd className="mb-1.5 pl-5">{children}</dd>,
           blockquote: ({ children }) => (
             <blockquote className="border-primary/40 text-muted-foreground border-l-3 pl-3 italic">
               {children}
             </blockquote>
           ),
-          code: ({ className, children, ...props }) => {
-            const isBlock = Boolean(className);
-            if (isBlock) {
-              return (
-                <code className={cn("font-mono text-xs", className)} {...props}>
-                  {children}
-                </code>
-              );
-            }
-            return (
-              <code className="bg-muted rounded px-1.5 py-0.5 font-mono text-xs" {...props}>
+          code: ({ node: _node, ...props }) => <MarkdownViewerCode {...props} />,
+          pre: ({ children }) => (
+            <InsidePreContext.Provider value={true}>
+              <pre className="bg-muted/60 border-border overflow-x-auto rounded-lg border p-3 font-mono text-xs">
                 {children}
-              </code>
+              </pre>
+            </InsidePreContext.Provider>
+          ),
+          details: MarkdownDetails,
+          summary: MarkdownSummary,
+          kbd: ({ children }) => (
+            <kbd className="border-border bg-muted/60 inline-block rounded border border-b-2 px-1.5 py-0.5 font-mono text-[0.8em] leading-tight">
+              {children}
+            </kbd>
+          ),
+          mark: ({ children }) => (
+            <mark className="bg-warning/25 rounded-xs px-0.5 text-inherit">{children}</mark>
+          ),
+          ins: ({ children }) => (
+            <ins className="decoration-success/70 underline underline-offset-2">{children}</ins>
+          ),
+          abbr: ({ title, children }) => (
+            <abbr
+              title={title}
+              className={cn(title && "cursor-help underline decoration-dotted underline-offset-2")}
+            >
+              {children}
+            </abbr>
+          ),
+          sub: ({ children }) => (
+            <sub className="relative -bottom-1 text-[0.75em] leading-none">{children}</sub>
+          ),
+          sup: ({ children }) => (
+            <sup className="relative -top-1.5 text-[0.75em] leading-none">{children}</sup>
+          ),
+          hr: () => <hr className="border-border my-4" />,
+          figure: ({ children }) => <figure className="my-3 space-y-1.5">{children}</figure>,
+          figcaption: ({ children }) => (
+            <figcaption className="text-muted-foreground text-xs">{children}</figcaption>
+          ),
+          img: ({ src, alt, width, height }) => {
+            if (!src) return <span>{alt}</span>;
+            return (
+              <img
+                src={src}
+                alt={alt ?? ""}
+                width={width}
+                height={height}
+                loading="lazy"
+                className="block h-auto max-w-full rounded-md"
+              />
             );
           },
-          pre: ({ children }) => (
-            <pre className="bg-muted/60 border-border overflow-x-auto rounded-lg border p-3 font-mono text-xs">
-              {children}
-            </pre>
-          ),
           table: ({ children }) => (
             <div className="overflow-x-auto">
               <table className="border-border w-full border-collapse rounded-md border text-xs">
@@ -104,16 +167,19 @@ function RenderedMarkdown({
             </th>
           ),
           td: ({ children }) => <td className="border-border border px-3 py-1.5">{children}</td>,
-          a: ({ href, children }) => (
-            <a
-              href={href}
-              target="_blank"
-              rel="noreferrer"
-              className="text-primary underline underline-offset-2"
-            >
-              {children}
-            </a>
-          ),
+          a: ({ href, children }) => {
+            if (!href) return <span>{children}</span>;
+            return (
+              <a
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-primary underline underline-offset-2"
+              >
+                {children}
+              </a>
+            );
+          },
           input: ({ type, checked }) => {
             if (type !== "checkbox") return null;
             const idx = checkboxCounter;

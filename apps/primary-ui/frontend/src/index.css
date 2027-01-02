@@ -131,7 +131,7 @@
   text-align: start;
 }
 
-.chat-markdown :where(p, ul, ol, blockquote, hr, [data-slot="chat-markdown-code"], [data-slot="chat-markdown-table"]) {
+.chat-markdown :where(p, ul, ol, dl, blockquote, hr, figure, [data-slot="chat-markdown-code"], [data-slot="chat-markdown-table"], [data-slot="markdown-details"]) {
   margin-block: 0.75rem;
 }
 
@@ -685,6 +685,62 @@
 .chat-markdown hr { border-top: 1px solid color-mix(in oklab, currentColor 20%, transparent); }
 .chat-markdown img { display: block; max-width: 100%; height: auto; border-radius: 0.375rem; }
 .chat-markdown .footnotes { margin-top: 1rem; font-size: 0.85em; }
+.chat-markdown kbd {
+  display: inline-block;
+  padding: 0.1rem 0.35rem;
+  border-radius: 0.25rem;
+  border: 1px solid color-mix(in oklab, currentColor 22%, transparent);
+  border-bottom-width: 2px;
+  background: color-mix(in oklab, currentColor 5%, transparent);
+  font-family: var(--font-mono);
+  font-size: 0.8em;
+  line-height: 1.3;
+}
+.chat-markdown mark {
+  background: color-mix(in oklab, var(--warning) 24%, transparent);
+  color: inherit;
+  border-radius: 0.1875rem;
+  padding: 0.05rem 0.2rem;
+}
+.chat-markdown ins {
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, var(--success) 65%, transparent);
+  text-underline-offset: 2px;
+}
+.chat-markdown abbr[title] {
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  cursor: help;
+}
+.chat-markdown sub,
+.chat-markdown sup {
+  font-size: 0.75em;
+  line-height: 0;
+  position: relative;
+  vertical-align: baseline;
+}
+.chat-markdown sup { top: -0.45em; }
+.chat-markdown sub { bottom: -0.25em; }
+.chat-markdown dl dt { font-weight: 600; margin-top: 0.5rem; }
+.chat-markdown dl dt:first-child { margin-top: 0; }
+.chat-markdown dl dd { padding-inline-start: 1.25rem; margin-bottom: 0.4rem; }
+.chat-markdown figcaption {
+  margin-top: 0.4rem;
+  font-size: 0.85em;
+  color: var(--muted-foreground);
+}
+.chat-markdown [align="center"],
+.chat-markdown center { text-align: center; }
+.chat-markdown [align="right"] { text-align: right; }
+.chat-markdown [align="left"] { text-align: left; }
+.chat-markdown [data-slot="markdown-summary"] code {
+  font-weight: 400;
+}
+
+/* Rotate only the direct chevron of an open <details> so nested collapsed <details> stay unrotated. */
+details[data-slot="markdown-details"][open] > summary > [data-slot="markdown-details-chevron"] {
+  transform: rotate(90deg);
+}
 
 /* Usage snippets inherit the page theme; all lines stay visible and wrap on small screens. */
 .code-example .token.tag,

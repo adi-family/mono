@@ -491,6 +491,7 @@ const DETECTABLE_EXTENSIONS = new Set([
   "zsh",
   "md",
   "markdown",
+  "mdx",
   "csv",
   "tsv",
   "xlsx",

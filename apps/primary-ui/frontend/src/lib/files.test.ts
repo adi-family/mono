@@ -194,6 +194,8 @@ describe("agent file link parsing and auto-detection", () => {
       },
     );
     assert.equal(detectStoreFilePath("agents/adi-agent.toml"), "agents/adi-agent.toml");
+    assert.equal(detectStoreFilePath("guides/getting-started.mdx"), "guides/getting-started.mdx");
+    assert.equal(fileKindForPath("guides/getting-started.mdx"), "md");
     assert.equal(detectStoreFilePath("agents/adi-agent.toml:42"), "agents/adi-agent.toml");
     assert.equal(
       detectStoreFilePath("projects/demo/workflows/nightly.yml:10:4"),
