@@ -319,6 +319,19 @@ export function CustomChatSidebarRow({
                 >
                   {displayTitle}
                 </span>
+                {room.escalation_id && (
+                  <span
+                    data-slot="custom-chat-escalation-tag"
+                    title={`Escalation ${room.escalation_id}`}
+                    className="bg-muted text-muted-foreground inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="inline-block size-1.5 rounded-full bg-amber-500"
+                    />
+                    Escalation
+                  </span>
+                )}
                 {inActiveCall && (
                   <PhoneCall
                     aria-label="Call active"
